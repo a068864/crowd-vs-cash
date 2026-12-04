@@ -4,7 +4,7 @@ use serde::Deserialize;
 use crate::db::repo::RetailChatterRecord;
 use crate::db::Db;
 use crate::error::{CvcError, Result};
-use crate::sources::SourceClients;
+use crate::sources::{parse_json_i64, FetchSpec, SourceClients};
 
 const APEWISDOM_BASE: &str = "https://apewisdom.io/api/v1.0/filter/all-stocks/page";
 const TTL_APEWISDOM_SECS: i64 = 4 * 3_600;
@@ -46,11 +46,13 @@ pub async fn sync_apewisdom_retail_chatter(
                 db,
                 &clients.default_http,
                 Some(&clients.social_limiter),
-                "apewisdom",
-                &cache_key,
-                &url,
-                TTL_APEWISDOM_SECS,
-                force_refresh,
+                FetchSpec::new(
+                    "apewisdom",
+                    &cache_key,
+                    &url,
+                    TTL_APEWISDOM_SECS,
+                    force_refresh,
+                ),
             )
             .await
         {
@@ -99,20 +101,12 @@ pub fn parse_apewisdom_json(
             trade_date: trade_date.to_string(),
             source: "apewisdom".to_string(),
             rank: row.rank.filter(|r| *r > 0),
-            rank_24h_ago: parse_opt_i64(row.rank_24h_ago.as_ref()).filter(|r| *r > 0),
-            mentions_24h: parse_opt_i64(row.mentions.as_ref()).filter(|m| *m >= 0),
-            mentions_24h_ago: parse_opt_i64(row.mentions_24h_ago.as_ref()).filter(|m| *m >= 0),
-            upvotes_24h: parse_opt_i64(row.upvotes.as_ref()).filter(|u| *u >= 0),
+            rank_24h_ago: parse_json_i64(row.rank_24h_ago.as_ref()).filter(|r| *r > 0),
+            mentions_24h: parse_json_i64(row.mentions.as_ref()).filter(|m| *m >= 0),
+            mentions_24h_ago: parse_json_i64(row.mentions_24h_ago.as_ref()).filter(|m| *m >= 0),
+            upvotes_24h: parse_json_i64(row.upvotes.as_ref()).filter(|u| *u >= 0),
             updated_at: now_ts,
         });
     }
     Ok(out)
-}
-
-fn parse_opt_i64(v: Option<&serde_json::Value>) -> Option<i64> {
-    match v? {
-        serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.round() as i64)),
-        serde_json::Value::String(s) => s.trim().replace(',', "").parse::<i64>().ok(),
-        _ => None,
-    }
 }

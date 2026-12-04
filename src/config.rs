@@ -10,13 +10,11 @@ pub struct AppConfig {
     pub default_user_agent: String,
     pub has_custom_sec_ua: bool,
     pub has_custom_wiki_ua: bool,
-    // Reserved optional free-tier key hooks (detected automatically when present)
     pub finnhub_api_key: Option<String>,
-    pub fred_api_key: Option<String>,
-    pub tiingo_api_key: Option<String>,
-    pub serpapi_api_key: Option<String>,
     pub bsky_identifier: Option<String>,
     pub bsky_app_password: Option<String>,
+    pub enable_bluesky: bool,
+    pub enable_seeking_alpha: bool,
 }
 
 impl AppConfig {
@@ -49,6 +47,12 @@ impl AppConfig {
             "CrowdVsCash/0.1 (https://github.com/crowd-vs-cash/crowd-vs-cash; contact@crowd-vs-cash.local)".to_string()
         });
 
+        let bsky_identifier = non_empty_env("BSKY_IDENTIFIER");
+        let bsky_app_password = non_empty_env("BSKY_APP_PASSWORD");
+        let enable_bluesky = (bsky_identifier.is_some() && bsky_app_password.is_some())
+            || bool_env("CVC_ENABLE_BLUESKY");
+        let enable_seeking_alpha = bool_env("CVC_ENABLE_SEEKING_ALPHA");
+
         Self {
             db_path,
             data_dir,
@@ -59,11 +63,10 @@ impl AppConfig {
             has_custom_sec_ua,
             has_custom_wiki_ua,
             finnhub_api_key: non_empty_env("FINNHUB_API_KEY"),
-            fred_api_key: non_empty_env("FRED_API_KEY"),
-            tiingo_api_key: non_empty_env("TIINGO_API_KEY"),
-            serpapi_api_key: non_empty_env("SERPAPI_API_KEY"),
-            bsky_identifier: non_empty_env("BSKY_IDENTIFIER"),
-            bsky_app_password: non_empty_env("BSKY_APP_PASSWORD"),
+            bsky_identifier,
+            bsky_app_password,
+            enable_bluesky,
+            enable_seeking_alpha,
         }
     }
 
@@ -72,22 +75,27 @@ impl AppConfig {
         if self.finnhub_api_key.is_some() {
             v.push("finnhub");
         }
-        if self.fred_api_key.is_some() {
-            v.push("fred");
-        }
-        if self.tiingo_api_key.is_some() {
-            v.push("tiingo");
-        }
-        if self.serpapi_api_key.is_some() {
-            v.push("serpapi");
-        }
         if self.bsky_identifier.is_some() && self.bsky_app_password.is_some() {
             v.push("bluesky_auth");
+        } else if self.enable_bluesky {
+            v.push("bluesky_public");
+        }
+        if self.enable_seeking_alpha {
+            v.push("seeking_alpha");
         }
         v
     }
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
-    env::var(key).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn bool_env(key: &str) -> bool {
+    env::var(key)
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
 }

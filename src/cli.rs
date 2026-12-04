@@ -118,228 +118,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&d)?);
             } else {
-                println!("=== {} ({}) [{}] ===", d.symbol, d.name, d.schema);
-                println!(
-                    "Flags: {}",
-                    if d.empirical_flags.is_empty() {
-                        "none".to_string()
-                    } else {
-                        d.empirical_flags.join(", ")
-                    }
-                );
-                if let Some(ch) = &d.changes_since_last_scan {
-                    if ch.unchanged {
-                        println!("Since last scan ({}): unchanged", ch.previous_scan_utc);
-                    } else {
-                        println!(
-                            "Since last scan ({}): +flags {:?} | -flags {:?} | deltas {:?}",
-                            ch.previous_scan_utc, ch.flags_added, ch.flags_removed, ch.metric_deltas
-                        );
-                    }
-                }
-                let q = &d.market_context.quote;
-                if let Some(price) = q.price_usd {
-                    println!(
-                        "Quote ({}, {}): ${:.2} | chg {} ({}%) | prev close {}",
-                        q.source.as_deref().unwrap_or("-"),
-                        q.as_of.as_deref().unwrap_or("-"),
-                        price,
-                        fmt_opt_f64(q.change_usd, 2),
-                        fmt_opt_f64(q.change_pct, 2),
-                        fmt_opt_f64(q.prev_close_usd, 2),
-                    );
-                }
-                if let Some(r) = &d.market_context.analyst_ratings {
-                    if let Some(total) = r.total_analysts {
-                        println!(
-                            "Analyst Ratings [{:?}] ({}): SB {} / B {} / H {} / S {} / SS {} | buy {}% | sell {}% | MoM {}pp (n={})",
-                            r.status,
-                            r.as_of.as_deref().unwrap_or("-"),
-                            fmt_opt_i64(r.strong_buy),
-                            fmt_opt_i64(r.buy),
-                            fmt_opt_i64(r.hold),
-                            fmt_opt_i64(r.sell),
-                            fmt_opt_i64(r.strong_sell),
-                            fmt_opt_f64(r.buy_pct, 1),
-                            fmt_opt_f64(r.sell_pct, 1),
-                            fmt_opt_f64(r.buy_pct_delta_1m_pp, 2),
-                            total
-                        );
-                    }
-                }
-                if let Some(e) = &d.market_context.earnings {
-                    if let Some(u) = &e.upcoming {
-                        println!(
-                            "Next Earnings: {} ({}) | EPS est {} | Rev est {}",
-                            u.date,
-                            u.hour.as_deref().unwrap_or("-"),
-                            fmt_opt_f64(u.eps_estimate_usd, 2),
-                            fmt_opt_f64(u.revenue_estimate_usd, 0),
-                        );
-                    }
-                    if let Some(surp) = &e.recent_surprises {
-                        println!(
-                            "Last {} EPS surprises: {} beats / {} misses",
-                            surp.rows.len(),
-                            fmt_opt_usize(e.beats_count),
-                            fmt_opt_usize(e.misses_count),
-                        );
-                        for row in &surp.rows {
-                            println!(
-                                "  - {} | actual {} vs est {} | surprise {}%",
-                                row.first().and_then(|v| v.as_str()).unwrap_or("-"),
-                                row.get(3).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                                row.get(4).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                                row.get(6).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                            );
-                        }
-                    }
-                }
-                if let Some(f) = &d.market_context.sec_fundamentals {
-                    if f.latest_quarterly_revenue_usd.is_some()
-                        || f.latest_quarterly_eps_diluted_usd.is_some()
-                    {
-                        println!(
-                            "SEC XBRL Actuals ({}): latest Q rev ${} | diluted EPS ${} | YoY rev {}%",
-                            f.as_of.as_deref().unwrap_or("-"),
-                            fmt_opt_f64(f.latest_quarterly_revenue_usd, 0),
-                            fmt_opt_f64(f.latest_quarterly_eps_diluted_usd, 2),
-                            fmt_opt_f64(f.yoy_revenue_growth_pct, 1),
-                        );
-                    }
-                }
-                if let Some(c) = &d.market_context.cftc_cot {
-                    println!(
-                        "CFTC COT [{:?}] ({}, {}): spec net {} ({}% OI) | 4w chg {} | {} pctl 52w (n={})",
-                        c.status,
-                        c.market_name,
-                        c.as_of.as_deref().unwrap_or("-"),
-                        fmt_opt_f64(c.noncomm_net_contracts, 0),
-                        fmt_opt_f64(c.noncomm_net_pct_oi, 2),
-                        fmt_opt_f64(c.noncomm_net_4w_change_contracts, 0),
-                        fmt_opt_pctl(c.percentile_52w),
-                        c.sample_weeks
-                    );
-                }
-                let w = &d.attention.wikipedia;
-                println!(
-                    "Wikipedia [{:?}, verified={}] ({}): 7d avg {} | 90d med {} ({}x) | {} pctl (n={}){}",
-                    w.status,
-                    w.slug_verified,
-                    w.slug.as_deref().unwrap_or("-"),
-                    fmt_opt_f64(w.avg_7d_views_per_day, 1),
-                    fmt_opt_f64(w.median_90d_views_per_day, 1),
-                    fmt_opt_f64(w.ratio_7d_to_90d_median, 2),
-                    fmt_opt_pctl(w.percentile_90d),
-                    w.sample_days,
-                    w.reason
-                        .as_deref()
-                        .map(|r| format!(" — {r}"))
-                        .unwrap_or_default()
-                );
-                let g = &d.attention.gdelt;
-                println!(
-                    "GDELT [{:?}]: tone {} ({} pctl) | vol {}% ({} pctl) (n={}){}",
-                    g.status,
-                    fmt_opt_f64(g.avg_7d_tone, 2),
-                    fmt_opt_pctl(g.tone_percentile_90d),
-                    fmt_opt_f64(g.avg_7d_vol_share_pct, 3),
-                    fmt_opt_pctl(g.vol_percentile_90d),
-                    g.sample_days,
-                    g.reason
-                        .as_deref()
-                        .map(|r| format!(" — {r}"))
-                        .unwrap_or_default()
-                );
-                let f = &d.short_volume;
-                println!(
-                    "FINRA Short [{:?}] ({}): 10d avg {}% | 90d med {}% | latest {}% ({}pp) | {} pctl (n={}){}",
-                    f.status,
-                    f.as_of.as_deref().unwrap_or("-"),
-                    fmt_opt_f64(f.avg_10d_short_pct, 1),
-                    fmt_opt_f64(f.median_90d_short_pct, 1),
-                    fmt_opt_f64(f.latest_short_pct, 1),
-                    fmt_opt_f64(f.latest_vs_10d_avg_pp, 2),
-                    fmt_opt_pctl(f.percentile_90d),
-                    f.sample_days,
-                    f.reason
-                        .as_deref()
-                        .map(|r| format!(" — {r}"))
-                        .unwrap_or_default()
-                );
-                let ins = &d.insiders;
-                println!(
-                    "SEC Form 4 (90d) [{:?}]: disc buys {} (${:.0}, {} ins, {} cl) | 10b5-1 sells {} (${:.0}, {} ins) | other sells {} (${:.0}, {} ins, {} cl){}",
-                    ins.status,
-                    ins.discretionary_buys.tx_count,
-                    ins.discretionary_buys.total_usd,
-                    ins.discretionary_buys.distinct_insiders,
-                    ins.discretionary_buys.cluster_count_14d,
-                    ins.plan_10b5_1_sells.tx_count,
-                    ins.plan_10b5_1_sells.total_usd,
-                    ins.plan_10b5_1_sells.distinct_insiders,
-                    ins.other_sells.tx_count,
-                    ins.other_sells.total_usd,
-                    ins.other_sells.distinct_insiders,
-                    ins.other_sells.cluster_count_14d,
-                    ins.reason
-                        .as_deref()
-                        .map(|r| format!(" — {r}"))
-                        .unwrap_or_default()
-                );
-                let pm = &d.prediction_markets;
-                if let Some(tbl) = &pm.contracts {
-                    println!("Linked Prediction Markets [{:?}] ({}):", pm.status, pm.linked_count);
-                    for row in &tbl.rows {
-                        println!(
-                            "  - [{}] {} ({}) | YES={}% | d7={}pp",
-                            row.first().and_then(|v| v.as_str()).unwrap_or("-"),
-                            row.get(2).and_then(|v| v.as_str()).unwrap_or("-"),
-                            row.get(3).and_then(|v| v.as_str()).unwrap_or("-"),
-                            row.get(4).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                            row.get(6).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                        );
-                    }
-                } else {
-                    println!(
-                        "Prediction Markets [{:?}]: {}",
-                        pm.status,
-                        pm.reason.as_deref().unwrap_or("none")
-                    );
-                }
-                if let Some(rf) = &d.market_context.recent_filings {
-                    if let Some(tbl) = &rf.items {
-                        println!("Recent SEC Filings:");
-                        for row in tbl.rows.iter().take(5) {
-                            println!(
-                                "  - {} {}",
-                                row.first().and_then(|v| v.as_str()).unwrap_or("-"),
-                                row.get(1).and_then(|v| v.as_str()).unwrap_or("-")
-                            );
-                        }
-                    }
-                }
-                if !d.untrusted_text.headlines.rows.is_empty() {
-                    println!(
-                        "Headlines ({} kept, {} deduped):",
-                        d.narrative.headlines_count, d.narrative.headlines_deduped
-                    );
-                    for row in d.untrusted_text.headlines.rows.iter().take(6) {
-                        println!(
-                            "  - [{}] {} [{}] {}",
-                            row.first().and_then(|v| v.as_str()).unwrap_or("-"),
-                            row.get(1).and_then(|v| v.as_str()).unwrap_or("-"),
-                            row.get(2).and_then(|v| v.as_str()).unwrap_or("-"),
-                            row.get(3).and_then(|v| v.as_str()).unwrap_or("-")
-                        );
-                    }
-                }
-                if !d.source_errors.is_empty() {
-                    println!("Source Warnings:");
-                    for err in &d.source_errors {
-                        println!("  ! {}: {}", err.source, err.message);
-                    }
-                }
+                print_dossier(&d);
             }
             Ok(())
         }
@@ -355,15 +134,18 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                 println!("Watchlist is empty. Run `cvc watch add NVDA` or `cvc analyze NVDA`.");
             } else {
                 println!(
-                    "{:<8} {:<6} {:<10} {:<10} {:<12} {:<10} ACTIVE_FLAGS",
-                    "SYMBOL", "FLAGS", "WIKI_PCT", "SHORT_PCT", "BUY_USD", "ANALYST%"
+                    "{:<8} {:<6} {:<9} {:<9} {:<9} {:<11} {:<9} {:<8} ACTIVE_FLAGS",
+                    "SYMBOL", "FLAGS", "WIKI_PCT", "NEWS_PCT", "SHORT_PCT", "BUY_USD", "ANALYST%", "PE"
                 );
                 for r in rows {
                     println!(
-                        "{:<8} {:<6} {:<10} {:<10} {:<12} {:<10} {}",
+                        "{:<8} {:<6} {:<9} {:<9} {:<9} {:<11} {:<9} {:<8} {}",
                         r.symbol,
                         r.flag_count,
                         r.wiki_90d_pctl
+                            .map(|v| format!("{v:.1}"))
+                            .unwrap_or_else(|| "-".into()),
+                        r.news_vel_90d_pctl
                             .map(|v| format!("{v:.1}"))
                             .unwrap_or_else(|| "-".into()),
                         r.finra_short_90d_pctl
@@ -373,6 +155,9 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                             .map(|v| format!("${v:.0}"))
                             .unwrap_or_else(|| "-".into()),
                         r.analyst_buy_pct
+                            .map(|v| format!("{v:.1}"))
+                            .unwrap_or_else(|| "-".into()),
+                        r.pe_ttm
                             .map(|v| format!("{v:.1}"))
                             .unwrap_or_else(|| "-".into()),
                         if r.empirical_flags.is_empty() {
@@ -447,7 +232,6 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                         &symbol,
                         wiki_slug,
                         gdelt_query,
-                        None,
                         if etf { Some(true) } else { None },
                     )
                     .await?;
@@ -564,6 +348,323 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                 );
             }
             Ok(())
+        }
+    }
+}
+
+fn print_dossier(d: &crate::service::TickerDossier) {
+    println!("=== {} ({}) [{}] ===", d.symbol, d.name, d.schema);
+    println!(
+        "Flags: {}",
+        if d.empirical_flags.is_empty() {
+            "none".to_string()
+        } else {
+            d.empirical_flags.join(", ")
+        }
+    );
+    if let Some(ch) = &d.changes_since_last_scan {
+        if ch.unchanged {
+            println!("Since last scan ({}): unchanged", ch.previous_scan_utc);
+        } else {
+            println!(
+                "Since last scan ({}): +flags {:?} | -flags {:?} | deltas {:?}",
+                ch.previous_scan_utc, ch.flags_added, ch.flags_removed, ch.metric_deltas
+            );
+        }
+    }
+    let q = &d.market_context.quote;
+    if let Some(price) = q.price_usd {
+        println!(
+            "Quote ({}, {}): ${:.2} | chg {} ({}%) | prev close {}",
+            q.source.as_deref().unwrap_or("-"),
+            q.as_of.as_deref().unwrap_or("-"),
+            price,
+            fmt_opt_f64(q.change_usd, 2),
+            fmt_opt_f64(q.change_pct, 2),
+            fmt_opt_f64(q.prev_close_usd, 2),
+        );
+    }
+    if let Some(v) = &d.market_context.valuation {
+        println!(
+            "Valuation [{:?}] ({}): P/E {} ({} 5y) | Fwd P/E {} | P/B {} ({} 5y) | EV/EBITDA {} ({} 5y) | FCF yld {}% | OpMgn {}% | NetCash {}% | Buyback {}% | ShareChg {}%{}",
+            v.status,
+            v.as_of.as_deref().unwrap_or("-"),
+            fmt_opt_f64(v.pe_ttm, 1),
+            fmt_opt_pctl(v.pe_ttm_5y_pctl),
+            fmt_opt_f64(v.forward_pe, 1),
+            fmt_opt_f64(v.pb, 1),
+            fmt_opt_pctl(v.pb_5y_pctl),
+            fmt_opt_f64(v.ev_ebitda, 1),
+            fmt_opt_pctl(v.ev_ebitda_5y_pctl),
+            fmt_opt_f64(v.fcf_yield_pct, 2),
+            fmt_opt_f64(v.operating_margin_ttm_pct, 1),
+            fmt_opt_f64(v.net_cash_pct_mcap, 1),
+            fmt_opt_f64(v.gross_buyback_yield_pct, 2),
+            fmt_opt_f64(v.net_diluted_share_chg_yoy_pct, 2),
+            v.confidence_flag
+                .as_deref()
+                .map(|c| format!(" [{c}]"))
+                .unwrap_or_default()
+        );
+    }
+    if let Some(r) = &d.market_context.analyst_ratings
+        && let Some(total) = r.total_analysts
+    {
+        println!(
+            "Analyst Ratings [{:?}] ({}): SB {} / B {} / H {} / S {} / SS {} | buy {}% | sell {}% | MoM {}pp (n={})",
+            r.status,
+            r.as_of.as_deref().unwrap_or("-"),
+            fmt_opt_i64(r.strong_buy),
+            fmt_opt_i64(r.buy),
+            fmt_opt_i64(r.hold),
+            fmt_opt_i64(r.sell),
+            fmt_opt_i64(r.strong_sell),
+            fmt_opt_f64(r.buy_pct, 1),
+            fmt_opt_f64(r.sell_pct, 1),
+            fmt_opt_f64(r.buy_pct_delta_1m_pp, 2),
+            total
+        );
+    }
+    if let Some(rev) = &d.market_context.eps_revisions {
+        println!(
+            "EPS Revisions [{:?}] ({}): period {} | est {} | 30d {}% | 90d {}% (snaps={})",
+            rev.status,
+            rev.as_of.as_deref().unwrap_or("-"),
+            rev.target_period.as_deref().unwrap_or("-"),
+            fmt_opt_f64(rev.eps_current_usd, 2),
+            fmt_opt_f64(rev.rev_30d_pct, 2),
+            fmt_opt_f64(rev.rev_90d_pct, 2),
+            rev.snapshot_days
+        );
+    }
+    if let Some(e) = &d.market_context.earnings {
+        if let Some(u) = &e.upcoming {
+            println!(
+                "Next Earnings: {} ({}) | EPS est {} | Rev est {}",
+                u.date,
+                u.hour.as_deref().unwrap_or("-"),
+                fmt_opt_f64(u.eps_estimate_usd, 2),
+                fmt_opt_f64(u.revenue_estimate_usd, 0),
+            );
+        }
+        if let Some(surp) = &e.recent_surprises {
+            println!(
+                "Last {} EPS surprises: {} beats / {} misses",
+                surp.rows.len(),
+                fmt_opt_usize(e.beats_count),
+                fmt_opt_usize(e.misses_count),
+            );
+            for row in &surp.rows {
+                println!(
+                    "  - {} | actual {} vs est {} | surprise {}%",
+                    row.first().and_then(|v| v.as_str()).unwrap_or("-"),
+                    row.get(3).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                    row.get(4).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                    row.get(6).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                );
+            }
+        }
+    }
+    if let Some(f) = &d.market_context.sec_fundamentals
+        && (f.latest_quarterly_revenue_usd.is_some()
+            || f.latest_quarterly_eps_diluted_usd.is_some())
+    {
+        println!(
+            "SEC XBRL Actuals ({}): latest Q rev ${} | diluted EPS ${} | YoY rev {}%",
+            f.as_of.as_deref().unwrap_or("-"),
+            fmt_opt_f64(f.latest_quarterly_revenue_usd, 0),
+            fmt_opt_f64(f.latest_quarterly_eps_diluted_usd, 2),
+            fmt_opt_f64(f.yoy_revenue_growth_pct, 1),
+        );
+    }
+    if let Some(c) = &d.market_context.cftc_cot {
+        println!(
+            "CFTC COT [{:?}] ({}, {}): spec net {} ({}% OI) | 4w chg {} | {} pctl 52w (n={})",
+            c.status,
+            c.market_name,
+            c.as_of.as_deref().unwrap_or("-"),
+            fmt_opt_f64(c.noncomm_net_contracts, 0),
+            fmt_opt_f64(c.noncomm_net_pct_oi, 2),
+            fmt_opt_f64(c.noncomm_net_4w_change_contracts, 0),
+            fmt_opt_pctl(c.percentile_52w),
+            c.sample_weeks
+        );
+    }
+    let w = &d.attention.wikipedia;
+    println!(
+        "Wikipedia [{:?}, verified={}] ({}): 7d avg {} | 90d med {} ({}x) | {} pctl (n={}){}{}",
+        w.status,
+        w.slug_verified,
+        w.slug.as_deref().unwrap_or("-"),
+        fmt_opt_f64(w.avg_7d_views_per_day, 1),
+        fmt_opt_f64(w.median_90d_views_per_day, 1),
+        fmt_opt_f64(w.ratio_7d_to_90d_median, 2),
+        fmt_opt_pctl(w.percentile_90d),
+        w.sample_days,
+        w.spike_context
+            .map(|c| format!(" [ctx={c:?}]"))
+            .unwrap_or_default(),
+        w.reason
+            .as_deref()
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default()
+    );
+    let nv = &d.attention.news_velocity;
+    println!(
+        "News Velocity [{:?}] ({}, {}): 3d={} clusters (raw={}, pubs={}) vs med {} ({}x) | {} pctl | z={} | p={} | dom={:?} ({}%){}",
+        nv.status,
+        nv.baseline_source.as_deref().unwrap_or("-"),
+        nv.as_of.as_deref().unwrap_or("-"),
+        fmt_opt_usize(nv.unique_clusters_3d),
+        fmt_opt_usize(nv.raw_articles_3d),
+        fmt_opt_usize(nv.distinct_publishers_3d),
+        fmt_opt_f64(nv.median_90d_3d_clusters, 1),
+        fmt_opt_f64(nv.ratio_3d_to_90d_median, 2),
+        fmt_opt_pctl(nv.percentile_90d),
+        fmt_opt_f64(nv.log_mad_z, 2),
+        fmt_opt_f64(nv.poisson_tail_p, 4),
+        nv.dominant_event_type.as_deref().unwrap_or("-"),
+        fmt_opt_f64(nv.catalyst_share_pct, 1),
+        nv.reason
+            .as_deref()
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default()
+    );
+    let rc = &d.attention.retail_chatter;
+    println!(
+        "Retail Chatter (ApeWisdom) [{:?}] ({}): rank {} (prev {}) | mentions {} (prev {}) | {} pctl (n={}){}",
+        rc.status,
+        rc.as_of.as_deref().unwrap_or("-"),
+        fmt_opt_i64(rc.rank),
+        fmt_opt_i64(rc.rank_24h_ago),
+        fmt_opt_i64(rc.mentions_24h),
+        fmt_opt_i64(rc.mentions_24h_ago),
+        fmt_opt_pctl(rc.percentile_90d),
+        rc.sample_days,
+        rc.reason
+            .as_deref()
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default()
+    );
+    let g = &d.attention.gdelt;
+    println!(
+        "GDELT [{:?}]: tone {} ({} pctl) | vol {}% ({} pctl) (n={}){}",
+        g.status,
+        fmt_opt_f64(g.avg_7d_tone, 2),
+        fmt_opt_pctl(g.tone_percentile_90d),
+        fmt_opt_f64(g.avg_7d_vol_share_pct, 3),
+        fmt_opt_pctl(g.vol_percentile_90d),
+        g.sample_days,
+        g.reason
+            .as_deref()
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default()
+    );
+    let f = &d.short_volume;
+    println!(
+        "FINRA Short [{:?}] ({}): 10d avg {}% | 90d med {}% | latest {}% ({}pp) | {} pctl (n={}){}",
+        f.status,
+        f.as_of.as_deref().unwrap_or("-"),
+        fmt_opt_f64(f.avg_10d_short_pct, 1),
+        fmt_opt_f64(f.median_90d_short_pct, 1),
+        fmt_opt_f64(f.latest_short_pct, 1),
+        fmt_opt_f64(f.latest_vs_10d_avg_pp, 2),
+        fmt_opt_pctl(f.percentile_90d),
+        f.sample_days,
+        f.reason
+            .as_deref()
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default()
+    );
+    let ins = &d.insiders;
+    let owner_10pct_note = ins
+        .ten_pct_owner_summary
+        .as_ref()
+        .map(|t| {
+            format!(
+                " | 10%-owner buys ${:.0} / sells ${:.0} ({} owners)",
+                t.buys_usd, t.sells_usd, t.distinct_owners
+            )
+        })
+        .unwrap_or_default();
+    println!(
+        "SEC Form 4 (90d) [{:?}]: disc buys {} (${:.0}, {} ins, {} cl) | 10b5-1 sells {} (${:.0}, {} ins) | other sells {} (${:.0}, {} ins, {} cl){}{}",
+        ins.status,
+        ins.discretionary_buys.tx_count,
+        ins.discretionary_buys.total_usd,
+        ins.discretionary_buys.distinct_insiders,
+        ins.discretionary_buys.cluster_count_14d,
+        ins.plan_10b5_1_sells.tx_count,
+        ins.plan_10b5_1_sells.total_usd,
+        ins.plan_10b5_1_sells.distinct_insiders,
+        ins.other_sells.tx_count,
+        ins.other_sells.total_usd,
+        ins.other_sells.distinct_insiders,
+        ins.other_sells.cluster_count_14d,
+        owner_10pct_note,
+        ins.reason
+            .as_deref()
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default()
+    );
+    let pm = &d.prediction_markets;
+    if let Some(tbl) = &pm.contracts {
+        println!(
+            "Linked Prediction Markets [{:?}] ({}):",
+            pm.status, pm.linked_count
+        );
+        for row in &tbl.rows {
+            println!(
+                "  - [{}] {} ({}) | YES={}% | d7={}pp",
+                row.first().and_then(|v| v.as_str()).unwrap_or("-"),
+                row.get(2).and_then(|v| v.as_str()).unwrap_or("-"),
+                row.get(3).and_then(|v| v.as_str()).unwrap_or("-"),
+                row.get(4)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                row.get(6)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            );
+        }
+    } else {
+        println!(
+            "Prediction Markets [{:?}]: {}",
+            pm.status,
+            pm.reason.as_deref().unwrap_or("none")
+        );
+    }
+    if let Some(rf) = &d.market_context.recent_filings
+        && let Some(tbl) = &rf.items
+    {
+        println!("Recent SEC Filings:");
+        for row in tbl.rows.iter().take(5) {
+            println!(
+                "  - {} {}",
+                row.first().and_then(|v| v.as_str()).unwrap_or("-"),
+                row.get(1).and_then(|v| v.as_str()).unwrap_or("-")
+            );
+        }
+    }
+    if !d.untrusted_text.headlines.rows.is_empty() {
+        println!(
+            "Headlines ({} kept, {} deduped):",
+            d.narrative.headlines_count, d.narrative.headlines_deduped
+        );
+        for row in d.untrusted_text.headlines.rows.iter().take(6) {
+            println!(
+                "  - [{}] {} [{}] {}",
+                row.first().and_then(|v| v.as_str()).unwrap_or("-"),
+                row.get(1).and_then(|v| v.as_str()).unwrap_or("-"),
+                row.get(2).and_then(|v| v.as_str()).unwrap_or("-"),
+                row.get(3).and_then(|v| v.as_str()).unwrap_or("-")
+            );
+        }
+    }
+    if !d.source_errors.is_empty() {
+        println!("Source Warnings:");
+        for err in &d.source_errors {
+            println!("  ! {}: {}", err.source, err.message);
         }
     }
 }

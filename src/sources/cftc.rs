@@ -4,7 +4,7 @@ use serde::Deserialize;
 use crate::db::repo::CftcCotRecord;
 use crate::db::Db;
 use crate::error::{CvcError, Result};
-use crate::sources::SourceClients;
+use crate::sources::{parse_json_f64, FetchSpec, SourceClients};
 
 /// CFTC Legacy Combined (Futures + Options) Socrata Open Data endpoint (zero-key public API).
 const CFTC_LEGACY_COMBINED_URL: &str = "https://publicreporting.cftc.gov/resource/jun7-fc8e.json";
@@ -66,11 +66,7 @@ pub async fn sync_cftc_cot(
             db,
             &clients.default_http,
             Some(&clients.cftc_limiter),
-            "cftc_cot",
-            &cache_key,
-            &url,
-            TTL_CFTC_SECS,
-            force_refresh,
+            FetchSpec::new("cftc_cot", &cache_key, &url, TTL_CFTC_SECS, force_refresh),
         )
         .await?;
 
@@ -102,13 +98,13 @@ pub fn parse_cftc_cot_json(body: &str) -> Result<Vec<CftcCotRecord>> {
         } else {
             continue;
         };
-        let Some(open_interest) = parse_num(&r.open_interest_all) else {
+        let Some(open_interest) = parse_json_f64(r.open_interest_all.as_ref()) else {
             continue;
         };
-        let Some(noncomm_long) = parse_num(&r.noncomm_positions_long_all) else {
+        let Some(noncomm_long) = parse_json_f64(r.noncomm_positions_long_all.as_ref()) else {
             continue;
         };
-        let Some(noncomm_short) = parse_num(&r.noncomm_positions_short_all) else {
+        let Some(noncomm_short) = parse_json_f64(r.noncomm_positions_short_all.as_ref()) else {
             continue;
         };
         if open_interest <= 0.0 {
@@ -128,22 +124,12 @@ pub fn parse_cftc_cot_json(body: &str) -> Result<Vec<CftcCotRecord>> {
             noncomm_long,
             noncomm_short,
             noncomm_net: noncomm_long - noncomm_short,
-            comm_long: parse_num(&r.comm_positions_long_all),
-            comm_short: parse_num(&r.comm_positions_short_all),
+            comm_long: parse_json_f64(r.comm_positions_long_all.as_ref()),
+            comm_short: parse_json_f64(r.comm_positions_short_all.as_ref()),
             updated_at: now,
         });
     }
 
     out.sort_by(|a, b| a.report_date.cmp(&b.report_date));
     Ok(out)
-}
-
-fn parse_num(val: &Option<serde_json::Value>) -> Option<f64> {
-    match val {
-        Some(serde_json::Value::Number(n)) => n.as_f64().filter(|v| v.is_finite()),
-        Some(serde_json::Value::String(s)) => {
-            s.trim().replace(',', "").parse::<f64>().ok().filter(|v| v.is_finite())
-        }
-        _ => None,
-    }
 }

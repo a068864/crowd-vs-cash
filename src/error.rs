@@ -25,9 +25,6 @@ pub enum CvcError {
     #[error("invalid argument: {0}")]
     InvalidArg(String),
 
-    #[error("not found: {0}")]
-    NotFound(String),
-
     #[error("source error ({source_name}): {message}")]
     Source {
         source_name: String,
@@ -58,10 +55,10 @@ impl SourceErrorRecord {
 fn sanitize_error_message(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     // Strip redundant `source error (X): ` wrapper from CvcError::Source Display
-    if let Some(rest) = s.strip_prefix("source error (") {
-        if let Some(idx) = rest.find("): ") {
-            s = rest[idx + 3..].to_string();
-        }
+    if let Some(rest) = s.strip_prefix("source error (")
+        && let Some(idx) = rest.find("): ")
+    {
+        s = rest[idx + 3..].to_string();
     }
     // Strip verbose ` for url (https://...)` suffix emitted by reqwest
     if let Some(idx) = s.find(" for url (") {

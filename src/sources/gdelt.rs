@@ -1,17 +1,15 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use chrono::NaiveDateTime;
 use serde::Deserialize;
 
-use crate::db::repo::TextEvidenceRecord;
 use crate::db::Db;
 use crate::error::{CvcError, Result};
-use crate::sources::{clean_snippet, evidence_id, SourceClients};
+use crate::sources::SourceClients;
 
 const GDELT_DOC_BASE: &str = "https://api.gdeltproject.org/api/v2/doc/doc";
 const TTL_GDELT_SECS: i64 = 6 * 3_600;
-const GDELT_TIMEOUT_SECS: u64 = 35;
+const GDELT_TIMEOUT_SECS: u64 = 25;
 
 const AMBIGUOUS_TICKERS: &[&str] = &[
     "ALL", "APP", "ARE", "ARM", "BIG", "BOX", "CAN", "CAR", "CAT", "COST", "DAY", "DELL", "EAT",
@@ -37,26 +35,11 @@ struct GdeltTimelinePoint {
     value: f64,
 }
 
-#[derive(Debug, Deserialize)]
-struct GdeltArtlistResp {
-    articles: Option<Vec<GdeltArticle>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GdeltArticle {
-    url: Option<String>,
-    title: Option<String>,
-    seendate: Option<String>,
-    domain: Option<String>,
-    language: Option<String>,
-}
-
 /// Builds an English-filtered, ambiguity-guarded GDELT DOC query.
-/// Avoids short (<3 char) and dictionary-word tickers that trigger GDELT rejection or noise.
 pub fn build_safe_gdelt_query(symbol: &str, name: &str) -> String {
     let sym = symbol.trim().to_uppercase();
     let clean_name = name.trim();
-    let short_or_ambig = sym.len() < 3 || AMBIGUOUS_TICKERS.contains(&sym.as_str());
+    let short_or_ambig = sym.len() < 5 || AMBIGUOUS_TICKERS.contains(&sym.as_str());
 
     if clean_name.is_empty() || clean_name.eq_ignore_ascii_case(&sym) {
         if short_or_ambig {
@@ -71,8 +54,8 @@ pub fn build_safe_gdelt_query(symbol: &str, name: &str) -> String {
     }
 }
 
-/// Syncs GDELT 2.0 90-day coverage volume (`timelinevol`) and tone (`timelinetone`)
-/// strictly serialized behind the GDELT rate-limit gate with 35s timeout and backoff.
+/// Syncs GDELT 2.0 90-day coverage volume (`timelinevol`) and tone (`timelinetone`),
+/// short-circuiting `timelinetone` immediately when `timelinevol` is rate-limited (HTTP 429).
 pub async fn sync_gdelt_for_symbol(
     clients: &SourceClients,
     db: &Db,
@@ -95,6 +78,7 @@ pub async fn sync_gdelt_for_symbol(
 
     let key_prefix = blake3::hash(clean_q.as_bytes()).to_hex()[..16].to_string();
     let mut last_err: Option<CvcError> = None;
+    let mut rate_limited = false;
 
     let vol_daily = match gdelt_get(
         clients,
@@ -105,26 +89,34 @@ pub async fn sync_gdelt_for_symbol(
     )
     .await
     {
-        Ok(body) => parse_gdelt_timeline_json(&body).unwrap_or_default(),
+        Ok(body) => parse_gdelt_timeline_json(&body)?,
         Err(e) => {
+            let msg = e.to_string().to_lowercase();
+            if msg.contains("429") || msg.contains("limit") {
+                rate_limited = true;
+            }
             last_err = Some(e);
             Vec::new()
         }
     };
 
-    let tone_daily = match gdelt_get(
-        clients,
-        db,
-        &format!("gdelt:tone:{key_prefix}"),
-        &tone_url,
-        force_refresh,
-    )
-    .await
-    {
-        Ok(body) => parse_gdelt_timeline_json(&body).unwrap_or_default(),
-        Err(e) => {
-            last_err = Some(e);
-            Vec::new()
+    let tone_daily = if rate_limited {
+        Vec::new()
+    } else {
+        match gdelt_get(
+            clients,
+            db,
+            &format!("gdelt:tone:{key_prefix}"),
+            &tone_url,
+            force_refresh,
+        )
+        .await
+        {
+            Ok(body) => parse_gdelt_timeline_json(&body)?,
+            Err(e) => {
+                last_err = Some(e);
+                Vec::new()
+            }
         }
     };
 
@@ -133,31 +125,30 @@ pub async fn sync_gdelt_for_symbol(
     }
 
     let days = vol_daily.len().max(tone_daily.len());
-    if days == 0 {
-        if let Some(err) = last_err {
-            return Err(err);
-        }
+    if days == 0
+        && let Some(err) = last_err
+    {
+        return Err(err);
     }
 
     Ok((days, 0))
 }
 
-async fn gdelt_get(
+pub async fn gdelt_get(
     clients: &SourceClients,
     db: &Db,
     cache_key: &str,
     url: &str,
     force_refresh: bool,
 ) -> Result<String> {
-    if !force_refresh {
-        if let Some(hit) = db.cache_get(cache_key, false).await? {
-            return Ok(hit.body_text);
-        }
+    if !force_refresh
+        && let Some(hit) = db.cache_get(cache_key, false).await?
+    {
+        return Ok(hit.body_text);
     }
 
-    let backoff_secs = [6u64, 12u64];
-    for attempt in 0..=backoff_secs.len() {
-        clients.wait_gdelt_slot().await;
+    for attempt in 0..=1 {
+        clients.wait_gdelt_slot(db).await;
         let resp_res = clients
             .default_http
             .get(url)
@@ -168,9 +159,8 @@ async fn gdelt_get(
         let resp = match resp_res {
             Ok(r) => r,
             Err(e) => {
-                clients.mark_gdelt_finished().await;
-                if attempt < backoff_secs.len() {
-                    tokio::time::sleep(Duration::from_secs(backoff_secs[attempt])).await;
+                clients.mark_gdelt_finished(db).await;
+                if attempt == 0 {
                     continue;
                 }
                 return Err(CvcError::Source {
@@ -185,11 +175,13 @@ async fn gdelt_get(
             source_name: "gdelt".into(),
             message: format!("failed reading body: {e}"),
         })?;
-        clients.mark_gdelt_finished().await;
+        clients.mark_gdelt_finished(db).await;
 
-        if (status.as_u16() == 429 || status.is_server_error()) && attempt < backoff_secs.len() {
-            tracing::warn!(status = status.as_u16(), "GDELT transient error; backing off");
-            tokio::time::sleep(Duration::from_secs(backoff_secs[attempt])).await;
+        if (status.as_u16() == 429 || status.is_server_error()) && attempt == 0 {
+            tracing::warn!(
+                status = status.as_u16(),
+                "GDELT rate-limited/transient error; waiting >5s before single follow-up"
+            );
             continue;
         }
 
@@ -203,8 +195,10 @@ async fn gdelt_get(
 
         let trimmed = body.trim();
         if !trimmed.starts_with('{') {
-            if trimmed.to_lowercase().contains("limit requests") && attempt < backoff_secs.len() {
-                tokio::time::sleep(Duration::from_secs(backoff_secs[attempt])).await;
+            if trimmed.to_lowercase().contains("limit requests") && attempt == 0 {
+                tracing::warn!(
+                    "GDELT rate-limit body returned; waiting >5s before single follow-up"
+                );
                 continue;
             }
             let preview: String = trimmed.chars().take(160).collect();
@@ -218,10 +212,7 @@ async fn gdelt_get(
         return Ok(trimmed.to_string());
     }
 
-    Err(CvcError::Source {
-        source_name: "gdelt".into(),
-        message: "rate limited after retries".into(),
-    })
+    unreachable!("gdelt_get loop always returns on attempt == 1")
 }
 
 /// Pure parser for GDELT 2.0 `timelinevol` / `timelinetone` JSON.
@@ -236,14 +227,14 @@ pub fn parse_gdelt_timeline_json(body: &str) -> Result<Vec<(String, f64)>> {
     })?;
 
     let mut buckets: BTreeMap<String, (f64, usize)> = BTreeMap::new();
-    if let Some(series_list) = parsed.timeline {
-        if let Some(first) = series_list.into_iter().next() {
-            for pt in first.data {
-                if let Some(day) = parse_gdelt_date_to_ymd(&pt.date) {
-                    let entry = buckets.entry(day).or_insert((0.0, 0));
-                    entry.0 += pt.value;
-                    entry.1 += 1;
-                }
+    if let Some(series_list) = parsed.timeline
+        && let Some(first) = series_list.into_iter().next()
+    {
+        for pt in first.data {
+            if let Some(day) = parse_gdelt_date_to_ymd(&pt.date) {
+                let entry = buckets.entry(day).or_insert((0.0, 0));
+                entry.0 += pt.value;
+                entry.1 += 1;
             }
         }
     }
@@ -252,50 +243,6 @@ pub fn parse_gdelt_timeline_json(body: &str) -> Result<Vec<(String, f64)>> {
         .into_iter()
         .map(|(day, (sum, count))| (day, sum / count as f64))
         .collect())
-}
-
-/// Pure parser for GDELT 2.0 `artlist` JSON into normalized `TextEvidenceRecord` rows.
-pub fn parse_gdelt_artlist_json(body: &str, symbol: &str) -> Vec<TextEvidenceRecord> {
-    let parsed: GdeltArtlistResp = match serde_json::from_str(body.trim()) {
-        Ok(p) => p,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut out = Vec::new();
-    for art in parsed.articles.unwrap_or_default() {
-        let title = match art.title {
-            Some(t) if !t.trim().is_empty() => clean_snippet(&t, 220),
-            _ => continue,
-        };
-        if let Some(lang) = &art.language {
-            if !lang.eq_ignore_ascii_case("english") && !lang.is_empty() {
-                continue;
-            }
-        }
-        let published_at = art
-            .seendate
-            .as_deref()
-            .and_then(parse_gdelt_ts)
-            .unwrap_or_else(|| chrono::Utc::now().timestamp());
-
-        let domain = art.domain.unwrap_or_default();
-        let text = if domain.is_empty() {
-            title
-        } else {
-            format!("[{domain}] {title}")
-        };
-        let unique = art.url.clone().unwrap_or_else(|| text.clone());
-        out.push(TextEvidenceRecord {
-            id: evidence_id("gdelt", &unique),
-            symbol: symbol.to_uppercase(),
-            source: "gdelt".to_string(),
-            published_at,
-            title_or_text: clean_snippet(&text, 240),
-            url: art.url,
-            raw_tone: None,
-        });
-    }
-    out
 }
 
 fn parse_gdelt_date_to_ymd(raw: &str) -> Option<String> {
@@ -307,17 +254,6 @@ fn parse_gdelt_date_to_ymd(raw: &str) -> Option<String> {
             &digits[4..6],
             &digits[6..8]
         ))
-    } else {
-        None
-    }
-}
-
-fn parse_gdelt_ts(raw: &str) -> Option<i64> {
-    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() >= 14 {
-        NaiveDateTime::parse_from_str(&digits[0..14], "%Y%m%d%H%M%S")
-            .ok()
-            .map(|dt| dt.and_utc().timestamp())
     } else {
         None
     }

@@ -344,7 +344,7 @@ pub fn compute_news_velocity_stats(
     if filtered.is_empty() {
         filtered = rows.iter().collect();
     }
-    filtered.sort_by(|a, b| a.published_at.cmp(&b.published_at));
+    filtered.sort_by_key(|a| a.published_at);
 
     let sym_low = symbol.trim().to_lowercase();
     let company_tokens: BTreeSet<String> = company_name
@@ -359,7 +359,12 @@ pub fn compute_news_velocity_stats(
     for r in &filtered {
         let canon_url = r.url.as_deref().and_then(canonicalize_news_url);
         let pub_name = extract_publisher_name(&r.title_or_text, &r.source);
-        let (norm_text, tokens) = normalize_headline_for_clustering(&r.title_or_text, &sym_low, &company_tokens);
+        let (norm_text, tokens) = crate::sources::normalize_headline_tokens(
+            &r.title_or_text,
+            Some(&sym_low),
+            Some(&company_tokens),
+            true,
+        );
         if norm_text.is_empty() {
             continue;
         }
@@ -371,10 +376,10 @@ pub fn compute_news_velocity_stats(
             if (r.published_at - c.published_at).abs() > 48 * 3_600 {
                 return false;
             }
-            if let (Some(u1), Some(u2)) = (&canon_url, &c.canonical_url) {
-                if u1 == u2 {
-                    return true;
-                }
+            if let (Some(u1), Some(u2)) = (&canon_url, &c.canonical_url)
+                && u1 == u2
+            {
+                return true;
             }
             if c.norm_text == norm_text {
                 return true;
@@ -383,10 +388,7 @@ pub fn compute_news_velocity_stats(
             if min_len < 3 {
                 return false;
             }
-            let inter = c.tokens.intersection(&tokens).count();
-            let union = c.tokens.union(&tokens).count();
-            let jaccard = inter as f64 / union.max(1) as f64;
-            let containment = inter as f64 / min_len as f64;
+            let (jaccard, containment) = crate::sources::token_overlap(&c.tokens, &tokens);
             jaccard >= 0.60 || containment >= 0.78
         });
 
@@ -447,12 +449,7 @@ pub fn compute_news_velocity_stats(
     // For full-archive Finnhub sync (90d queried), sample_days is full 90 if span >= 30d or finnhub covers >= 30d;
     // for local RSS accumulation, sample_days is strictly the observed span in calendar days.
     let observed_span_days = ((now_ts - earliest_ts).max(0) / 86_400) as usize + 1;
-    let sample_days = if baseline_source == "finnhub" {
-        // Guard against brand-new IPOs: require earliest observation >= 30 days old OR total span >= 30
-        observed_span_days.min(90)
-    } else {
-        observed_span_days.min(90)
-    };
+    let sample_days = observed_span_days.min(90);
 
     // Build daily cluster counts across the observed window up to `now_date`
     let mut daily_clusters: BTreeMap<NaiveDate, usize> = BTreeMap::new();
@@ -830,12 +827,12 @@ fn canonicalize_news_url(raw: &str) -> Option<String> {
 
 fn extract_publisher_name(title_or_text: &str, fallback_source: &str) -> String {
     let s = title_or_text.trim();
-    if s.starts_with('[') {
-        if let Some(end) = s.find("] ") {
-            let p = s[1..end].trim();
-            if !p.is_empty() {
-                return p.to_lowercase();
-            }
+    if s.starts_with('[')
+        && let Some(end) = s.find("] ")
+    {
+        let p = s[1..end].trim();
+        if !p.is_empty() {
+            return p.to_lowercase();
         }
     }
     if let Some(idx) = s.rfind(" - ") {
@@ -845,62 +842,6 @@ fn extract_publisher_name(title_or_text: &str, fallback_source: &str) -> String 
         }
     }
     fallback_source.to_lowercase()
-}
-
-fn normalize_headline_for_clustering(
-    text: &str,
-    sym_low: &str,
-    company_tokens: &BTreeSet<String>,
-) -> (String, BTreeSet<String>) {
-    let mut s = text.trim().to_string();
-    if s.starts_with('[') {
-        if let Some(end) = s.find("] ") {
-            s = s[end + 2..].trim().to_string();
-        }
-    }
-    for sep in [" - ", " | ", " — ", " – "] {
-        if let Some(idx) = s.rfind(sep) {
-            let suffix = &s[idx + sep.len()..];
-            if !suffix.is_empty() && suffix.len() <= 45 && !suffix.contains('?') {
-                s.truncate(idx);
-                break;
-            }
-        }
-    }
-    // Strip common wire prefixes
-    let wire_prefixes = [
-        "update 1-", "update 2-", "update 3-", "update:", "brief-", "brief:", "corrected-",
-        "rpt-", "exclusive:", "analysis:", "explainer:", "breaking:", "alert:", "press release:",
-    ];
-    let low_s = s.to_lowercase();
-    for p in wire_prefixes {
-        if low_s.starts_with(p) {
-            s = s[p.len()..].trim().to_string();
-            break;
-        }
-    }
-
-    const STOP: &[&str] = &[
-        "the", "a", "an", "to", "of", "in", "on", "for", "with", "at", "by", "from", "as", "is",
-        "are", "was", "be", "says", "said", "report", "reports", "stock", "shares", "inc", "corp",
-        "ltd", "plc", "co",
-    ];
-
-    let tokens: Vec<String> = s
-        .to_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty() && !STOP.contains(t))
-        .map(|t| {
-            if !sym_low.is_empty() && company_tokens.contains(t) {
-                sym_low.to_string()
-            } else {
-                t.to_string()
-            }
-        })
-        .collect();
-    let norm = tokens.join(" ");
-    let set: BTreeSet<String> = tokens.into_iter().collect();
-    (norm, set)
 }
 
 fn upper_trimmed_mean(values: &[f64], trim_frac: f64) -> f64 {
@@ -1119,11 +1060,11 @@ pub fn compute_valuation_stats(
     let mut confidence_flag: Option<String> = None;
     let mut notes: Vec<String> = Vec::new();
 
-    if let (Some(fm), Some(im)) = (finnhub_mcap, implied_xbrl_mcap) {
-        if ((im / fm) - 1.0).abs() > 0.15 {
-            confidence_flag = Some("share_class_or_adr_mismatch".to_string());
-            notes.push("price*XBRL_shares diverges >15% from consolidated market cap (multi-class or ADR); using consolidated market cap".to_string());
-        }
+    if let (Some(fm), Some(im)) = (finnhub_mcap, implied_xbrl_mcap)
+        && ((im / fm) - 1.0).abs() > 0.15
+    {
+        confidence_flag = Some("share_class_or_adr_mismatch".to_string());
+        notes.push("price*XBRL_shares diverges >15% from consolidated market cap (multi-class or ADR); using consolidated market cap".to_string());
     }
     if is_currency_mismatch {
         confidence_flag = Some("currency_mismatch".to_string());
@@ -1184,16 +1125,16 @@ pub fn compute_valuation_stats(
         .map(round2);
 
     let mut pb = None;
-    if !is_currency_mismatch {
-        if let Some(eq) = equity {
-            if eq <= 0.0 {
-                if confidence_flag.is_none() {
-                    confidence_flag = Some("negative_book_equity".to_string());
-                }
-                notes.push("negative book equity; P/B nulled".to_string());
-            } else if let Some(mc) = market_cap_usd {
-                pb = Some(round2(mc / eq));
+    if !is_currency_mismatch
+        && let Some(eq) = equity
+    {
+        if eq <= 0.0 {
+            if confidence_flag.is_none() {
+                confidence_flag = Some("negative_book_equity".to_string());
             }
+            notes.push("negative book equity; P/B nulled".to_string());
+        } else if let Some(mc) = market_cap_usd {
+            pb = Some(round2(mc / eq));
         }
     }
     if pb.is_none() && confidence_flag.as_deref() != Some("negative_book_equity") {
@@ -1486,34 +1427,34 @@ pub fn append_v3_empirical_flags(
     }
 
     // 3. Valuation 5Y Quintiles + Expectation Divergence
-    if let Some(val) = valuation {
-        if val.status == MetricStatus::Ok {
-            let cheap_multiple = val.pe_ttm_5y_pctl.map(|p| p <= 20.0).unwrap_or(false)
-                || val.pb_5y_pctl.map(|p| p <= 20.0).unwrap_or(false)
-                || val.ev_ebitda_5y_pctl.map(|p| p <= 20.0).unwrap_or(false);
-            let rich_multiple = val.pe_ttm_5y_pctl.map(|p| p >= 80.0).unwrap_or(false)
-                || val.pb_5y_pctl.map(|p| p >= 80.0).unwrap_or(false)
-                || val.ev_ebitda_5y_pctl.map(|p| p >= 80.0).unwrap_or(false);
+    if let Some(val) = valuation
+        && val.status == MetricStatus::Ok
+    {
+        let cheap_multiple = val.pe_ttm_5y_pctl.map(|p| p <= 20.0).unwrap_or(false)
+            || val.pb_5y_pctl.map(|p| p <= 20.0).unwrap_or(false)
+            || val.ev_ebitda_5y_pctl.map(|p| p <= 20.0).unwrap_or(false);
+        let rich_multiple = val.pe_ttm_5y_pctl.map(|p| p >= 80.0).unwrap_or(false)
+            || val.pb_5y_pctl.map(|p| p >= 80.0).unwrap_or(false)
+            || val.ev_ebitda_5y_pctl.map(|p| p >= 80.0).unwrap_or(false);
 
-            if cheap_multiple {
-                flags.push("valuation_bottom_quintile_5y".to_string());
-            } else if rich_multiple {
-                flags.push("valuation_top_quintile_5y".to_string());
-            }
+        if cheap_multiple {
+            flags.push("valuation_bottom_quintile_5y".to_string());
+        } else if rich_multiple {
+            flags.push("valuation_top_quintile_5y".to_string());
+        }
 
-            if let Some(rev) = eps_rev {
-                if rev.status == MetricStatus::Ok {
-                    let rising = rev.rev_30d_pct.map(|r| r >= 2.0).unwrap_or(false);
-                    let falling = rev.rev_30d_pct.map(|r| r <= -3.0).unwrap_or(false)
-                        || rev.rev_90d_pct.map(|r| r <= -5.0).unwrap_or(false);
-                    if cheap_multiple && rising {
-                        flags.push("valuation_dislocation_positive_revisions".to_string());
-                    } else if cheap_multiple && falling {
-                        flags.push("valuation_cheap_falling_estimates".to_string());
-                    } else if rich_multiple && falling {
-                        flags.push("valuation_rich_falling_estimates".to_string());
-                    }
-                }
+        if let Some(rev) = eps_rev
+            && rev.status == MetricStatus::Ok
+        {
+            let rising = rev.rev_30d_pct.map(|r| r >= 2.0).unwrap_or(false);
+            let falling = rev.rev_30d_pct.map(|r| r <= -3.0).unwrap_or(false)
+                || rev.rev_90d_pct.map(|r| r <= -5.0).unwrap_or(false);
+            if cheap_multiple && rising {
+                flags.push("valuation_dislocation_positive_revisions".to_string());
+            } else if cheap_multiple && falling {
+                flags.push("valuation_cheap_falling_estimates".to_string());
+            } else if rich_multiple && falling {
+                flags.push("valuation_rich_falling_estimates".to_string());
             }
         }
     }

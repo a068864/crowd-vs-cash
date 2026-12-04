@@ -5,8 +5,8 @@ use serde::Deserialize;
 
 use crate::db::repo::TextEvidenceRecord;
 use crate::db::Db;
-use crate::error::Result;
-use crate::sources::{clean_snippet, evidence_id, SourceClients};
+use crate::error::{CvcError, Result};
+use crate::sources::{clean_snippet, evidence_id, FetchSpec, SourceClients};
 
 const TTL_SOCIAL_SECS: i64 = 6 * 3_600;
 
@@ -70,15 +70,11 @@ pub async fn sync_hn_snippets(
             db,
             &clients.default_http,
             Some(&clients.social_limiter),
-            "hn",
-            &cache_key,
-            &url,
-            TTL_SOCIAL_SECS,
-            force_refresh,
+            FetchSpec::new("hn", &cache_key, &url, TTL_SOCIAL_SECS, force_refresh),
         )
         .await?;
 
-    let items = parse_hn_json(&body, symbol);
+    let items = parse_hn_json(&body, symbol)?;
     let n = items.len();
     db.upsert_text_evidence(&items).await?;
     Ok(n)
@@ -103,65 +99,30 @@ pub async fn sync_bluesky_snippets(
     let encoded = urlencoding::encode(query.trim());
     let cache_key = format!("bsky:search:{}", query.trim().to_lowercase());
 
-    if !force_refresh {
-        if let Some(hit) = db.cache_get(&cache_key, false).await? {
-            let items = parse_bluesky_json(&hit.body_text, symbol);
-            let n = items.len();
-            db.upsert_text_evidence(&items).await?;
-            return Ok(n);
-        }
-    }
-
-    let body = if let Some((identifier, app_password)) = bsky_credentials {
+    let (url, jwt_opt) = if let Some((identifier, app_password)) = bsky_credentials {
         let jwt = get_or_refresh_bsky_jwt(clients, db, identifier, app_password).await?;
-        let url = format!(
-            "https://bsky.social/xrpc/app.bsky.feed.searchPosts?q={encoded}&limit=8&sort=latest"
-        );
-        clients.social_limiter.until_ready().await;
-        let resp = clients
-            .default_http
-            .get(&url)
-            .bearer_auth(jwt)
-            .send()
-            .await
-            .map_err(|e| crate::error::CvcError::Source {
-                source_name: "bluesky".into(),
-                message: format!("request failed: {e}"),
-            })?;
-        let status = resp.status();
-        let text = resp.text().await.map_err(|e| crate::error::CvcError::Source {
-            source_name: "bluesky".into(),
-            message: format!("failed reading body: {e}"),
-        })?;
-        if !status.is_success() {
-            let preview: String = text.chars().take(140).collect();
-            return Err(crate::error::CvcError::Source {
-                source_name: "bluesky".into(),
-                message: format!("HTTP {}: {preview}", status.as_u16()),
-            });
-        }
-        db.cache_put(&cache_key, &text, TTL_SOCIAL_SECS).await?;
-        text
+        (
+            format!(
+                "https://bsky.social/xrpc/app.bsky.feed.searchPosts?q={encoded}&limit=8&sort=latest"
+            ),
+            Some(jwt),
+        )
     } else {
-        let url = format!(
-            "https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts?q={encoded}&limit=8&sort=latest"
-        );
-        let (text, _) = clients
-            .cached_get(
-                db,
-                &clients.default_http,
-                Some(&clients.social_limiter),
-                "bluesky",
-                &cache_key,
-                &url,
-                TTL_SOCIAL_SECS,
-                force_refresh,
-            )
-            .await?;
-        text
+        (
+            format!(
+                "https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts?q={encoded}&limit=8&sort=latest"
+            ),
+            None,
+        )
     };
 
-    let items = parse_bluesky_json(&body, symbol);
+    let mut spec = FetchSpec::new("bluesky", &cache_key, &url, TTL_SOCIAL_SECS, force_refresh);
+    spec.bearer_token = jwt_opt.as_deref();
+    let (body, _) = clients
+        .cached_get(db, &clients.default_http, Some(&clients.social_limiter), spec)
+        .await?;
+
+    let items = parse_bluesky_json(&body, symbol)?;
     let n = items.len();
     db.upsert_text_evidence(&items).await?;
     Ok(n)
@@ -175,10 +136,10 @@ async fn get_or_refresh_bsky_jwt(
 ) -> Result<String> {
     let key_hash = blake3::hash(identifier.as_bytes()).to_hex()[..12].to_string();
     let cache_key = format!("bsky:jwt:{key_hash}");
-    if let Some(hit) = db.cache_get(&cache_key, false).await? {
-        if !hit.body_text.trim().is_empty() {
-            return Ok(hit.body_text);
-        }
+    if let Some(hit) = db.cache_get(&cache_key, false).await?
+        && !hit.body_text.trim().is_empty()
+    {
+        return Ok(hit.body_text);
     }
     let resp = clients
         .default_http
@@ -189,29 +150,30 @@ async fn get_or_refresh_bsky_jwt(
         }))
         .send()
         .await
-        .map_err(|e| crate::error::CvcError::Source {
+        .map_err(|e| CvcError::Source {
             source_name: "bluesky".into(),
             message: format!("session auth failed: {e}"),
         })?;
     let status = resp.status();
-    let body = resp.text().await.map_err(|e| crate::error::CvcError::Source {
+    let body = resp.text().await.map_err(|e| CvcError::Source {
         source_name: "bluesky".into(),
         message: format!("failed reading auth body: {e}"),
     })?;
     if !status.is_success() {
         let preview: String = body.chars().take(120).collect();
-        return Err(crate::error::CvcError::Source {
+        return Err(CvcError::Source {
             source_name: "bluesky".into(),
             message: format!("session HTTP {}: {preview}", status.as_u16()),
         });
     }
     let sess: BskySessionResp =
-        serde_json::from_str(&body).map_err(|e| crate::error::CvcError::Source {
+        serde_json::from_str(&body).map_err(|e| CvcError::Source {
             source_name: "bluesky".into(),
             message: format!("failed parsing session JSON: {e}"),
         })?;
-    // Cache JWT for 90 minutes (Bluesky accessJwt expires after ~2 hours)
-    let _ = db.cache_put(&cache_key, &sess.access_jwt, 90 * 60).await;
+    if let Err(e) = db.cache_put(&cache_key, &sess.access_jwt, 90 * 60).await {
+        tracing::warn!(error = %e, "failed caching Bluesky JWT");
+    }
     Ok(sess.access_jwt)
 }
 
@@ -234,11 +196,13 @@ pub async fn sync_google_news_rss(
             db,
             &clients.default_http,
             Some(&clients.social_limiter),
-            "google_news_rss",
-            &cache_key,
-            &url,
-            TTL_SOCIAL_SECS,
-            force_refresh,
+            FetchSpec::new(
+                "google_news_rss",
+                &cache_key,
+                &url,
+                TTL_SOCIAL_SECS,
+                force_refresh,
+            ),
         )
         .await?;
 
@@ -265,11 +229,7 @@ pub async fn sync_yahoo_finance_rss(
             db,
             &clients.default_http,
             Some(&clients.social_limiter),
-            "yahoo_rss",
-            &cache_key,
-            &url,
-            TTL_SOCIAL_SECS,
-            force_refresh,
+            FetchSpec::new("yahoo_rss", &cache_key, &url, TTL_SOCIAL_SECS, force_refresh),
         )
         .await?;
 
@@ -279,7 +239,7 @@ pub async fn sync_yahoo_finance_rss(
     Ok(n)
 }
 
-/// Fetches recent ticker-specific analysis & news via zero-key Seeking Alpha RSS.
+/// Fetches recent ticker-specific analysis & news via zero-key Seeking Alpha RSS (opt-in only).
 pub async fn sync_seeking_alpha_rss(
     clients: &SourceClients,
     db: &Db,
@@ -296,11 +256,13 @@ pub async fn sync_seeking_alpha_rss(
             db,
             &clients.default_http,
             Some(&clients.social_limiter),
-            "seeking_alpha",
-            &cache_key,
-            &url,
-            TTL_SOCIAL_SECS,
-            force_refresh,
+            FetchSpec::new(
+                "seeking_alpha",
+                &cache_key,
+                &url,
+                TTL_SOCIAL_SECS,
+                force_refresh,
+            ),
         )
         .await?;
 
@@ -409,11 +371,11 @@ pub fn parse_rss_feed(
     out
 }
 
-pub fn parse_hn_json(body: &str, symbol: &str) -> Vec<TextEvidenceRecord> {
-    let parsed: HnSearchResp = match serde_json::from_str(body) {
-        Ok(p) => p,
-        Err(_) => return Vec::new(),
-    };
+pub fn parse_hn_json(body: &str, symbol: &str) -> Result<Vec<TextEvidenceRecord>> {
+    let parsed: HnSearchResp = serde_json::from_str(body).map_err(|e| CvcError::Source {
+        source_name: "hn".into(),
+        message: format!("failed parsing HN JSON: {e}"),
+    })?;
 
     let mut out = Vec::new();
     for hit in parsed.hits {
@@ -448,14 +410,14 @@ pub fn parse_hn_json(body: &str, symbol: &str) -> Vec<TextEvidenceRecord> {
             raw_tone: None,
         });
     }
-    out
+    Ok(out)
 }
 
-pub fn parse_bluesky_json(body: &str, symbol: &str) -> Vec<TextEvidenceRecord> {
-    let parsed: BskySearchResp = match serde_json::from_str(body) {
-        Ok(p) => p,
-        Err(_) => return Vec::new(),
-    };
+pub fn parse_bluesky_json(body: &str, symbol: &str) -> Result<Vec<TextEvidenceRecord>> {
+    let parsed: BskySearchResp = serde_json::from_str(body).map_err(|e| CvcError::Source {
+        source_name: "bluesky".into(),
+        message: format!("failed parsing Bluesky JSON: {e}"),
+    })?;
 
     let mut out = Vec::new();
     for post in parsed.posts.unwrap_or_default() {
@@ -486,5 +448,5 @@ pub fn parse_bluesky_json(body: &str, symbol: &str) -> Vec<TextEvidenceRecord> {
             raw_tone: None,
         });
     }
-    out
+    Ok(out)
 }

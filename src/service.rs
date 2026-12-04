@@ -269,7 +269,6 @@ impl CvcService {
         raw_symbol: &str,
         wiki_slug_override: Option<String>,
         gdelt_query_override: Option<String>,
-        trends_query_override: Option<String>,
         is_macro_etf_override: Option<bool>,
     ) -> Result<TickerRecord> {
         let symbol = normalize_symbol(raw_symbol)?;
@@ -286,13 +285,13 @@ impl CvcService {
             None => (None, symbol.clone()),
         };
 
-        if !is_etf && cik.is_none() {
-            if let Ok(Some((found_cik, found_name))) =
+        if !is_etf
+            && cik.is_none()
+            && let Ok(Some((found_cik, found_name))) =
                 edgar::resolve_cik_and_name(&self.clients, &self.db, &symbol).await
-            {
-                cik = Some(found_cik);
-                name = clean_company_name(&found_name);
-            }
+        {
+            cik = Some(found_cik);
+            name = clean_company_name(&found_name);
         }
 
         let wiki_slug = match wiki_slug_override {
@@ -321,12 +320,7 @@ impl CvcService {
                 .or_else(|| Some(default_gdelt_query(&symbol, &name))),
         };
 
-        let trends_query = trends_query_override.or_else(|| {
-            existing
-                .as_ref()
-                .and_then(|t| t.trends_query.clone())
-                .or_else(|| Some(format!("{name} stock")))
-        });
+        let trends_query = existing.as_ref().and_then(|t| t.trends_query.clone());
 
         let record = TickerRecord {
             symbol,
@@ -422,9 +416,9 @@ impl CvcService {
     ) -> Result<(EventLinkRecord, Option<LinkedMarketStats>, Vec<SourceErrorRecord>)> {
         let symbol = normalize_symbol(raw_symbol)?;
         let venue_clean = venue.trim().to_lowercase();
-        if !matches!(venue_clean.as_str(), "polymarket" | "kalshi" | "manifold") {
+        if !matches!(venue_clean.as_str(), "polymarket" | "kalshi") {
             return Err(CvcError::InvalidArg(format!(
-                "unsupported venue '{venue}'; expected polymarket, kalshi, or manifold"
+                "unsupported venue '{venue}'; expected polymarket or kalshi"
             )));
         }
         let rel_clean = relation.trim().to_lowercase();
@@ -435,8 +429,7 @@ impl CvcService {
         }
 
         if self.db.get_ticker(&symbol).await?.is_none() {
-            self.add_or_update_ticker(&symbol, None, None, None, None)
-                .await?;
+            self.add_or_update_ticker(&symbol, None, None, None).await?;
         }
 
         let link = self
@@ -464,10 +457,7 @@ impl CvcService {
         let symbol = normalize_symbol(raw_symbol)?;
         let ticker = match self.db.get_ticker(&symbol).await? {
             Some(t) if t.is_macro_etf || (t.cik.is_some() && t.wiki_slug.is_some()) => t,
-            Some(_) | None => {
-                self.add_or_update_ticker(&symbol, None, None, None, None)
-                    .await?
-            }
+            Some(_) | None => self.add_or_update_ticker(&symbol, None, None, None).await?,
         };
 
         let mut errors: Vec<SourceErrorRecord> = Vec::new();
@@ -484,154 +474,48 @@ impl CvcService {
         limit: usize,
     ) -> Result<Vec<WatchlistScanRow>> {
         let tickers = self.list_watchlist().await?;
-        let since_date = (Utc::now() - Duration::days(95))
-            .format("%Y-%m-%d")
-            .to_string();
         let mut rows = Vec::with_capacity(tickers.len());
+        let mut scratch_errors = Vec::new();
 
         for t in tickers {
-            let daily = self.db.get_daily_metrics(&t.symbol, &since_date).await?;
-            let mut wiki = compute_wiki_stats(
-                &daily,
-                t.wiki_slug.clone(),
-                &t.symbol,
-                &t.name,
-                t.is_macro_etf,
-            );
-            let wiki_audit = self.db.get_wiki_spike_audit(&t.symbol).await.ok().flatten();
-            let gdelt = compute_gdelt_stats(&daily);
-            let finra = compute_finra_short_stats(&daily);
-            let mut insiders = if t.is_macro_etf {
-                compute_insider_stats(&[], true, false, finra.sample_days)
-            } else {
-                let txs = self
-                    .db
-                    .get_insider_transactions(&t.symbol, &since_date)
-                    .await?;
-                compute_insider_stats(&txs, false, t.cik.is_some(), finra.sample_days)
-            };
-            if !t.is_macro_etf {
-                let meta = self.db.get_insider_sync_meta(&t.symbol).await.ok().flatten();
-                apply_insider_sync_meta(&mut insiders, meta.as_ref());
-            }
-
-            let now_ts = Utc::now().timestamp();
-            let since_90d_ts = now_ts - 90 * 86_400;
-            let raw_finnhub_news = self
-                .db
-                .get_text_evidence_since(&t.symbol, &["finnhub"], since_90d_ts, 3000)
-                .await
-                .unwrap_or_default();
-            let (vel_rows, vel_src) = if !raw_finnhub_news.is_empty() {
-                (raw_finnhub_news, "finnhub")
-            } else {
-                (
-                    self.db
-                        .get_text_evidence_since(
-                            &t.symbol,
-                            &["yahoo_rss", "google_news"],
-                            since_90d_ts,
-                            1000,
-                        )
-                        .await
-                        .unwrap_or_default(),
-                    "rss_local",
-                )
-            };
-            let news_vel =
-                compute_news_velocity_stats(&vel_rows, vel_src, &t.symbol, &t.name, &[], now_ts);
-
-            let chatter_rows = self
-                .db
-                .get_retail_chatter_daily(&t.symbol, &since_date)
-                .await
-                .unwrap_or_default();
-            let ape_synced = self
-                .db
-                .cache_get("apewisdom:all-stocks:p1", true)
-                .await
-                .ok()
-                .flatten()
-                .is_some();
-            let chatter = compute_retail_chatter_stats(&chatter_rows, ape_synced);
-
-            let quote_rec = self.db.get_market_quote(&t.symbol).await.ok().flatten();
-            let has_fin_comove =
-                detect_financial_co_movement(&daily, quote_rec.as_ref(), &news_vel, &gdelt, &[], None, wiki.as_of.as_deref());
-            apply_wiki_spike_filter(&mut wiki, wiki_audit.as_ref(), has_fin_comove);
-
-            let valuation = if t.is_macro_etf {
-                None
-            } else {
-                let vc = self.db.get_company_valuation(&t.symbol).await.ok().flatten();
-                let xbrl = self
-                    .db
-                    .get_sec_xbrl_quarters(&t.symbol, 25)
-                    .await
-                    .unwrap_or_default();
-                Some(compute_valuation_stats(quote_rec.as_ref(), vc.as_ref(), &xbrl))
-            };
-
-            let links = self.db.list_event_links(&t.symbol).await?;
-            let mut mkt_stats = Vec::new();
-            for link in &links {
-                if let Some(st) = self.build_cached_link_stats(link).await {
-                    mkt_stats.push(st);
-                }
-            }
-            let pm = compute_prediction_markets_stats(&mkt_stats);
-
-            let ratings = if t.is_macro_etf {
-                None
-            } else {
-                let recs = self.db.get_analyst_recommendations(&t.symbol, 4).await?;
-                Some(compute_analyst_rating_stats(&recs))
-            };
-            let cot = if let Some((code, name)) = cftc::cot_contract_for_symbol(&t.symbol) {
-                let rows_cot = self.db.get_cftc_cot_reports(code, 52).await?;
-                Some(compute_cftc_cot_stats(&rows_cot, code, name))
-            } else {
-                None
-            };
-
-            let mut flags = compute_empirical_flags(&wiki, &gdelt, &finra, &insiders, &pm);
-            append_extended_empirical_flags(&mut flags, ratings.as_ref(), cot.as_ref());
-            append_v3_empirical_flags(&mut flags, &news_vel, &chatter, valuation.as_ref(), None);
+            let st = self
+                .compute_cached_ticker_state(&t, false, &mut scratch_errors)
+                .await?;
 
             rows.push(WatchlistScanRow {
                 symbol: t.symbol,
                 name: t.name,
-                flag_count: flags.len(),
-                empirical_flags: flags,
-                wiki_status: wiki.status,
-                wiki_90d_pctl: wiki.percentile_90d,
-                wiki_7d_vs_90d_ratio: wiki.ratio_7d_to_90d_median,
-                gdelt_vol_90d_pctl: gdelt.vol_percentile_90d,
-                gdelt_tone_90d_pctl: gdelt.tone_percentile_90d,
-                finra_short_90d_pctl: finra.percentile_90d,
-                finra_short_10d_avg_pct: finra.avg_10d_short_pct,
+                flag_count: st.empirical_flags.len(),
+                empirical_flags: st.empirical_flags,
+                wiki_status: st.wiki.status,
+                wiki_90d_pctl: st.wiki.percentile_90d,
+                wiki_7d_vs_90d_ratio: st.wiki.ratio_7d_to_90d_median,
+                gdelt_vol_90d_pctl: st.gdelt.vol_percentile_90d,
+                gdelt_tone_90d_pctl: st.gdelt.tone_percentile_90d,
+                finra_short_90d_pctl: st.short_volume.percentile_90d,
+                finra_short_10d_avg_pct: st.short_volume.avg_10d_short_pct,
                 insider_discretionary_buys_usd_90d: if t.is_macro_etf {
                     None
                 } else {
-                    Some(insiders.discretionary_buys.total_usd)
+                    Some(st.insiders.discretionary_buys.total_usd)
                 },
                 insider_other_sells_usd_90d: if t.is_macro_etf {
                     None
                 } else {
-                    Some(insiders.other_sells.total_usd)
+                    Some(st.insiders.other_sells.total_usd)
                 },
                 insider_10b5_1_sells_usd_90d: if t.is_macro_etf {
                     None
                 } else {
-                    Some(insiders.plan_10b5_1_sells.total_usd)
+                    Some(st.insiders.plan_10b5_1_sells.total_usd)
                 },
-                analyst_buy_pct: ratings.as_ref().and_then(|r| r.buy_pct),
-                analyst_count: ratings.as_ref().and_then(|r| r.total_analysts),
-                news_vel_90d_pctl: news_vel.percentile_90d,
-                retail_chatter_rank: chatter.rank,
-                pe_ttm: valuation.as_ref().and_then(|v| v.pe_ttm),
-                fcf_yield_pct: valuation.as_ref().and_then(|v| v.fcf_yield_pct),
-                max_odds_delta_7d_pp: pm.max_abs_delta_7d_pp,
+                analyst_buy_pct: st.analyst_ratings.as_ref().and_then(|r| r.buy_pct),
+                analyst_count: st.analyst_ratings.as_ref().and_then(|r| r.total_analysts),
+                news_vel_90d_pctl: st.news_velocity.percentile_90d,
+                retail_chatter_rank: st.retail_chatter.rank,
+                pe_ttm: st.valuation.as_ref().and_then(|v| v.pe_ttm),
+                fcf_yield_pct: st.valuation.as_ref().and_then(|v| v.fcf_yield_pct),
+                max_odds_delta_7d_pp: st.prediction_markets.max_abs_delta_7d_pp,
             });
         }
 
@@ -783,10 +667,10 @@ impl CvcService {
                     format!("{name}: {e}"),
                 ));
             }
-            if let Ok(rows) = self.db.get_cftc_cot_reports(code, 52).await {
-                if !rows.is_empty() {
-                    cftc_macro_cot.push(compute_cftc_cot_stats(&rows, code, name));
-                }
+            if let Ok(rows) = self.db.get_cftc_cot_reports(code, 52).await
+                && !rows.is_empty()
+            {
+                cftc_macro_cot.push(compute_cftc_cot_stats(&rows, code, name));
             }
         }
 
@@ -802,10 +686,7 @@ impl CvcService {
 
         let mut inactive = Vec::new();
         if self.config.finnhub_api_key.is_none() {
-            inactive.push("finnhub (set FINNHUB_API_KEY for analyst ratings, earnings forecasts/surprises, quotes, and company news)");
-        }
-        if self.config.fred_api_key.is_none() {
-            inactive.push("fred (set FRED_API_KEY in v1.1 for VIXCLS/HY OAS/T10Y2Y/UMCSENT)");
+            inactive.push("finnhub (set FINNHUB_API_KEY for analyst ratings, earnings forecasts/surprises, quotes, valuation ratios/5y multiples, and company news)");
         }
 
         Ok(MacroRegimeReport {
@@ -847,8 +728,7 @@ impl CvcService {
                             out.push(t);
                         } else {
                             out.push(
-                                self.add_or_update_ticker(&sym, None, None, None, None)
-                                    .await?,
+                                self.add_or_update_ticker(&sym, None, None, None).await?,
                             );
                         }
                     }
@@ -868,6 +748,9 @@ impl CvcService {
                 self.sync_ticker_sources_without_finra(t, false, &mut errors)
                     .await;
                 synced.push(t.symbol.clone());
+            }
+            if let Err(e) = self.db.prune_expired_cache().await {
+                tracing::warn!(error = %e, "failed pruning expired HTTP cache entries");
             }
         }
 
@@ -934,13 +817,8 @@ impl CvcService {
             (Some(id), Some(pw)) => Some((id.as_str(), pw.as_str())),
             _ => None,
         };
-        let enable_bsky = bsky_creds.is_some()
-            || std::env::var("CVC_ENABLE_BLUESKY")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-        let enable_sa = std::env::var("CVC_ENABLE_SEEKING_ALPHA")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let enable_bsky = bsky_creds.is_some() || self.config.enable_bluesky;
+        let enable_sa = self.config.enable_seeking_alpha;
 
         let cot_target = cftc::cot_contract_for_symbol(&ticker.symbol);
 
@@ -984,15 +862,21 @@ impl CvcService {
                             let spiking = st.status == MetricStatus::Ok
                                 && (st.percentile_90d.unwrap_or(0.0) >= 90.0
                                     || st.ratio_7d_to_90d_median.unwrap_or(0.0) >= 1.75);
-                            if spiking {
-                                let _ = wikipedia::sync_wiki_spike_audit(
+                            if spiking
+                                && let Err(e) = wikipedia::sync_wiki_spike_audit(
                                     &self.clients,
                                     &self.db,
                                     &ticker.symbol,
                                     slug,
                                     force_refresh,
                                 )
-                                .await;
+                                .await
+                            {
+                                tracing::warn!(
+                                    symbol = %ticker.symbol,
+                                    error = %e,
+                                    "failed persisting Wikipedia spike audit"
+                                );
                             }
                         }
                     }
@@ -1123,6 +1007,7 @@ impl CvcService {
                 &self.clients,
                 &self.db,
                 &ticker.symbol,
+                &ticker.name,
                 ticker.is_macro_etf,
                 force_refresh,
             )
@@ -1164,13 +1049,12 @@ impl CvcService {
         errors.extend(finnhub_errs);
     }
 
-    pub async fn build_ticker_dossier(
+    async fn compute_cached_ticker_state(
         &self,
         ticker: &TickerRecord,
-        force_refresh: bool,
-        mut errors: Vec<SourceErrorRecord>,
-    ) -> Result<TickerDossier> {
-        let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        refresh_links: bool,
+        errors: &mut Vec<SourceErrorRecord>,
+    ) -> Result<ComputedTickerState> {
         let since_date = (Utc::now() - Duration::days(95))
             .format("%Y-%m-%d")
             .to_string();
@@ -1179,7 +1063,6 @@ impl CvcService {
         let now_ts = Utc::now().timestamp();
         let since_90d_ts = now_ts - 90 * 86_400;
 
-        // Dimension 1: Attention (Wikipedia + News Velocity + ApeWisdom Retail Chatter + GDELT)
         let mut wiki = compute_wiki_stats(
             &daily,
             ticker.wiki_slug.clone(),
@@ -1189,11 +1072,8 @@ impl CvcService {
         );
         let wiki_audit = self.db.get_wiki_spike_audit(&ticker.symbol).await?;
         let gdelt = compute_gdelt_stats(&daily);
-
-        // Dimension 4: Short volume (computed before insiders so thin post-IPO guard can use sample_days)
         let short_volume = compute_finra_short_stats(&daily);
 
-        // Dimension 3: Insiders (with v3 issuer-CIK & fetch-cap metadata)
         let mut insiders = if ticker.is_macro_etf {
             compute_insider_stats(&[], true, false, short_volume.sample_days)
         } else {
@@ -1213,20 +1093,20 @@ impl CvcService {
             apply_insider_sync_meta(&mut insiders, meta.as_ref());
         }
 
-        // Dimension 5: Prediction markets
         let links = self.db.list_event_links(&ticker.symbol).await?;
         let mut linked_market_rows = Vec::new();
         for link in &links {
-            if let Some(st) = self
-                .refresh_single_link(link, force_refresh, &mut errors)
-                .await
-            {
+            let opt = if refresh_links {
+                self.refresh_single_link(link, true, errors).await
+            } else {
+                self.build_cached_link_stats(link).await
+            };
+            if let Some(st) = opt {
                 linked_market_rows.push(st);
             }
         }
         let prediction_markets = compute_prediction_markets_stats(&linked_market_rows);
 
-        // Market / Priced-in Context
         let quote_rec = self.db.get_market_quote(&ticker.symbol).await?;
         let quote = compute_quote_stats(quote_rec.as_ref());
 
@@ -1300,7 +1180,6 @@ impl CvcService {
             Some(build_recent_filings_stats(raw_filings))
         };
 
-        // News velocity over homogeneous 90d baseline (Finnhub archive preferred, else local RSS)
         let raw_finnhub_news = self
             .db
             .get_text_evidence_since(&ticker.symbol, &["finnhub"], since_90d_ts, 3000)
@@ -1329,7 +1208,6 @@ impl CvcService {
             now_ts,
         );
 
-        // ApeWisdom retail chatter
         let chatter_rows = self
             .db
             .get_retail_chatter_daily(&ticker.symbol, &since_date)
@@ -1343,7 +1221,6 @@ impl CvcService {
             .is_some();
         let retail_chatter = compute_retail_chatter_stats(&chatter_rows, ape_synced);
 
-        // Apply Wikipedia cultural/obituary filter & financial co-movement gate
         let upcoming_earnings_date = earnings
             .as_ref()
             .and_then(|e| e.upcoming.as_ref().map(|u| u.date.as_str()));
@@ -1364,6 +1241,58 @@ impl CvcService {
         } else {
             None
         };
+
+        let mut empirical_flags = compute_empirical_flags(
+            &wiki,
+            &gdelt,
+            &short_volume,
+            &insiders,
+            &prediction_markets,
+        );
+        append_extended_empirical_flags(
+            &mut empirical_flags,
+            analyst_ratings.as_ref(),
+            cftc_cot.as_ref(),
+        );
+        append_v3_empirical_flags(
+            &mut empirical_flags,
+            &news_velocity,
+            &retail_chatter,
+            valuation.as_ref(),
+            eps_revisions.as_ref(),
+        );
+
+        Ok(ComputedTickerState {
+            wiki,
+            news_velocity,
+            retail_chatter,
+            gdelt,
+            insiders,
+            short_volume,
+            prediction_markets,
+            linked_market_rows,
+            quote,
+            valuation,
+            analyst_ratings,
+            eps_revisions,
+            earnings,
+            sec_fundamentals,
+            recent_filings,
+            cftc_cot,
+            empirical_flags,
+        })
+    }
+
+    pub async fn build_ticker_dossier(
+        &self,
+        ticker: &TickerRecord,
+        force_refresh: bool,
+        mut errors: Vec<SourceErrorRecord>,
+    ) -> Result<TickerDossier> {
+        let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let st = self
+            .compute_cached_ticker_state(ticker, force_refresh, &mut errors)
+            .await?;
 
         // Dimension 2 (metadata) + Untrusted Text block (placed last)
         let raw_headlines = self
@@ -1424,70 +1353,48 @@ impl CvcService {
             social_snippets: social_table,
         };
 
-        // Sample-guarded empirical flags
-        let mut empirical_flags = compute_empirical_flags(
-            &wiki,
-            &gdelt,
-            &short_volume,
-            &insiders,
-            &prediction_markets,
-        );
-        append_extended_empirical_flags(
-            &mut empirical_flags,
-            analyst_ratings.as_ref(),
-            cftc_cot.as_ref(),
-        );
-        append_v3_empirical_flags(
-            &mut empirical_flags,
-            &news_velocity,
-            &retail_chatter,
-            valuation.as_ref(),
-            eps_revisions.as_ref(),
-        );
-
-        // Longitudinal diff against prior SQLite snapshot
         let mut linked_prob_map = BTreeMap::new();
-        for m in &linked_market_rows {
+        for m in &st.linked_market_rows {
             if let Some(p) = m.yes_prob_pct {
                 linked_prob_map.insert(format!("{}:{}", m.venue, m.external_id), p);
             }
         }
         let curr_snapshot = DossierSnapshot {
             scanned_at_utc: as_of_utc.clone(),
-            empirical_flags: empirical_flags.clone(),
-            quote_price_usd: quote.price_usd,
-            wiki_percentile_90d: wiki.percentile_90d,
-            wiki_ratio_7d_to_90d_median: wiki.ratio_7d_to_90d_median,
-            gdelt_vol_percentile_90d: gdelt.vol_percentile_90d,
-            gdelt_tone_percentile_90d: gdelt.tone_percentile_90d,
-            finra_short_percentile_90d: short_volume.percentile_90d,
-            finra_short_10d_avg_pct: short_volume.avg_10d_short_pct,
+            empirical_flags: st.empirical_flags.clone(),
+            quote_price_usd: st.quote.price_usd,
+            wiki_percentile_90d: st.wiki.percentile_90d,
+            wiki_ratio_7d_to_90d_median: st.wiki.ratio_7d_to_90d_median,
+            gdelt_vol_percentile_90d: st.gdelt.vol_percentile_90d,
+            gdelt_tone_percentile_90d: st.gdelt.tone_percentile_90d,
+            finra_short_percentile_90d: st.short_volume.percentile_90d,
+            finra_short_10d_avg_pct: st.short_volume.avg_10d_short_pct,
             insider_discretionary_buys_usd: if ticker.is_macro_etf {
                 None
             } else {
-                Some(insiders.discretionary_buys.total_usd)
+                Some(st.insiders.discretionary_buys.total_usd)
             },
             insider_discretionary_buyers: if ticker.is_macro_etf {
                 None
             } else {
-                Some(insiders.discretionary_buys.distinct_insiders)
+                Some(st.insiders.discretionary_buys.distinct_insiders)
             },
             insider_other_sells_usd: if ticker.is_macro_etf {
                 None
             } else {
-                Some(insiders.other_sells.total_usd)
+                Some(st.insiders.other_sells.total_usd)
             },
             insider_plan_10b5_1_sells_usd: if ticker.is_macro_etf {
                 None
             } else {
-                Some(insiders.plan_10b5_1_sells.total_usd)
+                Some(st.insiders.plan_10b5_1_sells.total_usd)
             },
-            analyst_buy_pct: analyst_ratings.as_ref().and_then(|r| r.buy_pct),
-            cftc_cot_percentile_52w: cftc_cot.as_ref().and_then(|c| c.percentile_52w),
-            news_velocity_pctl_90d: news_velocity.percentile_90d,
-            pe_ttm: valuation.as_ref().and_then(|v| v.pe_ttm),
-            fcf_yield_pct: valuation.as_ref().and_then(|v| v.fcf_yield_pct),
-            retail_chatter_rank: retail_chatter.rank,
+            analyst_buy_pct: st.analyst_ratings.as_ref().and_then(|r| r.buy_pct),
+            cftc_cot_percentile_52w: st.cftc_cot.as_ref().and_then(|c| c.percentile_52w),
+            news_velocity_pctl_90d: st.news_velocity.percentile_90d,
+            pe_ttm: st.valuation.as_ref().and_then(|v| v.pe_ttm),
+            fcf_yield_pct: st.valuation.as_ref().and_then(|v| v.fcf_yield_pct),
+            retail_chatter_rank: st.retail_chatter.rank,
             linked_market_yes_prob_pct: linked_prob_map,
         };
 
@@ -1499,8 +1406,8 @@ impl CvcService {
             None => None,
         };
 
-        if let Ok(snap_json) = serde_json::to_string(&curr_snapshot) {
-            let _ = self
+        if let Ok(snap_json) = serde_json::to_string(&curr_snapshot)
+            && let Err(e) = self
                 .db
                 .insert_dossier_snapshot(
                     &ticker.symbol,
@@ -1508,7 +1415,9 @@ impl CvcService {
                     TICKER_DOSSIER_SCHEMA,
                     &snap_json,
                 )
-                .await;
+                .await
+        {
+            tracing::warn!(symbol = %ticker.symbol, error = %e, "failed persisting dossier snapshot");
         }
 
         Ok(TickerDossier {
@@ -1518,27 +1427,27 @@ impl CvcService {
             is_macro_etf: ticker.is_macro_etf,
             cik: ticker.cik.clone(),
             as_of_utc,
-            empirical_flags,
+            empirical_flags: st.empirical_flags,
             changes_since_last_scan,
             attention: AttentionDimension {
-                wikipedia: wiki,
-                news_velocity,
-                retail_chatter,
-                gdelt,
+                wikipedia: st.wiki,
+                news_velocity: st.news_velocity,
+                retail_chatter: st.retail_chatter,
+                gdelt: st.gdelt,
             },
             narrative,
-            insiders,
-            short_volume,
-            prediction_markets,
+            insiders: st.insiders,
+            short_volume: st.short_volume,
+            prediction_markets: st.prediction_markets,
             market_context: MarketContext {
-                quote,
-                valuation,
-                analyst_ratings,
-                eps_revisions,
-                earnings,
-                sec_fundamentals,
-                recent_filings,
-                cftc_cot,
+                quote: st.quote,
+                valuation: st.valuation,
+                analyst_ratings: st.analyst_ratings,
+                eps_revisions: st.eps_revisions,
+                earnings: st.earnings,
+                sec_fundamentals: st.sec_fundamentals,
+                recent_filings: st.recent_filings,
+                cftc_cot: st.cftc_cot,
             },
             source_errors: errors,
             untrusted_text,
@@ -1580,10 +1489,18 @@ impl CvcService {
             Ok(q) => {
                 let now = Utc::now().timestamp();
                 let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                let _ = self
+                if let Err(e) = self
                     .db
                     .insert_prediction_snapshot(link.id, now, q.yes_prob, q.volume_usd, q.spread)
-                    .await;
+                    .await
+                {
+                    tracing::warn!(
+                        venue = %link.venue,
+                        external_id = %link.external_id,
+                        error = %e,
+                        "failed persisting prediction market snapshot"
+                    );
+                }
                 Some(LinkedMarketStats {
                     venue: link.venue.clone(),
                     external_id: link.external_id.clone(),
@@ -1699,13 +1616,14 @@ pub fn build_untrusted_text_table(
             continue;
         }
 
-        let (norm, tok_set) = normalize_for_dedup(&cleaned);
+        let (norm, tok_set) =
+            crate::sources::normalize_headline_tokens(&cleaned, None, None, false);
         if norm.is_empty() {
             continue;
         }
 
         let is_dup = seen_token_sets.iter().any(|(prev_norm, prev_set)| {
-            *prev_norm == norm || jaccard_similarity(prev_set, &tok_set) >= 0.75
+            *prev_norm == norm || crate::sources::token_overlap(prev_set, &tok_set).0 >= 0.75
         });
         if is_dup {
             deduped += 1;
@@ -1753,59 +1671,14 @@ fn strip_redundant_social_prefix(text: &str) -> String {
     if let Some(rest) = text.strip_prefix("[HN] ") {
         return rest.trim().to_string();
     }
-    if let Some(rest) = text.strip_prefix("[HN ") {
-        if let Some(idx) = rest.find("] ") {
-            let pts = &rest[..idx];
-            let body = rest[idx + 2..].trim();
-            return format!("({pts}) {body}");
-        }
+    if let Some(rest) = text.strip_prefix("[HN ")
+        && let Some(idx) = rest.find("] ")
+    {
+        let pts = &rest[..idx];
+        let body = rest[idx + 2..].trim();
+        return format!("({pts}) {body}");
     }
     text.to_string()
-}
-
-fn normalize_for_dedup(text: &str) -> (String, BTreeSet<String>) {
-    let mut s = text.trim().to_string();
-    // Strip leading `[Publisher] ` or `(5pts) ` tag for dedup comparison
-    if s.starts_with('[') {
-        if let Some(end) = s.find("] ") {
-            s = s[end + 2..].trim().to_string();
-        }
-    }
-    // Strip trailing ` - Publisher Name` suffix common on Google News RSS
-    if let Some(idx) = s.rfind(" - ") {
-        let suffix = &s[idx + 3..];
-        if !suffix.is_empty() && suffix.len() <= 45 && !suffix.contains('?') {
-            s.truncate(idx);
-        }
-    }
-    // Normalize smart quotes and dashes
-    let unified = s
-        .replace(['\u{2018}', '\u{2019}'], "'")
-        .replace(['\u{201c}', '\u{201d}'], "\"")
-        .replace(['\u{2013}', '\u{2014}'], " ");
-
-    let tokens: Vec<String> = unified
-        .to_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(String::from)
-        .collect();
-    let norm = tokens.join(" ");
-    let set: BTreeSet<String> = tokens.into_iter().collect();
-    (norm, set)
-}
-
-fn jaccard_similarity(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let inter = a.intersection(b).count();
-    let union = a.union(b).count();
-    if union == 0 {
-        0.0
-    } else {
-        inter as f64 / union as f64
-    }
 }
 
 pub fn normalize_symbol(raw: &str) -> Result<String> {
@@ -1873,6 +1746,26 @@ fn clean_company_name(sec_title: &str) -> String {
         .join(" ")
 }
 
+struct ComputedTickerState {
+    wiki: WikiStats,
+    news_velocity: NewsVelocityStats,
+    retail_chatter: RetailChatterStats,
+    gdelt: GdeltStats,
+    insiders: InsiderStats,
+    short_volume: FinraShortStats,
+    prediction_markets: PredictionMarketsStats,
+    linked_market_rows: Vec<LinkedMarketStats>,
+    quote: MarketQuoteStats,
+    valuation: Option<ValuationStats>,
+    analyst_ratings: Option<AnalystRatingStats>,
+    eps_revisions: Option<EpsRevisionStats>,
+    earnings: Option<EarningsStats>,
+    sec_fundamentals: Option<SecFundamentalsStats>,
+    recent_filings: Option<RecentFilingsStats>,
+    cftc_cot: Option<CftcCotStats>,
+    empirical_flags: Vec<String>,
+}
+
 fn detect_financial_co_movement(
     daily: &[crate::db::repo::DailyMetricRow],
     quote: Option<&crate::db::repo::MarketQuoteRecord>,
@@ -1887,10 +1780,11 @@ fn detect_financial_co_movement(
         .iter()
         .filter_map(|r| r.finra_total_vol.filter(|v| *v > 0.0))
         .collect();
-    if let (Some(&latest_vol), Some(med_vol)) = (vols.last(), median(&vols)) {
-        if med_vol > 0.0 && latest_vol >= 1.5 * med_vol {
-            return true;
-        }
+    if let (Some(&latest_vol), Some(med_vol)) = (vols.last(), median(&vols))
+        && med_vol > 0.0
+        && latest_vol >= 1.5 * med_vol
+    {
+        return true;
     }
 
     // 2. Price volatility move: |change_pct| >= 3.0%
@@ -1915,22 +1809,21 @@ fn detect_financial_co_movement(
 
     // 4. Material 8-K filed within ±3 days
     for (f_date, text) in filing_dates_items {
-        if text.starts_with("8-K") {
-            if let Ok(fd) = chrono::NaiveDate::parse_from_str(f_date, "%Y-%m-%d") {
-                if (anchor_date - fd).num_days().abs() <= 3 {
-                    return true;
-                }
-            }
+        if text.starts_with("8-K")
+            && let Ok(fd) = chrono::NaiveDate::parse_from_str(f_date, "%Y-%m-%d")
+            && (anchor_date - fd).num_days().abs() <= 3
+        {
+            return true;
         }
     }
 
     // 5. Upcoming earnings release within 7 calendar days
-    if let Some(ed_str) = upcoming_earnings_date {
-        if let Ok(ed) = chrono::NaiveDate::parse_from_str(ed_str, "%Y-%m-%d") {
-            let diff = (ed - anchor_date).num_days();
-            if (0..=7).contains(&diff) {
-                return true;
-            }
+    if let Some(ed_str) = upcoming_earnings_date
+        && let Ok(ed) = chrono::NaiveDate::parse_from_str(ed_str, "%Y-%m-%d")
+    {
+        let diff = (ed - anchor_date).num_days();
+        if (0..=7).contains(&diff) {
+            return true;
         }
     }
 

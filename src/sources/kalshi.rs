@@ -4,7 +4,7 @@ use serde::Deserialize;
 use crate::db::Db;
 use crate::error::{CvcError, Result};
 use crate::sources::polymarket::{MarketQuote, PredictionMarketCandidate};
-use crate::sources::SourceClients;
+use crate::sources::{FetchSpec, SourceClients};
 
 const KALSHI_PRIMARY: &str = "https://api.elections.kalshi.com/trade-api/v2";
 const KALSHI_ALT: &str = "https://external-api.kalshi.com/trade-api/v2";
@@ -80,25 +80,42 @@ pub async fn search_markets(
     // If the user passed a Kalshi series prefix (e.g., KXFED, KXCPI), query it directly first
     if q_upper.starts_with("KX") && !q_upper.contains(' ') {
         let path = format!("/markets?series_ticker={q_upper}&status=open&limit=50");
-        if let Ok(body) = kalshi_get(clients, db, &format!("kalshi:series:{q_upper}"), &path, TTL_SEARCH_SECS, false).await {
-            let mut list = parse_kalshi_markets_json(&body, "");
-            if !list.is_empty() {
-                list.truncate(limit);
-                return Ok(list);
-            }
+        if let Ok(body) = kalshi_get(
+            clients,
+            db,
+            &format!("kalshi:series:{q_upper}"),
+            &path,
+            TTL_SEARCH_SECS,
+            false,
+        )
+        .await
+            && let Ok(mut list) = parse_kalshi_markets_json(&body, "")
+            && !list.is_empty()
+        {
+            list.truncate(limit);
+            return Ok(list);
         }
     }
 
     // Fetch open events with nested markets and filter locally
     let path = "/events?status=open&with_nested_markets=true&limit=100";
     let body = kalshi_get(clients, db, "kalshi:open_events", path, TTL_SEARCH_SECS, false).await?;
-    let mut results = parse_kalshi_events_filtered(&body, q_trim);
+    let mut results = parse_kalshi_events_filtered(&body, q_trim)?;
 
     // Also probe open markets endpoint if event search had few hits
     if results.len() < limit {
         let mkt_path = "/markets?status=open&limit=200";
-        if let Ok(m_body) = kalshi_get(clients, db, "kalshi:open_markets", mkt_path, TTL_SEARCH_SECS, false).await {
-            let extra = parse_kalshi_markets_json(&m_body, q_trim);
+        if let Ok(m_body) = kalshi_get(
+            clients,
+            db,
+            "kalshi:open_markets",
+            mkt_path,
+            TTL_SEARCH_SECS,
+            false,
+        )
+        .await
+            && let Ok(extra) = parse_kalshi_markets_json(&m_body, q_trim)
+        {
             for item in extra {
                 if !results.iter().any(|r| r.external_id == item.external_id) {
                     results.push(item);
@@ -182,7 +199,10 @@ pub async fn fetch_market_quote(
     .await
     {
         Ok(c_body) => parse_kalshi_candle_deltas(&c_body, yes_prob, now_sec),
-        Err(_) => (None, None, None),
+        Err(e) => {
+            tracing::warn!(market_ticker, error = %e, "Kalshi candlestick fetch failed");
+            (None, None, None)
+        }
     };
 
     Ok(MarketQuote {
@@ -209,11 +229,7 @@ async fn kalshi_get(
             db,
             &clients.default_http,
             Some(&clients.kalshi_limiter),
-            "kalshi",
-            cache_key,
-            &primary_url,
-            ttl_secs,
-            force_refresh,
+            FetchSpec::new("kalshi", cache_key, &primary_url, ttl_secs, force_refresh),
         )
         .await
     {
@@ -225,11 +241,7 @@ async fn kalshi_get(
                     db,
                     &clients.default_http,
                     Some(&clients.kalshi_limiter),
-                    "kalshi",
-                    cache_key,
-                    &alt_url,
-                    ttl_secs,
-                    force_refresh,
+                    FetchSpec::new("kalshi", cache_key, &alt_url, ttl_secs, force_refresh),
                 )
                 .await?;
             Ok(body)
@@ -237,11 +249,14 @@ async fn kalshi_get(
     }
 }
 
-pub fn parse_kalshi_events_filtered(body: &str, query: &str) -> Vec<PredictionMarketCandidate> {
-    let parsed: KalshiEventsResp = match serde_json::from_str(body) {
-        Ok(p) => p,
-        Err(_) => return Vec::new(),
-    };
+pub fn parse_kalshi_events_filtered(
+    body: &str,
+    query: &str,
+) -> Result<Vec<PredictionMarketCandidate>> {
+    let parsed: KalshiEventsResp = serde_json::from_str(body).map_err(|e| CvcError::Source {
+        source_name: "kalshi".into(),
+        message: format!("failed parsing events JSON: {e}"),
+    })?;
     let terms: Vec<String> = query
         .to_lowercase()
         .split_whitespace()
@@ -272,14 +287,17 @@ pub fn parse_kalshi_events_filtered(body: &str, query: &str) -> Vec<PredictionMa
             }
         }
     }
-    out
+    Ok(out)
 }
 
-pub fn parse_kalshi_markets_json(body: &str, query: &str) -> Vec<PredictionMarketCandidate> {
-    let parsed: KalshiMarketsResp = match serde_json::from_str(body) {
-        Ok(p) => p,
-        Err(_) => return Vec::new(),
-    };
+pub fn parse_kalshi_markets_json(
+    body: &str,
+    query: &str,
+) -> Result<Vec<PredictionMarketCandidate>> {
+    let parsed: KalshiMarketsResp = serde_json::from_str(body).map_err(|e| CvcError::Source {
+        source_name: "kalshi".into(),
+        message: format!("failed parsing markets JSON: {e}"),
+    })?;
     let terms: Vec<String> = query
         .to_lowercase()
         .split_whitespace()
@@ -298,7 +316,7 @@ pub fn parse_kalshi_markets_json(body: &str, query: &str) -> Vec<PredictionMarke
             out.push(kalshi_market_to_candidate(m, ""));
         }
     }
-    out
+    Ok(out)
 }
 
 fn kalshi_market_to_candidate(m: KalshiMarket, fallback_title: &str) -> PredictionMarketCandidate {
@@ -341,10 +359,11 @@ fn extract_ask(m: &KalshiMarket) -> Option<f64> {
 }
 
 fn extract_kalshi_prob(m: &KalshiMarket) -> Option<f64> {
-    if let (Some(b), Some(a)) = (extract_bid(m), extract_ask(m)) {
-        if a > 0.0 && a >= b {
-            return Some(((b + a) / 2.0).clamp(0.0, 1.0));
-        }
+    if let (Some(b), Some(a)) = (extract_bid(m), extract_ask(m))
+        && a > 0.0
+        && a >= b
+    {
+        return Some(((b + a) / 2.0).clamp(0.0, 1.0));
     }
     m.last_price_dollars
         .as_deref()
@@ -368,7 +387,10 @@ pub fn parse_kalshi_candle_deltas(
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
     let parsed: KalshiCandlesticksResp = match serde_json::from_str(body) {
         Ok(p) => p,
-        Err(_) => return (None, None, None),
+        Err(e) => {
+            tracing::warn!(error = %e, "Kalshi candlestick parse failed");
+            return (None, None, None);
+        }
     };
     let mut pts: Vec<(i64, f64)> = Vec::new();
     for c in parsed.candlesticks.unwrap_or_default() {

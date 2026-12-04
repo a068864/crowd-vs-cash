@@ -66,8 +66,6 @@ pub struct ManageWatchlistArgs {
     pub wiki_slug: Option<String>,
     /// Optional GDELT DOC query override (e.g. "(\"Nvidia\" OR \"NVDA\")")
     pub gdelt_query: Option<String>,
-    /// Optional Google Trends query string (reserved for v1.1 SerpApi)
-    pub trends_query: Option<String>,
     /// Mark ticker as a macro/sector ETF (skips SEC Form 4 insider lookup)
     pub is_macro_etf: Option<bool>,
 }
@@ -229,7 +227,6 @@ impl CvcMcpServer {
                         sym,
                         args.wiki_slug,
                         args.gdelt_query,
-                        args.trends_query,
                         args.is_macro_etf,
                     )
                     .await

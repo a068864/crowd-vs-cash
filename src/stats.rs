@@ -44,10 +44,6 @@ impl CompactTable {
             rows,
         }
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -204,7 +200,7 @@ pub struct InsiderStats {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(description = "Normalized linked prediction-market contract snapshot using a 0..100% probability scale and percentage-point deltas.")]
 pub struct LinkedMarketStats {
-    #[schemars(description = "Prediction market venue ('polymarket', 'kalshi', or 'manifold').")]
+    #[schemars(description = "Prediction market venue ('polymarket' or 'kalshi').")]
     pub venue: String,
     #[schemars(description = "Venue-native contract identifier or CLOB token ID.")]
     pub external_id: String,
@@ -606,11 +602,11 @@ pub fn verify_wiki_slug(
     // Token overlap check against symbol, cleaned name, and known ETF topic
     let slug_tokens = normalized_match_tokens(raw);
     let mut expected_text = format!("{symbol} {name}");
-    if is_macro_etf {
-        if let Some(topic) = known_etf_topic_alias(symbol) {
-            expected_text.push(' ');
-            expected_text.push_str(topic);
-        }
+    if is_macro_etf
+        && let Some(topic) = known_etf_topic_alias(symbol)
+    {
+        expected_text.push(' ');
+        expected_text.push_str(topic);
     }
     let expected_tokens = normalized_match_tokens(&expected_text);
     if !slug_tokens.is_empty() && !expected_tokens.is_empty() {
@@ -852,7 +848,21 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
     let tail_n = ratios.len().min(10);
     let avg_10d = mean(&ratios[ratios.len() - tail_n..]).unwrap_or(0.0);
     let med_90d = median(&ratios).unwrap_or(0.0);
-    let last = series.last().unwrap();
+    let Some(last) = series.last() else {
+        return FinraShortStats {
+            status: MetricStatus::Missing,
+            reason: Some("no FINRA Reg SHO daily volume rows cached".to_string()),
+            as_of: None,
+            latest_short_pct: None,
+            avg_10d_short_pct: None,
+            median_90d_short_pct: None,
+            latest_vs_10d_avg_pp: None,
+            latest_short_vol_shares: None,
+            latest_total_vol_shares: None,
+            percentile_90d: None,
+            sample_days: 0,
+        };
+    };
 
     let avg_10d_pct = round2(avg_10d * 100.0);
     let med_90d_pct = round2(med_90d * 100.0);
@@ -1357,20 +1367,19 @@ pub fn compute_empirical_flags(
                     | WikiSpikeContext::UnconfirmedCulturalOrBrand
             )
         );
-        if !suppressed {
-            if let Some(p) = wiki.percentile_90d {
-                if p >= 90.0 {
-                    flags.push("wiki_attention_spike".to_string());
-                }
-            }
+        if !suppressed
+            && let Some(p) = wiki.percentile_90d
+            && p >= 90.0
+        {
+            flags.push("wiki_attention_spike".to_string());
         }
     }
 
     if gdelt.status == MetricStatus::Ok {
-        if let Some(vp) = gdelt.vol_percentile_90d {
-            if vp >= 90.0 {
-                flags.push("gdelt_coverage_spike".to_string());
-            }
+        if let Some(vp) = gdelt.vol_percentile_90d
+            && vp >= 90.0
+        {
+            flags.push("gdelt_coverage_spike".to_string());
         }
         if let Some(tp) = gdelt.tone_percentile_90d {
             if tp >= 90.0 {
@@ -1381,13 +1390,13 @@ pub fn compute_empirical_flags(
         }
     }
 
-    if finra.status == MetricStatus::Ok {
-        if let Some(p) = finra.percentile_90d {
-            if p >= 90.0 {
-                flags.push("finra_short_top_decile".to_string());
-            } else if p <= 10.0 {
-                flags.push("finra_short_bottom_decile".to_string());
-            }
+    if finra.status == MetricStatus::Ok
+        && let Some(p) = finra.percentile_90d
+    {
+        if p >= 90.0 {
+            flags.push("finra_short_top_decile".to_string());
+        } else if p <= 10.0 {
+            flags.push("finra_short_bottom_decile".to_string());
         }
     }
 
@@ -1400,12 +1409,11 @@ pub fn compute_empirical_flags(
         }
     }
 
-    if prediction_markets.status == MetricStatus::Ok {
-        if let Some(d) = prediction_markets.max_abs_delta_7d_pp {
-            if d >= 10.0 {
-                flags.push("odds_sharp_move".to_string());
-            }
-        }
+    if prediction_markets.status == MetricStatus::Ok
+        && let Some(d) = prediction_markets.max_abs_delta_7d_pp
+        && d >= 10.0
+    {
+        flags.push("odds_sharp_move".to_string());
     }
 
     flags
@@ -1418,27 +1426,25 @@ pub fn append_extended_empirical_flags(
     ratings: Option<&AnalystRatingStats>,
     cot: Option<&CftcCotStats>,
 ) {
-    if let Some(r) = ratings {
-        if r.status == MetricStatus::Ok {
-            if let Some(buy_pct) = r.buy_pct {
-                if buy_pct >= 85.0 {
-                    flags.push("analyst_crowded_buy".to_string());
-                } else if buy_pct <= 25.0 {
-                    flags.push("analyst_crowded_sell_or_hold".to_string());
-                }
-            }
+    if let Some(r) = ratings
+        && r.status == MetricStatus::Ok
+        && let Some(buy_pct) = r.buy_pct
+    {
+        if buy_pct >= 85.0 {
+            flags.push("analyst_crowded_buy".to_string());
+        } else if buy_pct <= 25.0 {
+            flags.push("analyst_crowded_sell_or_hold".to_string());
         }
     }
 
-    if let Some(c) = cot {
-        if c.status == MetricStatus::Ok {
-            if let Some(p) = c.percentile_52w {
-                if p >= 90.0 {
-                    flags.push("cftc_spec_net_top_decile".to_string());
-                } else if p <= 10.0 {
-                    flags.push("cftc_spec_net_bottom_decile".to_string());
-                }
-            }
+    if let Some(c) = cot
+        && c.status == MetricStatus::Ok
+        && let Some(p) = c.percentile_52w
+    {
+        if p >= 90.0 {
+            flags.push("cftc_spec_net_top_decile".to_string());
+        } else if p <= 10.0 {
+            flags.push("cftc_spec_net_bottom_decile".to_string());
         }
     }
 }

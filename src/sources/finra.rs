@@ -192,22 +192,22 @@ async fn fetch_finra_prefix(
             TTL_FINRA_HISTORICAL_SECS
         };
 
-        if !(is_recent && force_refresh_latest) {
-            if let Some(hit) = db.cache_get(&cache_key, false).await? {
-                if hit.body_text == "__HOLIDAY__" || hit.body_text == "__UNAVAILABLE__" {
-                    continue;
-                }
-                for row in parse_finra_short_vol_txt(&hit.body_text, Some(wanted)) {
-                    batch.push((
-                        row.symbol,
-                        row.trade_date,
-                        row.short_vol,
-                        row.total_vol,
-                        row.short_ratio,
-                    ));
-                }
+        if !(is_recent && force_refresh_latest)
+            && let Some(hit) = db.cache_get(&cache_key, false).await?
+        {
+            if hit.body_text == "__HOLIDAY__" || hit.body_text == "__UNAVAILABLE__" {
                 continue;
             }
+            for row in parse_finra_short_vol_txt(&hit.body_text, Some(wanted)) {
+                batch.push((
+                    row.symbol,
+                    row.trade_date,
+                    row.short_vol,
+                    row.total_vol,
+                    row.short_ratio,
+                ));
+            }
+            continue;
         }
 
         to_fetch.push((offset, day, cache_key, url, ttl));
@@ -330,10 +330,10 @@ pub fn parse_finra_short_vol_txt(
         if symbol.is_empty() {
             continue;
         }
-        if let Some(wanted) = filter_symbols {
-            if !wanted.contains(&symbol) {
-                continue;
-            }
+        if let Some(wanted) = filter_symbols
+            && !wanted.contains(&symbol)
+        {
+            continue;
         }
 
         let short_vol: f64 = match cols[2].trim().parse() {

@@ -28,7 +28,7 @@ Once installed, just ask in plain English:
 For any US stock or major ETF, `cvc` organizes the facts into five simple buckets:
 
 1. **Public Attention:** How many people are looking up the company on Wikipedia and how much global news coverage it is getting compared to the past 90 days.
-2. **News & Online Chatter:** Recent headlines (Yahoo Finance, Seeking Alpha, Google News) and tech-community comments (Hacker News), cleaned up and deduplicated so your AI can spot hype, panic, or sarcasm.
+2. **News, Velocity & Online Chatter:** Recent headlines (Yahoo Finance, Google News, Finnhub) plus deduplicated 90-day news velocity (`log-MAD z`, Poisson tail, catalyst classification), Reddit/4chan mention rank (ApeWisdom), and Hacker News / Bluesky snippets, cleaned up so your AI can spot hype, panic, or sarcasm.
 3. **Company Insiders (SEC Form 4):** What executives and board members are doing with their own money — automatically separated into **discretionary open-market buys**, **routine pre-scheduled (`10b5-1`) sales**, and **other sales**, plus whether multiple insiders acted together in clusters.
 4. **Short-Selling Activity (FINRA):** Daily off-exchange short-sale volume compared to the stock's own 90-day history.
 5. **Real-Money Prediction Markets:** Live odds and weekly shifts from **Polymarket** and **Kalshi** on events you choose to link to a stock or macro theme.
@@ -111,12 +111,12 @@ The installer automatically registers the plugin for **Antigravity**. For other 
 
 ```powershell
 cvc analyze NVDA                  # Readable summary for a stock or ETF
-cvc analyze NVDA --json           # Full structured JSON report (schema cvc.ticker_dossier.v2)
+cvc analyze NVDA --json           # Full structured JSON report (schema cvc.ticker_dossier.v3)
 cvc analyze NVDA --refresh        # Force fresh download instead of using local cache
 cvc watch add ANT --wiki-slug Anthropic   # Override a stock's Wikipedia page if auto-match is off
 cvc watch list                    # See all tracked tickers
 cvc watch remove ANT              # Remove a ticker
-cvc scan --sort-by flag_count     # Triage watchlist (also: wiki_pct_desc, short_pct_desc, insider_buys_desc, odds_move_desc, analyst_buy_desc)
+cvc scan --sort-by flag_count     # Triage watchlist (also: wiki_pct_desc, news_vel_desc, short_pct_desc, insider_buys_desc, odds_move_desc, analyst_buy_desc, pe_asc, fcf_yield_desc)
 cvc search-markets "Fed"          # Find live Polymarket & Kalshi contracts
 cvc link SPY kalshi <ID> "<Title>" --relation macro   # Attach a prediction market to a ticker
 cvc sync                          # Refresh cached data for your whole watchlist
@@ -129,7 +129,7 @@ cvc sync                          # Refresh cached data for your whole watchlist
 
 * **Single deterministic Rust binary (`cvc`)** acting as both a CLI (`clap`) and a stdio MCP server (`rmcp`, 7 tools, logs on `stderr`).
 * **Local SQLite WAL database** (`~/.crowd-vs-cash/data.db`) with `STRICT` tables, TTL HTTP cache (including FINRA holiday negative caching), API quota ledger, and `dossier_snapshots` for longitudinal diffs (`changes_since_last_scan`).
-* **Versioned LLM-friendly schema (`cvc.ticker_dossier.v2`)** with `#[schemars(description = ...)]` on every field, sample-guarded nullable percentiles on a unified `0..100` scale, columnar `CompactTable` arrays (`columns` + `rows`), pre-aggregated Form 4 buckets, and a final `untrusted_text` block with `H#`/`S#` IDs stripped of HTML and URLs.
+* **Versioned LLM-friendly schema (`cvc.ticker_dossier.v3`)** with `#[schemars(description = ...)]` on every field, sample-guarded nullable percentiles on a unified `0..100` scale, valuation multiples & 5y percentiles, 90-day deduplicated news velocity, ApeWisdom retail chatter, issuer-verified Form 4 buckets (`10%-owner` & `10b5-1` separated), columnar `CompactTable` arrays (`columns` + `rows`), and a final `untrusted_text` block with `H#`/`S#` IDs stripped of HTML and URLs.
 * **Agent guidance files:** `skills/contrarian-scan/SKILL.md` (analytical workflow) and `rules/AGENTS.md` (data-integrity guardrails).
 
 </details>

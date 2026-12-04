@@ -4,7 +4,7 @@ use serde::Deserialize;
 use crate::db::repo::WikiSpikeAuditRecord;
 use crate::db::Db;
 use crate::error::{CvcError, Result};
-use crate::sources::SourceClients;
+use crate::sources::{FetchSpec, SourceClients};
 
 const TTL_WIKI_SECS: i64 = 24 * 3_600;
 const TTL_OPENSEARCH_SECS: i64 = 7 * 86_400;
@@ -71,11 +71,13 @@ pub async fn resolve_wiki_slug(
             db,
             &clients.wiki_http,
             Some(&clients.wiki_limiter),
-            "wikipedia",
-            &cache_key,
-            &url,
-            TTL_OPENSEARCH_SECS,
-            false,
+            FetchSpec::new(
+                "wikipedia",
+                &cache_key,
+                &url,
+                TTL_OPENSEARCH_SECS,
+                false,
+            ),
         )
         .await?;
 
@@ -84,23 +86,22 @@ pub async fn resolve_wiki_slug(
         message: format!("failed parsing opensearch JSON: {e}"),
     })?;
 
-    if let Some(urls) = val.get(3).and_then(|v| v.as_array()) {
-        if let Some(first_url) = urls.first().and_then(|u| u.as_str()) {
-            if let Some(raw_slug) = first_url.rsplit("/wiki/").next() {
-                if !raw_slug.is_empty() && raw_slug != first_url {
-                    let decoded = urlencoding::decode(raw_slug)
-                        .map(|s| s.into_owned())
-                        .unwrap_or_else(|_| raw_slug.to_string());
-                    return Ok(Some(decoded));
-                }
-            }
-        }
+    if let Some(urls) = val.get(3).and_then(|v| v.as_array())
+        && let Some(first_url) = urls.first().and_then(|u| u.as_str())
+        && let Some(raw_slug) = first_url.rsplit("/wiki/").next()
+        && !raw_slug.is_empty()
+        && raw_slug != first_url
+    {
+        let decoded = urlencoding::decode(raw_slug)
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| raw_slug.to_string());
+        return Ok(Some(decoded));
     }
 
-    if let Some(titles) = val.get(1).and_then(|v| v.as_array()) {
-        if let Some(title) = titles.first().and_then(|t| t.as_str()) {
-            return Ok(Some(title.replace(' ', "_")));
-        }
+    if let Some(titles) = val.get(1).and_then(|v| v.as_array())
+        && let Some(title) = titles.first().and_then(|t| t.as_str())
+    {
+        return Ok(Some(title.replace(' ', "_")));
     }
 
     Ok(None)
@@ -134,11 +135,7 @@ pub async fn sync_wiki_pageviews(
             db,
             &clients.wiki_http,
             Some(&clients.wiki_limiter),
-            "wikipedia",
-            &cache_key,
-            &url,
-            TTL_WIKI_SECS,
-            force_refresh,
+            FetchSpec::new("wikipedia", &cache_key, &url, TTL_WIKI_SECS, force_refresh),
         )
         .await?;
 
@@ -172,11 +169,13 @@ pub async fn sync_wiki_spike_audit(
             db,
             &clients.wiki_http,
             Some(&clients.wiki_limiter),
-            "wikipedia",
-            &cache_key,
-            &url,
-            TTL_WIKI_AUDIT_SECS,
-            force_refresh,
+            FetchSpec::new(
+                "wikipedia",
+                &cache_key,
+                &url,
+                TTL_WIKI_AUDIT_SECS,
+                force_refresh,
+            ),
         )
         .await?;
 

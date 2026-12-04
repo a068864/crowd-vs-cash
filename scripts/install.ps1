@@ -62,11 +62,9 @@ SEC_USER_AGENT="CrowdVsCash/0.1 (your-email@example.com)"
 WIKI_USER_AGENT="CrowdVsCash/0.1 (https://github.com/you/crowd-vs-cash; your-email@example.com)"
 
 # Optional free-tier enhancers (uncomment when desired)
-# Finnhub (https://finnhub.io/register): analyst ratings, earnings estimates/surprises, quotes, company news
+# Finnhub (https://finnhub.io/register): analyst ratings, earnings estimates/surprises, quotes, valuation ratios, company news
 # FINNHUB_API_KEY=""
-# FRED_API_KEY=""
-# TIINGO_API_KEY=""
-# SERPAPI_API_KEY=""
+# CVC_ENABLE_BLUESKY=1
 "@ | Set-Content -Path $EnvExample -Encoding UTF8
 
 $EnvFile = Join-Path $DataDir ".env"

@@ -8,7 +8,7 @@ use crate::db::repo::{
 };
 use crate::db::Db;
 use crate::error::{CvcError, Result, SourceErrorRecord};
-use crate::sources::{clean_snippet, evidence_id, SourceClients};
+use crate::sources::{clean_snippet, evidence_id, FetchSpec, SourceClients};
 
 const FINNHUB_BASE: &str = "https://finnhub.io/api/v1";
 const TTL_QUOTE_SECS: i64 = 15 * 60;
@@ -22,6 +22,7 @@ const TTL_VALUATION_SECS: i64 = 24 * 3_600;
 const FINNHUB_NEWS_LOOKBACK_DAYS: i64 = 90;
 const FINNHUB_NEWS_CHUNK_DAYS: i64 = 15;
 const FINNHUB_NEWS_TRUNCATION_CAP: usize = 200;
+const MAX_NEWS_CALLS_PER_SYNC: usize = 10;
 
 #[derive(Debug, Deserialize)]
 struct FinnhubQuoteResp {
@@ -116,6 +117,7 @@ pub async fn sync_finnhub_for_ticker(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
+    company_name: &str,
     is_macro_etf: bool,
     force_refresh: bool,
 ) -> Vec<SourceErrorRecord> {
@@ -126,7 +128,7 @@ pub async fn sync_finnhub_for_ticker(
     let mut errors = Vec::new();
     let (quote_res, news_res, rec_res, earn_res, cal_res, prof_res, metric_res) = tokio::join!(
         sync_quote(clients, db, symbol, force_refresh),
-        sync_company_news_90d(clients, db, symbol, force_refresh),
+        sync_company_news_90d(clients, db, symbol, Some(company_name), force_refresh),
         async {
             if !is_macro_etf {
                 Some(sync_recommendations(clients, db, symbol, force_refresh).await)
@@ -206,11 +208,7 @@ async fn finnhub_get(
             db,
             client,
             Some(&clients.finnhub_limiter),
-            "finnhub",
-            cache_key,
-            url,
-            ttl_secs,
-            force_refresh,
+            FetchSpec::new("finnhub", cache_key, url, ttl_secs, force_refresh),
         )
         .await?;
 
@@ -392,12 +390,13 @@ pub async fn sync_earnings_calendar(
     Ok(n)
 }
 
-/// Syncs trailing 90 days of Finnhub company news in 15-day chunks (permanently caching
-/// closed historical windows for 30 days) with adaptive bisection on mega-cap truncation.
+/// Syncs trailing 90 days of Finnhub company news in 15-day chunks (caching closed
+/// historical windows for 30 days) with capped bisection on recent windows and company-name filtering.
 pub async fn sync_company_news_90d(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
+    company_name: Option<&str>,
     force_refresh: bool,
 ) -> Result<usize> {
     let sym = symbol.trim().to_uppercase();
@@ -418,8 +417,12 @@ pub async fn sync_company_news_90d(
         .into_iter()
         .map(|(s, e, cur)| (s, e, cur, 0))
         .collect();
+    let mut calls = 0usize;
 
     while let Some((start, end, is_current, depth)) = queue.pop() {
+        if calls >= MAX_NEWS_CALLS_PER_SYNC && depth > 0 {
+            continue;
+        }
         let from_str = start.format("%Y-%m-%d").to_string();
         let to_str = end.format("%Y-%m-%d").to_string();
         let encoded = urlencoding::encode(&sym);
@@ -432,17 +435,24 @@ pub async fn sync_company_news_90d(
         };
         let force = is_current && force_refresh;
 
+        calls += 1;
         let body = finnhub_get(clients, db, &cache_key, &url, ttl, force).await?;
-        let items = parse_company_news_json(&body, &sym, 500)?;
+        let raw_items = parse_company_news_json_filtered(&body, &sym, company_name, 500)?;
 
-        // Adaptive bisection if mega-cap hits Finnhub's per-call cap (~200-250 articles)
+        // Only bisect recent windows (within 30d) so mega-caps don't stall cold-start sync
         let span_days = (end - start).num_days();
-        if items.len() >= FINNHUB_NEWS_TRUNCATION_CAP && span_days >= 3 && depth < 2 {
+        let is_recent_win = (today - end).num_days() <= 30;
+        if is_recent_win
+            && calls < MAX_NEWS_CALLS_PER_SYNC
+            && raw_items.len() >= FINNHUB_NEWS_TRUNCATION_CAP
+            && span_days >= 3
+            && depth < 1
+        {
             let mid = start + Duration::days(span_days / 2);
             queue.push((mid + Duration::days(1), end, is_current, depth + 1));
             queue.push((start, mid, false, depth + 1));
         } else {
-            all_items.extend(items);
+            all_items.extend(raw_items);
         }
     }
 
@@ -451,15 +461,6 @@ pub async fn sync_company_news_90d(
         db.upsert_text_evidence(&all_items).await?;
     }
     Ok(n)
-}
-
-pub async fn sync_company_news(
-    clients: &SourceClients,
-    db: &Db,
-    symbol: &str,
-    force_refresh: bool,
-) -> Result<usize> {
-    sync_company_news_90d(clients, db, symbol, force_refresh).await
 }
 
 pub fn parse_profile2_json(body: &str, symbol: &str) -> Result<Option<CompanyValuationRecord>> {
@@ -590,10 +591,10 @@ pub fn parse_basic_financials_json(
 
 fn get_f64_any(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
     for k in keys {
-        if let Some(val) = map.get(*k).and_then(|v| v.as_f64()) {
-            if val.is_finite() {
-                return Some(val);
-            }
+        if let Some(val) = map.get(*k).and_then(|v| v.as_f64())
+            && val.is_finite()
+        {
+            return Some(val);
         }
     }
     None
@@ -781,6 +782,15 @@ pub fn parse_company_news_json(
     symbol: &str,
     limit: usize,
 ) -> Result<Vec<TextEvidenceRecord>> {
+    parse_company_news_json_filtered(body, symbol, None, limit)
+}
+
+pub fn parse_company_news_json_filtered(
+    body: &str,
+    symbol: &str,
+    company_name: Option<&str>,
+    limit: usize,
+) -> Result<Vec<TextEvidenceRecord>> {
     let entries: Vec<FinnhubNewsEntry> =
         serde_json::from_str(body).map_err(|e| CvcError::Source {
             source_name: "finnhub".into(),
@@ -788,6 +798,17 @@ pub fn parse_company_news_json(
         })?;
 
     let sym = symbol.to_uppercase();
+    let sym_low = sym.to_lowercase();
+    let name_tokens: Vec<String> = company_name
+        .map(|n| {
+            n.to_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| t.len() >= 3)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut out = Vec::new();
 
     for entry in entries {
@@ -796,6 +817,9 @@ pub fn parse_company_news_json(
         };
         let cleaned = clean_snippet(&raw_headline, 210);
         if cleaned.is_empty() {
+            continue;
+        }
+        if company_name.is_some() && !headline_matches_ticker(&cleaned, &sym_low, &name_tokens) {
             continue;
         }
         let title_or_text = match entry.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -826,4 +850,17 @@ pub fn parse_company_news_json(
     }
 
     Ok(out)
+}
+
+fn headline_matches_ticker(headline: &str, sym_low: &str, name_tokens: &[String]) -> bool {
+    let tokens: Vec<&str> = headline
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.iter().any(|t| t.eq_ignore_ascii_case(sym_low)) {
+        return true;
+    }
+    name_tokens
+        .iter()
+        .any(|nt| tokens.iter().any(|t| t.eq_ignore_ascii_case(nt)))
 }

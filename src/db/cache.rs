@@ -7,8 +7,6 @@ use crate::error::Result;
 #[derive(Debug, Clone)]
 pub struct CachedHttpBody {
     pub body_text: String,
-    pub fetched_at: i64,
-    pub expires_at: i64,
 }
 
 impl Db {
@@ -18,28 +16,16 @@ impl Db {
         self.with_conn(move |conn| {
             let row = if ignore_expiry {
                 conn.query_row(
-                    "SELECT body_text, fetched_at, expires_at FROM raw_http_cache WHERE cache_key = ?1",
+                    "SELECT body_text FROM raw_http_cache WHERE cache_key = ?1",
                     params![key],
-                    |r| {
-                        Ok(CachedHttpBody {
-                            body_text: r.get(0)?,
-                            fetched_at: r.get(1)?,
-                            expires_at: r.get(2)?,
-                        })
-                    },
+                    |r| Ok(CachedHttpBody { body_text: r.get(0)? }),
                 )
                 .optional()?
             } else {
                 conn.query_row(
-                    "SELECT body_text, fetched_at, expires_at FROM raw_http_cache WHERE cache_key = ?1 AND expires_at > ?2",
+                    "SELECT body_text FROM raw_http_cache WHERE cache_key = ?1 AND expires_at > ?2",
                     params![key, now],
-                    |r| {
-                        Ok(CachedHttpBody {
-                            body_text: r.get(0)?,
-                            fetched_at: r.get(1)?,
-                            expires_at: r.get(2)?,
-                        })
-                    },
+                    |r| Ok(CachedHttpBody { body_text: r.get(0)? }),
                 )
                 .optional()?
             };
@@ -66,6 +52,19 @@ impl Db {
                 params![key, body_text, now, expires_at],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Evicts cache entries whose TTL expired at least 24 hours ago.
+    pub async fn prune_expired_cache(&self) -> Result<usize> {
+        let cutoff = Utc::now().timestamp() - 86_400;
+        self.with_conn(move |conn| {
+            let n = conn.execute(
+                "DELETE FROM raw_http_cache WHERE expires_at <= ?1",
+                params![cutoff],
+            )?;
+            Ok(n)
         })
         .await
     }

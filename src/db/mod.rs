@@ -23,10 +23,10 @@ impl Db {
     pub async fn open(path: &Path) -> Result<Self> {
         let path_buf = path.to_path_buf();
         let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
-            if let Some(parent) = path_buf.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
+            if let Some(parent) = path_buf.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
             }
             let conn = Connection::open(&path_buf)?;
             configure_and_migrate(&conn, true)?;

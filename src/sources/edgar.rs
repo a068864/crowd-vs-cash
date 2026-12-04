@@ -10,7 +10,9 @@ use crate::db::repo::{
 };
 use crate::db::Db;
 use crate::error::{CvcError, Result};
-use crate::sources::{clean_snippet, evidence_id, SourceClients};
+use crate::sources::{
+    clean_snippet, decode_html_entities, evidence_id, FetchSpec, SourceClients,
+};
 
 const SEC_TICKERS_URL: &str = "https://www.sec.gov/files/company_tickers.json";
 const TTL_TICKERS_SECS: i64 = 7 * 86_400;
@@ -111,11 +113,13 @@ pub async fn resolve_cik_and_name(
             db,
             &clients.sec_http,
             Some(&clients.sec_limiter),
-            "edgar",
-            "sec:company_tickers",
-            SEC_TICKERS_URL,
-            TTL_TICKERS_SECS,
-            false,
+            FetchSpec::new(
+                "edgar",
+                "sec:company_tickers",
+                SEC_TICKERS_URL,
+                TTL_TICKERS_SECS,
+                false,
+            ),
         )
         .await?;
 
@@ -180,11 +184,13 @@ pub async fn sync_form4_transactions(
             db,
             &clients.sec_http,
             Some(&clients.sec_limiter),
-            "edgar",
-            &cache_key,
-            &url,
-            TTL_SUBMISSIONS_SECS,
-            force_refresh,
+            FetchSpec::new(
+                "edgar",
+                &cache_key,
+                &url,
+                TTL_SUBMISSIONS_SECS,
+                force_refresh,
+            ),
         )
         .await?;
 
@@ -213,10 +219,10 @@ pub async fn sync_form4_transactions(
             if overflow_fetched >= MAX_OVERFLOW_SUBMISSION_FILES {
                 break;
             }
-            if let Some(to_date) = f.filing_to.as_deref() {
-                if to_date < cutoff.as_str() {
-                    continue;
-                }
+            if let Some(to_date) = f.filing_to.as_deref()
+                && to_date < cutoff.as_str()
+            {
+                continue;
             }
             let ov_url = format!("https://data.sec.gov/submissions/{}", f.name.trim());
             let ov_key = format!("sec:submissions:ov:{}", f.name.trim());
@@ -226,17 +232,12 @@ pub async fn sync_form4_transactions(
                     db,
                     &clients.sec_http,
                     Some(&clients.sec_limiter),
-                    "edgar",
-                    &ov_key,
-                    &ov_url,
-                    TTL_SUBMISSIONS_SECS,
-                    false,
+                    FetchSpec::new("edgar", &ov_key, &ov_url, TTL_SUBMISSIONS_SECS, false),
                 )
                 .await
+                && let Ok(ov_recent) = serde_json::from_str::<RecentFilings>(&ov_body)
             {
-                if let Ok(ov_recent) = serde_json::from_str::<RecentFilings>(&ov_body) {
-                    entries.extend(flatten_recent_filings(&ov_recent));
-                }
+                entries.extend(flatten_recent_filings(&ov_recent));
             }
         }
     }
@@ -286,11 +287,7 @@ pub async fn sync_form4_transactions(
                 db,
                 &clients.sec_http,
                 Some(&clients.sec_limiter),
-                "edgar",
-                &doc_cache_key,
-                &doc_url,
-                TTL_FORM4_XML_SECS,
-                false,
+                FetchSpec::new("edgar", &doc_cache_key, &doc_url, TTL_FORM4_XML_SECS, false),
             )
             .await
         {
@@ -462,11 +459,7 @@ async fn enrich_recent_8k_summaries(
                 db,
                 &clients.sec_http,
                 Some(&clients.sec_limiter),
-                "edgar_8k",
-                &cache_key,
-                &primary_url,
-                TTL_8K_DOC_SECS,
-                false,
+                FetchSpec::new("edgar_8k", &cache_key, &primary_url, TTL_8K_DOC_SECS, false),
             )
             .await
         else {
@@ -489,42 +482,36 @@ async fn enrich_recent_8k_summaries(
 
         let mut final_summary: Option<(String, &'static str)> = None;
 
-        if needs_exhibit {
-            if let Some(ex_href) = find_exhibit_99_1_href(&html) {
-                let ex_doc = ex_href.rsplit('/').next().unwrap_or(&ex_href);
-                if ex_doc.to_lowercase().ends_with(".htm")
-                    || ex_doc.to_lowercase().ends_with(".html")
+        if needs_exhibit && let Some(ex_href) = find_exhibit_99_1_href(&html) {
+            let ex_doc = ex_href.rsplit('/').next().unwrap_or(&ex_href);
+            if ex_doc.to_lowercase().ends_with(".htm")
+                || ex_doc.to_lowercase().ends_with(".html")
+            {
+                let ex_url = format!(
+                    "https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{ex_doc}"
+                );
+                let ex_key = format!("sec:8k_ex991:{acc}");
+                if let Ok((ex_html, _)) = clients
+                    .cached_get(
+                        db,
+                        &clients.sec_http,
+                        Some(&clients.sec_limiter),
+                        FetchSpec::new("edgar_8k", &ex_key, &ex_url, TTL_8K_DOC_SECS, false),
+                    )
+                    .await
                 {
-                    let ex_url = format!(
-                        "https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{ex_doc}"
-                    );
-                    let ex_key = format!("sec:8k_ex991:{acc}");
-                    if let Ok((ex_html, _)) = clients
-                        .cached_get(
-                            db,
-                            &clients.sec_http,
-                            Some(&clients.sec_limiter),
-                            "edgar_8k",
-                            &ex_key,
-                            &ex_url,
-                            TTL_8K_DOC_SECS,
-                            false,
-                        )
-                        .await
-                    {
-                        let slice = truncate_utf8_bytes(&ex_html, MAX_EX99_1_SLICE_BYTES);
-                        if let Some(ex_line) = extract_exhibit_99_1_headline(slice) {
-                            final_summary = Some((ex_line, "exhibit_99_1"));
-                        }
+                    let slice = truncate_utf8_bytes(&ex_html, MAX_EX99_1_SLICE_BYTES);
+                    if let Some(ex_line) = extract_exhibit_99_1_headline(slice) {
+                        final_summary = Some((ex_line, "exhibit_99_1"));
                     }
                 }
             }
         }
 
-        if final_summary.is_none() {
-            if let Some(line) = primary_summary {
-                final_summary = Some((line, "primary_html"));
-            }
+        if final_summary.is_none()
+            && let Some(line) = primary_summary
+        {
+            final_summary = Some((line, "primary_html"));
         }
 
         if let Some((summary, doc_kind)) = final_summary {
@@ -548,10 +535,13 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Strips `<script>`, `<style>`, `<ix:header>`, and `<ix:hidden>` blocks, converts block
-/// HTML tags to newlines, decodes entities, and returns clean plain text paragraphs.
+/// Strips `<head>`, `<title>`, `<script>`, `<style>`, `<ix:header>`, and `<ix:hidden>` blocks,
+/// converts block HTML tags to newlines, decodes entities, and returns clean plain text paragraphs.
 pub fn html_to_clean_lines(html: &str) -> Vec<String> {
-    let mut cleaned = strip_html_blocks(html, &["script", "style", "ix:header", "ix:hidden"]);
+    let mut cleaned = strip_html_blocks(
+        html,
+        &["head", "title", "script", "style", "ix:header", "ix:hidden"],
+    );
     for br in [
         "</p>", "</P>", "</div>", "</DIV>", "</tr>", "</TR>", "</li>", "</LI>", "</h1>", "</H1>",
         "</h2>", "</H2>", "</h3>", "</H3>", "<br>", "<br/>", "<br />", "<BR>", "<BR/>",
@@ -573,7 +563,7 @@ pub fn html_to_clean_lines(html: &str) -> Vec<String> {
         }
     }
 
-    let decoded = decode_basic_entities(&plain);
+    let decoded = decode_html_entities(&plain);
     decoded
         .lines()
         .map(|line| {
@@ -608,26 +598,6 @@ fn strip_html_blocks(input: &str, tag_names: &[&str]) -> String {
     out
 }
 
-fn decode_basic_entities(s: &str) -> String {
-    s.replace("&nbsp;", " ")
-        .replace("&#160;", " ")
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&#8217;", "'")
-        .replace("&#8216;", "'")
-        .replace("&#8220;", "\"")
-        .replace("&#8221;", "\"")
-        .replace("&#8211;", "-")
-        .replace("&#8212;", "-")
-        .replace("&mdash;", "-")
-        .replace("&ndash;", "-")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-}
-
 fn is_8k_boilerplate(line: &str) -> bool {
     let low = line.to_lowercase();
     low.contains("shall not be deemed")
@@ -639,6 +609,12 @@ fn is_8k_boilerplate(line: &str) -> bool {
         || low.starts_with("signatures")
         || low.starts_with("exhibit no")
         || low.starts_with("exhibit number")
+        || low.starts_with("departure of directors or certain officers")
+        || low.starts_with("results of operations and financial condition")
+        || low.starts_with("entry into a material definitive agreement")
+        || low.starts_with("termination of a material definitive agreement")
+        || low.starts_with("other events")
+        || low.starts_with("financial statements and exhibits")
 }
 
 /// Deterministically extracts a concise 1-line summary for target 8-K item codes from primary 8-K HTML.
@@ -743,6 +719,10 @@ pub fn extract_exhibit_99_1_headline(html_slice: &str) -> Option<String> {
             || low.starts_with("investor contact")
             || low.starts_with("media contact")
             || low.starts_with("contacts:")
+            || !trimmed.contains(' ')
+            || low.ends_with(".htm")
+            || low.ends_with(".html")
+            || low.ends_with(".xml")
             || is_8k_boilerplate(trimmed)
         {
             continue;
@@ -859,11 +839,7 @@ pub async fn sync_xbrl_company_facts(
             db,
             &clients.sec_http,
             Some(&clients.sec_limiter),
-            "edgar_xbrl",
-            &cache_key,
-            &url,
-            TTL_XBRL_SECS,
-            force_refresh,
+            FetchSpec::new("edgar_xbrl", &cache_key, &url, TTL_XBRL_SECS, force_refresh),
         )
         .await?;
 
@@ -1105,13 +1081,11 @@ pub fn parse_xbrl_company_facts_json(
 
     // Attach balance-sheet instant snapshots to every bucket matching `period_end`
     for ((end_str, _), b) in buckets.iter_mut() {
-        b.cash_st_inv = if let Some(c) = cash_combined.get(end_str) {
-            Some(c.val)
-        } else if let Some(c) = cash_only.get(end_str) {
-            Some(c.val + st_inv.get(end_str).map(|s| s.val.max(0.0)).unwrap_or(0.0))
-        } else {
-            None
-        };
+        b.cash_st_inv = cash_combined.get(end_str).map(|c| c.val).or_else(|| {
+            cash_only
+                .get(end_str)
+                .map(|c| c.val + st_inv.get(end_str).map(|s| s.val.max(0.0)).unwrap_or(0.0))
+        });
 
         let st_part = if let Some(d) = st_debt_combined.get(end_str) {
             Some(d.val.max(0.0))
@@ -1410,10 +1384,10 @@ fn extract_unit_entries(
 ) -> Option<Vec<XbrlFactEntry>> {
     let units = concept_val?.get("units")?.as_object()?;
     for key in unit_keys {
-        if let Some(arr) = units.get(*key) {
-            if let Ok(entries) = serde_json::from_value::<Vec<XbrlFactEntry>>(arr.clone()) {
-                return Some(entries);
-            }
+        if let Some(arr) = units.get(*key)
+            && let Ok(entries) = serde_json::from_value::<Vec<XbrlFactEntry>>(arr.clone())
+        {
+            return Some(entries);
         }
     }
     None
@@ -1553,28 +1527,24 @@ pub fn parse_form4_xml_strict(
                 } else if tag == "footnote" {
                     cur_footnote_id = extract_xml_attr(&e, "id");
                     cur_footnote_text.clear();
-                } else if tag == "footnoteId" {
-                    if let Some(tx) = cur_tx.as_mut() {
-                        if let Some(fid) = extract_xml_attr(&e, "id") {
-                            if !tx.footnote_ids.contains(&fid) {
-                                tx.footnote_ids.push(fid);
-                            }
-                        }
-                    }
+                } else if tag == "footnoteId"
+                    && let Some(tx) = cur_tx.as_mut()
+                    && let Some(fid) = extract_xml_attr(&e, "id")
+                    && !tx.footnote_ids.contains(&fid)
+                {
+                    tx.footnote_ids.push(fid);
                 }
                 path.push(tag);
             }
             Ok(Event::Empty(e)) => {
                 // `quick-xml` emits self-closing `<footnoteId id="F1"/>` as Event::Empty!
                 let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-                if tag == "footnoteId" {
-                    if let Some(tx) = cur_tx.as_mut() {
-                        if let Some(fid) = extract_xml_attr(&e, "id") {
-                            if !tx.footnote_ids.contains(&fid) {
-                                tx.footnote_ids.push(fid);
-                            }
-                        }
-                    }
+                if tag == "footnoteId"
+                    && let Some(tx) = cur_tx.as_mut()
+                    && let Some(fid) = extract_xml_attr(&e, "id")
+                    && !tx.footnote_ids.contains(&fid)
+                {
+                    tx.footnote_ids.push(fid);
                 }
             }
             Ok(Event::End(e)) => {
@@ -1769,10 +1739,8 @@ pub fn parse_form4_xml_strict(
             false
         } else if has_affirm_fn {
             true
-        } else if aff_10b5_1 && !any_tx_explicit_10b5_1 {
-            true
         } else {
-            false
+            aff_10b5_1 && !any_tx_explicit_10b5_1
         };
 
         let trade_date = if tx.date.trim().is_empty() {

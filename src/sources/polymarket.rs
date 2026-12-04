@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
 use crate::error::{CvcError, Result};
-use crate::sources::SourceClients;
+use crate::sources::{parse_json_f64, FetchSpec, SourceClients};
 
 const GAMMA_BASE: &str = "https://gamma-api.polymarket.com";
 const CLOB_BASE: &str = "https://clob.polymarket.com";
@@ -90,20 +90,16 @@ pub async fn search_markets(
             db,
             &clients.default_http,
             Some(&clients.poly_limiter),
-            "polymarket",
-            &cache_key,
-            &search_url,
-            TTL_SEARCH_SECS,
-            false,
+            FetchSpec::new("polymarket", &cache_key, &search_url, TTL_SEARCH_SECS, false),
         )
         .await;
 
-    if let Ok((body, _)) = search_res {
-        let mut parsed = parse_gamma_search_json(&body);
-        if !parsed.is_empty() {
-            parsed.truncate(limit);
-            return Ok(parsed);
-        }
+    if let Ok((body, _)) = search_res
+        && let Ok(mut parsed) = parse_gamma_search_json(&body)
+        && !parsed.is_empty()
+    {
+        parsed.truncate(limit);
+        return Ok(parsed);
     }
 
     // Fallback: query active high-volume events and match locally by keyword
@@ -114,15 +110,17 @@ pub async fn search_markets(
             db,
             &clients.default_http,
             Some(&clients.poly_limiter),
-            "polymarket",
-            "poly:top_active_events",
-            &fallback_url,
-            TTL_SEARCH_SECS,
-            false,
+            FetchSpec::new(
+                "polymarket",
+                "poly:top_active_events",
+                &fallback_url,
+                TTL_SEARCH_SECS,
+                false,
+            ),
         )
         .await?;
 
-    let mut matches = parse_gamma_events_filtered(&body, q_trim);
+    let mut matches = parse_gamma_events_filtered(&body, q_trim)?;
     matches.truncate(limit);
     Ok(matches)
 }
@@ -152,19 +150,13 @@ pub async fn fetch_market_quote(
                 db,
                 &clients.default_http,
                 Some(&clients.poly_limiter),
-                "polymarket",
-                &cache_key,
-                &price_url,
-                TTL_QUOTE_SECS,
-                force_refresh,
+                FetchSpec::new("polymarket", &cache_key, &price_url, TTL_QUOTE_SECS, force_refresh),
             )
             .await
+            && let Ok(resp) = serde_json::from_str::<ClobPriceResp>(&body)
+            && let Some(p) = resp.price.and_then(|s| s.parse::<f64>().ok())
         {
-            if let Ok(resp) = serde_json::from_str::<ClobPriceResp>(&body) {
-                if let Some(p) = resp.price.and_then(|s| s.parse::<f64>().ok()) {
-                    yes_prob = Some(p.clamp(0.0, 1.0));
-                }
-            }
+            yes_prob = Some(p.clamp(0.0, 1.0));
         }
     }
 
@@ -207,11 +199,7 @@ async fn resolve_gamma_market(
             db,
             &clients.default_http,
             Some(&clients.poly_limiter),
-            "polymarket",
-            &cache_key,
-            &url,
-            TTL_QUOTE_SECS,
-            force_refresh,
+            FetchSpec::new("polymarket", &cache_key, &url, TTL_QUOTE_SECS, force_refresh),
         )
         .await?;
 
@@ -244,24 +232,28 @@ async fn fetch_clob_deltas(
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
     let url = format!("{CLOB_BASE}/prices-history?market={token_id}&interval=1m&fidelity=60");
     let cache_key = format!("poly:hist:{token_id}");
-    let Ok((body, _)) = clients
+    let (body, _) = match clients
         .cached_get(
             db,
             &clients.default_http,
             Some(&clients.poly_limiter),
-            "polymarket",
-            &cache_key,
-            &url,
-            TTL_QUOTE_SECS,
-            force_refresh,
+            FetchSpec::new("polymarket", &cache_key, &url, TTL_QUOTE_SECS, force_refresh),
         )
         .await
-    else {
-        return (None, None, None);
+    {
+        Ok(res) => res,
+        Err(e) => {
+            tracing::warn!(token_id, error = %e, "Polymarket CLOB price history fetch failed");
+            return (None, None, None);
+        }
     };
 
-    let Ok(parsed) = serde_json::from_str::<ClobHistoryResp>(&body) else {
-        return (None, None, None);
+    let parsed = match serde_json::from_str::<ClobHistoryResp>(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(token_id, error = %e, "Polymarket CLOB price history parse failed");
+            return (None, None, None);
+        }
     };
     let pts = parsed.history.unwrap_or_default();
     if pts.is_empty() {
@@ -282,11 +274,11 @@ fn nearest_prob_before(pts: &[ClobHistoryPoint], target_ts: i64) -> Option<f64> 
         .map(|pt| pt.p)
 }
 
-pub fn parse_gamma_search_json(body: &str) -> Vec<PredictionMarketCandidate> {
-    let val: serde_json::Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
+pub fn parse_gamma_search_json(body: &str) -> Result<Vec<PredictionMarketCandidate>> {
+    let val: serde_json::Value = serde_json::from_str(body).map_err(|e| CvcError::Source {
+        source_name: "polymarket".into(),
+        message: format!("failed parsing Gamma search JSON: {e}"),
+    })?;
 
     let mut out = Vec::new();
     if let Some(events) = val.get("events").and_then(|e| e.as_array()) {
@@ -296,25 +288,28 @@ pub fn parse_gamma_search_json(body: &str) -> Vec<PredictionMarketCandidate> {
             }
         }
     }
-    if out.is_empty() {
-        if let Some(markets) = val.get("markets").and_then(|m| m.as_array()) {
-            for m_val in markets {
-                if let Ok(m) = serde_json::from_value::<GammaMarket>(m_val.clone()) {
-                    if let Some(c) = market_to_candidate(m, None) {
-                        out.push(c);
-                    }
-                }
+    if out.is_empty()
+        && let Some(markets) = val.get("markets").and_then(|m| m.as_array())
+    {
+        for m_val in markets {
+            if let Ok(m) = serde_json::from_value::<GammaMarket>(m_val.clone())
+                && let Some(c) = market_to_candidate(m, None)
+            {
+                out.push(c);
             }
         }
     }
-    out
+    Ok(out)
 }
 
-pub fn parse_gamma_events_filtered(body: &str, query: &str) -> Vec<PredictionMarketCandidate> {
-    let events: Vec<GammaEvent> = match serde_json::from_str(body) {
-        Ok(e) => e,
-        Err(_) => return Vec::new(),
-    };
+pub fn parse_gamma_events_filtered(
+    body: &str,
+    query: &str,
+) -> Result<Vec<PredictionMarketCandidate>> {
+    let events: Vec<GammaEvent> = serde_json::from_str(body).map_err(|e| CvcError::Source {
+        source_name: "polymarket".into(),
+        message: format!("failed parsing Gamma events JSON: {e}"),
+    })?;
     let terms: Vec<String> = query
         .to_lowercase()
         .split_whitespace()
@@ -334,10 +329,8 @@ pub fn parse_gamma_events_filtered(body: &str, query: &str) -> Vec<PredictionMar
                 || terms
                     .iter()
                     .any(|t| q.contains(t.as_str()) || ev_title.contains(t.as_str()));
-            if matches {
-                if let Some(c) = market_to_candidate(m, ev_slug.as_deref()) {
-                    out.push(c);
-                }
+            if matches && let Some(c) = market_to_candidate(m, ev_slug.as_deref()) {
+                out.push(c);
             }
         }
     }
@@ -347,7 +340,7 @@ pub fn parse_gamma_events_filtered(body: &str, query: &str) -> Vec<PredictionMar
             .partial_cmp(&a.volume_usd.unwrap_or(0.0))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    out
+    Ok(out)
 }
 
 fn collect_event_candidates(ev: GammaEvent, out: &mut Vec<PredictionMarketCandidate>) {
@@ -410,9 +403,5 @@ fn extract_first_string(val: &Option<serde_json::Value>) -> Option<String> {
 }
 
 fn extract_volume(m: &GammaMarket) -> Option<f64> {
-    m.volume_num.or_else(|| match &m.volume {
-        Some(serde_json::Value::Number(n)) => n.as_f64(),
-        Some(serde_json::Value::String(s)) => s.parse::<f64>().ok(),
-        _ => None,
-    })
+    m.volume_num.or_else(|| parse_json_f64(m.volume.as_ref()))
 }
