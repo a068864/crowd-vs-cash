@@ -13,7 +13,36 @@ if ($running) {
 
 Push-Location $RepoRoot
 try {
-    cargo install --path . --force
+    # Auto-detect MSVC vs MinGW GNU toolchain on Windows
+    $hasCl = $null -ne (Get-Command cl.exe -ErrorAction SilentlyContinue)
+    if (-not $hasCl) {
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path $vswhere) {
+            $vcPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+            if ($vcPath) { $hasCl = $true }
+        }
+    }
+
+    $cargoArgs = @("install", "--path", ".", "--force")
+    if (-not $hasCl) {
+        $hasGcc = $null -ne (Get-Command gcc.exe -ErrorAction SilentlyContinue)
+        $toolchains = (& rustup toolchain list 2>$null) -join "`n"
+        if ($hasGcc -and ($toolchains -match "stable-x86_64-pc-windows-gnu")) {
+            Write-Host "MSVC cl.exe not found; using installed MinGW toolchain (stable-x86_64-pc-windows-gnu)..."
+            $cargoArgs = @("+stable-x86_64-pc-windows-gnu") + $cargoArgs
+        } elseif ($hasGcc) {
+            Write-Host "MSVC cl.exe not found, gcc detected; installing Rust GNU toolchain..."
+            & rustup toolchain install stable-x86_64-pc-windows-gnu
+            if ($LASTEXITCODE -ne 0) {
+                throw "failed to install stable-x86_64-pc-windows-gnu toolchain"
+            }
+            $cargoArgs = @("+stable-x86_64-pc-windows-gnu") + $cargoArgs
+        } else {
+            throw "No C compiler found (MSVC cl.exe or MinGW gcc.exe required for ring & bundled SQLite). Install Visual Studio C++ Build Tools or WinLibs MinGW (winget install BrechtSanders.WinLibs.POSIX.MSVCRT) and retry."
+        }
+    }
+
+    & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) {
         throw "cargo install failed with exit code $LASTEXITCODE"
     }
