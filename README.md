@@ -1,8 +1,8 @@
 # Crowd vs. Cash (`cvc`)
 
-A solo-buildable, zero-API-key **contrarian investing plugin for agentic harnesses** (Antigravity, Claude Code, Gemini CLI, OpenAI Codex, Cursor, and any MCP client).
+A **contrarian investing plugin for agentic harnesses**.
 
-Instead of maintaining a web frontend, a standalone LLM pipeline, or uncalibrated composite scores, `cvc` is a single deterministic Rust binary (`cvc mcp` stdio server + `cvc` CLI) backed by local SQLite WAL (`~/.crowd-vs-cash/data.db`). It fetches orthogonal crowd-attention and skin-in-the-game datasets, computes strictly descriptive 90-day empirical statistics and objective flags, and lets your host AI harness perform sarcasm-aware contrarian synthesis using the bundled [`skills/contrarian-scan/SKILL.md`](./skills/contrarian-scan/SKILL.md).
+`cvc` is a single deterministic Rust binary (`cvc mcp` stdio server + `cvc` CLI) backed by local SQLite WAL (`~/.crowd-vs-cash/data.db`). It fetches orthogonal crowd-attention and skin-in-the-game datasets, computes strictly descriptive 90-day empirical statistics and objective flags, and lets your host AI harness perform sarcasm-aware contrarian synthesis using the bundled [`skills/contrarian-scan/SKILL.md`](./skills/contrarian-scan/SKILL.md).
 
 ## Zero-Key Core Data Sources (2026 Verified)
 * **Prediction Markets:** Polymarket (Gamma + CLOB) and Kalshi Trade API v2 (public GETs)
