@@ -21,7 +21,7 @@ pub struct AnalyzeTickerArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScanWatchlistArgs {
-    /// Sort criterion: flag_count (default), wiki_pct_desc, short_pct_desc, insider_buys_desc, odds_move_desc, gdelt_vol_desc
+    /// Sort criterion: flag_count (default), wiki_pct_desc, short_pct_desc, insider_buys_desc, odds_move_desc, gdelt_vol_desc, analyst_buy_desc, analyst_buy_asc
     #[serde(default = "default_sort")]
     pub sort_by: String,
     /// Maximum number of watchlist rows to return (default: 25)
@@ -123,7 +123,7 @@ impl CvcMcpServer {
 impl CvcMcpServer {
     #[tool(
         name = "analyze_ticker",
-        description = "Fetch and return a raw empirical contrarian dossier for a US stock or macro ETF: 90-day Wikipedia attention percentiles, GDELT global media volume/tone percentiles, FINRA Reg SHO daily short-volume percentiles, SEC EDGAR Form 4 open-market insider buys/sells, linked Polymarket/Kalshi odds shifts, empirical outlier flags, and recent GDELT/Bluesky/HN text snippets for sarcasm and narrative auditing."
+        description = "Fetch and return a structured `cvc.ticker_dossier.v2` contrarian dossier for a US stock or macro ETF grouped by the five audit dimensions (attention, narrative, insiders, short_volume, prediction_markets) plus market_context, deterministic status/reason/slug_verified hygiene guards, pre-aggregated Form 4 buckets (discretionary buys vs 10b5-1 sales vs other sales), longitudinal changes_since_last_scan, and an isolated final untrusted_text block (H1.., S1..)."
     )]
     async fn analyze_ticker(
         &self,
@@ -134,12 +134,12 @@ impl CvcMcpServer {
             .analyze_ticker(&args.symbol, args.refresh)
             .await
             .map_err(|e| e.to_string())?;
-        serde_json::to_string_pretty(&dossier).map_err(|e| e.to_string())
+        serde_json::to_string(&dossier).map_err(|e| e.to_string())
     }
 
     #[tool(
         name = "scan_watchlist",
-        description = "Scan all cached watchlist tickers and return a ranked table of empirical outlier flags, 90-day Wikipedia/GDELT/FINRA percentiles, 90-day SEC Form 4 open-market buy/sell USD totals, and linked prediction-market 7-day probability shifts."
+        description = "Scan all cached watchlist tickers and return a ranked table of sample-guarded empirical outlier flags, guarded 90-day Wikipedia/GDELT/FINRA percentiles (0..100), 90-day SEC Form 4 discretionary buy vs 10b5-1/other sell USD totals, and linked prediction-market 7-day shifts (pp)."
     )]
     async fn scan_watchlist(
         &self,
@@ -260,7 +260,7 @@ impl CvcMcpServer {
 
     #[tool(
         name = "macro_regime",
-        description = "Fetch current US macro prediction-market probabilities (Polymarket Fed/recession/inflation + Kalshi KXFED) alongside 90-day GDELT macro coverage/tone percentiles and recent headlines."
+        description = "Fetch current US macro prediction-market probabilities (Polymarket Fed/recession/inflation + Kalshi KXFED), CFTC Commitments of Traders speculative net positioning (S&P 500, 10Y Treasury, gold, crude oil) with 52-week percentiles, 90-day GDELT macro coverage/tone percentiles, and recent headlines."
     )]
     async fn macro_regime(
         &self,

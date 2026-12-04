@@ -4,7 +4,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 Write-Host "Building and installing cvc from $RepoRoot ..."
 Push-Location $RepoRoot
 try {
-    cargo install --path . --locked:$false
+    cargo install --path .
 } finally {
     Pop-Location
 }
@@ -20,7 +20,8 @@ $EnvExample = Join-Path $DataDir ".env.example"
 SEC_USER_AGENT="CrowdVsCash/0.1 (your-email@example.com)"
 WIKI_USER_AGENT="CrowdVsCash/0.1 (https://github.com/you/crowd-vs-cash; your-email@example.com)"
 
-# Optional v1.1 free-tier enhancers (uncomment when desired)
+# Optional free-tier enhancers (uncomment when desired)
+# Finnhub (https://finnhub.io/register): analyst ratings, earnings estimates/surprises, quotes, company news
 # FINNHUB_API_KEY=""
 # FRED_API_KEY=""
 # TIINGO_API_KEY=""

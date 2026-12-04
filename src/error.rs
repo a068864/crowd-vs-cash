@@ -1,4 +1,5 @@
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -36,9 +37,12 @@ pub enum CvcError {
 
 pub type Result<T> = std::result::Result<T, CvcError>;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Non-fatal upstream source fetch or parse failure recorded during sync.")]
 pub struct SourceErrorRecord {
+    #[schemars(description = "Upstream source identifier that failed (e.g. 'gdelt', 'finnhub_quote').")]
     pub source: String,
+    #[schemars(description = "Concise human-readable error message stripped of raw query URLs.")]
     pub message: String,
 }
 
@@ -46,7 +50,28 @@ impl SourceErrorRecord {
     pub fn new(source: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             source: source.into(),
-            message: message.into(),
+            message: sanitize_error_message(&message.into()),
         }
+    }
+}
+
+fn sanitize_error_message(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    // Strip redundant `source error (X): ` wrapper from CvcError::Source Display
+    if let Some(rest) = s.strip_prefix("source error (") {
+        if let Some(idx) = rest.find("): ") {
+            s = rest[idx + 3..].to_string();
+        }
+    }
+    // Strip verbose ` for url (https://...)` suffix emitted by reqwest
+    if let Some(idx) = s.find(" for url (") {
+        s.truncate(idx);
+    }
+    if s.chars().count() > 160 {
+        let mut t: String = s.chars().take(159).collect();
+        t.push('…');
+        t
+    } else {
+        s
     }
 }

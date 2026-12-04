@@ -1,4 +1,6 @@
+pub mod cftc;
 pub mod edgar;
+pub mod finnhub;
 pub mod finra;
 pub mod gdelt;
 pub mod kalshi;
@@ -13,6 +15,7 @@ use std::time::{Duration, Instant};
 use governor::clock::DefaultClock;
 use governor::state::{InMemoryState, NotKeyed};
 use governor::{Quota, RateLimiter};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Client;
 use tokio::sync::{Mutex, Semaphore};
 
@@ -27,12 +30,15 @@ pub struct SourceClients {
     pub default_http: Client,
     pub sec_http: Client,
     pub wiki_http: Client,
+    pub finnhub_http: Option<Client>,
     pub sec_limiter: Arc<DirectLimiter>,
     pub wiki_limiter: Arc<DirectLimiter>,
     pub wiki_sem: Arc<Semaphore>,
     pub poly_limiter: Arc<DirectLimiter>,
     pub kalshi_limiter: Arc<DirectLimiter>,
     pub social_limiter: Arc<DirectLimiter>,
+    pub cftc_limiter: Arc<DirectLimiter>,
+    pub finnhub_limiter: Arc<DirectLimiter>,
     pub gdelt_gate: Arc<Mutex<Option<Instant>>>,
 }
 
@@ -45,7 +51,7 @@ impl SourceClients {
 
         let sec_http = Client::builder()
             .user_agent(&cfg.sec_user_agent)
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(20))
             .build()?;
 
         let wiki_http = Client::builder()
@@ -53,10 +59,29 @@ impl SourceClients {
             .timeout(Duration::from_secs(15))
             .build()?;
 
+        let finnhub_http = if let Some(api_key) = &cfg.finnhub_api_key {
+            let mut headers = HeaderMap::new();
+            let mut val = HeaderValue::from_str(api_key.trim()).map_err(|e| {
+                CvcError::InvalidArg(format!("invalid FINNHUB_API_KEY header value: {e}"))
+            })?;
+            val.set_sensitive(true);
+            headers.insert(HeaderName::from_static("x-finnhub-token"), val);
+            Some(
+                Client::builder()
+                    .user_agent(&cfg.default_user_agent)
+                    .default_headers(headers)
+                    .timeout(Duration::from_secs(15))
+                    .build()?,
+            )
+        } else {
+            None
+        };
+
         Ok(Self {
             default_http,
             sec_http,
             wiki_http,
+            finnhub_http,
             sec_limiter: Arc::new(RateLimiter::direct(Quota::per_second(
                 NonZeroU32::new(8).unwrap(),
             ))),
@@ -72,6 +97,13 @@ impl SourceClients {
             ))),
             social_limiter: Arc::new(RateLimiter::direct(Quota::per_second(
                 NonZeroU32::new(5).unwrap(),
+            ))),
+            cftc_limiter: Arc::new(RateLimiter::direct(Quota::per_second(
+                NonZeroU32::new(4).unwrap(),
+            ))),
+            // Free tier allows 60 calls/min; cap conservatively at 25/min
+            finnhub_limiter: Arc::new(RateLimiter::direct(Quota::per_minute(
+                NonZeroU32::new(25).unwrap(),
             ))),
             gdelt_gate: Arc::new(Mutex::new(None)),
         })
@@ -157,19 +189,46 @@ pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
     let decoded = out
         .replace("&amp;", "&")
         .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
         .replace("&#x27;", "'")
         .replace("&#39;", "'")
+        .replace("&#8217;", "'")
+        .replace("&#8216;", "'")
+        .replace("&#8220;", "\"")
+        .replace("&#8221;", "\"")
+        .replace("&#8211;", "-")
+        .replace("&#8212;", "-")
         .replace("&#x2F;", "/")
         .replace("&#47;", "/")
         .replace("&lt;", "<")
         .replace("&gt;", ">");
 
+    // Strip any tags that appeared after entity decoding (e.g. &lt;p&gt;)
+    let mut no_tags = String::with_capacity(decoded.len());
+    let mut in_decoded_tag = false;
+    for ch in decoded.chars() {
+        match ch {
+            '<' => {
+                in_decoded_tag = true;
+                no_tags.push(' ');
+            }
+            '>' => in_decoded_tag = false,
+            _ if !in_decoded_tag => no_tags.push(ch),
+            _ => {}
+        }
+    }
+
     // Strip raw URLs and collapse whitespace
-    let cleaned = decoded
+    let cleaned = no_tags
         .split_whitespace()
         .filter(|tok| {
-            let trimmed = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | '\''));
-            !trimmed.starts_with("http://") && !trimmed.starts_with("https://")
+            let trimmed = tok
+                .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | '<' | '>' | ',' | '.'))
+                .to_lowercase();
+            !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+                && !trimmed.starts_with("www.")
         })
         .collect::<Vec<_>>()
         .join(" ");

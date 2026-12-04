@@ -38,6 +38,79 @@ pub struct DailyMetricRow {
     pub finra_short_vol: Option<f64>,
     pub finra_total_vol: Option<f64>,
     pub finra_short_ratio: Option<f64>,
+    pub close_price: Option<f64>,
+    pub analyst_buy_pct: Option<f64>,
+    pub analyst_count: Option<i64>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecXbrlQuarterRecord {
+    pub symbol: String,
+    pub period_end: String,
+    pub fiscal_period: String,
+    pub form: String,
+    pub revenue_usd: Option<f64>,
+    pub eps_diluted: Option<f64>,
+    pub filed_date: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalystRecommendationRecord {
+    pub symbol: String,
+    pub period: String,
+    pub strong_buy: i64,
+    pub buy: i64,
+    pub hold: i64,
+    pub sell: i64,
+    pub strong_sell: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EarningsRecord {
+    pub symbol: String,
+    pub period: String,
+    pub record_type: String,
+    pub quarter: Option<i64>,
+    pub year: Option<i64>,
+    pub actual_eps: Option<f64>,
+    pub estimate_eps: Option<f64>,
+    pub surprise: Option<f64>,
+    pub surprise_pct: Option<f64>,
+    pub revenue_estimate: Option<f64>,
+    pub revenue_actual: Option<f64>,
+    pub hour: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CftcCotRecord {
+    pub contract_code: String,
+    pub report_date: String,
+    pub market_name: String,
+    pub open_interest: f64,
+    pub noncomm_long: f64,
+    pub noncomm_short: f64,
+    pub noncomm_net: f64,
+    pub comm_long: Option<f64>,
+    pub comm_short: Option<f64>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketQuoteRecord {
+    pub symbol: String,
+    pub source: String,
+    pub price: f64,
+    pub change: Option<f64>,
+    pub change_pct: Option<f64>,
+    pub high: Option<f64>,
+    pub low: Option<f64>,
+    pub open: Option<f64>,
+    pub prev_close: Option<f64>,
+    pub quote_ts: Option<i64>,
     pub updated_at: i64,
 }
 
@@ -76,6 +149,15 @@ pub struct TextEvidenceRecord {
     pub title_or_text: String,
     pub url: Option<String>,
     pub raw_tone: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DossierSnapshotRecord {
+    pub id: i64,
+    pub symbol: String,
+    pub scanned_at_utc: String,
+    pub schema_version: String,
+    pub snapshot_json: String,
 }
 
 impl Db {
@@ -253,6 +335,58 @@ impl Db {
         .await
     }
 
+    pub async fn upsert_daily_close_price(
+        &self,
+        symbol: &str,
+        trade_date: &str,
+        close_price: f64,
+    ) -> Result<()> {
+        let symbol = symbol.to_string();
+        let trade_date = trade_date.to_string();
+        let now = Utc::now().timestamp();
+        self.with_conn(move |conn| {
+            conn.execute(
+                r#"
+                INSERT INTO daily_metrics (symbol, trade_date, close_price, updated_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                    close_price = excluded.close_price,
+                    updated_at = excluded.updated_at
+                "#,
+                params![symbol, trade_date, close_price, now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn upsert_daily_analyst_summary(
+        &self,
+        symbol: &str,
+        trade_date: &str,
+        buy_pct: f64,
+        analyst_count: i64,
+    ) -> Result<()> {
+        let symbol = symbol.to_string();
+        let trade_date = trade_date.to_string();
+        let now = Utc::now().timestamp();
+        self.with_conn(move |conn| {
+            conn.execute(
+                r#"
+                INSERT INTO daily_metrics (symbol, trade_date, analyst_buy_pct, analyst_count, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(symbol, trade_date) DO UPDATE SET
+                    analyst_buy_pct = excluded.analyst_buy_pct,
+                    analyst_count = excluded.analyst_count,
+                    updated_at = excluded.updated_at
+                "#,
+                params![symbol, trade_date, buy_pct, analyst_count, now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn get_daily_metrics(
         &self,
         symbol: &str,
@@ -264,7 +398,8 @@ impl Db {
             let mut stmt = conn.prepare(
                 r#"
                 SELECT symbol, trade_date, wiki_views, gdelt_vol_share, gdelt_tone,
-                       finra_short_vol, finra_total_vol, finra_short_ratio, updated_at
+                       finra_short_vol, finra_total_vol, finra_short_ratio,
+                       close_price, analyst_buy_pct, analyst_count, updated_at
                 FROM daily_metrics
                 WHERE symbol = ?1 AND trade_date >= ?2
                 ORDER BY trade_date ASC
@@ -281,7 +416,10 @@ impl Db {
                         finra_short_vol: r.get(5)?,
                         finra_total_vol: r.get(6)?,
                         finra_short_ratio: r.get(7)?,
-                        updated_at: r.get(8)?,
+                        close_price: r.get(8)?,
+                        analyst_buy_pct: r.get(9)?,
+                        analyst_count: r.get(10)?,
+                        updated_at: r.get(11)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -551,6 +689,474 @@ impl Db {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn upsert_sec_xbrl_quarters(&self, rows: &[SecXbrlQuarterRecord]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let rows = rows.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO sec_xbrl_quarters
+                        (symbol, period_end, fiscal_period, form, revenue_usd, eps_diluted, filed_date, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    ON CONFLICT(symbol, period_end, fiscal_period) DO UPDATE SET
+                        form = excluded.form,
+                        revenue_usd = COALESCE(excluded.revenue_usd, sec_xbrl_quarters.revenue_usd),
+                        eps_diluted = COALESCE(excluded.eps_diluted, sec_xbrl_quarters.eps_diluted),
+                        filed_date = COALESCE(excluded.filed_date, sec_xbrl_quarters.filed_date),
+                        updated_at = excluded.updated_at
+                    "#,
+                )?;
+                for row in &rows {
+                    stmt.execute(params![
+                        row.symbol,
+                        row.period_end,
+                        row.fiscal_period,
+                        row.form,
+                        row.revenue_usd,
+                        row.eps_diluted,
+                        row.filed_date,
+                        row.updated_at,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_sec_xbrl_quarters(
+        &self,
+        symbol: &str,
+        limit: i64,
+    ) -> Result<Vec<SecXbrlQuarterRecord>> {
+        let symbol = symbol.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT symbol, period_end, fiscal_period, form, revenue_usd, eps_diluted, filed_date, updated_at
+                FROM sec_xbrl_quarters
+                WHERE symbol = ?1
+                ORDER BY period_end DESC, fiscal_period DESC
+                LIMIT ?2
+                "#,
+            )?;
+            let rows = stmt
+                .query_map(params![symbol, limit], |r| {
+                    Ok(SecXbrlQuarterRecord {
+                        symbol: r.get(0)?,
+                        period_end: r.get(1)?,
+                        fiscal_period: r.get(2)?,
+                        form: r.get(3)?,
+                        revenue_usd: r.get(4)?,
+                        eps_diluted: r.get(5)?,
+                        filed_date: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn upsert_analyst_recommendations(
+        &self,
+        rows: &[AnalystRecommendationRecord],
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let rows = rows.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO analyst_recommendations
+                        (symbol, period, strong_buy, buy, hold, sell, strong_sell, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    ON CONFLICT(symbol, period) DO UPDATE SET
+                        strong_buy = excluded.strong_buy,
+                        buy = excluded.buy,
+                        hold = excluded.hold,
+                        sell = excluded.sell,
+                        strong_sell = excluded.strong_sell,
+                        updated_at = excluded.updated_at
+                    "#,
+                )?;
+                for row in &rows {
+                    stmt.execute(params![
+                        row.symbol,
+                        row.period,
+                        row.strong_buy,
+                        row.buy,
+                        row.hold,
+                        row.sell,
+                        row.strong_sell,
+                        row.updated_at,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_analyst_recommendations(
+        &self,
+        symbol: &str,
+        limit: i64,
+    ) -> Result<Vec<AnalystRecommendationRecord>> {
+        let symbol = symbol.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT symbol, period, strong_buy, buy, hold, sell, strong_sell, updated_at
+                FROM analyst_recommendations
+                WHERE symbol = ?1
+                ORDER BY period DESC
+                LIMIT ?2
+                "#,
+            )?;
+            let rows = stmt
+                .query_map(params![symbol, limit], |r| {
+                    Ok(AnalystRecommendationRecord {
+                        symbol: r.get(0)?,
+                        period: r.get(1)?,
+                        strong_buy: r.get(2)?,
+                        buy: r.get(3)?,
+                        hold: r.get(4)?,
+                        sell: r.get(5)?,
+                        strong_sell: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn upsert_earnings_records(&self, rows: &[EarningsRecord]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let rows = rows.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO earnings_records
+                        (symbol, period, record_type, quarter, year, actual_eps, estimate_eps, surprise, surprise_pct, revenue_estimate, revenue_actual, hour, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                    ON CONFLICT(symbol, period, record_type) DO UPDATE SET
+                        quarter = COALESCE(excluded.quarter, earnings_records.quarter),
+                        year = COALESCE(excluded.year, earnings_records.year),
+                        actual_eps = COALESCE(excluded.actual_eps, earnings_records.actual_eps),
+                        estimate_eps = COALESCE(excluded.estimate_eps, earnings_records.estimate_eps),
+                        surprise = COALESCE(excluded.surprise, earnings_records.surprise),
+                        surprise_pct = COALESCE(excluded.surprise_pct, earnings_records.surprise_pct),
+                        revenue_estimate = COALESCE(excluded.revenue_estimate, earnings_records.revenue_estimate),
+                        revenue_actual = COALESCE(excluded.revenue_actual, earnings_records.revenue_actual),
+                        hour = COALESCE(excluded.hour, earnings_records.hour),
+                        updated_at = excluded.updated_at
+                    "#,
+                )?;
+                for row in &rows {
+                    stmt.execute(params![
+                        row.symbol,
+                        row.period,
+                        row.record_type,
+                        row.quarter,
+                        row.year,
+                        row.actual_eps,
+                        row.estimate_eps,
+                        row.surprise,
+                        row.surprise_pct,
+                        row.revenue_estimate,
+                        row.revenue_actual,
+                        row.hour,
+                        row.updated_at,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_earnings_records(&self, symbol: &str) -> Result<Vec<EarningsRecord>> {
+        let symbol = symbol.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT symbol, period, record_type, quarter, year, actual_eps, estimate_eps,
+                       surprise, surprise_pct, revenue_estimate, revenue_actual, hour, updated_at
+                FROM earnings_records
+                WHERE symbol = ?1
+                ORDER BY period DESC
+                "#,
+            )?;
+            let rows = stmt
+                .query_map(params![symbol], |r| {
+                    Ok(EarningsRecord {
+                        symbol: r.get(0)?,
+                        period: r.get(1)?,
+                        record_type: r.get(2)?,
+                        quarter: r.get(3)?,
+                        year: r.get(4)?,
+                        actual_eps: r.get(5)?,
+                        estimate_eps: r.get(6)?,
+                        surprise: r.get(7)?,
+                        surprise_pct: r.get(8)?,
+                        revenue_estimate: r.get(9)?,
+                        revenue_actual: r.get(10)?,
+                        hour: r.get(11)?,
+                        updated_at: r.get(12)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn upsert_cftc_cot_reports(&self, rows: &[CftcCotRecord]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let rows = rows.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO cftc_cot_reports
+                        (contract_code, report_date, market_name, open_interest, noncomm_long, noncomm_short, noncomm_net, comm_long, comm_short, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    ON CONFLICT(contract_code, report_date) DO UPDATE SET
+                        market_name = excluded.market_name,
+                        open_interest = excluded.open_interest,
+                        noncomm_long = excluded.noncomm_long,
+                        noncomm_short = excluded.noncomm_short,
+                        noncomm_net = excluded.noncomm_net,
+                        comm_long = excluded.comm_long,
+                        comm_short = excluded.comm_short,
+                        updated_at = excluded.updated_at
+                    "#,
+                )?;
+                for row in &rows {
+                    stmt.execute(params![
+                        row.contract_code,
+                        row.report_date,
+                        row.market_name,
+                        row.open_interest,
+                        row.noncomm_long,
+                        row.noncomm_short,
+                        row.noncomm_net,
+                        row.comm_long,
+                        row.comm_short,
+                        row.updated_at,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_cftc_cot_reports(
+        &self,
+        contract_code: &str,
+        limit: i64,
+    ) -> Result<Vec<CftcCotRecord>> {
+        let contract_code = contract_code.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT contract_code, report_date, market_name, open_interest, noncomm_long,
+                       noncomm_short, noncomm_net, comm_long, comm_short, updated_at
+                FROM (
+                    SELECT contract_code, report_date, market_name, open_interest, noncomm_long,
+                           noncomm_short, noncomm_net, comm_long, comm_short, updated_at
+                    FROM cftc_cot_reports
+                    WHERE contract_code = ?1
+                    ORDER BY report_date DESC
+                    LIMIT ?2
+                )
+                ORDER BY report_date ASC
+                "#,
+            )?;
+            let rows = stmt
+                .query_map(params![contract_code, limit], |r| {
+                    Ok(CftcCotRecord {
+                        contract_code: r.get(0)?,
+                        report_date: r.get(1)?,
+                        market_name: r.get(2)?,
+                        open_interest: r.get(3)?,
+                        noncomm_long: r.get(4)?,
+                        noncomm_short: r.get(5)?,
+                        noncomm_net: r.get(6)?,
+                        comm_long: r.get(7)?,
+                        comm_short: r.get(8)?,
+                        updated_at: r.get(9)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn upsert_market_quote(&self, q: &MarketQuoteRecord) -> Result<()> {
+        let q = q.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                r#"
+                INSERT INTO market_quotes
+                    (symbol, source, price, change, change_pct, high, low, open, prev_close, quote_ts, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    source = excluded.source,
+                    price = excluded.price,
+                    change = excluded.change,
+                    change_pct = excluded.change_pct,
+                    high = excluded.high,
+                    low = excluded.low,
+                    open = excluded.open,
+                    prev_close = excluded.prev_close,
+                    quote_ts = excluded.quote_ts,
+                    updated_at = excluded.updated_at
+                "#,
+                params![
+                    q.symbol,
+                    q.source,
+                    q.price,
+                    q.change,
+                    q.change_pct,
+                    q.high,
+                    q.low,
+                    q.open,
+                    q.prev_close,
+                    q.quote_ts,
+                    q.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_market_quote(&self, symbol: &str) -> Result<Option<MarketQuoteRecord>> {
+        let symbol = symbol.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                r#"
+                SELECT symbol, source, price, change, change_pct, high, low, open, prev_close, quote_ts, updated_at
+                FROM market_quotes
+                WHERE symbol = ?1
+                "#,
+                params![symbol],
+                |r| {
+                    Ok(MarketQuoteRecord {
+                        symbol: r.get(0)?,
+                        source: r.get(1)?,
+                        price: r.get(2)?,
+                        change: r.get(3)?,
+                        change_pct: r.get(4)?,
+                        high: r.get(5)?,
+                        low: r.get(6)?,
+                        open: r.get(7)?,
+                        prev_close: r.get(8)?,
+                        quote_ts: r.get(9)?,
+                        updated_at: r.get(10)?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .await
+    }
+
+    pub async fn get_latest_dossier_snapshot(
+        &self,
+        symbol: &str,
+    ) -> Result<Option<DossierSnapshotRecord>> {
+        let symbol = symbol.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                r#"
+                SELECT id, symbol, scanned_at_utc, schema_version, snapshot_json
+                FROM dossier_snapshots
+                WHERE symbol = ?1
+                ORDER BY id DESC
+                LIMIT 1
+                "#,
+                params![symbol],
+                |r| {
+                    Ok(DossierSnapshotRecord {
+                        id: r.get(0)?,
+                        symbol: r.get(1)?,
+                        scanned_at_utc: r.get(2)?,
+                        schema_version: r.get(3)?,
+                        snapshot_json: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .await
+    }
+
+    pub async fn insert_dossier_snapshot(
+        &self,
+        symbol: &str,
+        scanned_at_utc: &str,
+        schema_version: &str,
+        snapshot_json: &str,
+    ) -> Result<()> {
+        let symbol = symbol.to_string();
+        let scanned_at_utc = scanned_at_utc.to_string();
+        let schema_version = schema_version.to_string();
+        let snapshot_json = snapshot_json.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                r#"
+                INSERT INTO dossier_snapshots (symbol, scanned_at_utc, schema_version, snapshot_json)
+                VALUES (?1, ?2, ?3, ?4)
+                "#,
+                params![symbol, scanned_at_utc, schema_version, snapshot_json],
+            )?;
+            // Retain only the 20 most recent snapshots per symbol
+            tx.execute(
+                r#"
+                DELETE FROM dossier_snapshots
+                WHERE symbol = ?1
+                  AND id NOT IN (
+                      SELECT id FROM dossier_snapshots
+                      WHERE symbol = ?1
+                      ORDER BY id DESC
+                      LIMIT 20
+                  )
+                "#,
+                params![symbol],
+            )?;
+            tx.commit()?;
+            Ok(())
         })
         .await
     }

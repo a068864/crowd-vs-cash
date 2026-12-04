@@ -53,9 +53,12 @@ pub async fn resolve_wiki_slug(
     // OpenSearch response: [query, [titles], [descriptions], [urls]]
     if let Some(urls) = val.get(3).and_then(|v| v.as_array()) {
         if let Some(first_url) = urls.first().and_then(|u| u.as_str()) {
-            if let Some(slug) = first_url.rsplit("/wiki/").next() {
-                if !slug.is_empty() && slug != first_url {
-                    return Ok(Some(slug.to_string()));
+            if let Some(raw_slug) = first_url.rsplit("/wiki/").next() {
+                if !raw_slug.is_empty() && raw_slug != first_url {
+                    let decoded = urlencoding::decode(raw_slug)
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| raw_slug.to_string());
+                    return Ok(Some(decoded));
                 }
             }
         }
@@ -83,11 +86,15 @@ pub async fn sync_wiki_pageviews(
         .format("%Y%m%d")
         .to_string();
 
-    let encoded_slug = urlencoding::encode(wiki_slug.trim());
+    // Decode any already-percent-encoded slug once before re-encoding to prevent double-encoding (e.g. S%26P_500 -> S%2526P_500)
+    let canonical_slug = urlencoding::decode(wiki_slug.trim())
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| wiki_slug.trim().to_string());
+    let encoded_slug = urlencoding::encode(&canonical_slug);
     let url = format!(
         "https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/all-access/user/{encoded_slug}/daily/{start}/{end}"
     );
-    let cache_key = format!("wiki:pv:{}:{start}:{end}", wiki_slug.trim());
+    let cache_key = format!("wiki:pv:{canonical_slug}:{start}:{end}");
 
     let _permit = clients.wiki_sem.acquire().await.ok();
     let (body, _) = clients

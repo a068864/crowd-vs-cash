@@ -11,6 +11,13 @@ cat > "$DATA_DIR/.env.example" <<'EOF'
 # Required by SEC EDGAR and Wikimedia REST APIs (replace with your real contact)
 SEC_USER_AGENT="CrowdVsCash/0.1 (your-email@example.com)"
 WIKI_USER_AGENT="CrowdVsCash/0.1 (https://github.com/you/crowd-vs-cash; your-email@example.com)"
+
+# Optional free-tier enhancers (uncomment when desired)
+# Finnhub (https://finnhub.io/register): analyst ratings, earnings estimates/surprises, quotes, company news
+# FINNHUB_API_KEY=""
+# FRED_API_KEY=""
+# TIINGO_API_KEY=""
+# SERPAPI_API_KEY=""
 EOF
 
 if [ ! -f "$DATA_DIR/.env" ]; then

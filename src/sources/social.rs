@@ -152,7 +152,79 @@ pub async fn sync_google_news_rss(
     Ok(n)
 }
 
+/// Fetches recent ticker-specific financial news headlines via zero-key Yahoo Finance RSS.
+pub async fn sync_yahoo_finance_rss(
+    clients: &SourceClients,
+    db: &Db,
+    symbol: &str,
+    force_refresh: bool,
+) -> Result<usize> {
+    let sym = symbol.trim().to_uppercase();
+    let encoded = urlencoding::encode(&sym);
+    let url = format!("https://finance.yahoo.com/rss/headline?s={encoded}");
+    let cache_key = format!("yahoo:rss:{}", sym.to_lowercase());
+
+    let (body, _) = clients
+        .cached_get(
+            db,
+            &clients.default_http,
+            Some(&clients.social_limiter),
+            "yahoo_rss",
+            &cache_key,
+            &url,
+            TTL_SOCIAL_SECS,
+            force_refresh,
+        )
+        .await?;
+
+    let items = parse_rss_feed(&body, &sym, "yahoo_rss", "yahoo_rss", 8);
+    let n = items.len();
+    db.upsert_text_evidence(&items).await?;
+    Ok(n)
+}
+
+/// Fetches recent ticker-specific analysis & news via zero-key Seeking Alpha RSS.
+pub async fn sync_seeking_alpha_rss(
+    clients: &SourceClients,
+    db: &Db,
+    symbol: &str,
+    force_refresh: bool,
+) -> Result<usize> {
+    let sym = symbol.trim().to_uppercase();
+    let encoded = urlencoding::encode(&sym);
+    let url = format!("https://seekingalpha.com/api/sa/combined/{encoded}.xml");
+    let cache_key = format!("sa:rss:{}", sym.to_lowercase());
+
+    let (body, _) = clients
+        .cached_get(
+            db,
+            &clients.default_http,
+            Some(&clients.social_limiter),
+            "seeking_alpha",
+            &cache_key,
+            &url,
+            TTL_SOCIAL_SECS,
+            force_refresh,
+        )
+        .await?;
+
+    let items = parse_rss_feed(&body, &sym, "seeking_alpha", "sa_rss", 8);
+    let n = items.len();
+    db.upsert_text_evidence(&items).await?;
+    Ok(n)
+}
+
 pub fn parse_google_news_rss(xml: &str, symbol: &str, limit: usize) -> Vec<TextEvidenceRecord> {
+    parse_rss_feed(xml, symbol, "google_news", "gnews", limit)
+}
+
+pub fn parse_rss_feed(
+    xml: &str,
+    symbol: &str,
+    source_name: &str,
+    id_prefix: &str,
+    limit: usize,
+) -> Vec<TextEvidenceRecord> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
@@ -184,6 +256,7 @@ pub fn parse_google_news_rss(xml: &str, symbol: &str, limit: usize) -> Vec<TextE
                     let title = clean_snippet(&cur_title, 220);
                     if !title.is_empty() {
                         let published_at = DateTime::parse_from_rfc2822(cur_pub_date.trim())
+                            .or_else(|_| DateTime::parse_from_rfc3339(cur_pub_date.trim()))
                             .map(|dt| dt.timestamp())
                             .unwrap_or_else(|_| chrono::Utc::now().timestamp());
                         let unique = if cur_link.is_empty() {
@@ -192,9 +265,9 @@ pub fn parse_google_news_rss(xml: &str, symbol: &str, limit: usize) -> Vec<TextE
                             cur_link.clone()
                         };
                         out.push(TextEvidenceRecord {
-                            id: evidence_id("gnews", &unique),
+                            id: evidence_id(id_prefix, &unique),
                             symbol: symbol.to_uppercase(),
-                            source: "google_news".to_string(),
+                            source: source_name.to_string(),
                             published_at,
                             title_or_text: title,
                             url: if cur_link.is_empty() {
@@ -227,6 +300,7 @@ pub fn parse_google_news_rss(xml: &str, symbol: &str, limit: usize) -> Vec<TextE
                 match current_tag.as_str() {
                     "title" => cur_title.push_str(&t),
                     "link" => cur_link.push_str(&t),
+                    "pubDate" => cur_pub_date.push_str(&t),
                     _ => {}
                 }
             }
