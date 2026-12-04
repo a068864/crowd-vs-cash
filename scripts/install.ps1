@@ -2,9 +2,21 @@
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Write-Host "Building and installing cvc from $RepoRoot ..."
+
+# Stop any running cvc MCP server so Windows allows overwriting cvc.exe
+$running = Get-Process -Name cvc -ErrorAction SilentlyContinue
+if ($running) {
+    Write-Host "Stopping running cvc process(es) before reinstalling..."
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
+}
+
 Push-Location $RepoRoot
 try {
-    cargo install --path .
+    cargo install --path . --force
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo install failed with exit code $LASTEXITCODE"
+    }
 } finally {
     Pop-Location
 }
@@ -44,15 +56,31 @@ foreach ($item in @('plugin.json','mcp.json','mcp_config.json','.mcp.json','.cla
         Copy-Item $src -Destination (Join-Path $StageDir $item) -Recurse -Force
     }
 }
+$PluginDest = Join-Path $env:USERPROFILE ".gemini\config\plugins\crowd-vs-cash"
 try {
-    agy plugin install $StageDir
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        agy plugin install $StageDir
+        $agyExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    if ($agyExit -ne 0) {
+        if (Test-Path $PluginDest) {
+            Write-Host "agy plugin install could not rename locked plugin directory; updating files in place at $PluginDest ..."
+            Copy-Item (Join-Path $StageDir "*") -Destination $PluginDest -Recurse -Force
+        } else {
+            throw "agy plugin install failed with exit code $agyExit (close Antigravity and retry)"
+        }
+    }
 } finally {
     Remove-Item $StageDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host ""
 Write-Host "Installation complete! Cross-harness registration quick reference:"
-Write-Host "  Antigravity : Installed via `agy plugin install` to ~/.gemini/config/plugins/crowd-vs-cash"
+Write-Host "  Antigravity : Installed to ~/.gemini/config/plugins/crowd-vs-cash"
 Write-Host "  Claude Code : claude plugin add `"$RepoRoot`""
 Write-Host "  Gemini CLI  : gemini extensions link `"$RepoRoot`""
 Write-Host "  Codex / MCP : codex mcp add crowd-vs-cash -- cvc mcp"

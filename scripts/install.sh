@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 echo "Building and installing cvc from $REPO_ROOT ..."
-(cd "$REPO_ROOT" && cargo install --path .)
+(cd "$REPO_ROOT" && cargo install --path . --force)
 
 DATA_DIR="$HOME/.crowd-vs-cash"
 mkdir -p "$DATA_DIR"
