@@ -1,0 +1,6 @@
+{
+  "name": "crowd-vs-cash",
+  "version": "0.1.0",
+  "description": "Contrarian investing MCP data engine and analysis skill combining Polymarket, Kalshi, SEC EDGAR Form 4, FINRA Reg SHO short volume, Wikipedia Pageviews, GDELT 2.0, Bluesky, and HN.",
+  "license": "MIT"
+}

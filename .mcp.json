@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "crowd-vs-cash": {
+      "command": "cvc",
+      "args": ["mcp"]
+    }
+  }
+}
