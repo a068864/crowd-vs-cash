@@ -11,6 +11,15 @@ use crate::sources::{clean_snippet, evidence_id, SourceClients};
 
 const GDELT_DOC_BASE: &str = "https://api.gdeltproject.org/api/v2/doc/doc";
 const TTL_GDELT_SECS: i64 = 6 * 3_600;
+const GDELT_TIMEOUT_SECS: u64 = 35;
+
+const AMBIGUOUS_TICKERS: &[&str] = &[
+    "ALL", "APP", "ARE", "ARM", "BIG", "BOX", "CAN", "CAR", "CAT", "COST", "DAY", "DELL", "EAT",
+    "FAST", "FIVE", "FOR", "FUN", "GAP", "GOOD", "HAS", "HOOD", "KEYS", "LINE", "LIVE", "LOW",
+    "LOVE", "MAIN", "META", "NOW", "OLD", "ONE", "OPEN", "OUT", "PAY", "PLAY", "REAL", "RUN",
+    "SAFE", "SEE", "SHOP", "SNOW", "SPOT", "STAY", "TACO", "TECH", "TELL", "TRUE", "UNIT", "VIEW",
+    "VISA", "WAY", "WELL", "WORK", "YOU",
+];
 
 #[derive(Debug, Deserialize)]
 struct GdeltTimelineResp {
@@ -42,9 +51,28 @@ struct GdeltArticle {
     language: Option<String>,
 }
 
+/// Builds an English-filtered, ambiguity-guarded GDELT DOC query.
+/// Avoids short (<3 char) and dictionary-word tickers that trigger GDELT rejection or noise.
+pub fn build_safe_gdelt_query(symbol: &str, name: &str) -> String {
+    let sym = symbol.trim().to_uppercase();
+    let clean_name = name.trim();
+    let short_or_ambig = sym.len() < 3 || AMBIGUOUS_TICKERS.contains(&sym.as_str());
+
+    if clean_name.is_empty() || clean_name.eq_ignore_ascii_case(&sym) {
+        if short_or_ambig {
+            format!("\"{sym}\" (stock OR shares OR earnings) sourcelang:english")
+        } else {
+            format!("\"{sym}\" sourcelang:english")
+        }
+    } else if short_or_ambig {
+        format!("\"{clean_name}\" (stock OR shares OR earnings OR revenue) sourcelang:english")
+    } else {
+        format!("(\"{clean_name}\" OR \"{sym}\") sourcelang:english")
+    }
+}
+
 /// Syncs GDELT 2.0 90-day coverage volume (`timelinevol`) and tone (`timelinetone`)
-/// strictly serialized behind the GDELT rate-limit gate.
-/// Headlines are supplied by Google News RSS to minimize GDELT rate-limit exposure.
+/// strictly serialized behind the GDELT rate-limit gate with 35s timeout and backoff.
 pub async fn sync_gdelt_for_symbol(
     clients: &SourceClients,
     db: &Db,
@@ -52,8 +80,11 @@ pub async fn sync_gdelt_for_symbol(
     query: &str,
     force_refresh: bool,
 ) -> Result<(usize, usize)> {
-    let clean_q = query.trim();
-    let encoded_q = urlencoding::encode(clean_q);
+    let mut clean_q = query.trim().to_string();
+    if !clean_q.to_lowercase().contains("sourcelang:") {
+        clean_q.push_str(" sourcelang:english");
+    }
+    let encoded_q = urlencoding::encode(&clean_q);
 
     let vol_url = format!(
         "{GDELT_DOC_BASE}?query={encoded_q}&mode=timelinevol&timespan=90d&format=json"
@@ -124,18 +155,30 @@ async fn gdelt_get(
         }
     }
 
-    for attempt in 0..2 {
+    let backoff_secs = [6u64, 12u64];
+    for attempt in 0..=backoff_secs.len() {
         clients.wait_gdelt_slot().await;
-        let resp = clients
+        let resp_res = clients
             .default_http
             .get(url)
-            .timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(GDELT_TIMEOUT_SECS))
             .send()
-            .await
-            .map_err(|e| CvcError::Source {
-                source_name: "gdelt".into(),
-                message: format!("request failed: {e}"),
-            })?;
+            .await;
+
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(e) => {
+                clients.mark_gdelt_finished().await;
+                if attempt < backoff_secs.len() {
+                    tokio::time::sleep(Duration::from_secs(backoff_secs[attempt])).await;
+                    continue;
+                }
+                return Err(CvcError::Source {
+                    source_name: "gdelt".into(),
+                    message: format!("request failed: {e}"),
+                });
+            }
+        };
 
         let status = resp.status();
         let body = resp.text().await.map_err(|e| CvcError::Source {
@@ -144,9 +187,9 @@ async fn gdelt_get(
         })?;
         clients.mark_gdelt_finished().await;
 
-        if status.as_u16() == 429 && attempt == 0 {
-            tracing::warn!("GDELT HTTP 429; backing off 7s before retry");
-            tokio::time::sleep(Duration::from_secs(7)).await;
+        if (status.as_u16() == 429 || status.is_server_error()) && attempt < backoff_secs.len() {
+            tracing::warn!(status = status.as_u16(), "GDELT transient error; backing off");
+            tokio::time::sleep(Duration::from_secs(backoff_secs[attempt])).await;
             continue;
         }
 
@@ -158,11 +201,10 @@ async fn gdelt_get(
             });
         }
 
-        // GDELT sometimes returns plain text error messages with HTTP 200
         let trimmed = body.trim();
         if !trimmed.starts_with('{') {
-            if trimmed.to_lowercase().contains("limit requests") && attempt == 0 {
-                tokio::time::sleep(Duration::from_secs(7)).await;
+            if trimmed.to_lowercase().contains("limit requests") && attempt < backoff_secs.len() {
+                tokio::time::sleep(Duration::from_secs(backoff_secs[attempt])).await;
                 continue;
             }
             let preview: String = trimmed.chars().take(160).collect();
@@ -178,12 +220,11 @@ async fn gdelt_get(
 
     Err(CvcError::Source {
         source_name: "gdelt".into(),
-        message: "rate limited after retry".into(),
+        message: "rate limited after retries".into(),
     })
 }
 
 /// Pure parser for GDELT 2.0 `timelinevol` / `timelinetone` JSON.
-/// Aggregates intraday points (if present) by `YYYY-MM-DD` daily mean.
 pub fn parse_gdelt_timeline_json(body: &str) -> Result<Vec<(String, f64)>> {
     let trimmed = body.trim();
     if trimmed.is_empty() || trimmed == "{}" {
@@ -258,7 +299,6 @@ pub fn parse_gdelt_artlist_json(body: &str, symbol: &str) -> Vec<TextEvidenceRec
 }
 
 fn parse_gdelt_date_to_ymd(raw: &str) -> Option<String> {
-    // Handles `20261115T000000Z` or `20261115000000`
     let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.len() >= 8 {
         Some(format!(

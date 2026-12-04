@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::db::repo::{
-    AnalystRecommendationRecord, CftcCotRecord, DailyMetricRow, EarningsRecord, InsiderTxRecord,
-    MarketQuoteRecord, SecXbrlQuarterRecord,
+    AnalystRecommendationRecord, CftcCotRecord, DailyMetricRow, EarningsRecord,
+    InsiderSyncMetaRecord, InsiderTxRecord, MarketQuoteRecord, SecXbrlQuarterRecord,
 };
 
 pub const WIKI_MIN_SAMPLE_DAYS: usize = 30;
@@ -50,13 +50,23 @@ impl CompactTable {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(description = "Deterministic spike-context classification for Wikipedia pageview surges.")]
+pub enum WikiSpikeContext {
+    Normal,
+    ConfirmedFinancial,
+    UnconfirmedCulturalOrBrand,
+    ObituaryOrBiography,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[schemars(description = "90-day English Wikipedia daily user pageviews attention summary with slug verification and 30-day sample guard.")]
+#[schemars(description = "90-day English Wikipedia daily user pageviews attention summary with slug verification, cultural/obituary spike filter, and 30-day sample guard.")]
 pub struct WikiStats {
-    #[schemars(description = "Hygiene status: ok, thin (<30 sample days), missing (no data), or suspect (unverified/redirect/broken slug).")]
+    #[schemars(description = "Hygiene status: ok, thin (<30 sample days), missing (no data), or suspect (unverified/redirect/broken/non-company slug).")]
     pub status: MetricStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Human-readable explanation when status is not ok.")]
+    #[schemars(description = "Human-readable explanation when status is not ok or spike flag was suppressed.")]
     pub reason: Option<String>,
     #[schemars(description = "Latest ISO date (YYYY-MM-DD) of Wikipedia pageview data.")]
     pub as_of: Option<String>,
@@ -64,6 +74,9 @@ pub struct WikiStats {
     pub slug: Option<String>,
     #[schemars(description = "True when the Wikipedia slug passes deterministic sanity checks (no percent-encoding, non-generic, matches ticker/name, non-zero baseline views).")]
     pub slug_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Deterministic spike context after MediaWiki category/revision audit and financial co-movement gating.")]
+    pub spike_context: Option<WikiSpikeContext>,
     #[schemars(description = "Trailing 7-day arithmetic mean of daily Wikipedia user views (views/day).")]
     pub avg_7d_views_per_day: Option<f64>,
     #[schemars(description = "90-day empirical median of daily Wikipedia user views (views/day).")]
@@ -139,10 +152,21 @@ pub struct InsiderBucket {
     pub cluster_count_14d: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Summary of outside 10%-owner-only open-market Form 4 transactions separated from corporate officer/director buckets.")]
+pub struct TenPctOwnerSummary {
+    #[schemars(description = "Aggregate 90-day open-market purchases by non-officer/non-director 10% owners (USD).")]
+    pub buys_usd: f64,
+    #[schemars(description = "Aggregate 90-day open-market sales by non-officer/non-director 10% owners (USD).")]
+    pub sells_usd: f64,
+    #[schemars(description = "Count of distinct outside 10%-owner entities trading in the 90-day window.")]
+    pub distinct_owners: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[schemars(description = "90-day SEC EDGAR Form 4 open-market insider positioning pre-aggregated into discretionary buys, 10b5-1 plan sales, and other (non-10b5-1) sales.")]
+#[schemars(description = "90-day SEC EDGAR Form 4 issuer-verified open-market insider positioning pre-aggregated into corporate discretionary buys, 10b5-1 plan sales, other sales, and separated outside 10%-owner activity.")]
 pub struct InsiderStats {
-    #[schemars(description = "Hygiene status: ok, missing (ETF or unresolved CIK), or suspect (sales concentrated in thin post-IPO window).")]
+    #[schemars(description = "Hygiene status: ok, thin (truncated by fetch cap), missing (ETF or unresolved CIK), or suspect (sales concentrated in thin post-IPO window).")]
     pub status: MetricStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Human-readable explanation when status is not ok or when no open-market Form 4 trades occurred.")]
@@ -151,17 +175,29 @@ pub struct InsiderStats {
     pub as_of: Option<String>,
     #[schemars(description = "Lookback window in calendar days (90).")]
     pub window_days: usize,
-    #[schemars(description = "Discretionary open-market purchases (code P, is_10b5_1=false).")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Categorical hygiene flag ('issuer_cik_verified', 'fetch_cap_truncated', 'post_ipo_window').")]
+    pub confidence_flag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Count of Form 4 XML filings skipped because `<issuerCik>` did not match this issuer (e.g., holding-company portfolio trades).")]
+    pub skipped_non_issuer_filings: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "True if the Form 4 XML fetch cap was reached before exhausting the 90-day window.")]
+    pub truncated_by_fetch_cap: Option<bool>,
+    #[schemars(description = "Corporate officer/director discretionary open-market purchases (code P, is_10b5_1=false).")]
     pub discretionary_buys: InsiderBucket,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Pre-scheduled 10b5-1 open-market purchases (code P, is_10b5_1=true); omitted when empty.")]
     pub plan_10b5_1_buys: Option<InsiderBucket>,
-    #[schemars(description = "Pre-scheduled Rule 10b5-1 plan open-market sales (code S, is_10b5_1=true).")]
+    #[schemars(description = "Corporate officer/director pre-scheduled Rule 10b5-1 plan open-market sales (code S, is_10b5_1=true).")]
     pub plan_10b5_1_sells: InsiderBucket,
-    #[schemars(description = "Other (non-10b5-1 / discretionary) open-market sales (code S, is_10b5_1=false).")]
+    #[schemars(description = "Corporate officer/director other (non-10b5-1 / discretionary) open-market sales (code S, is_10b5_1=false).")]
     pub other_sells: InsiderBucket,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Compact table of up to 5 notable Form 4 rows prioritizing discretionary buys, then distinct-insider non-10b5-1 sales, then largest 10b5-1 sales.")]
+    #[schemars(description = "Separated summary of outside 10%-owner-only open-market Form 4 trades (excluded from officer/director cluster flags); omitted when empty.")]
+    pub ten_pct_owner_summary: Option<TenPctOwnerSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Compact table of up to 5 notable corporate Form 4 rows prioritizing discretionary buys, then distinct-insider non-10b5-1 sales, then largest 10b5-1 sales.")]
     pub notable_rows: Option<CompactTable>,
 }
 
@@ -424,6 +460,14 @@ pub struct DossierSnapshot {
     pub insider_plan_10b5_1_sells_usd: Option<f64>,
     pub analyst_buy_pct: Option<f64>,
     pub cftc_cot_percentile_52w: Option<f64>,
+    #[serde(default)]
+    pub news_velocity_pctl_90d: Option<f64>,
+    #[serde(default)]
+    pub pe_ttm: Option<f64>,
+    #[serde(default)]
+    pub fcf_yield_pct: Option<f64>,
+    #[serde(default)]
+    pub retail_chatter_rank: Option<i64>,
     pub linked_market_yes_prob_pct: BTreeMap<String, f64>,
 }
 
@@ -639,6 +683,7 @@ pub fn compute_wiki_stats(
             as_of: None,
             slug,
             slug_verified: false,
+            spike_context: None,
             avg_7d_views_per_day: None,
             median_90d_views_per_day: None,
             ratio_7d_to_90d_median: None,
@@ -692,6 +737,7 @@ pub fn compute_wiki_stats(
         as_of: series.last().map(|(d, _)| (*d).to_string()),
         slug,
         slug_verified,
+        spike_context: None,
         avg_7d_views_per_day: Some(round2(latest_7d_avg)),
         median_90d_views_per_day: Some(round2(baseline_90d_median)),
         ratio_7d_to_90d_median: ratio,
@@ -915,10 +961,14 @@ pub fn compute_insider_stats(
             reason: Some("not applicable to macro ETFs".to_string()),
             as_of: None,
             window_days: 90,
+            confidence_flag: None,
+            skipped_non_issuer_filings: None,
+            truncated_by_fetch_cap: None,
             discretionary_buys: InsiderBucket::default(),
             plan_10b5_1_buys: None,
             plan_10b5_1_sells: InsiderBucket::default(),
             other_sells: InsiderBucket::default(),
+            ten_pct_owner_summary: None,
             notable_rows: None,
         };
     }
@@ -929,28 +979,67 @@ pub fn compute_insider_stats(
             reason: Some("SEC CIK unresolved".to_string()),
             as_of: None,
             window_days: 90,
+            confidence_flag: None,
+            skipped_non_issuer_filings: None,
+            truncated_by_fetch_cap: None,
             discretionary_buys: InsiderBucket::default(),
             plan_10b5_1_buys: None,
             plan_10b5_1_sells: InsiderBucket::default(),
             other_sells: InsiderBucket::default(),
+            ten_pct_owner_summary: None,
             notable_rows: None,
         };
     }
 
-    let disc_buys: Vec<&InsiderTxRecord> = txs
+    // Separate corporate officers/directors from outside 10%-owner-only blockholders
+    let corp_txs: Vec<&InsiderTxRecord> = txs
         .iter()
+        .filter(|t| t.is_corporate_insider || !t.is_ten_pct_owner)
+        .collect();
+    let ten_pct_only_txs: Vec<&InsiderTxRecord> = txs
+        .iter()
+        .filter(|t| !t.is_corporate_insider && t.is_ten_pct_owner)
+        .collect();
+
+    let ten_pct_owner_summary = if ten_pct_only_txs.is_empty() {
+        None
+    } else {
+        let mut buys_usd = 0.0;
+        let mut sells_usd = 0.0;
+        let mut owners: HashSet<String> = HashSet::new();
+        for t in &ten_pct_only_txs {
+            owners.insert(t.insider_name.trim().to_uppercase());
+            if t.tx_code == "P" {
+                buys_usd += t.usd_value;
+            } else if t.tx_code == "S" {
+                sells_usd += t.usd_value;
+            }
+        }
+        Some(TenPctOwnerSummary {
+            buys_usd: round2(buys_usd),
+            sells_usd: round2(sells_usd),
+            distinct_owners: owners.len(),
+        })
+    };
+
+    let disc_buys: Vec<&InsiderTxRecord> = corp_txs
+        .iter()
+        .copied()
         .filter(|t| t.tx_code == "P" && !t.is_10b5_1)
         .collect();
-    let plan_buys: Vec<&InsiderTxRecord> = txs
+    let plan_buys: Vec<&InsiderTxRecord> = corp_txs
         .iter()
+        .copied()
         .filter(|t| t.tx_code == "P" && t.is_10b5_1)
         .collect();
-    let plan_sells: Vec<&InsiderTxRecord> = txs
+    let plan_sells: Vec<&InsiderTxRecord> = corp_txs
         .iter()
+        .copied()
         .filter(|t| t.tx_code == "S" && t.is_10b5_1)
         .collect();
-    let other_sells: Vec<&InsiderTxRecord> = txs
+    let other_sells: Vec<&InsiderTxRecord> = corp_txs
         .iter()
+        .copied()
         .filter(|t| t.tx_code == "S" && !t.is_10b5_1)
         .collect();
 
@@ -963,10 +1052,6 @@ pub fn compute_insider_stats(
     let plan_10b5_1_sells = build_insider_bucket(&plan_sells);
     let other_sells_bucket = build_insider_bucket(&other_sells);
 
-    // Deterministically select up to 5 notable rows:
-    // 1) Up to 2 discretionary buys (distinct insiders first, then largest USD)
-    // 2) Up to 3 other (non-10b5-1) sales (distinct insiders first, then largest USD)
-    // 3) Backfill remaining slots up to 5 with largest 10b5-1 sales (distinct insiders first)
     let mut notable: Vec<&InsiderTxRecord> = Vec::with_capacity(5);
     let mut picked_ids: HashSet<(&str, i64)> = HashSet::new();
 
@@ -988,6 +1073,7 @@ pub fn compute_insider_stats(
         let rows = notable
             .into_iter()
             .map(|t| {
+                let stake_chg_pct = compute_stake_change_pct(t);
                 vec![
                     json!(t.trade_date),
                     json!(t.insider_name),
@@ -996,6 +1082,7 @@ pub fn compute_insider_stats(
                     json!(round2(t.shares)),
                     json!(round2(t.price)),
                     json!(round2(t.usd_value)),
+                    json!(stake_chg_pct),
                     json!(t.is_10b5_1),
                 ]
             })
@@ -1009,6 +1096,7 @@ pub fn compute_insider_stats(
                 "shares",
                 "price_usd",
                 "value_usd",
+                "stake_chg_pct",
                 "is_10b5_1",
             ],
             rows,
@@ -1017,10 +1105,17 @@ pub fn compute_insider_stats(
 
     let as_of = txs.iter().map(|t| t.trade_date.as_str()).max().map(String::from);
 
-    let (status, reason) = if txs.is_empty() {
+    let (status, reason, confidence_flag) = if corp_txs.is_empty() && ten_pct_only_txs.is_empty() {
         (
             MetricStatus::Ok,
             Some("no open-market Form 4 P/S trades in 90d".to_string()),
+            Some("issuer_cik_verified".to_string()),
+        )
+    } else if corp_txs.is_empty() {
+        (
+            MetricStatus::Ok,
+            Some("no corporate officer/director open-market Form 4 trades in 90d (outside 10%-owner trades separated)".to_string()),
+            Some("issuer_cik_verified".to_string()),
         )
     } else if finra_sample_days > 0
         && finra_sample_days < FINRA_MIN_SAMPLE_DAYS
@@ -1032,9 +1127,10 @@ pub fn compute_insider_stats(
                 "sales occurred during thin post-IPO trading window; may reflect offering liquidity"
                     .to_string(),
             ),
+            Some("post_ipo_window".to_string()),
         )
     } else {
-        (MetricStatus::Ok, None)
+        (MetricStatus::Ok, None, Some("issuer_cik_verified".to_string()))
     };
 
     InsiderStats {
@@ -1042,11 +1138,60 @@ pub fn compute_insider_stats(
         reason,
         as_of,
         window_days: 90,
+        confidence_flag,
+        skipped_non_issuer_filings: None,
+        truncated_by_fetch_cap: None,
         discretionary_buys,
         plan_10b5_1_buys,
         plan_10b5_1_sells,
         other_sells: other_sells_bucket,
+        ten_pct_owner_summary,
         notable_rows,
+    }
+}
+
+fn compute_stake_change_pct(t: &InsiderTxRecord) -> Option<f64> {
+    let post = t.post_tx_shares?;
+    if !post.is_finite() || post < 0.0 || t.shares <= 0.0 {
+        return None;
+    }
+    if t.tx_code == "P" {
+        let pre = post - t.shares;
+        if pre > 1e-6 {
+            Some(round2((t.shares / pre) * 100.0))
+        } else if post > 0.0 {
+            Some(100.0)
+        } else {
+            None
+        }
+    } else if t.tx_code == "S" {
+        let pre = post + t.shares;
+        if pre > 1e-6 {
+            Some(round2(-(t.shares / pre) * 100.0))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Attaches Form 4 sync hygiene metadata (non-issuer skips and fetch-cap truncation) to `InsiderStats`.
+pub fn apply_insider_sync_meta(insiders: &mut InsiderStats, meta: Option<&InsiderSyncMetaRecord>) {
+    let Some(m) = meta else { return };
+    if m.skipped_non_issuer_filings > 0 {
+        insiders.skipped_non_issuer_filings = Some(m.skipped_non_issuer_filings);
+    }
+    if m.truncated_by_fetch_cap {
+        insiders.truncated_by_fetch_cap = Some(true);
+        insiders.confidence_flag = Some("fetch_cap_truncated".to_string());
+        if insiders.status == MetricStatus::Ok {
+            insiders.status = MetricStatus::Thin;
+            insiders.reason = Some(format!(
+                "Form 4 XML fetch cap reached after skipping {} non-issuer filings; 90-day coverage may be incomplete",
+                m.skipped_non_issuer_filings
+            ));
+        }
     }
 }
 
@@ -1205,9 +1350,18 @@ pub fn compute_empirical_flags(
     let mut flags = Vec::new();
 
     if wiki.status == MetricStatus::Ok {
-        if let Some(p) = wiki.percentile_90d {
-            if p >= 90.0 {
-                flags.push("wiki_attention_spike".to_string());
+        let suppressed = matches!(
+            wiki.spike_context,
+            Some(
+                WikiSpikeContext::ObituaryOrBiography
+                    | WikiSpikeContext::UnconfirmedCulturalOrBrand
+            )
+        );
+        if !suppressed {
+            if let Some(p) = wiki.percentile_90d {
+                if p >= 90.0 {
+                    flags.push("wiki_attention_spike".to_string());
+                }
             }
         }
     }
@@ -1736,6 +1890,15 @@ pub fn compute_scan_changes(prev: &DossierSnapshot, curr: &DossierSnapshot) -> S
     record_delta(&mut metric_deltas, "insider_plan_10b5_1_sells_usd", prev.insider_plan_10b5_1_sells_usd, curr.insider_plan_10b5_1_sells_usd);
     record_delta(&mut metric_deltas, "analyst_buy_pct", prev.analyst_buy_pct, curr.analyst_buy_pct);
     record_delta(&mut metric_deltas, "cftc_cot_percentile_52w", prev.cftc_cot_percentile_52w, curr.cftc_cot_percentile_52w);
+    record_delta(&mut metric_deltas, "news_velocity_pctl_90d", prev.news_velocity_pctl_90d, curr.news_velocity_pctl_90d);
+    record_delta(&mut metric_deltas, "pe_ttm", prev.pe_ttm, curr.pe_ttm);
+    record_delta(&mut metric_deltas, "fcf_yield_pct", prev.fcf_yield_pct, curr.fcf_yield_pct);
+    record_delta(
+        &mut metric_deltas,
+        "retail_chatter_rank",
+        prev.retail_chatter_rank.map(|v| v as f64),
+        curr.retail_chatter_rank.map(|v| v as f64),
+    );
 
     let mut market_odds_deltas_pp: BTreeMap<String, f64> = BTreeMap::new();
     for (k, curr_p) in &curr.linked_market_yes_prob_pct {

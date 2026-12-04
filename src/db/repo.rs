@@ -52,6 +52,17 @@ pub struct SecXbrlQuarterRecord {
     pub form: String,
     pub revenue_usd: Option<f64>,
     pub eps_diluted: Option<f64>,
+    pub operating_income_usd: Option<f64>,
+    pub da_usd: Option<f64>,
+    pub net_income_usd: Option<f64>,
+    pub ocf_usd: Option<f64>,
+    pub capex_usd: Option<f64>,
+    pub buybacks_usd: Option<f64>,
+    pub cash_st_inv_usd: Option<f64>,
+    pub total_debt_usd: Option<f64>,
+    pub equity_usd: Option<f64>,
+    pub diluted_shares: Option<f64>,
+    pub currency: Option<String>,
     pub filed_date: Option<String>,
     pub updated_at: i64,
 }
@@ -128,6 +139,76 @@ pub struct InsiderTxRecord {
     pub price: f64,
     pub usd_value: f64,
     pub is_10b5_1: bool,
+    pub is_corporate_insider: bool,
+    pub is_ten_pct_owner: bool,
+    pub ownership_type: String,
+    pub nature_of_ownership: Option<String>,
+    pub post_tx_shares: Option<f64>,
+    pub rpt_owner_cik: Option<String>,
+    pub is_amendment: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsiderSyncMetaRecord {
+    pub symbol: String,
+    pub skipped_non_issuer_filings: i64,
+    pub truncated_by_fetch_cap: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompanyValuationRecord {
+    pub symbol: String,
+    pub source: String,
+    pub currency: Option<String>,
+    pub finnhub_industry: Option<String>,
+    pub market_cap_usd: Option<f64>,
+    pub shares_outstanding: Option<f64>,
+    pub pe_ttm: Option<f64>,
+    pub forward_pe: Option<f64>,
+    pub pb_annual: Option<f64>,
+    pub ev_to_fcf_ttm: Option<f64>,
+    pub ev_to_ebitda_ttm: Option<f64>,
+    pub operating_margin_ttm_pct: Option<f64>,
+    pub week_52_high: Option<f64>,
+    pub week_52_low: Option<f64>,
+    pub series_json: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpsEstimateSnapshotRecord {
+    pub symbol: String,
+    pub target_period: String,
+    pub captured_date: String,
+    pub eps_estimate: f64,
+    pub revenue_est: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetailChatterRecord {
+    pub symbol: String,
+    pub trade_date: String,
+    pub source: String,
+    pub rank: Option<i64>,
+    pub rank_24h_ago: Option<i64>,
+    pub mentions_24h: Option<i64>,
+    pub mentions_24h_ago: Option<i64>,
+    pub upvotes_24h: Option<i64>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiSpikeAuditRecord {
+    pub symbol: String,
+    pub slug: String,
+    pub is_obituary_or_bio: bool,
+    pub is_non_company_page: bool,
+    pub has_cultural_edits: bool,
+    pub has_financial_edits: bool,
+    pub edits_7d: i64,
+    pub detail: Option<String>,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -439,9 +520,13 @@ impl Db {
                 let mut stmt = tx.prepare(
                     r#"
                     INSERT INTO insider_transactions
-                        (accession_no, line_idx, symbol, filing_date, trade_date, insider_name, insider_title, tx_code, shares, price, usd_value, is_10b5_1)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                        (accession_no, line_idx, symbol, filing_date, trade_date, insider_name, insider_title,
+                         tx_code, shares, price, usd_value, is_10b5_1,
+                         is_corporate_insider, is_ten_pct_owner, ownership_type, nature_of_ownership,
+                         post_tx_shares, rpt_owner_cik, is_amendment)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                     ON CONFLICT(accession_no, line_idx) DO UPDATE SET
+                        symbol = excluded.symbol,
                         filing_date = excluded.filing_date,
                         trade_date = excluded.trade_date,
                         insider_name = excluded.insider_name,
@@ -450,7 +535,14 @@ impl Db {
                         shares = excluded.shares,
                         price = excluded.price,
                         usd_value = excluded.usd_value,
-                        is_10b5_1 = excluded.is_10b5_1
+                        is_10b5_1 = excluded.is_10b5_1,
+                        is_corporate_insider = excluded.is_corporate_insider,
+                        is_ten_pct_owner = excluded.is_ten_pct_owner,
+                        ownership_type = excluded.ownership_type,
+                        nature_of_ownership = excluded.nature_of_ownership,
+                        post_tx_shares = excluded.post_tx_shares,
+                        rpt_owner_cik = excluded.rpt_owner_cik,
+                        is_amendment = excluded.is_amendment
                     "#,
                 )?;
                 for row in &txs {
@@ -467,6 +559,89 @@ impl Db {
                         row.price,
                         row.usd_value,
                         if row.is_10b5_1 { 1_i64 } else { 0_i64 },
+                        if row.is_corporate_insider { 1_i64 } else { 0_i64 },
+                        if row.is_ten_pct_owner { 1_i64 } else { 0_i64 },
+                        row.ownership_type,
+                        row.nature_of_ownership,
+                        row.post_tx_shares,
+                        row.rpt_owner_cik,
+                        if row.is_amendment { 1_i64 } else { 0_i64 },
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Replaces recent insider transactions for a symbol within the sync window,
+    /// purging any legacy/non-issuer rows poisoned prior to v3 `<issuerCik>` gating.
+    pub async fn replace_insider_transactions_for_symbol(
+        &self,
+        symbol: &str,
+        since_filing_date: &str,
+        txs: &[InsiderTxRecord],
+    ) -> Result<()> {
+        let symbol = symbol.to_uppercase();
+        let since_filing_date = since_filing_date.to_string();
+        let txs = txs.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM insider_transactions WHERE symbol = ?1 AND filing_date >= ?2",
+                params![symbol, since_filing_date],
+            )?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO insider_transactions
+                        (accession_no, line_idx, symbol, filing_date, trade_date, insider_name, insider_title,
+                         tx_code, shares, price, usd_value, is_10b5_1,
+                         is_corporate_insider, is_ten_pct_owner, ownership_type, nature_of_ownership,
+                         post_tx_shares, rpt_owner_cik, is_amendment)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                    ON CONFLICT(accession_no, line_idx) DO UPDATE SET
+                        symbol = excluded.symbol,
+                        filing_date = excluded.filing_date,
+                        trade_date = excluded.trade_date,
+                        insider_name = excluded.insider_name,
+                        insider_title = excluded.insider_title,
+                        tx_code = excluded.tx_code,
+                        shares = excluded.shares,
+                        price = excluded.price,
+                        usd_value = excluded.usd_value,
+                        is_10b5_1 = excluded.is_10b5_1,
+                        is_corporate_insider = excluded.is_corporate_insider,
+                        is_ten_pct_owner = excluded.is_ten_pct_owner,
+                        ownership_type = excluded.ownership_type,
+                        nature_of_ownership = excluded.nature_of_ownership,
+                        post_tx_shares = excluded.post_tx_shares,
+                        rpt_owner_cik = excluded.rpt_owner_cik,
+                        is_amendment = excluded.is_amendment
+                    "#,
+                )?;
+                for row in &txs {
+                    stmt.execute(params![
+                        row.accession_no,
+                        row.line_idx,
+                        row.symbol,
+                        row.filing_date,
+                        row.trade_date,
+                        row.insider_name,
+                        row.insider_title,
+                        row.tx_code,
+                        row.shares,
+                        row.price,
+                        row.usd_value,
+                        if row.is_10b5_1 { 1_i64 } else { 0_i64 },
+                        if row.is_corporate_insider { 1_i64 } else { 0_i64 },
+                        if row.is_ten_pct_owner { 1_i64 } else { 0_i64 },
+                        row.ownership_type,
+                        row.nature_of_ownership,
+                        row.post_tx_shares,
+                        row.rpt_owner_cik,
+                        if row.is_amendment { 1_i64 } else { 0_i64 },
                     ])?;
                 }
             }
@@ -487,7 +662,9 @@ impl Db {
             let mut stmt = conn.prepare(
                 r#"
                 SELECT accession_no, line_idx, symbol, filing_date, trade_date, insider_name,
-                       insider_title, tx_code, shares, price, usd_value, is_10b5_1
+                       insider_title, tx_code, shares, price, usd_value, is_10b5_1,
+                       is_corporate_insider, is_ten_pct_owner, ownership_type, nature_of_ownership,
+                       post_tx_shares, rpt_owner_cik, is_amendment
                 FROM insider_transactions
                 WHERE symbol = ?1 AND trade_date >= ?2
                 ORDER BY trade_date DESC, usd_value DESC
@@ -508,10 +685,61 @@ impl Db {
                         price: r.get(9)?,
                         usd_value: r.get(10)?,
                         is_10b5_1: r.get::<_, i64>(11)? != 0,
+                        is_corporate_insider: r.get::<_, i64>(12)? != 0,
+                        is_ten_pct_owner: r.get::<_, i64>(13)? != 0,
+                        ownership_type: r.get(14)?,
+                        nature_of_ownership: r.get(15)?,
+                        post_tx_shares: r.get(16)?,
+                        rpt_owner_cik: r.get(17)?,
+                        is_amendment: r.get::<_, i64>(18)? != 0,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn upsert_insider_sync_meta(&self, meta: &InsiderSyncMetaRecord) -> Result<()> {
+        let meta = meta.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                r#"
+                INSERT INTO insider_sync_meta (symbol, skipped_non_issuer_filings, truncated_by_fetch_cap, updated_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    skipped_non_issuer_filings = excluded.skipped_non_issuer_filings,
+                    truncated_by_fetch_cap = excluded.truncated_by_fetch_cap,
+                    updated_at = excluded.updated_at
+                "#,
+                params![
+                    meta.symbol,
+                    meta.skipped_non_issuer_filings,
+                    if meta.truncated_by_fetch_cap { 1_i64 } else { 0_i64 },
+                    meta.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_insider_sync_meta(&self, symbol: &str) -> Result<Option<InsiderSyncMetaRecord>> {
+        let symbol = symbol.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT symbol, skipped_non_issuer_filings, truncated_by_fetch_cap, updated_at FROM insider_sync_meta WHERE symbol = ?1",
+                params![symbol],
+                |r| {
+                    Ok(InsiderSyncMetaRecord {
+                        symbol: r.get(0)?,
+                        skipped_non_issuer_filings: r.get(1)?,
+                        truncated_by_fetch_cap: r.get::<_, i64>(2)? != 0,
+                        updated_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
         })
         .await
     }
@@ -693,6 +921,50 @@ impl Db {
         .await
     }
 
+    pub async fn get_text_evidence_since(
+        &self,
+        symbol: &str,
+        sources: &[&str],
+        since_ts: i64,
+        limit: i64,
+    ) -> Result<Vec<TextEvidenceRecord>> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let symbol = symbol.to_string();
+        let owned_sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
+        self.with_conn(move |conn| {
+            let placeholders = vec!["?"; owned_sources.len()].join(", ");
+            let sql = format!(
+                "SELECT id, symbol, source, published_at, title_or_text, url, raw_tone FROM text_evidence WHERE symbol = ? AND published_at >= ? AND source IN ({placeholders}) ORDER BY published_at DESC LIMIT ?"
+            );
+            let mut dyn_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(owned_sources.len() + 3);
+            dyn_params.push(&symbol);
+            dyn_params.push(&since_ts);
+            for s in &owned_sources {
+                dyn_params.push(s);
+            }
+            dyn_params.push(&limit);
+
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(dyn_params.as_slice(), |r| {
+                    Ok(TextEvidenceRecord {
+                        id: r.get(0)?,
+                        symbol: r.get(1)?,
+                        source: r.get(2)?,
+                        published_at: r.get(3)?,
+                        title_or_text: r.get(4)?,
+                        url: r.get(5)?,
+                        raw_tone: r.get(6)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     pub async fn upsert_sec_xbrl_quarters(&self, rows: &[SecXbrlQuarterRecord]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
@@ -704,12 +976,26 @@ impl Db {
                 let mut stmt = tx.prepare(
                     r#"
                     INSERT INTO sec_xbrl_quarters
-                        (symbol, period_end, fiscal_period, form, revenue_usd, eps_diluted, filed_date, updated_at)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                        (symbol, period_end, fiscal_period, form, revenue_usd, eps_diluted,
+                         operating_income_usd, da_usd, net_income_usd, ocf_usd, capex_usd, buybacks_usd,
+                         cash_st_inv_usd, total_debt_usd, equity_usd, diluted_shares, currency,
+                         filed_date, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                     ON CONFLICT(symbol, period_end, fiscal_period) DO UPDATE SET
                         form = excluded.form,
                         revenue_usd = COALESCE(excluded.revenue_usd, sec_xbrl_quarters.revenue_usd),
                         eps_diluted = COALESCE(excluded.eps_diluted, sec_xbrl_quarters.eps_diluted),
+                        operating_income_usd = COALESCE(excluded.operating_income_usd, sec_xbrl_quarters.operating_income_usd),
+                        da_usd = COALESCE(excluded.da_usd, sec_xbrl_quarters.da_usd),
+                        net_income_usd = COALESCE(excluded.net_income_usd, sec_xbrl_quarters.net_income_usd),
+                        ocf_usd = COALESCE(excluded.ocf_usd, sec_xbrl_quarters.ocf_usd),
+                        capex_usd = COALESCE(excluded.capex_usd, sec_xbrl_quarters.capex_usd),
+                        buybacks_usd = COALESCE(excluded.buybacks_usd, sec_xbrl_quarters.buybacks_usd),
+                        cash_st_inv_usd = COALESCE(excluded.cash_st_inv_usd, sec_xbrl_quarters.cash_st_inv_usd),
+                        total_debt_usd = COALESCE(excluded.total_debt_usd, sec_xbrl_quarters.total_debt_usd),
+                        equity_usd = COALESCE(excluded.equity_usd, sec_xbrl_quarters.equity_usd),
+                        diluted_shares = COALESCE(excluded.diluted_shares, sec_xbrl_quarters.diluted_shares),
+                        currency = COALESCE(excluded.currency, sec_xbrl_quarters.currency),
                         filed_date = COALESCE(excluded.filed_date, sec_xbrl_quarters.filed_date),
                         updated_at = excluded.updated_at
                     "#,
@@ -722,6 +1008,17 @@ impl Db {
                         row.form,
                         row.revenue_usd,
                         row.eps_diluted,
+                        row.operating_income_usd,
+                        row.da_usd,
+                        row.net_income_usd,
+                        row.ocf_usd,
+                        row.capex_usd,
+                        row.buybacks_usd,
+                        row.cash_st_inv_usd,
+                        row.total_debt_usd,
+                        row.equity_usd,
+                        row.diluted_shares,
+                        row.currency,
                         row.filed_date,
                         row.updated_at,
                     ])?;
@@ -742,7 +1039,10 @@ impl Db {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 r#"
-                SELECT symbol, period_end, fiscal_period, form, revenue_usd, eps_diluted, filed_date, updated_at
+                SELECT symbol, period_end, fiscal_period, form, revenue_usd, eps_diluted,
+                       operating_income_usd, da_usd, net_income_usd, ocf_usd, capex_usd, buybacks_usd,
+                       cash_st_inv_usd, total_debt_usd, equity_usd, diluted_shares, currency,
+                       filed_date, updated_at
                 FROM sec_xbrl_quarters
                 WHERE symbol = ?1
                 ORDER BY period_end DESC, fiscal_period DESC
@@ -758,12 +1058,328 @@ impl Db {
                         form: r.get(3)?,
                         revenue_usd: r.get(4)?,
                         eps_diluted: r.get(5)?,
-                        filed_date: r.get(6)?,
-                        updated_at: r.get(7)?,
+                        operating_income_usd: r.get(6)?,
+                        da_usd: r.get(7)?,
+                        net_income_usd: r.get(8)?,
+                        ocf_usd: r.get(9)?,
+                        capex_usd: r.get(10)?,
+                        buybacks_usd: r.get(11)?,
+                        cash_st_inv_usd: r.get(12)?,
+                        total_debt_usd: r.get(13)?,
+                        equity_usd: r.get(14)?,
+                        diluted_shares: r.get(15)?,
+                        currency: r.get(16)?,
+                        filed_date: r.get(17)?,
+                        updated_at: r.get(18)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn upsert_company_valuation(&self, rec: &CompanyValuationRecord) -> Result<()> {
+        let rec = rec.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                r#"
+                INSERT INTO company_valuation_cache
+                    (symbol, source, currency, finnhub_industry, market_cap_usd, shares_outstanding,
+                     pe_ttm, forward_pe, pb_annual, ev_to_fcf_ttm, ev_to_ebitda_ttm,
+                     operating_margin_ttm_pct, week_52_high, week_52_low, series_json, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    source = excluded.source,
+                    currency = COALESCE(excluded.currency, company_valuation_cache.currency),
+                    finnhub_industry = COALESCE(excluded.finnhub_industry, company_valuation_cache.finnhub_industry),
+                    market_cap_usd = COALESCE(excluded.market_cap_usd, company_valuation_cache.market_cap_usd),
+                    shares_outstanding = COALESCE(excluded.shares_outstanding, company_valuation_cache.shares_outstanding),
+                    pe_ttm = COALESCE(excluded.pe_ttm, company_valuation_cache.pe_ttm),
+                    forward_pe = COALESCE(excluded.forward_pe, company_valuation_cache.forward_pe),
+                    pb_annual = COALESCE(excluded.pb_annual, company_valuation_cache.pb_annual),
+                    ev_to_fcf_ttm = COALESCE(excluded.ev_to_fcf_ttm, company_valuation_cache.ev_to_fcf_ttm),
+                    ev_to_ebitda_ttm = COALESCE(excluded.ev_to_ebitda_ttm, company_valuation_cache.ev_to_ebitda_ttm),
+                    operating_margin_ttm_pct = COALESCE(excluded.operating_margin_ttm_pct, company_valuation_cache.operating_margin_ttm_pct),
+                    week_52_high = COALESCE(excluded.week_52_high, company_valuation_cache.week_52_high),
+                    week_52_low = COALESCE(excluded.week_52_low, company_valuation_cache.week_52_low),
+                    series_json = COALESCE(excluded.series_json, company_valuation_cache.series_json),
+                    updated_at = excluded.updated_at
+                "#,
+                params![
+                    rec.symbol,
+                    rec.source,
+                    rec.currency,
+                    rec.finnhub_industry,
+                    rec.market_cap_usd,
+                    rec.shares_outstanding,
+                    rec.pe_ttm,
+                    rec.forward_pe,
+                    rec.pb_annual,
+                    rec.ev_to_fcf_ttm,
+                    rec.ev_to_ebitda_ttm,
+                    rec.operating_margin_ttm_pct,
+                    rec.week_52_high,
+                    rec.week_52_low,
+                    rec.series_json,
+                    rec.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_company_valuation(
+        &self,
+        symbol: &str,
+    ) -> Result<Option<CompanyValuationRecord>> {
+        let symbol = symbol.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                r#"
+                SELECT symbol, source, currency, finnhub_industry, market_cap_usd, shares_outstanding,
+                       pe_ttm, forward_pe, pb_annual, ev_to_fcf_ttm, ev_to_ebitda_ttm,
+                       operating_margin_ttm_pct, week_52_high, week_52_low, series_json, updated_at
+                FROM company_valuation_cache
+                WHERE symbol = ?1
+                "#,
+                params![symbol],
+                |r| {
+                    Ok(CompanyValuationRecord {
+                        symbol: r.get(0)?,
+                        source: r.get(1)?,
+                        currency: r.get(2)?,
+                        finnhub_industry: r.get(3)?,
+                        market_cap_usd: r.get(4)?,
+                        shares_outstanding: r.get(5)?,
+                        pe_ttm: r.get(6)?,
+                        forward_pe: r.get(7)?,
+                        pb_annual: r.get(8)?,
+                        ev_to_fcf_ttm: r.get(9)?,
+                        ev_to_ebitda_ttm: r.get(10)?,
+                        operating_margin_ttm_pct: r.get(11)?,
+                        week_52_high: r.get(12)?,
+                        week_52_low: r.get(13)?,
+                        series_json: r.get(14)?,
+                        updated_at: r.get(15)?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .await
+    }
+
+    pub async fn upsert_eps_estimate_snapshots(
+        &self,
+        rows: &[EpsEstimateSnapshotRecord],
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let rows = rows.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO eps_estimate_snapshots
+                        (symbol, target_period, captured_date, eps_estimate, revenue_est)
+                    VALUES (?1, ?2, ?3, ?4, ?5)
+                    ON CONFLICT(symbol, target_period, captured_date) DO UPDATE SET
+                        eps_estimate = excluded.eps_estimate,
+                        revenue_est = COALESCE(excluded.revenue_est, eps_estimate_snapshots.revenue_est)
+                    "#,
+                )?;
+                for row in &rows {
+                    stmt.execute(params![
+                        row.symbol,
+                        row.target_period,
+                        row.captured_date,
+                        row.eps_estimate,
+                        row.revenue_est,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_eps_estimate_snapshots(
+        &self,
+        symbol: &str,
+        target_period: &str,
+    ) -> Result<Vec<EpsEstimateSnapshotRecord>> {
+        let symbol = symbol.to_string();
+        let target_period = target_period.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT symbol, target_period, captured_date, eps_estimate, revenue_est
+                FROM eps_estimate_snapshots
+                WHERE symbol = ?1 AND target_period = ?2
+                ORDER BY captured_date ASC
+                "#,
+            )?;
+            let rows = stmt
+                .query_map(params![symbol, target_period], |r| {
+                    Ok(EpsEstimateSnapshotRecord {
+                        symbol: r.get(0)?,
+                        target_period: r.get(1)?,
+                        captured_date: r.get(2)?,
+                        eps_estimate: r.get(3)?,
+                        revenue_est: r.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn upsert_retail_chatter_daily(&self, rows: &[RetailChatterRecord]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let rows = rows.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO retail_chatter_daily
+                        (symbol, trade_date, source, rank, rank_24h_ago, mentions_24h, mentions_24h_ago, upvotes_24h, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    ON CONFLICT(symbol, trade_date, source) DO UPDATE SET
+                        rank = excluded.rank,
+                        rank_24h_ago = excluded.rank_24h_ago,
+                        mentions_24h = excluded.mentions_24h,
+                        mentions_24h_ago = excluded.mentions_24h_ago,
+                        upvotes_24h = excluded.upvotes_24h,
+                        updated_at = excluded.updated_at
+                    "#,
+                )?;
+                for row in &rows {
+                    stmt.execute(params![
+                        row.symbol,
+                        row.trade_date,
+                        row.source,
+                        row.rank,
+                        row.rank_24h_ago,
+                        row.mentions_24h,
+                        row.mentions_24h_ago,
+                        row.upvotes_24h,
+                        row.updated_at,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_retail_chatter_daily(
+        &self,
+        symbol: &str,
+        since_date: &str,
+    ) -> Result<Vec<RetailChatterRecord>> {
+        let symbol = symbol.to_string();
+        let since_date = since_date.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT symbol, trade_date, source, rank, rank_24h_ago, mentions_24h, mentions_24h_ago, upvotes_24h, updated_at
+                FROM retail_chatter_daily
+                WHERE symbol = ?1 AND trade_date >= ?2
+                ORDER BY trade_date ASC
+                "#,
+            )?;
+            let rows = stmt
+                .query_map(params![symbol, since_date], |r| {
+                    Ok(RetailChatterRecord {
+                        symbol: r.get(0)?,
+                        trade_date: r.get(1)?,
+                        source: r.get(2)?,
+                        rank: r.get(3)?,
+                        rank_24h_ago: r.get(4)?,
+                        mentions_24h: r.get(5)?,
+                        mentions_24h_ago: r.get(6)?,
+                        upvotes_24h: r.get(7)?,
+                        updated_at: r.get(8)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn upsert_wiki_spike_audit(&self, rec: &WikiSpikeAuditRecord) -> Result<()> {
+        let rec = rec.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                r#"
+                INSERT INTO wiki_spike_audits
+                    (symbol, slug, is_obituary_or_bio, is_non_company_page, has_cultural_edits,
+                     has_financial_edits, edits_7d, detail, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    slug = excluded.slug,
+                    is_obituary_or_bio = excluded.is_obituary_or_bio,
+                    is_non_company_page = excluded.is_non_company_page,
+                    has_cultural_edits = excluded.has_cultural_edits,
+                    has_financial_edits = excluded.has_financial_edits,
+                    edits_7d = excluded.edits_7d,
+                    detail = excluded.detail,
+                    updated_at = excluded.updated_at
+                "#,
+                params![
+                    rec.symbol,
+                    rec.slug,
+                    if rec.is_obituary_or_bio { 1_i64 } else { 0_i64 },
+                    if rec.is_non_company_page { 1_i64 } else { 0_i64 },
+                    if rec.has_cultural_edits { 1_i64 } else { 0_i64 },
+                    if rec.has_financial_edits { 1_i64 } else { 0_i64 },
+                    rec.edits_7d,
+                    rec.detail,
+                    rec.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_wiki_spike_audit(&self, symbol: &str) -> Result<Option<WikiSpikeAuditRecord>> {
+        let symbol = symbol.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                r#"
+                SELECT symbol, slug, is_obituary_or_bio, is_non_company_page, has_cultural_edits,
+                       has_financial_edits, edits_7d, detail, updated_at
+                FROM wiki_spike_audits
+                WHERE symbol = ?1
+                "#,
+                params![symbol],
+                |r| {
+                    Ok(WikiSpikeAuditRecord {
+                        symbol: r.get(0)?,
+                        slug: r.get(1)?,
+                        is_obituary_or_bio: r.get::<_, i64>(2)? != 0,
+                        is_non_company_page: r.get::<_, i64>(3)? != 0,
+                        has_cultural_edits: r.get::<_, i64>(4)? != 0,
+                        has_financial_edits: r.get::<_, i64>(5)? != 0,
+                        edits_7d: r.get(6)?,
+                        detail: r.get(7)?,
+                        updated_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()
         })
         .await
     }

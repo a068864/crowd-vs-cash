@@ -4,5 +4,6 @@ pub mod db;
 pub mod error;
 pub mod mcp;
 pub mod service;
+pub mod signals;
 pub mod sources;
 pub mod stats;

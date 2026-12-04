@@ -21,7 +21,7 @@ pub struct AnalyzeTickerArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScanWatchlistArgs {
-    /// Sort criterion: flag_count (default), wiki_pct_desc, short_pct_desc, insider_buys_desc, odds_move_desc, gdelt_vol_desc, analyst_buy_desc, analyst_buy_asc
+    /// Sort criterion: flag_count (default), wiki_pct_desc, news_vel_desc, short_pct_desc, insider_buys_desc, odds_move_desc, gdelt_vol_desc, analyst_buy_desc, analyst_buy_asc, pe_asc, fcf_yield_desc
     #[serde(default = "default_sort")]
     pub sort_by: String,
     /// Maximum number of watchlist rows to return (default: 25)
@@ -123,7 +123,7 @@ impl CvcMcpServer {
 impl CvcMcpServer {
     #[tool(
         name = "analyze_ticker",
-        description = "Fetch and return a structured `cvc.ticker_dossier.v2` contrarian dossier for a US stock or macro ETF grouped by the five audit dimensions (attention, narrative, insiders, short_volume, prediction_markets) plus market_context, deterministic status/reason/slug_verified hygiene guards, pre-aggregated Form 4 buckets (discretionary buys vs 10b5-1 sales vs other sales), longitudinal changes_since_last_scan, and an isolated final untrusted_text block (H1.., S1..)."
+        description = "Fetch and return a structured `cvc.ticker_dossier.v3` contrarian dossier for a US stock or macro ETF: attention (Wikipedia with cultural/obituary filter, 90d deduplicated news_velocity + 6-class catalyst breakdown, ApeWisdom retail_chatter, GDELT), issuer-verified Form 4 insiders (with 10%-owner separation & per-tx 10b5-1 guards), FINRA short_volume, prediction_markets, market_context (valuation multiples + 5y percentiles + capital returns, analyst consensus, EPS revisions, earnings, SEC XBRL actuals, deterministic 8-K summaries, CFTC COT), longitudinal changes_since_last_scan, and an isolated final untrusted_text block (H1.., S1..)."
     )]
     async fn analyze_ticker(
         &self,

@@ -10,11 +10,13 @@ pub struct AppConfig {
     pub default_user_agent: String,
     pub has_custom_sec_ua: bool,
     pub has_custom_wiki_ua: bool,
-    // Reserved v1.1 optional key hooks (detected automatically when present)
+    // Reserved optional free-tier key hooks (detected automatically when present)
     pub finnhub_api_key: Option<String>,
     pub fred_api_key: Option<String>,
     pub tiingo_api_key: Option<String>,
     pub serpapi_api_key: Option<String>,
+    pub bsky_identifier: Option<String>,
+    pub bsky_app_password: Option<String>,
 }
 
 impl AppConfig {
@@ -60,6 +62,8 @@ impl AppConfig {
             fred_api_key: non_empty_env("FRED_API_KEY"),
             tiingo_api_key: non_empty_env("TIINGO_API_KEY"),
             serpapi_api_key: non_empty_env("SERPAPI_API_KEY"),
+            bsky_identifier: non_empty_env("BSKY_IDENTIFIER"),
+            bsky_app_password: non_empty_env("BSKY_APP_PASSWORD"),
         }
     }
 
@@ -76,6 +80,9 @@ impl AppConfig {
         }
         if self.serpapi_api_key.is_some() {
             v.push("serpapi");
+        }
+        if self.bsky_identifier.is_some() && self.bsky_app_password.is_some() {
+            v.push("bluesky_auth");
         }
         v
     }

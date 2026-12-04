@@ -12,6 +12,7 @@ use crate::error::{CvcError, Result};
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../../migrations/0002_extended_sources.sql");
 const MIGRATION_0003: &str = include_str!("../../migrations/0003_dossier_snapshots.sql");
+const MIGRATION_0004: &str = include_str!("../../migrations/0004_v3_hygiene_and_valuation.sql");
 
 #[derive(Debug, Clone)]
 pub struct Db {
@@ -88,6 +89,10 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> rusqlite::Resul
     if version < 3 {
         conn.execute_batch(MIGRATION_0003)?;
         conn.pragma_update(None, "user_version", 3_i64)?;
+    }
+    if version < 4 {
+        conn.execute_batch(MIGRATION_0004)?;
+        conn.pragma_update(None, "user_version", 4_i64)?;
     }
     Ok(())
 }

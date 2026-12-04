@@ -84,39 +84,135 @@ pub async fn sync_hn_snippets(
     Ok(n)
 }
 
-/// Fetches recent Bluesky posts via public AppView XRPC endpoint.
-/// If unauthenticated `searchPosts` is restricted upstream, returns an error that the service
-/// logs cleanly into `source_errors[]` without failing the analysis.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BskySessionResp {
+    access_jwt: String,
+}
+
+/// Fetches recent Bluesky posts using authenticated App Password (`BSKY_IDENTIFIER` +
+/// `BSKY_APP_PASSWORD`) when configured, or falls back to public AppView if explicitly opted in.
 pub async fn sync_bluesky_snippets(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
     query: &str,
+    bsky_credentials: Option<(&str, &str)>,
     force_refresh: bool,
 ) -> Result<usize> {
     let encoded = urlencoding::encode(query.trim());
-    let url = format!(
-        "https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts?q={encoded}&limit=8&sort=latest"
-    );
     let cache_key = format!("bsky:search:{}", query.trim().to_lowercase());
 
-    let (body, _) = clients
-        .cached_get(
-            db,
-            &clients.default_http,
-            Some(&clients.social_limiter),
-            "bluesky",
-            &cache_key,
-            &url,
-            TTL_SOCIAL_SECS,
-            force_refresh,
-        )
-        .await?;
+    if !force_refresh {
+        if let Some(hit) = db.cache_get(&cache_key, false).await? {
+            let items = parse_bluesky_json(&hit.body_text, symbol);
+            let n = items.len();
+            db.upsert_text_evidence(&items).await?;
+            return Ok(n);
+        }
+    }
+
+    let body = if let Some((identifier, app_password)) = bsky_credentials {
+        let jwt = get_or_refresh_bsky_jwt(clients, db, identifier, app_password).await?;
+        let url = format!(
+            "https://bsky.social/xrpc/app.bsky.feed.searchPosts?q={encoded}&limit=8&sort=latest"
+        );
+        clients.social_limiter.until_ready().await;
+        let resp = clients
+            .default_http
+            .get(&url)
+            .bearer_auth(jwt)
+            .send()
+            .await
+            .map_err(|e| crate::error::CvcError::Source {
+                source_name: "bluesky".into(),
+                message: format!("request failed: {e}"),
+            })?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| crate::error::CvcError::Source {
+            source_name: "bluesky".into(),
+            message: format!("failed reading body: {e}"),
+        })?;
+        if !status.is_success() {
+            let preview: String = text.chars().take(140).collect();
+            return Err(crate::error::CvcError::Source {
+                source_name: "bluesky".into(),
+                message: format!("HTTP {}: {preview}", status.as_u16()),
+            });
+        }
+        db.cache_put(&cache_key, &text, TTL_SOCIAL_SECS).await?;
+        text
+    } else {
+        let url = format!(
+            "https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts?q={encoded}&limit=8&sort=latest"
+        );
+        let (text, _) = clients
+            .cached_get(
+                db,
+                &clients.default_http,
+                Some(&clients.social_limiter),
+                "bluesky",
+                &cache_key,
+                &url,
+                TTL_SOCIAL_SECS,
+                force_refresh,
+            )
+            .await?;
+        text
+    };
 
     let items = parse_bluesky_json(&body, symbol);
     let n = items.len();
     db.upsert_text_evidence(&items).await?;
     Ok(n)
+}
+
+async fn get_or_refresh_bsky_jwt(
+    clients: &SourceClients,
+    db: &Db,
+    identifier: &str,
+    app_password: &str,
+) -> Result<String> {
+    let key_hash = blake3::hash(identifier.as_bytes()).to_hex()[..12].to_string();
+    let cache_key = format!("bsky:jwt:{key_hash}");
+    if let Some(hit) = db.cache_get(&cache_key, false).await? {
+        if !hit.body_text.trim().is_empty() {
+            return Ok(hit.body_text);
+        }
+    }
+    let resp = clients
+        .default_http
+        .post("https://bsky.social/xrpc/com.atproto.server.createSession")
+        .json(&serde_json::json!({
+            "identifier": identifier,
+            "password": app_password,
+        }))
+        .send()
+        .await
+        .map_err(|e| crate::error::CvcError::Source {
+            source_name: "bluesky".into(),
+            message: format!("session auth failed: {e}"),
+        })?;
+    let status = resp.status();
+    let body = resp.text().await.map_err(|e| crate::error::CvcError::Source {
+        source_name: "bluesky".into(),
+        message: format!("failed reading auth body: {e}"),
+    })?;
+    if !status.is_success() {
+        let preview: String = body.chars().take(120).collect();
+        return Err(crate::error::CvcError::Source {
+            source_name: "bluesky".into(),
+            message: format!("session HTTP {}: {preview}", status.as_u16()),
+        });
+    }
+    let sess: BskySessionResp =
+        serde_json::from_str(&body).map_err(|e| crate::error::CvcError::Source {
+            source_name: "bluesky".into(),
+            message: format!("failed parsing session JSON: {e}"),
+        })?;
+    // Cache JWT for 90 minutes (Bluesky accessJwt expires after ~2 hours)
+    let _ = db.cache_put(&cache_key, &sess.access_jwt, 90 * 60).await;
+    Ok(sess.access_jwt)
 }
 
 /// Fetches recent financial/news headlines via zero-key Google News RSS (reliable companion to GDELT).
