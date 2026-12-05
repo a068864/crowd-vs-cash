@@ -382,43 +382,27 @@ impl Db {
         let rows = rows.to_vec();
         self.with_conn(move |conn| {
             let tx = conn.transaction()?;
-            {
-                let mut stmt = tx.prepare(
-                    r#"
-                    INSERT INTO earnings_records
-                        (symbol, period, record_type, quarter, year, actual_eps, estimate_eps, surprise, surprise_pct, revenue_estimate, revenue_actual, hour, updated_at)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-                    ON CONFLICT(symbol, period, record_type) DO UPDATE SET
-                        quarter = COALESCE(excluded.quarter, earnings_records.quarter),
-                        year = COALESCE(excluded.year, earnings_records.year),
-                        actual_eps = COALESCE(excluded.actual_eps, earnings_records.actual_eps),
-                        estimate_eps = COALESCE(excluded.estimate_eps, earnings_records.estimate_eps),
-                        surprise = COALESCE(excluded.surprise, earnings_records.surprise),
-                        surprise_pct = COALESCE(excluded.surprise_pct, earnings_records.surprise_pct),
-                        revenue_estimate = COALESCE(excluded.revenue_estimate, earnings_records.revenue_estimate),
-                        revenue_actual = COALESCE(excluded.revenue_actual, earnings_records.revenue_actual),
-                        hour = COALESCE(excluded.hour, earnings_records.hour),
-                        updated_at = excluded.updated_at
-                    "#,
-                )?;
-                for row in &rows {
-                    stmt.execute(params![
-                        row.symbol,
-                        row.period,
-                        row.record_type,
-                        row.quarter,
-                        row.year,
-                        row.actual_eps,
-                        row.estimate_eps,
-                        row.surprise,
-                        row.surprise_pct,
-                        row.revenue_estimate,
-                        row.revenue_actual,
-                        row.hour,
-                        row.updated_at,
-                    ])?;
-                }
-            }
+            upsert_earnings_records_tx(&tx, &rows)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn replace_upcoming_earnings_records(
+        &self,
+        symbol: &str,
+        rows: &[EarningsRecord],
+    ) -> Result<()> {
+        let symbol = symbol.to_string();
+        let rows = rows.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM earnings_records WHERE symbol = ?1 AND record_type = 'upcoming'",
+                params![symbol],
+            )?;
+            upsert_earnings_records_tx(&tx, &rows)?;
             tx.commit()?;
             Ok(())
         })
@@ -530,4 +514,46 @@ impl Db {
         })
         .await
     }
+}
+
+fn upsert_earnings_records_tx(
+    tx: &rusqlite::Transaction<'_>,
+    rows: &[EarningsRecord],
+) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare(
+        r#"
+        INSERT INTO earnings_records
+            (symbol, period, record_type, quarter, year, actual_eps, estimate_eps, surprise, surprise_pct, revenue_estimate, revenue_actual, hour, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+        ON CONFLICT(symbol, period, record_type) DO UPDATE SET
+            quarter = COALESCE(excluded.quarter, earnings_records.quarter),
+            year = COALESCE(excluded.year, earnings_records.year),
+            actual_eps = COALESCE(excluded.actual_eps, earnings_records.actual_eps),
+            estimate_eps = COALESCE(excluded.estimate_eps, earnings_records.estimate_eps),
+            surprise = COALESCE(excluded.surprise, earnings_records.surprise),
+            surprise_pct = COALESCE(excluded.surprise_pct, earnings_records.surprise_pct),
+            revenue_estimate = COALESCE(excluded.revenue_estimate, earnings_records.revenue_estimate),
+            revenue_actual = COALESCE(excluded.revenue_actual, earnings_records.revenue_actual),
+            hour = COALESCE(excluded.hour, earnings_records.hour),
+            updated_at = excluded.updated_at
+        "#,
+    )?;
+    for row in rows {
+        stmt.execute(params![
+            row.symbol,
+            row.period,
+            row.record_type,
+            row.quarter,
+            row.year,
+            row.actual_eps,
+            row.estimate_eps,
+            row.surprise,
+            row.surprise_pct,
+            row.revenue_estimate,
+            row.revenue_actual,
+            row.hour,
+            row.updated_at,
+        ])?;
+    }
+    Ok(())
 }

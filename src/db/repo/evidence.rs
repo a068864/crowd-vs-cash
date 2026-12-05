@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+
+use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
 
 use crate::db::Db;
@@ -18,7 +21,7 @@ impl Db {
                     r#"
                     INSERT INTO text_evidence (id, symbol, source, published_at, title_or_text, url)
                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                    ON CONFLICT(id) DO UPDATE SET
+                    ON CONFLICT(symbol, id) DO UPDATE SET
                         title_or_text = excluded.title_or_text,
                         url = COALESCE(excluded.url, text_evidence.url)
                     "#,
@@ -33,6 +36,14 @@ impl Db {
                         item.url,
                     ])?;
                 }
+            }
+            let cutoff = Utc::now().timestamp() - 120 * 86_400;
+            let symbols: BTreeSet<&str> = items.iter().map(|item| item.symbol.as_str()).collect();
+            for symbol in symbols {
+                tx.execute(
+                    "DELETE FROM text_evidence WHERE symbol = ?1 AND published_at < ?2",
+                    params![symbol, cutoff],
+                )?;
             }
             tx.commit()?;
             Ok(())

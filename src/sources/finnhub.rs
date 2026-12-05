@@ -156,14 +156,18 @@ pub async fn sync_finnhub_for_ticker(
     errors
 }
 
-async fn finnhub_get(
+async fn finnhub_get<F>(
     clients: &SourceClients,
     db: &Db,
     cache_key: &str,
     url: &str,
     ttl_secs: i64,
     force_refresh: bool,
-) -> Result<String> {
+    validator: F,
+) -> Result<String>
+where
+    F: Fn(&str) -> Result<()> + Copy,
+{
     let client = clients
         .finnhub_http
         .as_ref()
@@ -175,12 +179,15 @@ async fn finnhub_get(
             client,
             Some(&clients.finnhub_limiter),
             FetchSpec::new("finnhub", cache_key, url, ttl_secs, force_refresh),
+            validator,
         )
         .await?;
 
     if !was_cached {
         let day = Utc::now().format("%Y-%m-%d").to_string();
-        let _ = db.quota_increment("finnhub", &day).await;
+        if let Err(e) = db.quota_increment("finnhub", &day).await {
+            tracing::warn!(error = %e, "failed recording Finnhub quota usage");
+        }
     }
 
     Ok(body)
@@ -196,7 +203,16 @@ pub async fn sync_quote(
     let encoded = urlencoding::encode(&sym);
     let url = format!("{FINNHUB_BASE}/quote?symbol={encoded}");
     let cache_key = format!("finnhub:quote:{sym}");
-    let body = finnhub_get(clients, db, &cache_key, &url, TTL_QUOTE_SECS, force_refresh).await?;
+    let body = finnhub_get(
+        clients,
+        db,
+        &cache_key,
+        &url,
+        TTL_QUOTE_SECS,
+        force_refresh,
+        |body| parse_quote_json(body, &sym).map(|_| ()),
+    )
+    .await?;
 
     if let Some(q) = parse_quote_json(&body, &sym)? {
         db.upsert_market_quote(&q).await?;
@@ -223,6 +239,7 @@ pub async fn sync_profile2(
         &url,
         TTL_VALUATION_SECS,
         force_refresh,
+        |body| parse_profile2_json(body, &sym).map(|_| ()),
     )
     .await?;
 
@@ -251,6 +268,7 @@ pub async fn sync_basic_financials(
         &url,
         TTL_VALUATION_SECS,
         force_refresh,
+        |body| parse_basic_financials_json(body, &sym).map(|_| ()),
     )
     .await?;
 
@@ -272,7 +290,16 @@ pub async fn sync_recommendations(
     let encoded = urlencoding::encode(&sym);
     let url = format!("{FINNHUB_BASE}/stock/recommendation?symbol={encoded}");
     let cache_key = format!("finnhub:rec:{sym}");
-    let body = finnhub_get(clients, db, &cache_key, &url, TTL_REC_SECS, force_refresh).await?;
+    let body = finnhub_get(
+        clients,
+        db,
+        &cache_key,
+        &url,
+        TTL_REC_SECS,
+        force_refresh,
+        |body| parse_recommendations_json(body, &sym).map(|_| ()),
+    )
+    .await?;
 
     let rows = parse_recommendations_json(&body, &sym)?;
     let n = rows.len();
@@ -297,6 +324,7 @@ pub async fn sync_earnings_surprises(
         &url,
         TTL_EARNINGS_SECS,
         force_refresh,
+        |body| parse_earnings_surprises_json(body, &sym).map(|_| ()),
     )
     .await?;
 
@@ -328,12 +356,13 @@ pub async fn sync_earnings_calendar(
         &url,
         TTL_CALENDAR_SECS,
         force_refresh,
+        |body| parse_earnings_calendar_json(body, &sym, &today).map(|_| ()),
     )
     .await?;
 
     let rows = parse_earnings_calendar_json(&body, &sym, &today)?;
     let n = rows.len();
-    db.upsert_earnings_records(&rows).await?;
+    db.replace_upcoming_earnings_records(&sym, &rows).await?;
 
     // Persist daily EPS consensus snapshots for longitudinal revision momentum tracking
     let snaps: Vec<EpsEstimateSnapshotRecord> = rows
@@ -394,6 +423,7 @@ pub async fn sync_market_earnings_calendar_snapshots(
             &url,
             TTL_CALENDAR_SECS,
             force_refresh,
+            |body| parse_market_earnings_calendar_snapshots(body, &today).map(|_| ()),
         )
         .await
         {
@@ -472,7 +502,10 @@ pub async fn sync_company_news_90d(
         let force = is_current && force_refresh;
 
         calls += 1;
-        let body = finnhub_get(clients, db, &cache_key, &url, ttl, force).await?;
+        let body = finnhub_get(clients, db, &cache_key, &url, ttl, force, |body| {
+            parse_company_news_with_raw_len(body, &sym, company_name, 500).map(|_| ())
+        })
+        .await?;
         let (raw_items, raw_api_count) =
             parse_company_news_with_raw_len(&body, &sym, company_name, 500)?;
 

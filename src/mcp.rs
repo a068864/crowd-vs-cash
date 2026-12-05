@@ -75,7 +75,7 @@ pub(crate) struct MacroRegimeArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct SyncStatusArgs {
-    /// Optional list of specific symbols to refresh (defaults to entire watchlist)
+    /// Optional symbols to refresh; new symbols are permanently added to the watchlist (defaults to existing watchlist)
     pub symbols: Option<Vec<String>>,
     /// If true, only report DB/cache/config health without making network calls (default: false)
     #[serde(default)]
@@ -264,7 +264,7 @@ impl CvcMcpServer {
 
     #[tool(
         name = "sync_and_status",
-        description = "Batch-refresh stale SQLite snapshots across the watchlist (or pass dry_run=true to inspect the database filename, cache hit counts, custom User-Agent configuration, and source health without network calls)."
+        description = "Batch-refresh stale SQLite snapshots across the watchlist. Explicit new symbols are permanently added to the watchlist. Pass dry_run=true to inspect the database filename, cache hit counts, custom User-Agent configuration, and source health without network calls or watchlist changes."
     )]
     async fn sync_and_status(
         &self,
@@ -340,7 +340,7 @@ mod tests {
     #[tokio::test]
     async fn manage_watchlist_dispatch_returns_json_and_rejects_unknown_actions() {
         let db = Db::open_in_memory().await.unwrap();
-        let config = AppConfig::load();
+        let config = AppConfig::default();
         let server = CvcMcpServer::new(CvcService {
             clients: SourceClients::new(&config).unwrap(),
             config,

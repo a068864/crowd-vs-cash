@@ -12,7 +12,6 @@ const APEWISDOM_PAGES: usize = 2; // Top 200 discussed tickers across Reddit + 4
 
 #[derive(Debug, Deserialize)]
 struct ApeWisdomResp {
-    #[serde(default)]
     results: Vec<ApeWisdomRow>,
 }
 
@@ -53,6 +52,7 @@ pub async fn sync_apewisdom_retail_chatter(
                     TTL_APEWISDOM_SECS,
                     force_refresh,
                 ),
+                |body| parse_apewisdom_json(body, &today, now).map(|_| ()),
             )
             .await
         {

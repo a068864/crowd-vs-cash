@@ -17,13 +17,15 @@ pub use flags::{
 pub use fundamentals::{
     AnalystRatingStats, EarningsStats, MarketQuoteStats, RecentFilingsStats, SecFundamentalsStats,
     UpcomingEarningsSummary, compute_analyst_rating_stats, compute_earnings_stats,
-    compute_quote_stats, compute_sec_fundamentals_stats,
+    compute_quote_stats, compute_sec_fundamentals_stats, find_prior_year_period,
 };
 pub use markets::{
     LinkedMarketStats, PredictionMarketsStats, attach_candidate_markets,
     compute_prediction_markets_stats,
 };
-pub use math::{empirical_percentile, mean, median, rolling_means, round2, round4};
+pub use math::{
+    empirical_percentile, mean, median, rolling_dated_means, rolling_means, round2, round4,
+};
 pub use positioning::{
     CftcCotStats, FinraShortStats, InsiderBucket, InsiderStats, TenPctOwnerSummary,
     apply_insider_sync_meta, compute_cftc_cot_stats, compute_finra_short_stats,
@@ -66,5 +68,12 @@ impl CompactTable {
             columns: columns.iter().map(|s| (*s).to_string()).collect(),
             rows,
         }
+    }
+
+    pub fn cell<'a>(&self, row: &'a [Value], column: &str) -> Option<&'a Value> {
+        self.columns
+            .iter()
+            .position(|name| name == column)
+            .and_then(|index| row.get(index))
     }
 }

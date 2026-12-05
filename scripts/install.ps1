@@ -58,8 +58,14 @@ $DataDir = Join-Path $env:USERPROFILE ".crowd-vs-cash"
 if (-not (Test-Path $DataDir)) {
     New-Item -ItemType Directory -Path $DataDir | Out-Null
 }
+$CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+& icacls $DataDir /inheritance:r /grant:r "${CurrentUser}:(OI)(CI)(F)" /T | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "failed to restrict permissions on $DataDir"
+}
+
 $EnvExample = Join-Path $DataDir ".env.example"
-@"
+$EnvExampleContent = @"
 # Required by SEC EDGAR and Wikimedia REST APIs (replace with your real contact)
 SEC_USER_AGENT="CrowdVsCash/0.1 (your-email@example.com)"
 WIKI_USER_AGENT="CrowdVsCash/0.1 (https://github.com/you/crowd-vs-cash; your-email@example.com)"
@@ -68,12 +74,12 @@ WIKI_USER_AGENT="CrowdVsCash/0.1 (https://github.com/you/crowd-vs-cash; your-ema
 # Finnhub (https://finnhub.io/register): analyst ratings, earnings estimates/surprises, quotes, valuation ratios, company news
 # FINNHUB_API_KEY=""
 # CVC_ENABLE_SEEKING_ALPHA=1
-"@ | Set-Content -Path $EnvExample -Encoding UTF8
+"@
+[System.IO.File]::WriteAllText($EnvExample, $EnvExampleContent, [System.Text.UTF8Encoding]::new($false))
 
 $EnvFile = Join-Path $DataDir ".env"
 if (-not (Test-Path $EnvFile)) {
     Copy-Item $EnvExample $EnvFile
-    $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     & icacls $EnvFile /inheritance:r /grant:r "${CurrentUser}:(R,W)" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "failed to restrict permissions on $EnvFile"
@@ -85,7 +91,7 @@ if (-not (Test-Path $EnvFile)) {
 $StageSuffix = [System.IO.Path]::GetRandomFileName()
 $StageDir = Join-Path ([System.IO.Path]::GetTempPath()) "crowd-vs-cash-plugin-stage-$StageSuffix"
 New-Item -ItemType Directory -Path $StageDir | Out-Null
-foreach ($item in @('plugin.json','mcp.json','.mcp.json','.claude-plugin','gemini-extension.json','rules','skills','README.md')) {
+foreach ($item in @('plugin.json','mcp.json','.mcp.json','.claude-plugin','gemini-extension.json','rules','skills','README.md','cvc_banner.jpg')) {
     $src = Join-Path $RepoRoot $item
     if (Test-Path $src) {
         Copy-Item $src -Destination (Join-Path $StageDir $item) -Recurse -Force

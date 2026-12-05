@@ -109,6 +109,24 @@ pub async fn search_markets(
                 TTL_SEARCH_SECS,
                 false,
             ),
+            |body| {
+                let value: serde_json::Value =
+                    parse_source_json("polymarket", "Gamma search JSON", body)?;
+                let has_results = ["events", "markets"].iter().any(|key| {
+                    value
+                        .get(*key)
+                        .and_then(serde_json::Value::as_array)
+                        .is_some()
+                });
+                if has_results {
+                    Ok(())
+                } else {
+                    Err(CvcError::source(
+                        "polymarket",
+                        "Gamma search response has no events or markets array",
+                    ))
+                }
+            },
         )
         .await;
 
@@ -136,6 +154,7 @@ pub async fn search_markets(
                 TTL_SEARCH_SECS,
                 false,
             ),
+            |body| parse_gamma_events_filtered(body, q_trim).map(|_| ()),
         )
         .await?;
 
@@ -155,7 +174,10 @@ pub async fn fetch_market_quote(
     let (token_id, meta_prob, volume_usd, mut spread) = if external_id.len() > 20
         && external_id.chars().all(|c| c.is_ascii_digit())
     {
-        let url = format!("{GAMMA_BASE}/markets?clob_token_ids={external_id}");
+        let url = format!(
+            "{GAMMA_BASE}/markets?clob_token_ids={}",
+            urlencoding::encode(external_id)
+        );
         let cache_key = format!("poly:gamma_tok:{external_id}");
         match resolve_gamma_market_by_url(clients, db, &cache_key, &url, external_id, force_refresh)
             .await
@@ -173,7 +195,10 @@ pub async fn fetch_market_quote(
     // Fetch live CLOB buy/midpoint price if we have a token_id
     let mut yes_prob = meta_prob;
     if !token_id.is_empty() {
-        let price_url = format!("{CLOB_BASE}/price?token_id={token_id}&side=buy");
+        let price_url = format!(
+            "{CLOB_BASE}/price?token_id={}&side=buy",
+            urlencoding::encode(&token_id)
+        );
         let cache_key = format!("poly:clob_price:{token_id}");
         if let Ok((body, _)) = clients
             .cached_get(
@@ -187,6 +212,17 @@ pub async fn fetch_market_quote(
                     TTL_QUOTE_SECS,
                     force_refresh,
                 ),
+                |body| {
+                    let resp: ClobPriceResp =
+                        parse_source_json("polymarket", "CLOB price JSON", body)?;
+                    resp.price
+                        .and_then(|price| price.parse::<f64>().ok())
+                        .filter(|price| price.is_finite())
+                        .map(|_| ())
+                        .ok_or_else(|| {
+                            CvcError::source("polymarket", "CLOB price is missing or invalid")
+                        })
+                },
             )
             .await
             && let Ok(resp) = serde_json::from_str::<ClobPriceResp>(&body)
@@ -196,7 +232,10 @@ pub async fn fetch_market_quote(
         }
 
         if spread.is_none() {
-            let spread_url = format!("{CLOB_BASE}/spread?token_id={token_id}");
+            let spread_url = format!(
+                "{CLOB_BASE}/spread?token_id={}",
+                urlencoding::encode(&token_id)
+            );
             let spread_key = format!("poly:clob_spread:{token_id}");
             if let Ok((body, _)) = clients
                 .cached_get(
@@ -210,6 +249,11 @@ pub async fn fetch_market_quote(
                         TTL_QUOTE_SECS,
                         force_refresh,
                     ),
+                    |body| {
+                        parse_clob_spread_json(body).map(|_| ()).ok_or_else(|| {
+                            CvcError::source("polymarket", "CLOB spread is missing or invalid")
+                        })
+                    },
                 )
                 .await
             {
@@ -252,7 +296,7 @@ async fn resolve_gamma_market(
     force_refresh: bool,
 ) -> Result<GammaMarketQuoteFields> {
     let url = if slug_or_id.chars().all(|c| c.is_ascii_digit()) {
-        format!("{GAMMA_BASE}/markets/{slug_or_id}")
+        format!("{GAMMA_BASE}/markets/{}", urlencoding::encode(slug_or_id))
     } else {
         format!(
             "{GAMMA_BASE}/markets?slug={}",
@@ -277,6 +321,17 @@ async fn resolve_gamma_market_by_url(
             &clients.default_http,
             Some(&clients.poly_limiter),
             FetchSpec::new("polymarket", cache_key, url, TTL_QUOTE_SECS, force_refresh),
+            |body| {
+                let (token_id, prob, _, _) = parse_gamma_market_quote_json(body, label)?;
+                if token_id.is_empty() && prob.is_none() {
+                    Err(CvcError::source(
+                        "polymarket",
+                        format!("no market found for {label}"),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
         )
         .await?;
 
@@ -319,7 +374,10 @@ async fn fetch_clob_deltas(
     current_prob: f64,
     force_refresh: bool,
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
-    let url = format!("{CLOB_BASE}/prices-history?market={token_id}&interval=1m&fidelity=60");
+    let url = format!(
+        "{CLOB_BASE}/prices-history?market={}&interval=1m&fidelity=60",
+        urlencoding::encode(token_id)
+    );
     let cache_key = format!("poly:hist:{token_id}");
     let (body, _) = match clients
         .cached_get(
@@ -333,6 +391,18 @@ async fn fetch_clob_deltas(
                 TTL_QUOTE_SECS,
                 force_refresh,
             ),
+            |body| {
+                let resp: ClobHistoryResp =
+                    parse_source_json("polymarket", "CLOB history JSON", body)?;
+                if resp.history.is_some() {
+                    Ok(())
+                } else {
+                    Err(CvcError::source(
+                        "polymarket",
+                        "CLOB history is missing its history array",
+                    ))
+                }
+            },
         )
         .await
     {
@@ -356,16 +426,21 @@ async fn fetch_clob_deltas(
     }
 
     let now = Utc::now().timestamp();
-    let d1 = nearest_prob_before(&pts, now - 86_400).map(|old| current_prob - old);
-    let d7 = nearest_prob_before(&pts, now - 7 * 86_400).map(|old| current_prob - old);
-    let d14 = nearest_prob_before(&pts, now - 14 * 86_400).map(|old| current_prob - old);
+    let d1 = nearest_prob_before(&pts, now - 86_400, 12 * 3_600).map(|old| current_prob - old);
+    let d7 = nearest_prob_before(&pts, now - 7 * 86_400, 3 * 86_400).map(|old| current_prob - old);
+    let d14 =
+        nearest_prob_before(&pts, now - 14 * 86_400, 3 * 86_400).map(|old| current_prob - old);
     (d1, d7, d14)
 }
 
-fn nearest_prob_before(pts: &[ClobHistoryPoint], target_ts: i64) -> Option<f64> {
+fn nearest_prob_before(
+    pts: &[ClobHistoryPoint],
+    target_ts: i64,
+    tolerance_secs: i64,
+) -> Option<f64> {
     pts.iter()
         .min_by_key(|pt| (pt.t - target_ts).abs())
-        .filter(|pt| (pt.t - target_ts).abs() <= 3 * 86_400)
+        .filter(|pt| (pt.t - target_ts).abs() <= tolerance_secs)
         .map(|pt| pt.p)
 }
 
@@ -498,4 +573,31 @@ fn extract_first_string(val: &Option<serde_json::Value>) -> Option<String> {
 
 fn extract_volume(m: &GammaMarket) -> Option<f64> {
     m.volume_num.or_else(|| parse_json_f64(m.volume.as_ref()))
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::{ClobHistoryPoint, nearest_prob_before};
+
+    #[test]
+    fn recent_single_point_cannot_become_its_own_24h_baseline() {
+        let now = 1_800_000_000;
+        let recent = [ClobHistoryPoint {
+            t: now - 300,
+            p: 0.5,
+        }];
+        assert_eq!(nearest_prob_before(&recent, now - 86_400, 12 * 3_600), None);
+        let valid = [ClobHistoryPoint {
+            t: now - 86_400,
+            p: 0.4,
+        }];
+        assert_eq!(
+            nearest_prob_before(&valid, now - 86_400, 12 * 3_600),
+            Some(0.4)
+        );
+        assert_eq!(
+            nearest_prob_before(&recent, now - 7 * 86_400, 3 * 86_400),
+            None
+        );
+    }
 }

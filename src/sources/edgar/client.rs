@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use chrono::{Duration, Utc};
 use serde::Deserialize;
@@ -19,7 +20,7 @@ use super::{
     FilingIndexEntry, MAX_8K_SUMMARIES_PER_SYNC, MAX_EX99_1_SLICE_BYTES, MAX_FORM4_XML_FETCHES,
     MAX_ISSUER_FORM4_FILINGS, MAX_OVERFLOW_SUBMISSION_FILES, RecentFilings, SEC_TICKERS_URL,
     SubmissionsResp, TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_SUBMISSIONS_SECS, TTL_TICKERS_SECS,
-    TTL_XBRL_SECS, flatten_recent_filings,
+    TTL_XBRL_SECS, flatten_recent_filings, sec_path_filename,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -27,6 +28,25 @@ struct SecTickerEntry {
     cik_str: u64,
     ticker: String,
     title: String,
+}
+
+struct SecTickerLookup {
+    body_hash: blake3::Hash,
+    entries: HashMap<String, (u64, String)>,
+}
+
+static SEC_TICKER_LOOKUP: OnceLock<Mutex<Option<SecTickerLookup>>> = OnceLock::new();
+
+fn lookup_sec_ticker(
+    entries: &HashMap<String, (u64, String)>,
+    symbol: &str,
+) -> Option<(String, String)> {
+    let needle = symbol.trim().to_uppercase();
+    let needle_dash = needle.replace('.', "-");
+    entries
+        .get(&needle)
+        .or_else(|| entries.get(&needle_dash))
+        .map(|(cik, title)| (format!("{cik:010}"), title.clone()))
 }
 
 /// Resolves a US equity ticker to `(10-digit zero-padded CIK, company name)`.
@@ -47,25 +67,46 @@ pub async fn resolve_cik_and_name(
                 TTL_TICKERS_SECS,
                 false,
             ),
+            |body| {
+                let map: HashMap<String, SecTickerEntry> =
+                    parse_source_json("edgar", "company_tickers.json", body)?;
+                if map.is_empty() {
+                    Err(crate::error::CvcError::source(
+                        "edgar",
+                        "company_tickers.json is empty",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
         )
         .await?;
 
+    let body_hash = blake3::hash(body.as_bytes());
+    let cache = SEC_TICKER_LOOKUP.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.body_hash == body_hash
+    {
+        return Ok(lookup_sec_ticker(&cached.entries, symbol));
+    }
+
     let map: HashMap<String, SecTickerEntry> =
         parse_source_json("edgar", "company_tickers.json", &body)?;
-
-    let needle = symbol.trim().to_uppercase();
-    let needle_dash = needle.replace('.', "-");
-    for entry in map.values() {
-        if entry.ticker.eq_ignore_ascii_case(&needle)
-            || entry.ticker.eq_ignore_ascii_case(&needle_dash)
-        {
-            return Ok(Some((
-                format!("{:010}", entry.cik_str),
-                entry.title.clone(),
-            )));
-        }
+    let entries = map
+        .into_values()
+        .flat_map(|entry| {
+            let ticker = entry.ticker.to_uppercase();
+            let dashed = ticker.replace('.', "-");
+            let value = (entry.cik_str, entry.title);
+            [(ticker, value.clone()), (dashed, value)]
+        })
+        .collect();
+    let result = lookup_sec_ticker(&entries, symbol);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(SecTickerLookup { body_hash, entries });
     }
-    Ok(None)
+    Ok(result)
 }
 
 /// Syncs Form 4 open-market insider transactions (`P` and `S` codes) from the last 90 days
@@ -92,6 +133,9 @@ pub async fn sync_form4_transactions(
                 TTL_SUBMISSIONS_SECS,
                 force_refresh,
             ),
+            |body| {
+                parse_source_json::<SubmissionsResp>("edgar", "submissions JSON", body).map(|_| ())
+            },
         )
         .await?;
 
@@ -119,8 +163,12 @@ pub async fn sync_form4_transactions(
             {
                 continue;
             }
-            let ov_url = format!("https://data.sec.gov/submissions/{}", f.name.trim());
-            let ov_key = format!("sec:submissions:ov:{}", f.name.trim());
+            let Some(file_name) = sec_path_filename(&f.name) else {
+                tracing::warn!(name = %f.name, "skipping unsafe SEC overflow filename");
+                continue;
+            };
+            let ov_url = format!("https://data.sec.gov/submissions/{file_name}");
+            let ov_key = format!("sec:submissions:ov:{file_name}");
             overflow_fetched += 1;
             if let Ok((ov_body, _)) = clients
                 .cached_get(
@@ -128,6 +176,11 @@ pub async fn sync_form4_transactions(
                     &clients.sec_http,
                     Some(&clients.sec_limiter),
                     FetchSpec::new("edgar", &ov_key, &ov_url, TTL_SUBMISSIONS_SECS, false),
+                    |body| {
+                        serde_json::from_str::<RecentFilings>(body)
+                            .map(|_| ())
+                            .map_err(crate::error::CvcError::from)
+                    },
                 )
                 .await
                 && let Ok(ov_recent) = serde_json::from_str::<RecentFilings>(&ov_body)
@@ -166,8 +219,9 @@ pub async fn sync_form4_transactions(
 
         let acc = entry.accession_number.as_str();
         let acc_nodashes = acc.replace('-', "");
-        let raw_doc = entry.primary_document.as_str();
-        let xml_doc = raw_doc.rsplit('/').next().unwrap_or(raw_doc);
+        let Some(xml_doc) = sec_path_filename(&entry.primary_document) else {
+            continue;
+        };
         if !xml_doc.to_lowercase().ends_with(".xml") {
             continue;
         }
@@ -183,6 +237,7 @@ pub async fn sync_form4_transactions(
                 &clients.sec_http,
                 Some(&clients.sec_limiter),
                 FetchSpec::new("edgar", &doc_cache_key, &doc_url, TTL_FORM4_XML_SECS, false),
+                |_| Ok(()),
             )
             .await
         {
@@ -263,9 +318,11 @@ async fn enrich_recent_8k_summaries(
 
         let acc = entry.accession_number.as_str();
         let acc_nodashes = acc.replace('-', "");
+        let Some(primary_doc) = sec_path_filename(&entry.primary_document) else {
+            continue;
+        };
         let primary_url = format!(
-            "https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{}",
-            entry.primary_document
+            "https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{primary_doc}"
         );
         let cache_key = format!("sec:8k_primary:{acc}");
         summarized += 1;
@@ -276,6 +333,7 @@ async fn enrich_recent_8k_summaries(
                 &clients.sec_http,
                 Some(&clients.sec_limiter),
                 FetchSpec::new("edgar_8k", &cache_key, &primary_url, TTL_8K_DOC_SECS, false),
+                |_| Ok(()),
             )
             .await
         else {
@@ -299,7 +357,9 @@ async fn enrich_recent_8k_summaries(
         let mut final_summary: Option<(String, &'static str)> = None;
 
         if needs_exhibit && let Some(ex_href) = find_exhibit_99_1_href(&html) {
-            let ex_doc = ex_href.rsplit('/').next().unwrap_or(&ex_href);
+            let Some(ex_doc) = sec_path_filename(&ex_href) else {
+                continue;
+            };
             if ex_doc.to_lowercase().ends_with(".htm") || ex_doc.to_lowercase().ends_with(".html") {
                 let ex_url = format!(
                     "https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{ex_doc}"
@@ -311,6 +371,7 @@ async fn enrich_recent_8k_summaries(
                         &clients.sec_http,
                         Some(&clients.sec_limiter),
                         FetchSpec::new("edgar_8k", &ex_key, &ex_url, TTL_8K_DOC_SECS, false),
+                        |_| Ok(()),
                     )
                     .await
                 {
@@ -355,6 +416,17 @@ pub async fn sync_xbrl_company_facts(
             &clients.sec_http,
             Some(&clients.sec_limiter),
             FetchSpec::new("edgar_xbrl", &cache_key, &url, TTL_XBRL_SECS, force_refresh),
+            |body| {
+                let root: serde_json::Value =
+                    parse_source_json("edgar_xbrl", "XBRL companyfacts JSON", body)?;
+                if root.get("facts").is_none() {
+                    return Err(crate::error::CvcError::source(
+                        "edgar_xbrl",
+                        "companyfacts response has no facts object",
+                    ));
+                }
+                parse_xbrl_company_facts_json(body, symbol).map(|_| ())
+            },
         )
         .await?;
 
@@ -362,4 +434,32 @@ pub async fn sync_xbrl_company_facts(
     let n = rows.len();
     db.upsert_sec_xbrl_quarters(&rows).await?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod ticker_lookup_tests {
+    use std::collections::HashMap;
+
+    use super::lookup_sec_ticker;
+
+    #[test]
+    fn sec_lookup_supports_dot_and_dash_share_classes() {
+        let entries = HashMap::from([
+            (
+                "BRK.B".to_string(),
+                (123_u64, "Berkshire Hathaway".to_string()),
+            ),
+            (
+                "BRK-B".to_string(),
+                (123_u64, "Berkshire Hathaway".to_string()),
+            ),
+        ]);
+        for symbol in ["BRK.B", "BRK-B", "brk.b"] {
+            assert_eq!(
+                lookup_sec_ticker(&entries, symbol),
+                Some(("0000000123".to_string(), "Berkshire Hathaway".to_string()))
+            );
+        }
+        assert_eq!(lookup_sec_ticker(&entries, "MISSING"), None);
+    }
 }

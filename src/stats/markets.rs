@@ -52,7 +52,7 @@ pub struct LinkedMarketStats {
 )]
 pub struct PredictionMarketsStats {
     #[schemars(
-        description = "Hygiene status: ok, thin (all linked contracts have <$10k volume, >10pp spread, or missing quote), or missing (no contracts linked)."
+        description = "Hygiene status: ok, thin (all linked contracts have thin/unknown volume or spread, or missing quote), or missing (no contracts linked)."
     )]
     pub status: MetricStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,7 +67,7 @@ pub struct PredictionMarketsStats {
     pub linked_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Largest absolute 7-day YES probability move across linked contracts (percentage points)."
+        description = "Largest absolute 7-day YES probability move across liquid linked contracts with known volume and spread (percentage points)."
     )]
     pub max_abs_delta_7d_pp: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,22 +104,12 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
 
     let max_abs_delta_7d_pp = markets
         .iter()
+        .filter(|m| is_liquid_quote(m))
         .filter_map(|m| m.delta_7d_pp.map(f64::abs))
         .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
         .map(round2);
 
-    let has_liquid_quote = markets.iter().any(|m| {
-        let quoted = m.yes_prob_pct.is_some();
-        let liquid = m
-            .volume_usd
-            .map(|v| v >= PREDICTION_MIN_LIQUIDITY_USD)
-            .unwrap_or(true);
-        let tight = m
-            .spread_pp
-            .map(|s| s <= PREDICTION_MAX_SPREAD_PP)
-            .unwrap_or(true);
-        quoted && liquid && tight
-    });
+    let has_liquid_quote = markets.iter().any(is_liquid_quote);
 
     let (status, reason) = if has_liquid_quote {
         (MetricStatus::Ok, None)
@@ -127,7 +117,7 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
         (
             MetricStatus::Thin,
             Some(
-                "linked contracts have thin liquidity (<$10k volume), wide spread (>10pp), or missing quotes"
+                "linked contracts have thin/unknown liquidity or spread, or missing quotes"
                     .to_string(),
             ),
         )
@@ -174,6 +164,13 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
         )),
         candidate_markets: None,
     }
+}
+
+fn is_liquid_quote(m: &LinkedMarketStats) -> bool {
+    m.yes_prob_pct.is_some()
+        && m.volume_usd
+            .is_some_and(|v| v >= PREDICTION_MIN_LIQUIDITY_USD)
+        && m.spread_pp.is_some_and(|s| s <= PREDICTION_MAX_SPREAD_PP)
 }
 
 /// Attaches up to `max_items` auto-discovered unlinked prediction-market candidates to a

@@ -33,6 +33,7 @@ pub async fn sync_google_news_rss(
                 TTL_SOCIAL_SECS,
                 force_refresh,
             ),
+            |_| Ok(()),
         )
         .await?;
 
@@ -60,6 +61,7 @@ pub async fn sync_yahoo_finance_rss(
             &clients.default_http,
             Some(&clients.social_limiter),
             FetchSpec::new("yahoo", &cache_key, &url, TTL_SOCIAL_SECS, force_refresh),
+            |_| Ok(()),
         )
         .await?;
 
@@ -93,6 +95,7 @@ pub async fn sync_seeking_alpha_rss(
                 TTL_SOCIAL_SECS,
                 force_refresh,
             ),
+            |_| Ok(()),
         )
         .await?;
 
@@ -196,7 +199,10 @@ pub fn parse_rss_feed(
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(e) => {
+                tracing::warn!(source = source_name, error = %e, "stopping malformed RSS parse");
+                break;
+            }
             _ => {}
         }
         buf.clear();

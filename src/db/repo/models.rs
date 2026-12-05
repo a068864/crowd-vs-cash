@@ -156,6 +156,7 @@ pub struct CompanyValuationRecord {
     pub pe_ttm: Option<f64>,
     pub forward_pe: Option<f64>,
     pub pb_annual: Option<f64>,
+    /// Legacy column name; stores equity P/FCF, never EV/FCF.
     pub ev_to_fcf_ttm: Option<f64>,
     pub ev_to_ebitda_ttm: Option<f64>,
     pub operating_margin_ttm_pct: Option<f64>,

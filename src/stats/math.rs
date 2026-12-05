@@ -1,3 +1,5 @@
+use chrono::NaiveDate;
+
 /// Computes empirical median of a non-empty slice of finite f64 values.
 pub fn median(values: &[f64]) -> Option<f64> {
     let mut clean: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
@@ -49,6 +51,35 @@ pub fn rolling_means(values: &[f64], window: usize) -> Vec<f64> {
     values
         .windows(window)
         .map(|w| w.iter().sum::<f64>() / window as f64)
+        .collect()
+}
+
+/// Rolling means over dated observations, rejecting duplicate, invalid, or overly distant dates.
+pub fn rolling_dated_means(values: &[(&str, f64)], window: usize, max_gap_days: i64) -> Vec<f64> {
+    if window == 0 || values.len() < window {
+        return Vec::new();
+    }
+    values
+        .windows(window)
+        .filter_map(|window_values| {
+            let mut previous = None;
+            for (date, _) in window_values {
+                let current = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+                if previous.is_some_and(|prev: NaiveDate| {
+                    let gap = (current - prev).num_days();
+                    gap <= 0 || gap > max_gap_days
+                }) {
+                    return None;
+                }
+                previous = Some(current);
+            }
+            mean(
+                &window_values
+                    .iter()
+                    .map(|(_, value)| *value)
+                    .collect::<Vec<_>>(),
+            )
+        })
         .collect()
 }
 

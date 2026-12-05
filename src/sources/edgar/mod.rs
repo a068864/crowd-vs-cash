@@ -74,6 +74,16 @@ struct FilingIndexEntry {
     primary_doc_description: String,
 }
 
+fn sec_path_filename(raw: &str) -> Option<&str> {
+    let name = raw.trim().rsplit(['/', '\\']).next()?;
+    (!name.is_empty()
+        && !matches!(name, "." | "..")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '?' | '#')))
+    .then_some(name)
+}
+
 fn flatten_recent_filings(recent: &RecentFilings) -> Vec<FilingIndexEntry> {
     let total = recent
         .form
@@ -101,4 +111,18 @@ fn flatten_recent_filings(recent: &RecentFilings) -> Vec<FilingIndexEntry> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::sec_path_filename;
+
+    #[test]
+    fn sec_filenames_are_reduced_to_safe_path_components() {
+        assert_eq!(sec_path_filename("folder/form4.xml"), Some("form4.xml"));
+        assert_eq!(sec_path_filename("..\\form8k.htm"), Some("form8k.htm"));
+        for unsafe_name in ["..", ".", "", "report.htm?x=1", "report.htm#x"] {
+            assert_eq!(sec_path_filename(unsafe_name), None);
+        }
+    }
 }

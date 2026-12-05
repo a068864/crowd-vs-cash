@@ -72,7 +72,7 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Batch-refresh watchlist caches (useful for OS cron or /schedule)
+    /// Batch-refresh watchlist caches; explicit new symbols are added to the watchlist
     Sync {
         symbols: Vec<String>,
         #[arg(long)]
@@ -110,7 +110,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             refresh,
             json,
         } => {
-            let d = service.analyze_ticker(&symbol, refresh).await?;
+            let d = Box::pin(service.analyze_ticker(&symbol, refresh)).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&d)?);
             } else {
@@ -307,7 +307,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             } else {
                 Some(symbols)
             };
-            let report = service.sync_and_status(sym_opt, false).await?;
+            let report = Box::pin(service.sync_and_status(sym_opt, false)).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -322,7 +322,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Status { json } => {
-            let report = service.sync_and_status(None, true).await?;
+            let report = Box::pin(service.sync_and_status(None, true)).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -448,14 +448,16 @@ fn print_dossier(d: &crate::service::TickerDossier) {
         for row in &surp.rows {
             println!(
                 "  - {} | actual {} vs est {} | surprise {}%",
-                row.first().and_then(|v| v.as_str()).unwrap_or("-"),
-                row.get(3)
+                surp.cell(row, "period")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-"),
+                surp.cell(row, "actual_eps_usd")
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "-".into()),
-                row.get(4)
+                surp.cell(row, "estimate_eps_usd")
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "-".into()),
-                row.get(6)
+                surp.cell(row, "surprise_pct")
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "-".into()),
             );
@@ -583,13 +585,19 @@ fn print_dossier(d: &crate::service::TickerDossier) {
         for row in &tbl.rows {
             println!(
                 "  - [{}] {} ({}) | YES={}% | d7={}pp",
-                row.first().and_then(|v| v.as_str()).unwrap_or("-"),
-                row.get(2).and_then(|v| v.as_str()).unwrap_or("-"),
-                row.get(3).and_then(|v| v.as_str()).unwrap_or("-"),
-                row.get(4)
+                tbl.cell(row, "venue")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-"),
+                tbl.cell(row, "title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-"),
+                tbl.cell(row, "relation")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-"),
+                tbl.cell(row, "yes_prob_pct")
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "-".into()),
-                row.get(6)
+                tbl.cell(row, "delta_7d_pp")
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "-".into()),
             );
@@ -603,15 +611,26 @@ fn print_dossier(d: &crate::service::TickerDossier) {
         for row in &cand_tbl.rows {
             println!(
                 "  - [{}] {} | YES={}% | vol=${} | via={}",
-                row.first().and_then(|v| v.as_str()).unwrap_or("-"),
-                row.get(2).and_then(|v| v.as_str()).unwrap_or("-"),
-                row.get(3)
+                cand_tbl
+                    .cell(row, "venue")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-"),
+                cand_tbl
+                    .cell(row, "title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-"),
+                cand_tbl
+                    .cell(row, "yes_prob_pct")
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "-".into()),
-                row.get(4)
+                cand_tbl
+                    .cell(row, "volume_usd")
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "-".into()),
-                row.get(5).and_then(|v| v.as_str()).unwrap_or("-"),
+                cand_tbl
+                    .cell(row, "matched_query")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-"),
             );
         }
     } else {
@@ -626,8 +645,12 @@ fn print_dossier(d: &crate::service::TickerDossier) {
         for row in tbl.rows.iter().take(5) {
             println!(
                 "  - {} {}",
-                row.first().and_then(|v| v.as_str()).unwrap_or("-"),
-                row.get(1).and_then(|v| v.as_str()).unwrap_or("-")
+                tbl.cell(row, "date")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-"),
+                tbl.cell(row, "summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
             );
         }
     }
@@ -639,10 +662,26 @@ fn print_dossier(d: &crate::service::TickerDossier) {
         for row in d.untrusted_text.headlines.rows.iter().take(6) {
             println!(
                 "  - [{}] {} [{}] {}",
-                row.first().and_then(|v| v.as_str()).unwrap_or("-"),
-                row.get(1).and_then(|v| v.as_str()).unwrap_or("-"),
-                row.get(2).and_then(|v| v.as_str()).unwrap_or("-"),
-                row.get(3).and_then(|v| v.as_str()).unwrap_or("-")
+                d.untrusted_text
+                    .headlines
+                    .cell(row, "id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-"),
+                d.untrusted_text
+                    .headlines
+                    .cell(row, "date")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-"),
+                d.untrusted_text
+                    .headlines
+                    .cell(row, "source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-"),
+                d.untrusted_text
+                    .headlines
+                    .cell(row, "text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
             );
         }
     }
@@ -685,6 +724,20 @@ fn fmt_opt_pctl(v: Option<f64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_table_cells_follow_column_names() {
+        let table = crate::stats::CompactTable::new(
+            &["second", "first"],
+            vec![vec![serde_json::json!(2), serde_json::json!(1)]],
+        );
+        assert_eq!(
+            table.cell(&table.rows[0], "first"),
+            Some(&serde_json::json!(1))
+        );
+        assert_eq!(table.cell(&table.rows[0], "missing"), None);
+        assert_eq!(table.cell(&[], "first"), None);
+    }
 
     #[test]
     fn parses_scan_sort_limit_and_output_flags() {

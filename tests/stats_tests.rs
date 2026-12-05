@@ -23,12 +23,15 @@ use crowd_vs_cash::stats::{
 };
 
 fn synthetic_daily_rows(days: usize) -> Vec<DailyMetricRow> {
+    let end = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
     (0..days)
         .map(|i| {
             let is_tail = i >= days.saturating_sub(7);
             DailyMetricRow {
                 symbol: "NVDA".to_string(),
-                trade_date: format!("2026-{:02}-{:02}", 9 + (i / 28), (i % 28) + 1),
+                trade_date: (end - Duration::days((days - 1 - i) as i64))
+                    .format("%Y-%m-%d")
+                    .to_string(),
                 wiki_views: Some(if is_tail {
                     90_000
                 } else {
@@ -173,6 +176,51 @@ fn empirical_percentiles_and_flags_work_without_composite_weights() {
     assert!(flags.contains(&"finra_short_top_decile".to_string()));
     assert!(flags.contains(&"insider_cluster_buying".to_string()));
     assert!(flags.contains(&"odds_sharp_move".to_string()));
+}
+
+#[test]
+fn prediction_markets_require_known_liquidity_and_spread_for_moves() {
+    let market = |volume, spread, delta| LinkedMarketStats {
+        venue: "kalshi".into(),
+        external_id: "KXTEST".into(),
+        title: "Test".into(),
+        relation: "macro".into(),
+        yes_prob_pct: Some(50.0),
+        delta_24h_pp: None,
+        delta_7d_pp: delta,
+        delta_14d_pp: None,
+        volume_usd: volume,
+        spread_pp: spread,
+        as_of_utc: None,
+    };
+
+    let boundary =
+        compute_prediction_markets_stats(&[market(Some(10_000.0), Some(10.0), Some(12.0))]);
+    assert_eq!(boundary.status, MetricStatus::Ok);
+    assert_eq!(boundary.max_abs_delta_7d_pp, Some(12.0));
+
+    for missing in [
+        market(None, Some(2.0), Some(12.0)),
+        market(Some(20_000.0), None, Some(12.0)),
+    ] {
+        let stats = compute_prediction_markets_stats(&[missing]);
+        assert_eq!(stats.status, MetricStatus::Thin);
+        assert_eq!(stats.max_abs_delta_7d_pp, None);
+    }
+
+    let mixed = compute_prediction_markets_stats(&[
+        market(Some(20_000.0), Some(2.0), Some(3.0)),
+        market(None, None, Some(25.0)),
+    ]);
+    assert_eq!(mixed.status, MetricStatus::Ok);
+    assert_eq!(mixed.max_abs_delta_7d_pp, Some(3.0));
+    let flags = compute_empirical_flags(
+        &compute_wiki_stats(&[], None, "X", "X"),
+        &compute_finra_short_stats(&[]),
+        &compute_insider_stats(&[], true, 0),
+        &mixed,
+    );
+    assert!(!flags.contains(&"odds_sharp_move".to_string()));
 }
 
 #[test]
@@ -536,7 +584,7 @@ async fn sqlite_migrations_snapshot_diff_and_untrusted_text_last_work() {
 
     // End-to-end dossier build: first scan has null diff, second scan diffs against SQLite snapshot,
     // no linked markets -> status=missing, and `untrusted_text` is the LAST JSON key.
-    let cfg = AppConfig::load();
+    let cfg = AppConfig::default();
     let clients = SourceClients::new(&cfg).unwrap();
     let svc = CvcService::from_parts(cfg, db, clients);
 
@@ -1144,6 +1192,58 @@ fn wikipedia_obituary_spike_is_suppressed_without_financial_co_movement() {
 }
 
 #[test]
+fn wiki_ratio_trigger_and_suppression_match_the_documented_threshold() {
+    let rows = synthetic_daily_rows(60);
+    let mut wiki = compute_wiki_stats(&rows, Some("Nvidia".into()), "NVDA", "Nvidia");
+    wiki.percentile_90d = Some(50.0);
+    wiki.ratio_7d_to_90d_median = Some(1.75);
+    wiki.spike_context = Some(WikiSpikeContext::ConfirmedFinancial);
+    let finra = compute_finra_short_stats(&[]);
+    let insiders = compute_insider_stats(&[], true, 0);
+    let markets = compute_prediction_markets_stats(&[]);
+
+    let flags = compute_empirical_flags(&wiki, &finra, &insiders, &markets);
+    assert!(flags.contains(&"wiki_attention_spike".to_string()));
+
+    wiki.spike_context = Some(WikiSpikeContext::ObituaryOrBiography);
+    let suppressed = compute_empirical_flags(&wiki, &finra, &insiders, &markets);
+    assert!(!suppressed.contains(&"wiki_attention_spike".to_string()));
+}
+
+#[test]
+fn dated_rolling_windows_reject_missing_latest_periods() {
+    let anchor = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    let mut rows: Vec<DailyMetricRow> = (0..29)
+        .map(|i| DailyMetricRow {
+            symbol: "GAP".into(),
+            trade_date: (anchor - Duration::days(59 - i))
+                .format("%Y-%m-%d")
+                .to_string(),
+            wiki_views: Some(100),
+            finra_short_vol: Some(40.0),
+            finra_total_vol: Some(100.0),
+            finra_short_ratio: Some(0.4),
+            updated_at: 0,
+        })
+        .collect();
+    rows.push(DailyMetricRow {
+        trade_date: anchor.format("%Y-%m-%d").to_string(),
+        wiki_views: Some(10_000),
+        ..rows[0].clone()
+    });
+
+    let wiki = compute_wiki_stats(&rows, Some("Gap_Corp".into()), "GAP", "Gap Corp");
+    assert_eq!(wiki.status, MetricStatus::Thin);
+    assert_eq!(wiki.avg_7d_views_per_day, None);
+    assert_eq!(wiki.percentile_90d, None);
+
+    let finra = compute_finra_short_stats(&rows);
+    assert_eq!(finra.status, MetricStatus::Thin);
+    assert_eq!(finra.avg_10d_short_pct, None);
+    assert_eq!(finra.percentile_90d, None);
+}
+
+#[test]
 fn finra_calendar_handles_post_2027_holidays_and_eastern_dst() {
     for date in [
         (2028, 1, 17),
@@ -1343,8 +1443,7 @@ fn finnhub_company_news_filters_off_topic_headlines() {
 #[tokio::test]
 async fn scan_watchlist_and_dossier_share_flags_prune_cache_and_reject_manifold() {
     let db = Db::open_in_memory().await.unwrap();
-    let mut cfg = AppConfig::load();
-    cfg.finnhub_api_key = None;
+    let cfg = AppConfig::default();
     let svc = CvcService {
         clients: SourceClients::new(&cfg).unwrap(),
         config: cfg,
@@ -1461,8 +1560,10 @@ async fn scan_watchlist_and_dossier_share_flags_prune_cache_and_reject_manifold(
 #[tokio::test]
 async fn scan_watchlist_omits_insider_totals_when_metrics_are_missing() {
     let db = Db::open_in_memory().await.unwrap();
-    let mut cfg = AppConfig::load();
-    cfg.db_path = "/home/audit-username/private/data.db".into();
+    let cfg = AppConfig {
+        db_path: "/home/audit-username/private/data.db".into(),
+        ..AppConfig::default()
+    };
     let svc = CvcService {
         clients: SourceClients::new(&cfg).unwrap(),
         config: cfg,
@@ -1572,7 +1673,7 @@ async fn dossier_omits_none_fields_roundtrips_and_skips_unchanged_snapshot_inser
         added_at: 1_796_000_000,
     };
     db.upsert_ticker(&rec).await.unwrap();
-    let cfg = AppConfig::load();
+    let cfg = AppConfig::default();
     let clients = SourceClients::new(&cfg).unwrap();
     let svc = CvcService::from_parts(cfg, db.clone(), clients);
 
@@ -1787,7 +1888,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 1);
+    assert_eq!(user_ver, 3);
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[
@@ -1925,6 +2026,36 @@ fn diluted_share_yoy_matches_fiscal_quarter_and_falls_back_to_annuals() {
 }
 
 #[test]
+fn fiscal_yoy_matching_handles_new_year_shifts_for_shares_and_revenue() {
+    let mut rows = vec![xbrl_row("2026-01-03", "Q4"), xbrl_row("2024-12-28", "Q4")];
+    rows[0].diluted_shares = Some(110.0);
+    rows[0].revenue_usd = Some(110.0);
+    rows[1].diluted_shares = Some(100.0);
+    rows[1].revenue_usd = Some(100.0);
+
+    let valuation = compute_valuation_stats(None, None, &rows);
+    assert_eq!(valuation.net_diluted_share_chg_yoy_pct, Some(10.0));
+    assert_eq!(
+        crowd_vs_cash::stats::compute_sec_fundamentals_stats(&rows).yoy_revenue_growth_pct,
+        Some(10.0)
+    );
+
+    let mut annual = vec![xbrl_row("2026-01-03", "FY"), xbrl_row("2024-12-28", "FY")];
+    annual[0].diluted_shares = Some(120.0);
+    annual[1].diluted_shares = Some(100.0);
+    assert_eq!(
+        compute_valuation_stats(None, None, &annual).net_diluted_share_chg_yoy_pct,
+        Some(20.0)
+    );
+
+    rows[1].fiscal_period = "Q3".into();
+    assert_eq!(
+        compute_valuation_stats(None, None, &rows).net_diluted_share_chg_yoy_pct,
+        None
+    );
+}
+
+#[test]
 fn ttm_sum_prefers_newer_fy_when_q4_is_missing() {
     let mut rows = vec![
         xbrl_row("2026-12-31", "FY"),
@@ -2003,6 +2134,55 @@ fn valuation_5y_percentile_rejects_quarter_invalid_history() {
     assert_eq!(stats.pe_ttm, Some(15.0));
     assert_eq!(stats.pe_ttm_5y_median, None);
     assert_eq!(stats.pe_ttm_5y_pctl, None);
+}
+
+#[test]
+fn valuation_percentiles_use_finnhub_current_values_not_xbrl_fallbacks() {
+    let body = serde_json::json!({
+        "metric": {
+            "marketCapitalization": 1000.0,
+            "pbAnnual": 40.0,
+            "currentEv/ebitdaTTM": 40.0
+        },
+        "series": {"annual": {
+            "pb": [
+                {"period":"2025-12-31","v":10.0},
+                {"period":"2024-12-31","v":20.0},
+                {"period":"2023-12-31","v":30.0},
+                {"period":"2022-12-31","v":40.0}
+            ],
+            "evEbitda": [
+                {"period":"2025-12-31","v":10.0},
+                {"period":"2024-12-31","v":20.0},
+                {"period":"2023-12-31","v":30.0},
+                {"period":"2022-12-31","v":40.0}
+            ]
+        }}
+    })
+    .to_string();
+    let mut cache = finnhub::parse_basic_financials_json(&body, "TEST")
+        .unwrap()
+        .unwrap();
+    let mut row = xbrl_row("2025-12-31", "FY");
+    row.equity_usd = Some(100_000_000.0);
+    row.total_debt_usd = Some(0.0);
+    row.cash_st_inv_usd = Some(0.0);
+    row.operating_income_usd = Some(80_000_000.0);
+    row.da_usd = Some(20_000_000.0);
+
+    let stats = compute_valuation_stats(None, Some(&cache), &[row.clone()]);
+    assert_eq!(stats.pb, Some(10.0));
+    assert_eq!(stats.pb_5y_pctl, Some(87.5));
+    assert_eq!(stats.ev_ebitda, Some(10.0));
+    assert_eq!(stats.ev_ebitda_5y_pctl, Some(87.5));
+
+    cache.pb_annual = None;
+    cache.ev_to_ebitda_ttm = None;
+    let without_current = compute_valuation_stats(None, Some(&cache), &[row]);
+    assert_eq!(without_current.pb_5y_median, Some(25.0));
+    assert_eq!(without_current.pb_5y_pctl, None);
+    assert_eq!(without_current.ev_ebitda_5y_median, Some(25.0));
+    assert_eq!(without_current.ev_ebitda_5y_pctl, None);
 }
 
 #[test]

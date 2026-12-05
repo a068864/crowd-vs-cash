@@ -237,7 +237,7 @@ async fn fetch_finra_prefix(
             let res = clients
                 .fetch_optional_text_with_retry(
                     &clients.default_http,
-                    None,
+                    Some(&clients.finra_limiter),
                     "finra",
                     &cache_key,
                     &url,
@@ -257,7 +257,9 @@ async fn fetch_finra_prefix(
     for (offset, cache_key, ttl, res) in results {
         match res {
             Ok(Some(body)) => {
-                let _ = db.cache_put(&cache_key, &body, ttl).await;
+                if let Err(e) = db.cache_put(&cache_key, &body, ttl).await {
+                    tracing::warn!(cache_key, error = %e, "failed caching FINRA response");
+                }
                 for row in parse_finra_short_vol_txt(&body, Some(wanted)) {
                     batch.push((
                         row.symbol,
@@ -276,7 +278,9 @@ async fn fetch_finra_prefix(
                 } else {
                     TTL_FINRA_MISSING_HIST_SECS
                 };
-                let _ = db.cache_put(&cache_key, "__UNAVAILABLE__", neg_ttl).await;
+                if let Err(e) = db.cache_put(&cache_key, "__UNAVAILABLE__", neg_ttl).await {
+                    tracing::warn!(cache_key, error = %e, "failed caching FINRA negative response");
+                }
             }
             Err(msg) => {
                 net_errors += 1;

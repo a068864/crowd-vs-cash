@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::repo::{CompanyValuationRecord, MarketQuoteRecord, SecXbrlQuarterRecord};
 use crate::sources::finnhub::FinnhubMetricSeries;
-use crate::stats::{MetricStatus, empirical_percentile, median, round2};
+use crate::stats::{MetricStatus, empirical_percentile, find_prior_year_period, median, round2};
 
 use super::VALUATION_MIN_HISTORY_POINTS;
 
@@ -28,7 +28,7 @@ pub struct ValuationStats {
     )]
     pub as_of: Option<String>,
     #[schemars(
-        description = "Upstream sources contributing to valuation figures (e.g. 'sec_xbrl', 'finnhub_metric', 'finnhub_profile2')."
+        description = "Upstream sources contributing to valuation figures (e.g. 'sec_xbrl', 'finnhub')."
     )]
     pub sources: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,29 +268,14 @@ pub fn compute_valuation_stats(
     // YoY diluted share count reduction/dilution %
     let quarterly_yoy = quarterly.first().and_then(|cur| {
         let cur_sh = cur.diluted_shares.filter(|v| *v > 0.0)?;
-        let cur_year: i32 = cur.period_end.get(..4)?.parse().ok()?;
-        let prior = quarterly.iter().skip(1).find(|p| {
-            p.fiscal_period == cur.fiscal_period
-                && p.period_end
-                    .get(..4)
-                    .and_then(|y| y.parse::<i32>().ok())
-                    .map(|py| py == cur_year - 1)
-                    .unwrap_or(false)
-        })?;
+        let prior = find_prior_year_period(cur, quarterly.iter().skip(1).copied())?;
         let prev_sh = prior.diluted_shares.filter(|v| *v > 0.0)?;
         Some(round2(((cur_sh - prev_sh) / prev_sh) * 100.0))
     });
     let net_diluted_share_chg_yoy_pct = quarterly_yoy.or_else(|| {
         let cur = annual.first()?;
         let cur_sh = cur.diluted_shares.filter(|v| *v > 0.0)?;
-        let cur_year: i32 = cur.period_end.get(..4)?.parse().ok()?;
-        let prior = annual.iter().skip(1).find(|p| {
-            p.period_end
-                .get(..4)
-                .and_then(|y| y.parse::<i32>().ok())
-                .map(|py| py == cur_year - 1)
-                .unwrap_or(false)
-        })?;
+        let prior = find_prior_year_period(cur, annual.iter().skip(1).copied())?;
         let prev_sh = prior.diluted_shares.filter(|v| *v > 0.0)?;
         Some(round2(((cur_sh - prev_sh) / prev_sh) * 100.0))
     });
@@ -364,17 +349,21 @@ pub fn compute_valuation_stats(
     } else {
         None
     };
-    let pe_ttm = val_cache
+    let finnhub_pe = val_cache
         .and_then(|v| v.pe_ttm)
         .filter(|v| *v > 0.0 && *v <= 200.0)
-        .map(round2)
-        .or(xbrl_pe);
+        .map(round2);
+    let pe_ttm = finnhub_pe.or(xbrl_pe);
 
     let forward_pe = val_cache
         .and_then(|v| v.forward_pe)
         .filter(|v| *v > 0.0 && *v <= 200.0)
         .map(round2);
 
+    let finnhub_pb = val_cache
+        .and_then(|v| v.pb_annual)
+        .filter(|v| *v > 0.0 && *v <= 200.0)
+        .map(round2);
     let mut pb = None;
     if !is_currency_mismatch && let Some(eq) = equity {
         if eq <= 0.0 {
@@ -388,12 +377,13 @@ pub fn compute_valuation_stats(
         }
     }
     if pb.is_none() && confidence_flag.as_deref() != Some("negative_book_equity") {
-        pb = val_cache
-            .and_then(|v| v.pb_annual)
-            .filter(|v| *v > 0.0 && *v <= 200.0)
-            .map(round2);
+        pb = finnhub_pb;
     }
 
+    let finnhub_ev_ebitda = val_cache
+        .and_then(|v| v.ev_to_ebitda_ttm)
+        .filter(|v| *v > 0.0 && *v <= 200.0)
+        .map(round2);
     let ev_ebitda = if is_financial_sector {
         notes.push("financial/REIT sector excluded from EV/EBITDA".to_string());
         None
@@ -409,12 +399,7 @@ pub fn compute_valuation_stats(
         } else {
             None
         };
-        xbrl_ev_ebitda.or_else(|| {
-            val_cache
-                .and_then(|v| v.ev_to_ebitda_ttm)
-                .filter(|v| *v > 0.0 && *v <= 200.0)
-                .map(round2)
-        })
+        xbrl_ev_ebitda.or(finnhub_ev_ebitda)
     };
 
     let fcf_yield_pct = if !is_currency_mismatch {
@@ -465,10 +450,12 @@ pub fn compute_valuation_stats(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
-    let (pe_ttm_5y_median, pe_ttm_5y_pctl) = compute_series_5y_stats(&series.pe, pe_ttm);
-    let (pb_5y_median, pb_5y_pctl) = compute_series_5y_stats(&series.pb, pb);
-    let (ev_ebitda_5y_median, ev_ebitda_5y_pctl) =
-        compute_series_5y_stats(&series.ev_ebitda, ev_ebitda);
+    let (pe_ttm_5y_median, pe_ttm_5y_pctl) = compute_series_5y_stats(&series.pe, finnhub_pe);
+    let (pb_5y_median, pb_5y_pctl) = compute_series_5y_stats(&series.pb, finnhub_pb);
+    let (ev_ebitda_5y_median, ev_ebitda_5y_pctl) = compute_series_5y_stats(
+        &series.ev_ebitda,
+        finnhub_ev_ebitda.filter(|_| !is_financial_sector),
+    );
 
     let has_any_multiple = pe_ttm.is_some()
         || forward_pe.is_some()

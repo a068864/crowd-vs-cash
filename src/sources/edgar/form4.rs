@@ -231,7 +231,10 @@ pub fn parse_form4_xml_strict(
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(e) => {
+                tracing::warn!(accession = accession_no, error = %e, "stopping malformed Form 4 XML parse");
+                break;
+            }
             _ => {}
         }
         buf.clear();

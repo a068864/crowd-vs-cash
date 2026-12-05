@@ -87,10 +87,29 @@ impl CvcService {
         let tickers = self.list_watchlist().await?;
         let mut rows = Vec::with_capacity(tickers.len());
         let mut scratch_errors = Vec::new();
+        let since_date = (Utc::now() - Duration::days(95))
+            .format("%Y-%m-%d")
+            .to_string();
+        let chatter_sync_dates = self
+            .db
+            .get_retail_chatter_sync_dates("apewisdom", &since_date)
+            .await?;
+        let ape_synced = !chatter_sync_dates.is_empty()
+            || self
+                .db
+                .cache_get("apewisdom:all-stocks:p1", true)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+        let shared = SharedTickerState {
+            chatter_sync_dates,
+            ape_synced,
+        };
 
         for t in tickers {
             let st = self
-                .compute_cached_ticker_state(&t, false, false, &mut scratch_errors)
+                .compute_cached_ticker_state(&t, false, false, &mut scratch_errors, Some(&shared))
                 .await?;
             let insider_data_available = st.insiders.status != MetricStatus::Missing;
 
@@ -157,6 +176,7 @@ impl CvcService {
         refresh_links: bool,
         force_refresh_links: bool,
         errors: &mut Vec<SourceErrorRecord>,
+        shared: Option<&SharedTickerState>,
     ) -> Result<ComputedTickerState> {
         let since_date = (Utc::now() - Duration::days(95))
             .format("%Y-%m-%d")
@@ -283,18 +303,23 @@ impl CvcService {
             .db
             .get_retail_chatter_daily(&ticker.symbol, &since_date)
             .await?;
-        let chatter_sync_dates = self
-            .db
-            .get_retail_chatter_sync_dates("apewisdom", &since_date)
-            .await?;
-        let ape_synced = !chatter_sync_dates.is_empty()
-            || self
+        let (chatter_sync_dates, ape_synced) = if let Some(shared) = shared {
+            (shared.chatter_sync_dates.clone(), shared.ape_synced)
+        } else {
+            let dates = self
                 .db
-                .cache_get("apewisdom:all-stocks:p1", true)
-                .await
-                .ok()
-                .flatten()
-                .is_some();
+                .get_retail_chatter_sync_dates("apewisdom", &since_date)
+                .await?;
+            let synced = !dates.is_empty()
+                || self
+                    .db
+                    .cache_get("apewisdom:all-stocks:p1", true)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
+            (dates, synced)
+        };
         let retail_chatter =
             compute_retail_chatter_stats(&chatter_rows, &chatter_sync_dates, ape_synced);
 
@@ -358,7 +383,13 @@ impl CvcService {
     ) -> Result<TickerDossier> {
         let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let st = self
-            .compute_cached_ticker_state(ticker, refresh_links, force_refresh_links, &mut errors)
+            .compute_cached_ticker_state(
+                ticker,
+                refresh_links,
+                force_refresh_links,
+                &mut errors,
+                None,
+            )
             .await?;
 
         // Dimension 2 (metadata) + Untrusted Text block (placed last)
@@ -603,6 +634,11 @@ fn source_rank(src: &str) -> u8 {
     }
 }
 
+struct SharedTickerState {
+    chatter_sync_dates: Vec<String>,
+    ape_synced: bool,
+}
+
 struct ComputedTickerState {
     wiki: WikiStats,
     news_velocity: NewsVelocityStats,
@@ -629,24 +665,37 @@ fn detect_financial_co_movement(
     upcoming_earnings_date: Option<&str>,
     wiki_as_of: Option<&str>,
 ) -> bool {
+    let Some(anchor_date) =
+        wiki_as_of.and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+    else {
+        return false;
+    };
+    let near_anchor = |date: chrono::NaiveDate| (anchor_date - date).num_days().abs() <= 3;
+
     // 1. Trading volume surge: latest FINRA total volume >= 1.5x 90d median
     let vols: Vec<f64> = daily
         .iter()
         .filter_map(|r| r.finra_total_vol.filter(|v| *v > 0.0))
         .collect();
-    if let (Some(&latest_vol), Some(med_vol)) = (vols.last(), median(&vols))
+    let latest_vol = daily
+        .iter()
+        .rev()
+        .find(|r| r.finra_total_vol.is_some_and(|v| v > 0.0));
+    if let (Some(latest), Some(med_vol)) = (latest_vol, median(&vols))
+        && chrono::NaiveDate::parse_from_str(&latest.trade_date, "%Y-%m-%d").is_ok_and(near_anchor)
         && med_vol > 0.0
-        && latest_vol >= 1.5 * med_vol
+        && latest.finra_total_vol.unwrap_or(0.0) >= 1.5 * med_vol
     {
         return true;
     }
 
     // 2. Price volatility move: |change_pct| >= 3.0%
-    if quote
-        .and_then(|q| q.change_pct)
-        .map(|c| c.abs() >= 3.0)
-        .unwrap_or(false)
-    {
+    if quote.is_some_and(|q| {
+        q.change_pct.is_some_and(|c| c.abs() >= 3.0)
+            && q.quote_ts
+                .and_then(|ts| DateTime::from_timestamp(ts, 0))
+                .is_some_and(|ts| near_anchor(ts.date_naive()))
+    }) {
         return true;
     }
 
@@ -654,13 +703,14 @@ fn detect_financial_co_movement(
     if news_vel.percentile_90d.map(|p| p >= 85.0).unwrap_or(false)
         && news_vel.dominant_event_type.as_deref() != Some("executive_obituary_cultural")
         && news_vel.catalyst_share_pct.unwrap_or(0.0) >= 40.0
+        && news_vel
+            .as_of
+            .as_deref()
+            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            .is_some_and(near_anchor)
     {
         return true;
     }
-
-    let anchor_date = wiki_as_of
-        .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-        .unwrap_or_else(|| Utc::now().date_naive());
 
     // 4. Material 8-K filed within ±3 days
     for (f_date, text) in filing_dates_items {

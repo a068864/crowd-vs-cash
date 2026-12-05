@@ -52,6 +52,7 @@ pub async fn sync_cftc_cot(
             &clients.default_http,
             Some(&clients.cftc_limiter),
             FetchSpec::new("cftc_cot", &cache_key, &url, TTL_CFTC_SECS, force_refresh),
+            |body| parse_cftc_cot_json(body).map(|_| ()),
         )
         .await?;
 

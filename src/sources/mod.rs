@@ -23,14 +23,16 @@ use tokio::sync::Semaphore;
 
 use crate::config::{
     AppConfig, CFTC_RATE_LIMIT_RPS, DEFAULT_HTTP_TIMEOUT_SECS, FINNHUB_RATE_LIMIT_RPM,
-    KALSHI_RATE_LIMIT_RPS, MAX_FETCH_RETRIES, MAX_RETRY_AFTER_SECS, POLYMARKET_RATE_LIMIT_RPS,
-    SEC_HTTP_TIMEOUT_SECS, SEC_RATE_LIMIT_RPS, SOCIAL_RATE_LIMIT_RPS, WIKI_MAX_CONCURRENT_REQUESTS,
-    WIKI_RATE_LIMIT_RPS,
+    FINRA_RATE_LIMIT_RPS, KALSHI_RATE_LIMIT_RPS, MAX_FETCH_RETRIES, MAX_RETRY_AFTER_SECS,
+    POLYMARKET_RATE_LIMIT_RPS, SEC_HTTP_TIMEOUT_SECS, SEC_RATE_LIMIT_RPS, SOCIAL_RATE_LIMIT_RPS,
+    WIKI_MAX_CONCURRENT_REQUESTS, WIKI_RATE_LIMIT_RPS,
 };
 use crate::db::Db;
 use crate::error::{CvcError, Result};
 
 pub type DirectLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
+
+const MAX_HTTP_RESPONSE_BYTES: usize = 50 * 1024 * 1024;
 
 pub struct FetchSpec<'a> {
     pub source: &'a str,
@@ -71,6 +73,7 @@ pub struct SourceClients {
     pub(crate) kalshi_limiter: Arc<DirectLimiter>,
     pub(crate) social_limiter: Arc<DirectLimiter>,
     pub(crate) cftc_limiter: Arc<DirectLimiter>,
+    pub(crate) finra_limiter: Arc<DirectLimiter>,
     pub(crate) finnhub_limiter: Arc<DirectLimiter>,
 }
 
@@ -109,21 +112,34 @@ impl SourceClients {
             kalshi_limiter: rate_limiter(KALSHI_RATE_LIMIT_RPS, Quota::per_second)?,
             social_limiter: rate_limiter(SOCIAL_RATE_LIMIT_RPS, Quota::per_second)?,
             cftc_limiter: rate_limiter(CFTC_RATE_LIMIT_RPS, Quota::per_second)?,
+            finra_limiter: rate_limiter(FINRA_RATE_LIMIT_RPS, Quota::per_second)?,
             finnhub_limiter: rate_limiter(FINNHUB_RATE_LIMIT_RPM, Quota::per_minute)?,
         })
     }
 
-    pub async fn cached_get(
+    pub async fn cached_get<F>(
         &self,
         db: &Db,
         client: &Client,
         limiter: Option<&DirectLimiter>,
         spec: FetchSpec<'_>,
-    ) -> Result<(String, bool)> {
+        validator: F,
+    ) -> Result<(String, bool)>
+    where
+        F: Fn(&str) -> Result<()> + Copy,
+    {
         if !spec.force_refresh
             && let Some(hit) = db.cache_get(spec.cache_key, false).await?
         {
-            return Ok((hit.body_text, true));
+            match validate_cache_body(spec.source, &hit.body_text)
+                .and_then(|cacheable| validator(&hit.body_text).map(|()| cacheable))
+            {
+                Ok(true) => return Ok((hit.body_text, true)),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(cache_key = spec.cache_key, error = %e, "refetching invalid cached response");
+                }
+            }
         }
 
         let body = self
@@ -138,7 +154,10 @@ impl SourceClients {
             )
             .await?
             .ok_or_else(|| CvcError::source(spec.source, "unexpected empty response"))?;
-        db.cache_put(spec.cache_key, &body, spec.ttl_secs).await?;
+        validator(&body)?;
+        if validate_cache_body(spec.source, &body)? {
+            db.cache_put(spec.cache_key, &body, spec.ttl_secs).await?;
+        }
         Ok((body, false))
     }
 
@@ -186,12 +205,12 @@ impl SourceClients {
         treat_not_found_as_none: bool,
     ) -> Result<Option<String>> {
         let mut retry_attempt = 0;
-        loop {
+        'request: loop {
             if let Some(rl) = limiter {
                 rl.until_ready().await;
             }
 
-            let resp = match client.get(url).send().await {
+            let mut resp = match client.get(url).send().await {
                 Ok(resp) => resp,
                 Err(e) if retry_attempt < max_retries && is_transient_http_error(&e) => {
                     tokio::time::sleep(jittered_backoff(retry_key, retry_attempt)).await;
@@ -220,20 +239,43 @@ impl SourceClients {
                 return Ok(None);
             }
 
-            let body = match resp.text().await {
-                Ok(body) => body,
-                Err(e) if retry_attempt < max_retries && is_transient_http_error(&e) => {
-                    tokio::time::sleep(jittered_backoff(retry_key, retry_attempt)).await;
-                    retry_attempt += 1;
-                    continue;
-                }
-                Err(e) => {
+            if resp
+                .content_length()
+                .is_some_and(|len| len > MAX_HTTP_RESPONSE_BYTES as u64)
+            {
+                return Err(CvcError::source(
+                    source,
+                    format!("response exceeds {MAX_HTTP_RESPONSE_BYTES} byte limit"),
+                ));
+            }
+            let mut bytes = Vec::new();
+            loop {
+                let chunk = match resp.chunk().await {
+                    Ok(chunk) => chunk,
+                    Err(e) if retry_attempt < max_retries && is_transient_http_error(&e) => {
+                        tokio::time::sleep(jittered_backoff(retry_key, retry_attempt)).await;
+                        retry_attempt += 1;
+                        continue 'request;
+                    }
+                    Err(e) => {
+                        return Err(CvcError::source(
+                            source,
+                            format!("failed reading body: {e}"),
+                        ));
+                    }
+                };
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                if bytes.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
                     return Err(CvcError::source(
                         source,
-                        format!("failed reading body: {e}"),
+                        format!("response exceeds {MAX_HTTP_RESPONSE_BYTES} byte limit"),
                     ));
                 }
-            };
+                bytes.extend_from_slice(&chunk);
+            }
+            let body = String::from_utf8_lossy(&bytes).into_owned();
 
             if !status.is_success() {
                 let preview: String = body.chars().take(160).collect();
@@ -246,6 +288,51 @@ impl SourceClients {
             return Ok(Some(body));
         }
     }
+}
+
+fn validate_cache_body(source: &str, body: &str) -> Result<bool> {
+    let trimmed = body.trim_start();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    if trimmed.starts_with(['{', '[']) {
+        let value: serde_json::Value = parse_source_json(source, "response JSON", body)?;
+        let empty = value.as_array().is_some_and(Vec::is_empty)
+            || value.as_object().is_some_and(serde_json::Map::is_empty);
+        let error_only = value.as_object().is_some_and(|obj| {
+            obj.contains_key("error")
+                || obj.contains_key("errors")
+                || (obj.len() == 1 && obj.contains_key("message"))
+        });
+        return Ok(!empty && !error_only);
+    }
+
+    let root = trimmed
+        .strip_prefix("<?xml")
+        .and_then(|rest| rest.split_once("?>").map(|(_, root)| root))
+        .unwrap_or(trimmed)
+        .trim_start();
+    if ["<rss", "<feed", "<ownershipDocument"]
+        .iter()
+        .any(|prefix| root.starts_with(prefix))
+    {
+        let mut reader = quick_xml::Reader::from_str(body);
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(quick_xml::events::Event::Eof) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(CvcError::source(
+                        source,
+                        format!("failed parsing response XML: {e}"),
+                    ));
+                }
+            }
+            buf.clear();
+        }
+    }
+    Ok(true)
 }
 
 fn build_http_client(
@@ -1031,9 +1118,22 @@ mod tests {
         (format!("http://{addr}/test"), handle)
     }
 
+    #[test]
+    fn cache_validation_rejects_empty_error_and_malformed_payloads() {
+        assert!(!validate_cache_body("test", "").unwrap());
+        assert!(!validate_cache_body("test", "[]").unwrap());
+        assert!(!validate_cache_body("test", "{}").unwrap());
+        assert!(!validate_cache_body("test", "{\"error\":\"bad\"}").unwrap());
+        assert!(!validate_cache_body("test", "{\"message\":\"bad\"}").unwrap());
+        assert!(validate_cache_body("test", "{broken").is_err());
+        assert!(validate_cache_body("test", "<rss><channel></rss>").is_err());
+        assert!(validate_cache_body("test", "{\"ok\":true}").unwrap());
+        assert!(validate_cache_body("test", "plain body").unwrap());
+    }
+
     #[tokio::test]
     async fn fetch_optional_treats_403_and_404_as_none_without_retry_and_retries_500() {
-        let cfg = AppConfig::load();
+        let cfg = AppConfig::default();
         let clients = SourceClients::new(&cfg).unwrap();
         let http = Client::builder().no_proxy().build().unwrap();
 

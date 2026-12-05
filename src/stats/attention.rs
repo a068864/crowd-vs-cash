@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use crate::db::repo::DailyMetricRow;
 
 use super::{
-    MetricStatus, WIKI_MIN_SAMPLE_DAYS, empirical_percentile, mean, median, rolling_means, round2,
+    MetricStatus, WIKI_MIN_SAMPLE_DAYS, empirical_percentile, mean, median, rolling_dated_means,
+    round2,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -25,7 +26,7 @@ pub enum WikiSpikeContext {
 )]
 pub struct WikiStats {
     #[schemars(
-        description = "Hygiene status: ok, thin (<30 sample days), missing (no data), or suspect (unverified/redirect/broken/non-company slug)."
+        description = "Hygiene status: ok, thin (<30 sample days or a gapped latest 7-day window), missing (no data), or suspect (unverified/redirect/broken/non-company slug)."
     )]
     pub status: MetricStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -228,13 +229,18 @@ pub fn compute_wiki_stats(
     }
 
     let vals: Vec<f64> = series.iter().map(|(_, v)| *v).collect();
-    let tail_n = vals.len().min(7);
-    let latest_7d_avg = mean(&vals[vals.len() - tail_n..]).unwrap_or(0.0);
-    let baseline_90d_median = median(&vals).unwrap_or(0.0);
-    let ratio = if baseline_90d_median > 0.0 {
-        Some(round2(latest_7d_avg / baseline_90d_median))
+    let rolling_7d = rolling_dated_means(&series, 7, 1);
+    let latest_7d_avg = if vals.len() < 7 {
+        mean(&vals)
     } else {
-        None
+        rolling_dated_means(&series[series.len() - 7..], 7, 1)
+            .last()
+            .copied()
+    };
+    let baseline_90d_median = median(&vals).unwrap_or(0.0);
+    let ratio = match (latest_7d_avg, baseline_90d_median > 0.0) {
+        (Some(avg), true) => Some(round2(avg / baseline_90d_median)),
+        _ => None,
     };
 
     let (slug_verified, slug_reason) = verify_wiki_slug(
@@ -242,7 +248,7 @@ pub fn compute_wiki_stats(
         symbol,
         name,
         baseline_90d_median,
-        latest_7d_avg,
+        latest_7d_avg.unwrap_or(0.0),
     );
 
     let sample_days = vals.len();
@@ -255,15 +261,20 @@ pub fn compute_wiki_stats(
                 "sample_days ({sample_days}) below {WIKI_MIN_SAMPLE_DAYS}-day guard"
             )),
         )
+    } else if latest_7d_avg.is_none() {
+        (
+            MetricStatus::Thin,
+            Some("latest 7-day Wikipedia window has missing or invalid dates".into()),
+        )
     } else {
         (MetricStatus::Ok, None)
     };
 
-    let rolling_7d = rolling_means(&vals, 7);
-    let percentile_90d = if status == MetricStatus::Ok && !rolling_7d.is_empty() {
-        empirical_percentile(&rolling_7d, latest_7d_avg)
-    } else {
-        None
+    let percentile_90d = match (status, latest_7d_avg) {
+        (MetricStatus::Ok, Some(avg)) if !rolling_7d.is_empty() => {
+            empirical_percentile(&rolling_7d, avg)
+        }
+        _ => None,
     };
 
     WikiStats {
@@ -273,7 +284,7 @@ pub fn compute_wiki_stats(
         slug,
         slug_verified,
         spike_context: None,
-        avg_7d_views_per_day: Some(round2(latest_7d_avg)),
+        avg_7d_views_per_day: latest_7d_avg.map(round2),
         median_90d_views_per_day: Some(round2(baseline_90d_median)),
         ratio_7d_to_90d_median: ratio,
         percentile_90d,

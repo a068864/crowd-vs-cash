@@ -4,7 +4,7 @@ use chrono::{Duration, NaiveDate, Utc};
 use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
-    AnalystRecommendationRecord, CompanyValuationRecord, EpsEstimateSnapshotRecord,
+    AnalystRecommendationRecord, CompanyValuationRecord, DailyMetricRow, EpsEstimateSnapshotRecord,
     InsiderTxRecord, MarketQuoteRecord, SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord,
 };
 use crowd_vs_cash::service::{CvcService, normalize_symbol};
@@ -13,12 +13,13 @@ use crowd_vs_cash::signals::{
     append_empirical_flags, compute_eps_revision_stats,
 };
 use crowd_vs_cash::sources::SourceClients;
-use crowd_vs_cash::stats::MetricStatus;
+use crowd_vs_cash::stats::{MetricStatus, WikiSpikeContext};
 
 fn test_service_config() -> AppConfig {
-    let mut config = AppConfig::load();
-    config.db_path = PathBuf::from("/tmp/nested/custom_cvc.db");
-    config
+    AppConfig {
+        db_path: PathBuf::from("/tmp/nested/custom_cvc.db"),
+        ..AppConfig::default()
+    }
 }
 
 #[test]
@@ -391,6 +392,13 @@ async fn sync_and_status_dry_run_excludes_macro_and_strips_db_path() {
     assert_eq!(status.tracked_tickers, 1);
     assert!(status.synced_symbols.is_empty());
     assert!(status.source_errors.is_empty());
+
+    let explicit = svc
+        .sync_and_status(Some(vec!["UNKNOWN".into()]), true)
+        .await
+        .unwrap();
+    assert!(explicit.synced_symbols.is_empty());
+    assert!(db.get_ticker("UNKNOWN").await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -451,6 +459,82 @@ async fn cached_dossier_populates_recent_filings_and_co_movement_from_quote() {
         .expect("recent_filings table populated");
     assert_eq!(tbl.rows.len(), 1);
     assert_eq!(dossier.market_context.quote.price_usd, Some(105.0));
+}
+
+#[tokio::test]
+async fn financial_co_movement_rejects_quotes_stale_relative_to_the_wiki_spike() {
+    let db = Db::open_in_memory().await.unwrap();
+    let config = test_service_config();
+    let svc = CvcService::from_parts(
+        config.clone(),
+        db.clone(),
+        SourceClients::new(&config).unwrap(),
+    );
+    let anchor = Utc::now().date_naive() - Duration::days(30);
+    let rec = TickerRecord {
+        symbol: "ACME".into(),
+        name: "Acme".into(),
+        cik: Some("0000123456".into()),
+        wiki_slug: Some("Acme".into()),
+        added_at: 1,
+    };
+    db.upsert_ticker(&rec).await.unwrap();
+    let daily: Vec<DailyMetricRow> = (0..45)
+        .map(|i| DailyMetricRow {
+            symbol: "ACME".into(),
+            trade_date: (anchor - Duration::days(44 - i))
+                .format("%Y-%m-%d")
+                .to_string(),
+            wiki_views: Some(if i >= 38 { 80_000 } else { 10_000 }),
+            finra_short_vol: None,
+            finra_total_vol: None,
+            finra_short_ratio: None,
+            updated_at: 1,
+        })
+        .collect();
+    let wiki_rows: Vec<(String, i64)> = daily
+        .iter()
+        .map(|row| (row.trade_date.clone(), row.wiki_views.unwrap()))
+        .collect();
+    db.upsert_wiki_views("ACME", &wiki_rows).await.unwrap();
+
+    let mut quote = MarketQuoteRecord {
+        symbol: "ACME".into(),
+        source: "finnhub".into(),
+        price: 105.0,
+        change: Some(5.0),
+        change_pct: Some(5.0),
+        high: None,
+        low: None,
+        open: None,
+        prev_close: Some(100.0),
+        quote_ts: Some(Utc::now().timestamp()),
+        updated_at: 1,
+    };
+    db.upsert_market_quote(&quote).await.unwrap();
+    let stale = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+    assert_eq!(
+        stale.attention.wikipedia.spike_context,
+        Some(WikiSpikeContext::UnconfirmedCulturalOrBrand)
+    );
+    assert!(
+        !stale
+            .empirical_flags
+            .contains(&"wiki_attention_spike".to_string())
+    );
+
+    quote.quote_ts = Some(anchor.and_hms_opt(16, 0, 0).unwrap().and_utc().timestamp());
+    db.upsert_market_quote(&quote).await.unwrap();
+    let aligned = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+    assert_eq!(
+        aligned.attention.wikipedia.spike_context,
+        Some(WikiSpikeContext::ConfirmedFinancial)
+    );
+    assert!(
+        aligned
+            .empirical_flags
+            .contains(&"wiki_attention_spike".to_string())
+    );
 }
 
 #[test]

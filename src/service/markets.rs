@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
 
-use crate::db::repo::EventLinkRecord;
+use crate::db::repo::{EventLinkRecord, PredictionSnapshotRecord};
 use crate::error::{CvcError, Result, SourceErrorRecord};
 use crate::sources::polymarket::PredictionMarketCandidate;
 use crate::sources::{
@@ -384,7 +384,7 @@ impl CvcService {
             )));
         }
 
-        let external_id = external_id.trim();
+        let external_id = validate_external_id(external_id)?;
         match venue_clean.as_str() {
             "polymarket" => {
                 polymarket::fetch_market_quote(&self.clients, &self.db, external_id, true).await?;
@@ -493,14 +493,7 @@ impl CvcService {
             .await
             .ok()?;
         let latest = snaps.last()?;
-        let find_delta_pp = |days: i64| -> Option<f64> {
-            let target = latest.captured_at - days * 86_400;
-            snaps
-                .iter()
-                .min_by_key(|s| (s.captured_at - target).abs())
-                .filter(|s| (s.captured_at - target).abs() <= 3 * 86_400)
-                .map(|s| round2((latest.yes_prob - s.yes_prob) * 100.0))
-        };
+        let find_delta_pp = |days: i64| find_snapshot_delta_pp(&snaps, latest, days);
         let as_of_utc = DateTime::from_timestamp(latest.captured_at, 0)
             .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string());
 
@@ -518,6 +511,36 @@ impl CvcService {
             as_of_utc,
         })
     }
+}
+
+fn find_snapshot_delta_pp(
+    snaps: &[PredictionSnapshotRecord],
+    latest: &PredictionSnapshotRecord,
+    days: i64,
+) -> Option<f64> {
+    let target = latest.captured_at - days * 86_400;
+    let tolerance = if days == 1 { 12 * 3_600 } else { 3 * 86_400 };
+    snaps
+        .iter()
+        .filter(|s| days != 1 || s.captured_at <= latest.captured_at - 12 * 3_600)
+        .min_by_key(|s| (s.captured_at - target).abs())
+        .filter(|s| (s.captured_at - target).abs() <= tolerance)
+        .map(|s| round2((latest.yes_prob - s.yes_prob) * 100.0))
+}
+
+fn validate_external_id(raw: &str) -> Result<&str> {
+    let value = raw.trim();
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(CvcError::InvalidArg(
+            "external_id must be 1-128 ASCII alphanumeric, '-', '_' or '.' characters".into(),
+        ));
+    }
+    Ok(value)
 }
 
 /// Ranks all merged prediction-market candidates purely by `volume_usd DESC`
@@ -553,4 +576,69 @@ pub fn rank_and_dedupe_candidates(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_snapshot_delta_pp, validate_external_id};
+    use crate::db::repo::PredictionSnapshotRecord;
+
+    #[test]
+    fn external_ids_reject_url_injection_and_accept_valid_contract_ids() {
+        for valid in [
+            "KX-FED_26DEC",
+            "KXFED-26DEC-T4.25",
+            "fed-rate-cut-dec",
+            "1234567890",
+        ] {
+            assert_eq!(validate_external_id(valid).unwrap(), valid);
+        }
+        for invalid in [
+            "",
+            "token&side=sell",
+            "token?side=sell",
+            "token#fragment",
+            "../admin",
+            "token/suffix",
+            "x\0",
+        ] {
+            assert!(
+                validate_external_id(invalid).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+        assert!(validate_external_id(&"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn cached_24h_delta_requires_a_real_older_baseline() {
+        let snap = |captured_at, yes_prob| PredictionSnapshotRecord {
+            id: captured_at,
+            link_id: 1,
+            captured_at,
+            yes_prob,
+            volume_usd: Some(20_000.0),
+            spread: Some(0.02),
+        };
+        let latest = snap(1_800_000_000, 0.60);
+        assert_eq!(
+            find_snapshot_delta_pp(std::slice::from_ref(&latest), &latest, 1),
+            None
+        );
+        let recent = snap(latest.captured_at - 300, 0.60);
+        assert_eq!(
+            find_snapshot_delta_pp(&[recent, latest.clone()], &latest, 1),
+            None
+        );
+        let baseline = snap(latest.captured_at - 86_400, 0.50);
+        assert_eq!(
+            find_snapshot_delta_pp(&[baseline, latest.clone()], &latest, 1),
+            Some(10.0)
+        );
+        let boundary = snap(latest.captured_at - 12 * 3_600, 0.55);
+        assert_eq!(
+            find_snapshot_delta_pp(&[boundary, latest.clone()], &latest, 1),
+            Some(5.0)
+        );
+    }
 }

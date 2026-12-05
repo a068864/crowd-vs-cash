@@ -10,6 +10,8 @@ use rusqlite::Connection;
 use crate::error::{CvcError, Result};
 
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_initial.sql");
+const MIGRATION_0002: &str = include_str!("../../migrations/0002_text_evidence_symbol_key.sql");
+const MIGRATION_0003: &str = include_str!("../../migrations/0003_performance_indexes.sql");
 
 #[derive(Debug, Clone)]
 pub struct Db {
@@ -78,6 +80,12 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> rusqlite::Resul
     if version < 1 {
         conn.execute_batch(MIGRATION_0001)?;
         conn.pragma_update(None, "user_version", 1_i64)?;
+    }
+    if version < 2 {
+        conn.execute_batch(MIGRATION_0002)?;
+    }
+    if version < 3 {
+        conn.execute_batch(MIGRATION_0003)?;
     }
     Ok(())
 }

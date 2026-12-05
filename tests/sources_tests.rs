@@ -201,6 +201,46 @@ fn parses_polymarket_kalshi_and_social_fixtures() {
 }
 
 #[test]
+fn kalshi_integer_cent_fields_convert_one_cent_to_one_percent() {
+    let body = r#"{"markets":[{
+        "ticker":"KXTEST-26DEC",
+        "yes_bid":1.0,
+        "yes_ask":2.0,
+        "last_price":1.0
+    }]}"#;
+    let markets = kalshi::parse_kalshi_markets_json(body, "").unwrap();
+    assert_eq!(markets.len(), 1);
+    assert!((markets[0].yes_prob.unwrap() - 0.015).abs() < 1e-9);
+
+    let candles = format!(
+        "{{\"candlesticks\":[{{\"end_period_ts\":{},\"price\":{{\"close\":1.0}}}}]}}",
+        1_800_000_000_i64 - 86_400
+    );
+    let (delta_24h, _, _) = kalshi::parse_kalshi_candle_deltas(&candles, 0.02, 1_800_000_000);
+    assert!((delta_24h.unwrap() - 0.01).abs() < 1e-9);
+}
+
+#[test]
+fn kalshi_recent_candle_cannot_become_its_own_24h_baseline() {
+    let now = 1_800_000_000;
+    let recent = format!(
+        "{{\"candlesticks\":[{{\"end_period_ts\":{},\"price\":{{\"close\":50.0}}}}]}}",
+        now - 300
+    );
+    assert_eq!(
+        kalshi::parse_kalshi_candle_deltas(&recent, 0.5, now),
+        (None, None, None)
+    );
+
+    let valid = format!(
+        "{{\"candlesticks\":[{{\"end_period_ts\":{},\"price\":{{\"close\":40.0}}}}]}}",
+        now - 86_400
+    );
+    let (delta, _, _) = kalshi::parse_kalshi_candle_deltas(&valid, 0.5, now);
+    assert!((delta.unwrap() - 0.1).abs() < 1e-9);
+}
+
+#[test]
 fn errors_on_malformed_json_in_parsers() {
     assert!(polymarket::parse_gamma_search_json("not-json").is_err());
     assert!(kalshi::parse_kalshi_events_filtered("{broken", "fed").is_err());
@@ -836,7 +876,7 @@ async fn cached_get_retries_5xx_and_429_then_serves_cached_body() {
     });
 
     let db = Db::open_in_memory().await.unwrap();
-    let cfg = crowd_vs_cash::config::AppConfig::load();
+    let cfg = crowd_vs_cash::config::AppConfig::default();
     let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let url = format!("http://{address}/retry");
@@ -850,18 +890,153 @@ async fn cached_get_retries_5xx_and_429_then_serves_cached_body() {
         )
     };
     let (body, cached) = clients
-        .cached_get(&db, &client, None, fetch(true))
+        .cached_get(&db, &client, None, fetch(true), |_| Ok(()))
         .await
         .unwrap();
     assert_eq!(body, "fresh body");
     assert!(!cached);
 
     let (body, cached) = clients
-        .cached_get(&db, &client, None, fetch(false))
+        .cached_get(&db, &client, None, fetch(false), |_| Ok(()))
         .await
         .unwrap();
     assert_eq!(body, "fresh body");
     assert!(cached);
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn cached_get_rejects_malformed_json_without_persisting_it() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 2048];
+        let _ = stream.read(&mut request).unwrap();
+        let body = "{\"truncated\":";
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+
+    let db = Db::open_in_memory().await.unwrap();
+    let cfg = crowd_vs_cash::config::AppConfig::default();
+    let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{address}/broken-json");
+    let result = clients
+        .cached_get(
+            &db,
+            &client,
+            None,
+            crowd_vs_cash::sources::FetchSpec::new("json_test", "json:broken", &url, 3600, true),
+            |_| Ok(()),
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(db.cache_get("json:broken", true).await.unwrap().is_none());
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn cached_get_does_not_persist_endpoint_invalid_json() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 2048];
+        let _ = stream.read(&mut request).unwrap();
+        let body = "{\"market\":null}";
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+
+    let db = Db::open_in_memory().await.unwrap();
+    let cfg = crowd_vs_cash::config::AppConfig::default();
+    let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{address}/wrong-shape");
+    let result = clients
+        .cached_get(
+            &db,
+            &client,
+            None,
+            crowd_vs_cash::sources::FetchSpec::new(
+                "polymarket",
+                "poly:wrong-shape",
+                &url,
+                3600,
+                true,
+            ),
+            |body| {
+                let (token_id, probability, _, _) =
+                    polymarket::parse_gamma_market_quote_json(body, "wrong-shape")?;
+                if token_id.is_empty() && probability.is_none() {
+                    Err(crowd_vs_cash::error::CvcError::InvalidArg(
+                        "missing market".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await;
+
+    assert!(result.is_err());
+    assert!(
+        db.cache_get("poly:wrong-shape", true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn cached_get_rejects_declared_response_over_size_limit() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 2048];
+        let _ = stream.read(&mut request).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            50 * 1024 * 1024 + 1
+        )
+        .unwrap();
+    });
+
+    let db = Db::open_in_memory().await.unwrap();
+    let cfg = crowd_vs_cash::config::AppConfig::default();
+    let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{address}/too-large");
+    let error = clients
+        .cached_get(
+            &db,
+            &client,
+            None,
+            crowd_vs_cash::sources::FetchSpec::new("size_test", "size:large", &url, 3600, true),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("byte limit"));
     server.join().unwrap();
 }
 

@@ -1,3 +1,4 @@
+use chrono::Utc;
 use rusqlite::params;
 
 use crate::db::Db;
@@ -63,13 +64,19 @@ impl Db {
         spread: Option<f64>,
     ) -> Result<()> {
         self.with_conn(move |conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
                 r#"
                 INSERT INTO prediction_snapshots (link_id, captured_at, yes_prob, volume_usd, spread)
                 VALUES (?1, ?2, ?3, ?4, ?5)
                 "#,
                 params![link_id, captured_at, yes_prob, volume_usd, spread],
             )?;
+            tx.execute(
+                "DELETE FROM prediction_snapshots WHERE link_id = ?1 AND captured_at < ?2",
+                params![link_id, Utc::now().timestamp() - 30 * 86_400],
+            )?;
+            tx.commit()?;
             Ok(())
         })
         .await

@@ -120,7 +120,10 @@ pub async fn search_markets(
 
     // If the user passed a Kalshi series prefix (e.g., KXFED, KXCPI), query it directly first
     if q_upper.starts_with("KX") && !q_upper.contains(' ') {
-        let path = format!("/markets?series_ticker={q_upper}&status=open&limit=50");
+        let path = format!(
+            "/markets?series_ticker={}&status=open&limit=50",
+            urlencoding::encode(&q_upper)
+        );
         if let Ok(body) = kalshi_get(
             clients,
             db,
@@ -128,6 +131,7 @@ pub async fn search_markets(
             &path,
             TTL_SEARCH_SECS,
             false,
+            |body| parse_kalshi_markets_json(body, "").map(|_| ()),
         )
         .await
             && let Ok(mut list) = parse_kalshi_markets_json(&body, "")
@@ -163,6 +167,7 @@ pub async fn search_markets(
                         &path,
                         TTL_SEARCH_SECS,
                         false,
+                        |body| parse_kalshi_markets_json(body, "").map(|_| ()),
                     )
                     .await
                     else {
@@ -198,6 +203,7 @@ pub async fn search_markets(
         path,
         TTL_SEARCH_SECS,
         false,
+        |body| parse_kalshi_events_filtered(body, q_trim).map(|_| ()),
     )
     .await?;
     let mut results = parse_kalshi_events_filtered(&body, q_trim)?;
@@ -212,6 +218,7 @@ pub async fn search_markets(
             mkt_path,
             TTL_SEARCH_SECS,
             false,
+            |body| parse_kalshi_markets_json(body, q_trim).map(|_| ()),
         )
         .await
             && let Ok(extra) = parse_kalshi_markets_json(&m_body, q_trim)
@@ -246,6 +253,7 @@ pub async fn fetch_market_quote(
         &path,
         TTL_QUOTE_SECS,
         force_refresh,
+        |body| validate_kalshi_market_body(body, market_ticker),
     )
     .await?;
 
@@ -287,6 +295,18 @@ pub async fn fetch_market_quote(
         &candle_path,
         TTL_QUOTE_SECS,
         force_refresh,
+        |body| {
+            let resp: KalshiCandlesticksResp =
+                parse_source_json("kalshi", "candlesticks JSON", body)?;
+            if resp.candlesticks.is_some() {
+                Ok(())
+            } else {
+                Err(CvcError::source(
+                    "kalshi",
+                    "candlesticks response is missing its candlesticks array",
+                ))
+            }
+        },
     )
     .await
     {
@@ -305,6 +325,19 @@ pub async fn fetch_market_quote(
         delta_7d,
         delta_14d,
     })
+}
+
+fn validate_kalshi_market_body(body: &str, market_ticker: &str) -> Result<()> {
+    let resp: KalshiSingleMarketResp = parse_source_json("kalshi", "market JSON", body)?;
+    let market = resp.market.ok_or_else(|| {
+        CvcError::source(
+            "kalshi",
+            format!("market {market_ticker} missing in payload"),
+        )
+    })?;
+    extract_kalshi_prob(&market)
+        .map(|_| ())
+        .ok_or_else(|| CvcError::source("kalshi", format!("no price fields on {market_ticker}")))
 }
 
 async fn kalshi_get_raw(clients: &SourceClients, path: &str) -> Result<String> {
@@ -410,14 +443,16 @@ async fn load_series_catalog(clients: &SourceClients, db: &Db) -> Result<Vec<Kal
     }
 
     let entries: Vec<KalshiSeriesEntry> = dedup.into_values().collect();
-    if let Ok(serialized) = serde_json::to_string(&entries) {
-        let _ = db
+    if let Ok(serialized) = serde_json::to_string(&entries)
+        && let Err(e) = db
             .cache_put(
                 SERIES_CATALOG_CACHE_KEY,
                 &serialized,
                 TTL_SERIES_CATALOG_SECS,
             )
-            .await;
+            .await
+    {
+        tracing::warn!(error = %e, "failed caching Kalshi series catalog");
     }
     Ok(entries)
 }
@@ -568,33 +603,68 @@ fn merge_series_markets(
     picked
 }
 
-async fn kalshi_get(
+async fn kalshi_get<F>(
     clients: &SourceClients,
     db: &Db,
     cache_key: &str,
     path: &str,
     ttl_secs: i64,
     force_refresh: bool,
-) -> Result<String> {
-    let primary_url = format!("{KALSHI_PRIMARY}{path}");
+    validator: F,
+) -> Result<String>
+where
+    F: Fn(&str) -> Result<()> + Copy,
+{
+    kalshi_get_with_bases(
+        clients,
+        db,
+        cache_key,
+        path,
+        ttl_secs,
+        force_refresh,
+        KALSHI_PRIMARY,
+        KALSHI_ALT,
+        validator,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn kalshi_get_with_bases<F>(
+    clients: &SourceClients,
+    db: &Db,
+    cache_key: &str,
+    path: &str,
+    ttl_secs: i64,
+    force_refresh: bool,
+    primary_base: &str,
+    alt_base: &str,
+    validator: F,
+) -> Result<String>
+where
+    F: Fn(&str) -> Result<()> + Copy,
+{
+    let primary_url = format!("{primary_base}{path}");
     match clients
         .cached_get(
             db,
             &clients.default_http,
             Some(&clients.kalshi_limiter),
             FetchSpec::new("kalshi", cache_key, &primary_url, ttl_secs, force_refresh),
+            validator,
         )
         .await
     {
         Ok((body, _)) => Ok(body),
         Err(_) => {
-            let alt_url = format!("{KALSHI_ALT}{path}");
+            let alt_url = format!("{alt_base}{path}");
             let (body, _) = clients
                 .cached_get(
                     db,
                     &clients.default_http,
                     Some(&clients.kalshi_limiter),
                     FetchSpec::new("kalshi", cache_key, &alt_url, ttl_secs, force_refresh),
+                    validator,
                 )
                 .await?;
             Ok(body)
@@ -757,11 +827,7 @@ fn extract_kalshi_prob(m: &KalshiMarket) -> Option<f64> {
 }
 
 fn cents_or_prob(v: f64) -> f64 {
-    if v > 1.0 {
-        (v / 100.0).clamp(0.0, 1.0)
-    } else {
-        v.clamp(0.0, 1.0)
-    }
+    (v / 100.0).clamp(0.0, 1.0)
 }
 
 pub fn parse_kalshi_candle_deltas(
@@ -793,15 +859,78 @@ pub fn parse_kalshi_candle_deltas(
         return (None, None, None);
     }
 
-    let lookup = |target: i64| -> Option<f64> {
+    let lookup = |target: i64, tolerance: i64| -> Option<f64> {
         pts.iter()
             .min_by_key(|(ts, _)| (*ts - target).abs())
-            .filter(|(ts, _)| (*ts - target).abs() <= 3 * 86_400)
+            .filter(|(ts, _)| (*ts - target).abs() <= tolerance)
             .map(|(_, p)| current_prob - *p)
     };
     (
-        lookup(now_sec - 86_400),
-        lookup(now_sec - 7 * 86_400),
-        lookup(now_sec - 14 * 86_400),
+        lookup(now_sec - 86_400, 12 * 3_600),
+        lookup(now_sec - 7 * 86_400, 3 * 86_400),
+        lookup(now_sec - 14 * 86_400, 3 * 86_400),
     )
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::{kalshi_get_with_bases, validate_kalshi_market_body};
+    use crate::config::AppConfig;
+    use crate::db::Db;
+    use crate::sources::SourceClients;
+
+    fn serve_once(body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[tokio::test]
+    async fn invalid_primary_market_is_not_cached_and_uses_alternate_host() {
+        let (primary, primary_server) = serve_once("{\"market\":null}");
+        let valid = "{\"market\":{\"ticker\":\"KXTEST\",\"yes_bid\":40.0,\"yes_ask\":44.0}}";
+        let (alternate, alternate_server) = serve_once(valid);
+        let db = Db::open_in_memory().await.unwrap();
+        let clients = SourceClients::new(&AppConfig::default()).unwrap();
+
+        let body = kalshi_get_with_bases(
+            &clients,
+            &db,
+            "kalshi:test:fallback",
+            "/markets/KXTEST",
+            60,
+            true,
+            &primary,
+            &alternate,
+            |body| validate_kalshi_market_body(body, "KXTEST"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(body, valid);
+        assert_eq!(
+            db.cache_get("kalshi:test:fallback", true)
+                .await
+                .unwrap()
+                .unwrap()
+                .body_text,
+            valid
+        );
+        primary_server.join().unwrap();
+        alternate_server.join().unwrap();
+    }
 }

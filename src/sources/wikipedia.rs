@@ -72,6 +72,18 @@ pub async fn resolve_wiki_slug(
             &clients.wiki_http,
             Some(&clients.wiki_limiter),
             FetchSpec::new("wikipedia", &cache_key, &url, TTL_OPENSEARCH_SECS, false),
+            |body| {
+                let value: serde_json::Value =
+                    parse_source_json("wikipedia", "opensearch JSON", body)?;
+                if value.is_array() {
+                    Ok(())
+                } else {
+                    Err(crate::error::CvcError::source(
+                        "wikipedia",
+                        "opensearch response is not an array",
+                    ))
+                }
+            },
         )
         .await?;
 
@@ -129,6 +141,7 @@ pub async fn sync_wiki_pageviews(
             &clients.wiki_http,
             Some(&clients.wiki_limiter),
             FetchSpec::new("wikipedia", &cache_key, &url, TTL_WIKI_SECS, force_refresh),
+            |body| parse_wiki_pageviews_json(body).map(|_| ()),
         )
         .await?;
 
@@ -169,6 +182,10 @@ pub async fn sync_wiki_spike_audit(
                 TTL_WIKI_AUDIT_SECS,
                 force_refresh,
             ),
+            |body| {
+                parse_wiki_spike_audit_json(body, symbol, &canonical_slug, Utc::now().timestamp())
+                    .map(|_| ())
+            },
         )
         .await?;
 

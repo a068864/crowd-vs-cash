@@ -27,10 +27,23 @@ if [ ! -f "$DATA_DIR/.env" ]; then
 fi
 
 AGY_PLUGINS="$HOME/.gemini/config/plugins"
+PLUGIN_DEST="$AGY_PLUGINS/crowd-vs-cash"
 mkdir -p "$AGY_PLUGINS"
-if [ ! -e "$AGY_PLUGINS/crowd-vs-cash" ]; then
-  ln -s "$REPO_ROOT" "$AGY_PLUGINS/crowd-vs-cash"
-  echo "Linked Antigravity plugin: $AGY_PLUGINS/crowd-vs-cash -> $REPO_ROOT"
+if [ -L "$PLUGIN_DEST" ] && [ "$(readlink "$PLUGIN_DEST")" = "$REPO_ROOT" ]; then
+  rm "$PLUGIN_DEST"
+fi
+if [ ! -e "$PLUGIN_DEST" ]; then
+  mkdir -p "$PLUGIN_DEST"
+fi
+if [ -d "$PLUGIN_DEST" ] && [ ! -L "$PLUGIN_DEST" ]; then
+  for item in plugin.json mcp.json .mcp.json .claude-plugin gemini-extension.json rules skills README.md cvc_banner.jpg; do
+    if [ -e "$REPO_ROOT/$item" ] && [ ! -e "$PLUGIN_DEST/$item" ] && [ ! -L "$PLUGIN_DEST/$item" ]; then
+      ln -s "$REPO_ROOT/$item" "$PLUGIN_DEST/$item"
+    fi
+  done
+  echo "Linked Antigravity plugin files in $PLUGIN_DEST (repository target/ and .git/ excluded)"
+else
+  echo "Skipped existing Antigravity plugin destination: $PLUGIN_DEST"
 fi
 
 echo ""

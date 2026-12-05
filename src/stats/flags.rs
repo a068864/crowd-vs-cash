@@ -83,8 +83,8 @@ pub fn compute_empirical_flags(
             )
         );
         if !suppressed
-            && let Some(p) = wiki.percentile_90d
-            && p >= 90.0
+            && (wiki.percentile_90d.unwrap_or(0.0) >= 90.0
+                || wiki.ratio_7d_to_90d_median.unwrap_or(0.0) >= 1.75)
         {
             flags.push("wiki_attention_spike".to_string());
         }

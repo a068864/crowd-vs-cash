@@ -9,7 +9,7 @@ use crate::db::repo::{CftcCotRecord, DailyMetricRow, InsiderSyncMetaRecord, Insi
 
 use super::{
     CFTC_MIN_SAMPLE_WEEKS, CompactTable, FINRA_MIN_SAMPLE_DAYS, MetricStatus, empirical_percentile,
-    mean, median, rolling_means, round2,
+    mean, median, rolling_dated_means, round2,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -18,7 +18,7 @@ use super::{
 )]
 pub struct FinraShortStats {
     #[schemars(
-        description = "Hygiene status: ok, thin (<20 trading days), or missing (no FINRA rows)."
+        description = "Hygiene status: ok, thin (<20 trading days or a gapped latest 10-trading-day window), or missing (no FINRA rows)."
     )]
     pub status: MetricStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -236,9 +236,22 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
         };
     }
 
-    let ratios: Vec<f64> = series.iter().filter_map(|r| r.finra_short_ratio).collect();
-    let tail_n = ratios.len().min(10);
-    let avg_10d = mean(&ratios[ratios.len() - tail_n..]).unwrap_or(0.0);
+    let dated_ratios: Vec<(&str, f64)> = series
+        .iter()
+        .filter_map(|r| {
+            r.finra_short_ratio
+                .map(|ratio| (r.trade_date.as_str(), ratio))
+        })
+        .collect();
+    let ratios: Vec<f64> = dated_ratios.iter().map(|(_, ratio)| *ratio).collect();
+    let rolling_10d = rolling_dated_means(&dated_ratios, 10, 7);
+    let avg_10d = if ratios.len() < 10 {
+        mean(&ratios)
+    } else {
+        rolling_dated_means(&dated_ratios[dated_ratios.len() - 10..], 10, 7)
+            .last()
+            .copied()
+    };
     let med_90d = median(&ratios).unwrap_or(0.0);
     let Some(last) = series.last() else {
         return FinraShortStats {
@@ -256,38 +269,45 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
         };
     };
 
-    let avg_10d_pct = round2(avg_10d * 100.0);
+    let avg_10d_pct = avg_10d.map(|avg| round2(avg * 100.0));
     let med_90d_pct = round2(med_90d * 100.0);
     let latest_short_pct = match (last.finra_short_vol, last.finra_total_vol) {
         (Some(sv), Some(tv)) if tv > 0.0 => Some(round2((sv / tv).clamp(0.0, 1.0) * 100.0)),
         _ => last.finra_short_ratio.map(|r| round2(r * 100.0)),
     };
-    let latest_vs_10d_avg_pp = latest_short_pct.map(|lp| round2(lp - avg_10d_pct));
+    let latest_vs_10d_avg_pp = latest_short_pct
+        .zip(avg_10d_pct)
+        .map(|(lp, avg)| round2(lp - avg));
 
     let sample_days = ratios.len();
     let meets_guard = sample_days >= FINRA_MIN_SAMPLE_DAYS;
-    let (status, reason) = if meets_guard {
-        (MetricStatus::Ok, None)
-    } else {
+    let (status, reason) = if !meets_guard {
         (
             MetricStatus::Thin,
             Some(format!(
                 "sample_days ({sample_days}) below {FINRA_MIN_SAMPLE_DAYS}-day guard"
             )),
         )
-    };
-    let rolling_10d = rolling_means(&ratios, 10);
-    let percentile_90d = if meets_guard && !rolling_10d.is_empty() {
-        empirical_percentile(&rolling_10d, avg_10d)
+    } else if avg_10d.is_none() {
+        (
+            MetricStatus::Thin,
+            Some("latest 10-trading-day FINRA window has a gap over 7 calendar days".into()),
+        )
     } else {
-        None
+        (MetricStatus::Ok, None)
+    };
+    let percentile_90d = match (status, avg_10d) {
+        (MetricStatus::Ok, Some(avg)) if !rolling_10d.is_empty() => {
+            empirical_percentile(&rolling_10d, avg)
+        }
+        _ => None,
     };
 
     FinraShortStats {
         status,
         reason,
         as_of: Some(last.trade_date.clone()),
-        avg_10d_short_pct: Some(avg_10d_pct),
+        avg_10d_short_pct: avg_10d_pct,
         median_90d_short_pct: Some(med_90d_pct),
         latest_short_pct,
         latest_vs_10d_avg_pp,

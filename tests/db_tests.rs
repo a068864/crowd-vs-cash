@@ -1,6 +1,7 @@
+use chrono::Utc;
 use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
-    InsiderSyncMetaRecord, TextEvidenceRecord, TickerRecord, WikiSpikeAuditRecord,
+    EarningsRecord, InsiderSyncMetaRecord, TextEvidenceRecord, TickerRecord, WikiSpikeAuditRecord,
 };
 
 #[tokio::test]
@@ -74,9 +75,41 @@ async fn fresh_database_matches_squashed_initial_schema() {
             "idx_evidence_symbol_time",
             "idx_insider_symbol_date",
             "idx_pred_link_time",
+            "idx_raw_http_cache_expires",
+            "idx_retail_chatter_source_date",
             "idx_retail_chatter_symbol_date",
             "idx_sec_xbrl_symbol_end",
         ]
+    );
+
+    let plans: Vec<String> = db
+        .with_conn(|conn| {
+            let mut plans = Vec::new();
+            for sql in [
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM raw_http_cache WHERE expires_at > 100",
+                "EXPLAIN QUERY PLAN SELECT DISTINCT trade_date FROM retail_chatter_daily WHERE source = 'apewisdom' AND trade_date >= '2026-01-01'",
+            ] {
+                let mut stmt = conn.prepare(sql)?;
+                plans.extend(
+                    stmt.query_map([], |row| row.get::<_, String>(3))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                );
+            }
+            Ok(plans)
+        })
+        .await
+        .unwrap();
+    assert!(
+        plans
+            .iter()
+            .any(|plan| plan.contains("idx_raw_http_cache_expires")),
+        "{plans:?}"
+    );
+    assert!(
+        plans
+            .iter()
+            .any(|plan| plan.contains("idx_retail_chatter_source_date")),
+        "{plans:?}"
     );
 
     let daily_metric_columns: Vec<String> = db
@@ -98,6 +131,254 @@ async fn fresh_database_matches_squashed_initial_schema() {
             "updated_at",
         ]
     );
+}
+
+#[tokio::test]
+async fn text_evidence_allows_the_same_article_for_multiple_tickers() {
+    let db = Db::open_in_memory().await.unwrap();
+    for symbol in ["NVDA", "AMD"] {
+        db.upsert_ticker(&TickerRecord {
+            symbol: symbol.into(),
+            name: symbol.into(),
+            cik: None,
+            wiki_slug: None,
+            added_at: 1,
+        })
+        .await
+        .unwrap();
+    }
+
+    for symbol in ["NVDA", "AMD"] {
+        db.upsert_text_evidence(&[TextEvidenceRecord {
+            id: "shared-article".into(),
+            symbol: symbol.into(),
+            source: "finnhub".into(),
+            published_at: Utc::now().timestamp(),
+            title_or_text: "Shared semiconductor story".into(),
+            url: Some("https://example.com/shared".into()),
+        }])
+        .await
+        .unwrap();
+    }
+
+    for symbol in ["NVDA", "AMD"] {
+        let rows = db
+            .get_recent_text_evidence(symbol, &["finnhub"], 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].symbol, symbol);
+    }
+    assert!(db.delete_ticker("NVDA").await.unwrap());
+    assert_eq!(
+        db.get_recent_text_evidence("AMD", &["finnhub"], 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn version_one_database_migrates_without_losing_text_evidence() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path =
+        std::env::temp_dir().join(format!("cvc-migration-{}-{unique}.db", std::process::id()));
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 1_i64).unwrap();
+        conn.execute_batch("DROP TABLE eps_estimate_snapshots;")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO tickers (symbol, name, added_at) VALUES ('NVDA', 'Nvidia', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO text_evidence (id, symbol, source, published_at, title_or_text)
+             VALUES ('legacy', 'NVDA', 'finnhub', 100, 'Legacy story')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&path).await.unwrap();
+    let rows = db
+        .get_recent_text_evidence("NVDA", &["finnhub"], 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "legacy");
+    let version: i64 = db
+        .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
+        .await
+        .unwrap();
+    assert_eq!(version, 3);
+    let has_eps_table: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'eps_estimate_snapshots'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(has_eps_table, 1);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[tokio::test]
+async fn snapshots_and_text_evidence_have_bounded_retention() {
+    let db = Db::open_in_memory().await.unwrap();
+    db.upsert_ticker(&TickerRecord {
+        symbol: "ACME".into(),
+        name: "Acme".into(),
+        cik: None,
+        wiki_slug: None,
+        added_at: 1,
+    })
+    .await
+    .unwrap();
+    let first = db
+        .upsert_event_link("ACME", "kalshi", "KXONE", "One", "macro")
+        .await
+        .unwrap();
+    let second = db
+        .upsert_event_link("ACME", "kalshi", "KXTWO", "Two", "macro")
+        .await
+        .unwrap();
+    let now = Utc::now().timestamp();
+    db.insert_prediction_snapshot(second.id, now - 29 * 86_400, 0.4, None, None)
+        .await
+        .unwrap();
+    db.insert_prediction_snapshot(first.id, now - 31 * 86_400, 0.4, None, None)
+        .await
+        .unwrap();
+    db.insert_prediction_snapshot(first.id, now, 0.6, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get_prediction_snapshots(first.id, 0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        db.get_prediction_snapshots(second.id, 0)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "retention must not prune another link"
+    );
+
+    db.upsert_text_evidence(&[
+        TextEvidenceRecord {
+            id: "old".into(),
+            symbol: "ACME".into(),
+            source: "finnhub".into(),
+            published_at: now - 121 * 86_400,
+            title_or_text: "Old".into(),
+            url: None,
+        },
+        TextEvidenceRecord {
+            id: "baseline".into(),
+            symbol: "ACME".into(),
+            source: "finnhub".into(),
+            published_at: now - 119 * 86_400,
+            title_or_text: "Baseline".into(),
+            url: None,
+        },
+    ])
+    .await
+    .unwrap();
+    let evidence = db
+        .get_text_evidence_since("ACME", &["finnhub"], 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0].id, "baseline");
+}
+
+#[tokio::test]
+async fn replacing_upcoming_earnings_removes_stale_dates_only_for_that_symbol() {
+    let db = Db::open_in_memory().await.unwrap();
+    for symbol in ["ACME", "OTHER"] {
+        db.upsert_ticker(&TickerRecord {
+            symbol: symbol.into(),
+            name: symbol.into(),
+            cik: None,
+            wiki_slug: None,
+            added_at: 1,
+        })
+        .await
+        .unwrap();
+    }
+    let row = |symbol: &str, period: &str, record_type: &str| EarningsRecord {
+        symbol: symbol.into(),
+        period: period.into(),
+        record_type: record_type.into(),
+        quarter: Some(4),
+        year: Some(2026),
+        actual_eps: None,
+        estimate_eps: Some(1.25),
+        surprise: None,
+        surprise_pct: None,
+        revenue_estimate: None,
+        revenue_actual: None,
+        hour: None,
+        updated_at: 1,
+    };
+    db.upsert_earnings_records(&[
+        row("ACME", "2026-12-10", "upcoming"),
+        row("ACME", "2026-09-10", "surprise"),
+        row("OTHER", "2026-12-11", "upcoming"),
+    ])
+    .await
+    .unwrap();
+
+    db.replace_upcoming_earnings_records("ACME", &[row("ACME", "2026-12-18", "upcoming")])
+        .await
+        .unwrap();
+    let acme = db.get_earnings_records("ACME").await.unwrap();
+    assert!(
+        acme.iter()
+            .any(|r| r.period == "2026-12-18" && r.record_type == "upcoming")
+    );
+    assert!(!acme.iter().any(|r| r.period == "2026-12-10"));
+    assert!(acme.iter().any(|r| r.record_type == "surprise"));
+    assert_eq!(db.get_earnings_records("OTHER").await.unwrap().len(), 1);
+
+    let invalid = row("ACME", "2026-12-24", "invalid");
+    assert!(
+        db.replace_upcoming_earnings_records("ACME", &[invalid])
+            .await
+            .is_err()
+    );
+    assert!(
+        db.get_earnings_records("ACME")
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.period == "2026-12-18" && r.record_type == "upcoming"),
+        "failed replacement must roll back its delete"
+    );
+
+    db.replace_upcoming_earnings_records("ACME", &[])
+        .await
+        .unwrap();
+    let acme = db.get_earnings_records("ACME").await.unwrap();
+    assert!(acme.iter().all(|r| r.record_type == "surprise"));
 }
 
 #[tokio::test]
@@ -153,6 +434,7 @@ async fn repo_crud_roundtrips_for_tickers_metrics_links_evidence_and_metadata() 
     assert_eq!(rows[1].finra_short_ratio, None);
 
     // Event links + prediction snapshots ordering & limit
+    let now_ts = Utc::now().timestamp();
     let link = db
         .upsert_event_link("AAPL", "kalshi", "KXAAPL", "Apple > $250", "bullish")
         .await
@@ -160,10 +442,10 @@ async fn repo_crud_roundtrips_for_tickers_metrics_links_evidence_and_metadata() 
     assert_eq!(link.symbol, "AAPL");
     assert_eq!(db.list_event_links("AAPL").await.unwrap().len(), 1);
 
-    db.insert_prediction_snapshot(link.id, 1_700_000_000, 0.45, Some(10_000.0), Some(0.02))
+    db.insert_prediction_snapshot(link.id, now_ts - 86_400, 0.45, Some(10_000.0), Some(0.02))
         .await
         .unwrap();
-    db.insert_prediction_snapshot(link.id, 1_700_086_400, 0.58, Some(15_000.0), Some(0.01))
+    db.insert_prediction_snapshot(link.id, now_ts, 0.58, Some(15_000.0), Some(0.01))
         .await
         .unwrap();
     let snaps = db.get_prediction_snapshots(link.id, 10).await.unwrap();
@@ -177,7 +459,7 @@ async fn repo_crud_roundtrips_for_tickers_metrics_links_evidence_and_metadata() 
             id: "ev1".into(),
             symbol: "AAPL".into(),
             source: "finnhub".into(),
-            published_at: 1_700_000_000,
+            published_at: now_ts - 86_400,
             title_or_text: "Older headline".into(),
             url: Some("https://example.com/1".into()),
         },
@@ -185,7 +467,7 @@ async fn repo_crud_roundtrips_for_tickers_metrics_links_evidence_and_metadata() 
             id: "ev2".into(),
             symbol: "AAPL".into(),
             source: "sec_filing".into(),
-            published_at: 1_700_100_000,
+            published_at: now_ts - 3_600,
             title_or_text: "8-K: Item 2.02".into(),
             url: None,
         },
@@ -199,13 +481,13 @@ async fn repo_crud_roundtrips_for_tickers_metrics_links_evidence_and_metadata() 
     assert_eq!(filings.len(), 1);
     assert_eq!(filings[0].id, "ev2");
     assert!(
-        db.get_text_evidence_since("AAPL", &[], 1_700_050_000, 10)
+        db.get_text_evidence_since("AAPL", &[], now_ts - 7_200, 10)
             .await
             .unwrap()
             .is_empty()
     );
     let recent = db
-        .get_text_evidence_since("AAPL", &["finnhub", "sec_filing"], 1_700_050_000, 10)
+        .get_text_evidence_since("AAPL", &["finnhub", "sec_filing"], now_ts - 7_200, 10)
         .await
         .unwrap();
     assert_eq!(recent.len(), 1);

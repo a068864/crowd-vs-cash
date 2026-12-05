@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -429,6 +429,18 @@ pub fn compute_earnings_stats(rows: &[EarningsRecord]) -> EarningsStats {
     }
 }
 
+pub fn find_prior_year_period<'a>(
+    current: &SecXbrlQuarterRecord,
+    candidates: impl IntoIterator<Item = &'a SecXbrlQuarterRecord>,
+) -> Option<&'a SecXbrlQuarterRecord> {
+    let current_date = NaiveDate::parse_from_str(&current.period_end, "%Y-%m-%d").ok()?;
+    candidates.into_iter().find(|candidate| {
+        candidate.fiscal_period == current.fiscal_period
+            && NaiveDate::parse_from_str(&candidate.period_end, "%Y-%m-%d")
+                .is_ok_and(|date| (330..=400).contains(&(current_date - date).num_days()))
+    })
+}
+
 pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFundamentalsStats {
     if rows.is_empty() {
         return SecFundamentalsStats {
@@ -453,15 +465,7 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
 
     let yoy_revenue_growth_pct = latest_q.and_then(|cur| {
         let cur_rev = cur.revenue_usd.filter(|v| *v > 0.0)?;
-        let cur_year: i32 = cur.period_end.get(..4)?.parse().ok()?;
-        let prior = quarterly.iter().skip(1).find(|p| {
-            p.fiscal_period == cur.fiscal_period
-                && p.period_end
-                    .get(..4)
-                    .and_then(|y| y.parse::<i32>().ok())
-                    .map(|py| py == cur_year - 1)
-                    .unwrap_or(false)
-        })?;
+        let prior = find_prior_year_period(cur, quarterly.iter().skip(1).copied())?;
         let prev_rev = prior.revenue_usd.filter(|v| *v > 0.0)?;
         Some(round2(((cur_rev - prev_rev) / prev_rev) * 100.0))
     });

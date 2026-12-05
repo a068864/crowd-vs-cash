@@ -23,6 +23,7 @@ pub(crate) const POLYMARKET_RATE_LIMIT_RPS: u32 = 15;
 pub(crate) const KALSHI_RATE_LIMIT_RPS: u32 = 12;
 pub(crate) const SOCIAL_RATE_LIMIT_RPS: u32 = 5;
 pub(crate) const CFTC_RATE_LIMIT_RPS: u32 = 4;
+pub(crate) const FINRA_RATE_LIMIT_RPS: u32 = 6;
 // Finnhub free tier allows 60 calls/min; cap conservatively at 25/min.
 pub(crate) const FINNHUB_RATE_LIMIT_RPM: u32 = 25;
 
@@ -38,6 +39,21 @@ pub struct AppConfig {
     pub enable_seeking_alpha: bool,
 }
 
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            db_path: PathBuf::from(DEFAULT_DB_FILENAME),
+            sec_user_agent: DEFAULT_SEC_USER_AGENT.to_string(),
+            wiki_user_agent: DEFAULT_WIKI_USER_AGENT.to_string(),
+            default_user_agent: DEFAULT_HTTP_USER_AGENT.to_string(),
+            has_custom_sec_ua: false,
+            has_custom_wiki_ua: false,
+            finnhub_api_key: None,
+            enable_seeking_alpha: false,
+        }
+    }
+}
+
 impl AppConfig {
     pub fn load() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -47,8 +63,10 @@ impl AppConfig {
 
         // Load trusted ~/.crowd-vs-cash/.env only (do not load untrusted CWD .env)
         let global_env = data_dir.join(".env");
-        if global_env.exists() {
-            let _ = dotenvy::from_path(&global_env);
+        if global_env.exists()
+            && let Err(e) = dotenvy::from_path(&global_env)
+        {
+            tracing::warn!(path = %global_env.display(), error = %e, "failed loading global .env");
         }
 
         let db_path = env::var("CVC_DB_PATH")
@@ -114,7 +132,15 @@ fn is_real_custom_user_agent(ua: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_real_custom_user_agent;
+    use super::{AppConfig, is_real_custom_user_agent};
+
+    #[test]
+    fn default_config_is_isolated_from_host_environment() {
+        let config = AppConfig::default();
+        assert!(config.active_optional_sources().is_empty());
+        assert!(!config.has_custom_sec_ua);
+        assert!(!config.has_custom_wiki_ua);
+    }
 
     #[test]
     fn placeholder_user_agents_are_not_custom() {
