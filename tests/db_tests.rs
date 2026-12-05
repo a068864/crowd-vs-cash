@@ -299,15 +299,32 @@ async fn snapshots_and_text_evidence_have_bounded_retention() {
             title_or_text: "Baseline".into(),
             url: None,
         },
+        TextEvidenceRecord {
+            id: "old-filing".into(),
+            symbol: "ACME".into(),
+            source: "sec_filing".into(),
+            published_at: now - 181 * 86_400,
+            title_or_text: "Old filing".into(),
+            url: None,
+        },
+        TextEvidenceRecord {
+            id: "filing-150d".into(),
+            symbol: "ACME".into(),
+            source: "sec_filing".into(),
+            published_at: now - 150 * 86_400,
+            title_or_text: "10-K within EDGAR window".into(),
+            url: None,
+        },
     ])
     .await
     .unwrap();
     let evidence = db
-        .get_text_evidence_since("ACME", &["finnhub"], 0, 10)
+        .get_text_evidence_since("ACME", &["finnhub", "sec_filing"], 0, 10)
         .await
         .unwrap();
-    assert_eq!(evidence.len(), 1);
-    assert_eq!(evidence[0].id, "baseline");
+    assert_eq!(evidence.len(), 2);
+    assert!(evidence.iter().any(|row| row.id == "baseline"));
+    assert!(evidence.iter().any(|row| row.id == "filing-150d"));
 }
 
 #[tokio::test]

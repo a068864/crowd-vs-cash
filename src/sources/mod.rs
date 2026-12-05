@@ -142,7 +142,7 @@ impl SourceClients {
             }
         }
 
-        let body = self
+        let response = self
             .fetch_text_inner(
                 client,
                 limiter,
@@ -152,8 +152,15 @@ impl SourceClients {
                 MAX_FETCH_RETRIES,
                 false,
             )
-            .await?
-            .ok_or_else(|| CvcError::source(spec.source, "unexpected empty response"))?;
+            .await;
+        if spec.source == "finnhub" {
+            let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+            if let Err(e) = db.quota_increment("finnhub", &day).await {
+                tracing::warn!(error = %e, "failed recording Finnhub quota usage");
+            }
+        }
+        let body =
+            response?.ok_or_else(|| CvcError::source(spec.source, "unexpected empty response"))?;
         validator(&body)?;
         if validate_cache_body(spec.source, &body)? {
             db.cache_put(spec.cache_key, &body, spec.ttl_secs).await?;
@@ -297,14 +304,12 @@ fn validate_cache_body(source: &str, body: &str) -> Result<bool> {
     }
     if trimmed.starts_with(['{', '[']) {
         let value: serde_json::Value = parse_source_json(source, "response JSON", body)?;
-        let empty = value.as_array().is_some_and(Vec::is_empty)
-            || value.as_object().is_some_and(serde_json::Map::is_empty);
         let error_only = value.as_object().is_some_and(|obj| {
             obj.contains_key("error")
                 || obj.contains_key("errors")
                 || (obj.len() == 1 && obj.contains_key("message"))
         });
-        return Ok(!empty && !error_only);
+        return Ok(!error_only);
     }
 
     let root = trimmed
@@ -1121,8 +1126,8 @@ mod tests {
     #[test]
     fn cache_validation_rejects_empty_error_and_malformed_payloads() {
         assert!(!validate_cache_body("test", "").unwrap());
-        assert!(!validate_cache_body("test", "[]").unwrap());
-        assert!(!validate_cache_body("test", "{}").unwrap());
+        assert!(validate_cache_body("test", "[]").unwrap());
+        assert!(validate_cache_body("test", "{}").unwrap());
         assert!(!validate_cache_body("test", "{\"error\":\"bad\"}").unwrap());
         assert!(!validate_cache_body("test", "{\"message\":\"bad\"}").unwrap());
         assert!(validate_cache_body("test", "{broken").is_err());

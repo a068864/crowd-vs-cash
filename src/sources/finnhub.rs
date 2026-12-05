@@ -81,7 +81,6 @@ struct FinnhubSurpriseEntry {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FinnhubCalendarResp {
-    #[serde(default)]
     earnings_calendar: Vec<FinnhubCalendarEntry>,
 }
 
@@ -173,7 +172,7 @@ where
         .as_ref()
         .ok_or_else(|| CvcError::source("finnhub", "FINNHUB_API_KEY not configured"))?;
 
-    let (body, was_cached) = clients
+    let (body, _) = clients
         .cached_get(
             db,
             client,
@@ -182,13 +181,6 @@ where
             validator,
         )
         .await?;
-
-    if !was_cached {
-        let day = Utc::now().format("%Y-%m-%d").to_string();
-        if let Err(e) = db.quota_increment("finnhub", &day).await {
-            tracing::warn!(error = %e, "failed recording Finnhub quota usage");
-        }
-    }
 
     Ok(body)
 }

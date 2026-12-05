@@ -248,7 +248,9 @@ pub fn compute_wiki_stats(
         symbol,
         name,
         baseline_90d_median,
-        latest_7d_avg.unwrap_or(0.0),
+        latest_7d_avg
+            .or_else(|| mean(&vals[vals.len().saturating_sub(7)..]))
+            .unwrap_or(0.0),
     );
 
     let sample_days = vals.len();

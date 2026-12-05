@@ -37,12 +37,16 @@ impl Db {
                     ])?;
                 }
             }
-            let cutoff = Utc::now().timestamp() - 120 * 86_400;
+            let now = Utc::now().timestamp();
+            let news_cutoff = now - 120 * 86_400;
+            let filing_cutoff = now - 180 * 86_400;
             let symbols: BTreeSet<&str> = items.iter().map(|item| item.symbol.as_str()).collect();
             for symbol in symbols {
                 tx.execute(
-                    "DELETE FROM text_evidence WHERE symbol = ?1 AND published_at < ?2",
-                    params![symbol, cutoff],
+                    "DELETE FROM text_evidence
+                     WHERE symbol = ?1
+                       AND published_at < CASE WHEN source = 'sec_filing' THEN ?2 ELSE ?3 END",
+                    params![symbol, filing_cutoff, news_cutoff],
                 )?;
             }
             tx.commit()?;

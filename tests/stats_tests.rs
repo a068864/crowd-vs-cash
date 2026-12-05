@@ -1241,6 +1241,14 @@ fn dated_rolling_windows_reject_missing_latest_periods() {
     assert_eq!(finra.status, MetricStatus::Thin);
     assert_eq!(finra.avg_10d_short_pct, None);
     assert_eq!(finra.percentile_90d, None);
+
+    for row in rows.iter_mut().take(29) {
+        row.wiki_views = Some(1);
+    }
+    let low_volume = compute_wiki_stats(&rows, Some("Gap_Corp".into()), "GAP", "Gap Corp");
+    assert!(low_volume.slug_verified);
+    assert_eq!(low_volume.status, MetricStatus::Thin);
+    assert_eq!(low_volume.avg_7d_views_per_day, None);
 }
 
 #[test]
@@ -2176,6 +2184,17 @@ fn valuation_percentiles_use_finnhub_current_values_not_xbrl_fallbacks() {
     assert_eq!(stats.ev_ebitda, Some(10.0));
     assert_eq!(stats.ev_ebitda_5y_pctl, Some(87.5));
 
+    cache.pe_ttm = Some(15.0);
+    row.equity_usd = Some(-100.0);
+    let negative_equity = compute_valuation_stats(None, Some(&cache), &[row.clone()]);
+    assert_eq!(negative_equity.pb, None);
+    assert_eq!(negative_equity.pb_5y_pctl, None);
+    assert_eq!(
+        negative_equity.confidence_flag.as_deref(),
+        Some("negative_book_equity")
+    );
+
+    row.equity_usd = Some(100_000_000.0);
     cache.pb_annual = None;
     cache.ev_to_ebitda_ttm = None;
     let without_current = compute_valuation_stats(None, Some(&cache), &[row]);

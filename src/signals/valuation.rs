@@ -451,7 +451,10 @@ pub fn compute_valuation_stats(
         .unwrap_or_default();
 
     let (pe_ttm_5y_median, pe_ttm_5y_pctl) = compute_series_5y_stats(&series.pe, finnhub_pe);
-    let (pb_5y_median, pb_5y_pctl) = compute_series_5y_stats(&series.pb, finnhub_pb);
+    let (pb_5y_median, pb_5y_pctl) = compute_series_5y_stats(
+        &series.pb,
+        finnhub_pb.filter(|_| confidence_flag.as_deref() != Some("negative_book_equity")),
+    );
     let (ev_ebitda_5y_median, ev_ebitda_5y_pctl) = compute_series_5y_stats(
         &series.ev_ebitda,
         finnhub_ev_ebitda.filter(|_| !is_financial_sector),

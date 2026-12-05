@@ -305,6 +305,20 @@ fn parses_finnhub_earnings_calendar_quote_and_news() {
         "reported/past calendar rows must be dropped"
     );
     rows.extend(upcoming);
+    assert!(finnhub::parse_earnings_calendar_json("{}", "NVDA", "2026-12-04").is_err());
+    assert!(
+        finnhub::parse_earnings_calendar_json(
+            "{\"error\":\"temporarily unavailable\"}",
+            "NVDA",
+            "2026-12-04"
+        )
+        .is_err()
+    );
+    assert!(
+        finnhub::parse_earnings_calendar_json("{\"earningsCalendar\":[]}", "NVDA", "2026-12-04")
+            .unwrap()
+            .is_empty()
+    );
 
     let st = compute_earnings_stats(&rows);
     assert_eq!(st.beats_count, Some(1));
@@ -864,7 +878,7 @@ async fn cached_get_retries_5xx_and_429_then_serves_cached_body() {
             let (status, extra_header, body) = match attempt {
                 0 => ("500 Internal Server Error", "", "retry"),
                 1 => ("429 Too Many Requests", "Retry-After: 0\r\n", "retry"),
-                _ => ("200 OK", "", "fresh body"),
+                _ => ("200 OK", "", "[]"),
             };
             write!(
                 stream,
@@ -893,14 +907,14 @@ async fn cached_get_retries_5xx_and_429_then_serves_cached_body() {
         .cached_get(&db, &client, None, fetch(true), |_| Ok(()))
         .await
         .unwrap();
-    assert_eq!(body, "fresh body");
+    assert_eq!(body, "[]");
     assert!(!cached);
 
     let (body, cached) = clients
         .cached_get(&db, &client, None, fetch(false), |_| Ok(()))
         .await
         .unwrap();
-    assert_eq!(body, "fresh body");
+    assert_eq!(body, "[]");
     assert!(cached);
     server.join().unwrap();
 }
@@ -934,12 +948,26 @@ async fn cached_get_rejects_malformed_json_without_persisting_it() {
             &db,
             &client,
             None,
-            crowd_vs_cash::sources::FetchSpec::new("json_test", "json:broken", &url, 3600, true),
+            crowd_vs_cash::sources::FetchSpec::new("finnhub", "json:broken", &url, 3600, true),
             |_| Ok(()),
         )
         .await;
     assert!(result.is_err());
     assert!(db.cache_get("json:broken", true).await.unwrap().is_none());
+    let quota_calls: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT call_count FROM api_quota_ledger WHERE source = 'finnhub'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        quota_calls, 1,
+        "validation failure still consumed an HTTP call"
+    );
     server.join().unwrap();
 }
 
