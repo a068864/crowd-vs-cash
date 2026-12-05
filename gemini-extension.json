@@ -1,0 +1,15 @@
+{
+  "name": "crowd-vs-cash",
+  "version": "0.1.0",
+  "description": "Contrarian investing MCP data engine and analysis skill (zero-key core).",
+  "contextFileName": "rules/AGENTS.md",
+  "mcpServers": {
+    "crowd-vs-cash": {
+      "command": "cvc",
+      "args": ["mcp"],
+      "env": {
+        "CVC_LOG": "warn"
+      }
+    }
+  }
+}

@@ -1,0 +1,122 @@
+﻿$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+Write-Host "Building and installing cvc from $RepoRoot ..."
+
+# Stop any running cargo-installed cvc MCP server so Windows allows overwriting cvc.exe
+$CargoCvcPath = Join-Path $env:USERPROFILE ".cargo\bin\cvc.exe"
+$running = Get-Process -Name cvc -ErrorAction SilentlyContinue | Where-Object {
+    $_.Path -and ($_.Path -ieq $CargoCvcPath)
+}
+if ($running) {
+    Write-Host "Stopping running cvc process(es) before reinstalling..."
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
+}
+
+Push-Location $RepoRoot
+try {
+    # Auto-detect MSVC vs MinGW GNU toolchain on Windows
+    $hasCl = $null -ne (Get-Command cl.exe -ErrorAction SilentlyContinue)
+    if (-not $hasCl) {
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path $vswhere) {
+            $vcPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+            if ($vcPath) { $hasCl = $true }
+        }
+    }
+
+    $cargoArgs = @("install", "--path", ".", "--force")
+    if (-not $hasCl) {
+        $hasGcc = $null -ne (Get-Command gcc.exe -ErrorAction SilentlyContinue)
+        $toolchains = (& rustup toolchain list 2>$null) -join "`n"
+        if ($hasGcc -and ($toolchains -match "stable-x86_64-pc-windows-gnu")) {
+            Write-Host "MSVC cl.exe not found; using installed MinGW toolchain (stable-x86_64-pc-windows-gnu)..."
+            $cargoArgs = @("+stable-x86_64-pc-windows-gnu") + $cargoArgs
+        } elseif ($hasGcc) {
+            Write-Host "MSVC cl.exe not found, gcc detected; installing Rust GNU toolchain..."
+            & rustup toolchain install stable-x86_64-pc-windows-gnu
+            if ($LASTEXITCODE -ne 0) {
+                throw "failed to install stable-x86_64-pc-windows-gnu toolchain"
+            }
+            $cargoArgs = @("+stable-x86_64-pc-windows-gnu") + $cargoArgs
+        } else {
+            throw "No C compiler found (MSVC cl.exe or MinGW gcc.exe required for ring & bundled SQLite). Install Visual Studio C++ Build Tools or WinLibs MinGW (winget install BrechtSanders.WinLibs.POSIX.MSVCRT) and retry."
+        }
+    }
+
+    & cargo @cargoArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo install failed with exit code $LASTEXITCODE"
+    }
+} finally {
+    Pop-Location
+}
+
+# Create local config directory & .env template if missing
+$DataDir = Join-Path $env:USERPROFILE ".crowd-vs-cash"
+if (-not (Test-Path $DataDir)) {
+    New-Item -ItemType Directory -Path $DataDir | Out-Null
+}
+$EnvExample = Join-Path $DataDir ".env.example"
+@"
+# Required by SEC EDGAR and Wikimedia REST APIs (replace with your real contact)
+SEC_USER_AGENT="CrowdVsCash/0.1 (your-email@example.com)"
+WIKI_USER_AGENT="CrowdVsCash/0.1 (https://github.com/you/crowd-vs-cash; your-email@example.com)"
+
+# Optional free-tier enhancers (uncomment when desired)
+# Finnhub (https://finnhub.io/register): analyst ratings, earnings estimates/surprises, quotes, valuation ratios, company news
+# FINNHUB_API_KEY=""
+# CVC_ENABLE_SEEKING_ALPHA=1
+"@ | Set-Content -Path $EnvExample -Encoding UTF8
+
+$EnvFile = Join-Path $DataDir ".env"
+if (-not (Test-Path $EnvFile)) {
+    Copy-Item $EnvExample $EnvFile
+    $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    & icacls $EnvFile /inheritance:r /grant:r "${CurrentUser}:(R,W)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "failed to restrict permissions on $EnvFile"
+    }
+    Write-Host "Created $EnvFile — edit SEC_USER_AGENT and WIKI_USER_AGENT with your contact info."
+}
+
+# Stage only plugin files (excluding target/, .git/, src/) in a unique temp folder and install via agy CLI
+$StageSuffix = [System.IO.Path]::GetRandomFileName()
+$StageDir = Join-Path ([System.IO.Path]::GetTempPath()) "crowd-vs-cash-plugin-stage-$StageSuffix"
+New-Item -ItemType Directory -Path $StageDir | Out-Null
+foreach ($item in @('plugin.json','mcp.json','mcp_config.json','.mcp.json','.claude-plugin','gemini-extension.json','rules','skills','README.md')) {
+    $src = Join-Path $RepoRoot $item
+    if (Test-Path $src) {
+        Copy-Item $src -Destination (Join-Path $StageDir $item) -Recurse -Force
+    }
+}
+$PluginDest = Join-Path $env:USERPROFILE ".gemini\config\plugins\crowd-vs-cash"
+try {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        agy plugin install $StageDir
+        $agyExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    if ($agyExit -ne 0) {
+        if (Test-Path $PluginDest) {
+            Write-Host "agy plugin install could not rename locked plugin directory; updating files in place at $PluginDest ..."
+            Copy-Item (Join-Path $StageDir "*") -Destination $PluginDest -Recurse -Force
+        } else {
+            throw "agy plugin install failed with exit code $agyExit (close Antigravity and retry)"
+        }
+    }
+} finally {
+    Remove-Item $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host ""
+Write-Host "Installation complete! Cross-harness registration quick reference:"
+Write-Host "  Antigravity : Installed to ~/.gemini/config/plugins/crowd-vs-cash"
+Write-Host "  Claude Code : claude plugin add `"$RepoRoot`""
+Write-Host "  Gemini CLI  : gemini extensions link `"$RepoRoot`""
+Write-Host "  Codex / MCP : codex mcp add crowd-vs-cash -- cvc mcp"
+Write-Host "  Cursor      : Copy mcp.json entry into ~/.cursor/mcp.json"

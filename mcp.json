@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "crowd-vs-cash": {
+      "type": "stdio",
+      "command": "cvc",
+      "args": ["mcp"],
+      "env": {
+        "CVC_LOG": "warn"
+      }
+    }
+  }
+}

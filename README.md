@@ -1,0 +1,251 @@
+# Crowd vs. Cash (`cvc`)
+
+![Crowd vs. Cash banner](cvc_banner.jpg)
+
+**Compare market hype against real-money positioning — right inside your AI assistant.**
+
+When everyone is excited (or terrified) about a stock, it is hard to tell whether the story is already priced in or whether insiders and traders are quietly doing the opposite. **Crowd vs. Cash** pulls free, public data from official filings, market venues, and news feeds into one clean report so your AI assistant (Antigravity, Claude Code, Gemini CLI, Codex, or Cursor) can give you a grounded, hype-vs.-reality check.
+
+* **No paid subscriptions required:** Core data sources are 100% free and need no API keys.
+* **No black-box "buy/sell" scores:** You get real numbers, plain-English data-quality warnings, and zero made-up ratings.
+* **Private & local:** Everything is stored in a single database file on your own computer.
+
+> **Note:** Crowd vs. Cash is a research tool, not financial advice.
+
+---
+
+## What Can You Ask Your AI Assistant?
+
+Once installed, just ask in plain English:
+
+* *"Run a contrarian scan on **NVDA** — are insiders buying or selling while it's in the news?"*
+* *"Scan my watchlist and show me which stocks have unusual attention or insider buying."*
+* *"What is the current US macro mood on the Fed, inflation, and recession?"*
+
+---
+
+## What It Checks (in Plain English)
+
+For any US stock, `cvc` organizes the facts into five simple buckets:
+
+1. **Public Attention:** How many people are looking up the company on Wikipedia compared to the past 90 days (with automatic checks to filter out non-financial spikes).
+2. **News, Velocity & Online Chatter:** Recent headlines (Yahoo Finance, Google News, Finnhub, optional Seeking Alpha) plus deduplicated 90-day news velocity (`log-MAD z`, Poisson tail, catalyst classification) and Reddit/4chan mention rank (ApeWisdom), cleaned up so your AI can spot hype, panic, or sarcasm.
+3. **Company Insiders (SEC Form 4):** What executives and board members are doing with their own money — automatically separated into **discretionary open-market buys**, **routine pre-scheduled (`10b5-1`) sales**, and **other sales**, plus whether multiple insiders acted together in clusters.
+4. **Short-Selling Activity (FINRA):** Daily off-exchange short-sale volume compared to the stock's own 90-day history.
+5. **Real-Money Prediction Markets:** Live odds and weekly shifts from **Polymarket** and **Kalshi** on events you choose to link to a stock or macro theme.
+
+It also pulls **company revenue & EPS** straight from official SEC filings and recent **material SEC announcements** (`8-K`, activist `13D`), plus **US macro consensus** (`cvc macro`) combining Polymarket/Kalshi Fed/recession/inflation odds with **CFTC COT** futures positioning (S&P 500, 10Y Treasury, Gold, Crude Oil).
+
+### Built-In Data Safety Checks
+
+You don't have to guess whether a number is trustworthy. Every section carries a simple status badge:
+
+* **`ok`** — Enough history and clean data to interpret.
+* **`thin`** — Too little history (for example, a brand-new IPO); percentiles are hidden so you aren't misled.
+* **`suspect`** — Something looks off (for example, a broken Wikipedia link or IPO-day insider sales); the reason tells you why.
+* **`missing`** — Not available or not configured (for example, an unresolved SEC CIK or no linked prediction markets).
+
+When you check the same stock again later, `cvc` automatically highlights **what changed since your last scan**.
+
+---
+
+## Quick Setup (3 Steps)
+
+### Step 1: Install `cvc`
+
+You need [Rust (`cargo`)](https://rustup.rs/) installed once on your computer. Then run the installer script:
+
+**Windows (PowerShell):**
+```powershell
+.\scripts\install.ps1
+```
+
+**macOS / Linux:**
+```bash
+./scripts/install.sh
+```
+
+> **Windows tip:** If the installer asks for a C compiler, install either [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) or MinGW + `rustup toolchain install stable-x86_64-pc-windows-gnu` and run `cargo +stable-x86_64-pc-windows-gnu install --path .`.
+
+### Step 2: Add Your Contact Email (Free & Required by SEC / Wikipedia)
+
+The installer creates a config file at `~/.crowd-vs-cash/.env`. Open it in any text editor and replace the example email with your own (the SEC and Wikipedia require an email in the app name for free public access):
+
+```env
+SEC_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
+WIKI_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
+
+# Optional (free tier at https://finnhub.io/register):
+# Adds live stock quotes, Wall Street analyst ratings, and earnings dates/surprises.
+# FINNHUB_API_KEY=""
+
+# Optional opt-in RSS feed:
+# CVC_ENABLE_SEEKING_ALPHA=1
+```
+
+### Step 3: Try It Out
+
+Run a quick check in your terminal, or jump straight into your AI assistant:
+
+```powershell
+cvc status              # Confirm your setup is healthy
+cvc analyze NVDA        # Get a full plain-text summary for Nvidia
+cvc watch add AAPL      # Add a stock to your personal watchlist
+cvc scan                # Rank your watchlist by unusual activity
+cvc macro               # Check US Fed / recession / inflation odds
+```
+
+---
+
+## Connecting to Your AI Assistant
+
+The installer automatically registers the plugin for **Antigravity**. For other AI tools:
+
+| AI Tool | Setup Command |
+|---|---|
+| **Antigravity** | Automatic via install script (`~/.gemini/config/plugins/crowd-vs-cash`) |
+| **Claude Code** | `claude plugin add "/path/to/crowd-vs-cash"` |
+| **Gemini CLI** | `gemini extensions link "/path/to/crowd-vs-cash"` |
+| **OpenAI Codex** | `codex mcp add crowd-vs-cash -- cvc mcp` |
+| **Cursor** | Copy the entry from `mcp.json` into `~/.cursor/mcp.json` |
+
+---
+
+## CLI Reference
+
+Every command below can be run directly in your terminal. Most data commands support `--json` for structured output.
+
+### Command Overview
+
+| Command | Purpose |
+|---|---|
+| `cvc analyze <SYMBOL>` | Fetch and display a full contrarian dossier for a US stock |
+| `cvc scan` | Rank all cached watchlist tickers by an objective metric |
+| `cvc macro` | View US macro prediction-market odds, CFTC COT positioning, and macro headlines |
+| `cvc watch <add\|remove\|list>` | Manage tickers in your local SQLite watchlist |
+| `cvc search-markets <QUERY>` | Search live Polymarket and Kalshi prediction markets |
+| `cvc link <SYMBOL> ...` | Attach a Polymarket or Kalshi contract to a ticker |
+| `cvc sync [SYMBOLS...]` | Batch-refresh cached data for your watchlist (or specific symbols) |
+| `cvc status` | Inspect the local DB filename, cache stats, and configured headers/keys offline |
+| `cvc mcp` | Start the stdio MCP server for AI assistants |
+
+The three MCP JSON files are intentionally kept for different hosts: `.mcp.json` for project-level Claude Code registration, `mcp.json` for plugin/Cursor-compatible registration, and `mcp_config.json` for legacy generic MCP clients. They contain the same local `cvc mcp` launch command rather than separate server implementations.
+
+---
+
+### Stock & Macro Research
+
+#### `cvc analyze <SYMBOL>`
+Builds a complete factual dossier for a US stock—including quote, valuation multiples, analyst ratings, EPS revisions, earnings surprises, SEC XBRL actuals, Wikipedia attention, news velocity, ApeWisdom retail chatter, FINRA short volume, SEC Form 4 insider buckets, linked or candidate prediction markets, recent SEC filings, headlines, and changes since your last scan.
+
+* `--refresh` — Bypass the local cache and fetch fresh data from upstream sources.
+* `--json` — Print the full structured JSON report (`cvc.ticker_dossier`).
+
+```bash
+cvc analyze NVDA
+cvc analyze NVDA --refresh --json
+```
+
+#### `cvc scan`
+Triages all cached watchlist tickers in a compact table showing active empirical flags, Wikipedia/news/short percentiles, 90-day discretionary insider buys, analyst buy %, and trailing P/E.
+
+* `--sort-by <METRIC>` — Sort order (default: `flag_count`). Also supports: `wiki_pct_desc`, `news_vel_desc`, `short_pct_desc`, `insider_buys_desc`, `odds_move_desc`, `analyst_buy_desc`, `analyst_buy_asc`, `pe_asc`, `fcf_yield_desc`.
+* `--limit <N>` — Maximum number of rows to display (default: `25`).
+* `--json` — Output the ranked rows as JSON.
+
+```bash
+cvc scan
+cvc scan --sort-by insider_buys_desc --limit 10
+```
+
+#### `cvc macro`
+Displays current US macro probabilities from Polymarket and Kalshi alongside CFTC Commitment of Traders (COT) speculative positioning (net contracts, % of open interest, 4-week change, and 52-week percentile).
+
+* `--refresh` — Force a fresh fetch instead of reading from cache.
+* `--json` — Output the full macro report as JSON.
+
+```bash
+cvc macro
+cvc macro --refresh
+```
+
+---
+
+### Watchlist & Prediction Markets
+
+#### `cvc watch <add|remove|list>`
+Manages the tickers stored in your local SQLite database.
+
+* `cvc watch add <SYMBOL> [--wiki-slug <SLUG>]` — Add or update a ticker. Use `--wiki-slug` to override Wikipedia auto-matching if a company's page title is ambiguous.
+* `cvc watch remove <SYMBOL>` — Remove a ticker from the watchlist.
+* `cvc watch list [--json]` — List all tracked tickers along with their SEC CIK and Wikipedia slug.
+
+```bash
+cvc watch add ANT --wiki-slug Anthropic
+cvc watch list
+cvc watch remove ANT
+```
+
+#### `cvc search-markets <QUERY>`
+Searches live prediction markets on Polymarket and Kalshi to find contract IDs and current `YES` probabilities.
+
+* `--venue <VENUE>` — Filter by venue (default: `all`; e.g., `polymarket`, `kalshi`).
+* `--limit <N>` — Maximum results to return (default: `10`).
+* `--json` — Output markets and any source warnings as JSON.
+
+```bash
+cvc search-markets "Fed"
+cvc search-markets "Nvidia" --venue polymarket --limit 5
+```
+
+#### `cvc link <SYMBOL> <VENUE> <EXTERNAL_ID> <TITLE>`
+Links a Polymarket or Kalshi contract to a stock so it appears in future `cvc analyze` reports, and immediately records an initial odds snapshot.
+
+* `--relation <RELATION>` — How the contract relates to the stock (default: `macro`; e.g., `bullish`, `bearish`, `macro`).
+
+```bash
+cvc link NVDA polymarket <ID> "<Title>" --relation bullish
+```
+
+---
+
+### Maintenance & Integration
+
+#### `cvc sync [SYMBOLS...]`
+Batch-refreshes cached data for all tracked watchlist tickers—or only the specific symbols you pass—making it useful for cron jobs or scheduled updates.
+
+* `[SYMBOLS...]` — Optional list of ticker symbols to sync (omit to sync the entire watchlist).
+* `--json` — Output the sync summary as JSON.
+
+```bash
+cvc sync
+cvc sync NVDA AAPL MSFT
+```
+
+#### `cvc status`
+Prints your local SQLite database path, tracked ticker count, active/total cache entries, whether custom SEC/Wikipedia User-Agents are set, and which optional sources are active. Makes **no network calls**.
+
+* `--json` — Output status details as JSON.
+
+```bash
+cvc status
+```
+
+#### `cvc mcp`
+Runs `cvc` as a Model Context Protocol (MCP) server over `stdio` for AI assistants. Logs are always written to `stderr` (controlled via the `CVC_LOG` environment variable, defaulting to `warn`) so `stdout` remains clean JSON-RPC.
+
+```bash
+cvc mcp
+```
+
+---
+
+<details>
+<summary><strong>For Developers: Architecture &amp; Schema Overview</strong></summary>
+
+* **Single deterministic Rust binary (`cvc`)** acting as both a CLI (`clap`) and a stdio MCP server (`rmcp`, 7 tools, logs on `stderr`).
+* **Local SQLite WAL database** (`~/.crowd-vs-cash/data.db`) with `STRICT` tables, TTL HTTP cache (including FINRA holiday negative caching), API quota ledger, and `dossier_snapshots` for longitudinal diffs (`changes_since_last_scan`).
+* **LLM-friendly schema (`cvc.ticker_dossier`)** with `#[schemars(description = ...)]` on every field, sample-guarded nullable percentiles on a unified `0..100` scale, valuation multiples & 5y percentiles, 90-day deduplicated news velocity, ApeWisdom retail chatter, issuer-verified Form 4 buckets (`10%-owner` & `10b5-1` separated), columnar `CompactTable` arrays (`columns` + `rows`), and a final `untrusted_text` block with `H#` IDs stripped of HTML and URLs.
+* **Agent guidance files:** `skills/contrarian-scan/SKILL.md` (analytical workflow) and `rules/AGENTS.md` (data-integrity guardrails).
+
+</details>

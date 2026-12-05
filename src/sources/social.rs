@@ -1,0 +1,207 @@
+use chrono::DateTime;
+use quick_xml::events::Event;
+use quick_xml::Reader;
+
+use crate::db::repo::TextEvidenceRecord;
+use crate::db::Db;
+use crate::error::Result;
+use crate::sources::{clean_snippet, evidence_id, FetchSpec, SourceClients};
+
+const TTL_SOCIAL_SECS: i64 = 6 * 3_600;
+
+/// Fetches recent financial/news headlines via zero-key Google News RSS.
+pub async fn sync_google_news_rss(
+    clients: &SourceClients,
+    db: &Db,
+    symbol: &str,
+    query: &str,
+    force_refresh: bool,
+) -> Result<usize> {
+    let encoded = urlencoding::encode(query.trim());
+    let url = format!(
+        "https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en"
+    );
+    let cache_key = format!("gnews:rss:{}", query.trim().to_lowercase());
+
+    let (body, _) = clients
+        .cached_get(
+            db,
+            &clients.default_http,
+            Some(&clients.social_limiter),
+            FetchSpec::new(
+                "google_news",
+                &cache_key,
+                &url,
+                TTL_SOCIAL_SECS,
+                force_refresh,
+            ),
+        )
+        .await?;
+
+    let items = parse_google_news_rss(&body, symbol, 8);
+    let n = items.len();
+    db.upsert_text_evidence(&items).await?;
+    Ok(n)
+}
+
+/// Fetches recent ticker-specific financial news headlines via zero-key Yahoo Finance RSS.
+pub async fn sync_yahoo_finance_rss(
+    clients: &SourceClients,
+    db: &Db,
+    symbol: &str,
+    force_refresh: bool,
+) -> Result<usize> {
+    let sym = symbol.trim().to_uppercase();
+    let encoded = urlencoding::encode(&sym);
+    let url = format!("https://finance.yahoo.com/rss/headline?s={encoded}");
+    let cache_key = format!("yahoo:rss:{}", sym.to_lowercase());
+
+    let (body, _) = clients
+        .cached_get(
+            db,
+            &clients.default_http,
+            Some(&clients.social_limiter),
+            FetchSpec::new("yahoo", &cache_key, &url, TTL_SOCIAL_SECS, force_refresh),
+        )
+        .await?;
+
+    let items = parse_rss_feed(&body, &sym, "yahoo", "yahoo_rss", 8);
+    let n = items.len();
+    db.upsert_text_evidence(&items).await?;
+    Ok(n)
+}
+
+/// Fetches recent ticker-specific analysis & news via zero-key Seeking Alpha RSS (opt-in only).
+pub async fn sync_seeking_alpha_rss(
+    clients: &SourceClients,
+    db: &Db,
+    symbol: &str,
+    force_refresh: bool,
+) -> Result<usize> {
+    let sym = symbol.trim().to_uppercase();
+    let encoded = urlencoding::encode(&sym);
+    let url = format!("https://seekingalpha.com/api/sa/combined/{encoded}.xml");
+    let cache_key = format!("sa:rss:{}", sym.to_lowercase());
+
+    let (body, _) = clients
+        .cached_get(
+            db,
+            &clients.default_http,
+            Some(&clients.social_limiter),
+            FetchSpec::new(
+                "seeking_alpha",
+                &cache_key,
+                &url,
+                TTL_SOCIAL_SECS,
+                force_refresh,
+            ),
+        )
+        .await?;
+
+    let items = parse_seeking_alpha_rss(&body, &sym, 8);
+    let n = items.len();
+    db.upsert_text_evidence(&items).await?;
+    Ok(n)
+}
+
+pub fn parse_google_news_rss(xml: &str, symbol: &str, limit: usize) -> Vec<TextEvidenceRecord> {
+    parse_rss_feed(xml, symbol, "google_news", "gnews", limit)
+}
+
+pub fn parse_seeking_alpha_rss(xml: &str, symbol: &str, limit: usize) -> Vec<TextEvidenceRecord> {
+    parse_rss_feed(xml, symbol, "seeking_alpha", "sa_rss", limit)
+}
+
+pub fn parse_rss_feed(
+    xml: &str,
+    symbol: &str,
+    source_name: &str,
+    id_prefix: &str,
+    limit: usize,
+) -> Vec<TextEvidenceRecord> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut in_item = false;
+    let mut current_tag = String::new();
+    let mut cur_title = String::new();
+    let mut cur_link = String::new();
+    let mut cur_pub_date = String::new();
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                if tag == "item" {
+                    in_item = true;
+                    cur_title.clear();
+                    cur_link.clear();
+                    cur_pub_date.clear();
+                } else if in_item {
+                    current_tag = tag;
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                if tag == "item" && in_item {
+                    in_item = false;
+                    let title = clean_snippet(&cur_title, 220);
+                    if !title.is_empty()
+                        && let Ok(published_at) = DateTime::parse_from_rfc2822(cur_pub_date.trim())
+                            .or_else(|_| DateTime::parse_from_rfc3339(cur_pub_date.trim()))
+                            .map(|dt| dt.timestamp())
+                    {
+                        let unique = if cur_link.is_empty() {
+                            title.clone()
+                        } else {
+                            cur_link.clone()
+                        };
+                        out.push(TextEvidenceRecord {
+                            id: evidence_id(id_prefix, &unique),
+                            symbol: symbol.to_uppercase(),
+                            source: source_name.to_string(),
+                            published_at,
+                            title_or_text: title,
+                            url: if cur_link.is_empty() {
+                                None
+                            } else {
+                                Some(cur_link.clone())
+                            },
+                        });
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                } else if in_item {
+                    current_tag.clear();
+                }
+            }
+            Ok(Event::Text(e)) if in_item => {
+                if let Ok(t) = e.unescape() {
+                    match current_tag.as_str() {
+                        "title" => cur_title.push_str(&t),
+                        "link" => cur_link.push_str(&t),
+                        "pubDate" => cur_pub_date.push_str(&t),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(e)) if in_item => {
+                let t = String::from_utf8_lossy(e.as_ref());
+                match current_tag.as_str() {
+                    "title" => cur_title.push_str(&t),
+                    "link" => cur_link.push_str(&t),
+                    "pubDate" => cur_pub_date.push_str(&t),
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}

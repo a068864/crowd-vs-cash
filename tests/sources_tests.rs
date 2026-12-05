@@ -1,0 +1,832 @@
+use std::collections::HashSet;
+
+use chrono::{Months, Utc};
+use crowd_vs_cash::db::repo::{AnalystRecommendationRecord, CftcCotRecord};
+use crowd_vs_cash::db::Db;
+use crowd_vs_cash::signals::compute_valuation_stats;
+use crowd_vs_cash::sources::{
+    cftc, edgar, finnhub, finra, kalshi, polymarket, social, wikipedia,
+};
+use crowd_vs_cash::stats::{
+    append_extended_empirical_flags, compute_analyst_rating_stats, compute_cftc_cot_stats,
+    compute_earnings_stats, compute_sec_fundamentals_stats,
+};
+
+#[test]
+fn parses_sec_form4_open_market_only_and_10b5_1() {
+    let xml = r#"<?xml version="1.0"?>
+<ownershipDocument>
+  <aff10b5One>1</aff10b5One>
+  <reportingOwner>
+    <reportingOwnerId>
+      <rptOwnerName>JANE DOE</rptOwnerName>
+    </reportingOwnerId>
+    <reportingOwnerRelationship>
+      <isDirector>1</isDirector>
+      <isOfficer>1</isOfficer>
+      <officerTitle>Chief Financial Officer</officerTitle>
+    </reportingOwnerRelationship>
+  </reportingOwner>
+  <nonDerivativeTable>
+    <nonDerivativeTransaction>
+      <transactionDate><value>2026-11-20</value></transactionDate>
+      <transactionCoding><transactionCode>P</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>1000</value></transactionShares>
+        <transactionPricePerShare><value>125.50</value></transactionPricePerShare>
+      </transactionAmounts>
+    </nonDerivativeTransaction>
+    <nonDerivativeTransaction>
+      <transactionDate><value>2026-11-21</value></transactionDate>
+      <transactionCoding><transactionCode>A</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>5000</value></transactionShares>
+        <transactionPricePerShare><value>0</value></transactionPricePerShare>
+      </transactionAmounts>
+    </nonDerivativeTransaction>
+    <nonDerivativeTransaction>
+      <transactionDate><value>2026-11-22</value></transactionDate>
+      <transactionCoding><transactionCode>F</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>800</value></transactionShares>
+        <transactionPricePerShare><value>130.00</value></transactionPricePerShare>
+      </transactionAmounts>
+    </nonDerivativeTransaction>
+    <nonDerivativeTransaction>
+      <transactionDate><value>2026-11-23</value></transactionDate>
+      <transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>2500.5</value></transactionShares>
+        <transactionPricePerShare><value>132.00</value></transactionPricePerShare>
+      </transactionAmounts>
+    </nonDerivativeTransaction>
+  </nonDerivativeTable>
+</ownershipDocument>"#;
+
+    let rows = edgar::parse_form4_xml(xml, "0001234567-26-000001", "NVDA", "2026-11-24");
+    assert_eq!(rows.len(), 2, "must include only P and S open-market trades");
+    assert_eq!(rows[0].tx_code, "P");
+    assert_eq!(rows[0].insider_name, "JANE DOE");
+    assert_eq!(rows[0].insider_title, "Chief Financial Officer, Director");
+    assert!((rows[0].usd_value - 125_500.0).abs() < 1e-6);
+    assert!(rows[0].is_10b5_1);
+
+    assert_eq!(rows[1].tx_code, "S");
+    assert!((rows[1].usd_value - 330_066.0).abs() < 1e-6);
+    assert!(rows[1].is_10b5_1);
+}
+
+#[test]
+fn parses_finra_post_feb_2026_fractional_shares() {
+    let txt = "\
+Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market
+20261023|NVDA|12345678.250000|1234.500000|24691356.500000|B,Q,N
+20261023|TSLA|9876543.125|0|16460905.208333|Q,N
+2
+";
+    let mut filter = HashSet::new();
+    filter.insert("NVDA".to_string());
+    let rows = finra::parse_finra_short_vol_txt(txt, Some(&filter));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].trade_date, "2026-10-23");
+    assert_eq!(rows[0].symbol, "NVDA");
+    assert!((rows[0].short_vol - 12_345_678.25).abs() < 1e-6);
+    assert!((rows[0].short_ratio - 0.5).abs() < 1e-6);
+
+    // Share-class ticker variants (BRK.B / BRKB) map back to requested canonical BRK-B
+    let share_class_txt = "\
+Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market
+20261023|BRK.B|1000000|0|2000000|N
+20261024|BRKB|1200000|0|2000000|N
+";
+    let mut sc_filter = HashSet::new();
+    sc_filter.insert("BRK-B".to_string());
+    let sc_rows = finra::parse_finra_short_vol_txt(share_class_txt, Some(&sc_filter));
+    assert_eq!(sc_rows.len(), 2);
+    assert!(sc_rows.iter().all(|r| r.symbol == "BRK-B"));
+}
+
+#[test]
+fn parses_wiki_pageviews_json() {
+    let json = r#"{
+      "items": [
+        {"project":"en.wikipedia","article":"Nvidia","granularity":"daily","timestamp":"2026110100","views":42000},
+        {"project":"en.wikipedia","article":"Nvidia","granularity":"daily","timestamp":"2026110200","views":51500}
+      ]
+    }"#;
+    let pts = wikipedia::parse_wiki_pageviews_json(json).unwrap();
+    assert_eq!(pts.len(), 2);
+    assert_eq!(pts[0], ("2026-11-01".to_string(), 42_000));
+    assert_eq!(pts[1], ("2026-11-02".to_string(), 51_500));
+}
+
+#[test]
+fn parses_polymarket_kalshi_and_social_fixtures() {
+    let poly = r#"{
+      "events": [{
+        "slug": "fed-rate-cut-dec",
+        "title": "Fed rate decision",
+        "markets": [{
+          "id": "999",
+          "slug": "fed-cut-25bps",
+          "question": "Will the Fed cut rates by 25 bps?",
+          "outcomePrices": "[\"0.64\", \"0.36\"]",
+          "clobTokenIds": "[\"111111111111111111111111\", \"222222222222222222222222\"]",
+          "volumeNum": 1500000.0,
+          "active": true,
+          "closed": false
+        }]
+      }]
+    }"#;
+    let p_hits = polymarket::parse_gamma_search_json(poly).unwrap();
+    assert_eq!(p_hits.len(), 1);
+    assert_eq!(p_hits[0].external_id, "111111111111111111111111");
+    assert!((p_hits[0].yes_prob.unwrap() - 0.64).abs() < 1e-6);
+
+    let kalshi_ev = r#"{
+      "events": [{
+        "event_ticker": "KXFED-26DEC",
+        "series_ticker": "KXFED",
+        "title": "Fed Funds Rate Dec 2026",
+        "markets": [{
+          "ticker": "KXFED-26DEC-T4.25",
+          "event_ticker": "KXFED-26DEC",
+          "title": "Fed rate above 4.25%",
+          "yes_bid": 40,
+          "yes_ask": 44,
+          "volume": 85000
+        }]
+      }]
+    }"#;
+    let k_hits = kalshi::parse_kalshi_events_filtered(kalshi_ev, "fed").unwrap();
+    assert_eq!(k_hits.len(), 1);
+    assert!((k_hits[0].yes_prob.unwrap() - 0.42).abs() < 1e-6);
+
+    let rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <item>
+    <title>Nvidia shares surge as AI spending accelerates - Reuters</title>
+    <link>https://news.google.com/rss/articles/abc</link>
+    <pubDate>Thu, 03 Dec 2026 14:30:00 GMT</pubDate>
+  </item>
+</channel></rss>"#;
+    let gnews = social::parse_google_news_rss(rss, "NVDA", 5);
+    assert_eq!(gnews.len(), 1);
+    assert_eq!(gnews[0].source, "google_news");
+    assert!(gnews[0].title_or_text.contains("Reuters"));
+
+    let sa_rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <item>
+    <title><![CDATA[Nvidia: AI Data Center Demand &amp; Margin Outlook]]></title>
+    <link>https://seekingalpha.com/article/4700001-nvidia-ai-data-center</link>
+    <pubDate>Thu, 03 Dec 2026 16:00:00 -0500</pubDate>
+  </item>
+</channel></rss>"#;
+    let sa_items = social::parse_seeking_alpha_rss(sa_rss, "nvda", 5);
+    assert_eq!(sa_items.len(), 1);
+    assert_eq!(sa_items[0].symbol, "NVDA");
+    assert_eq!(sa_items[0].source, "seeking_alpha");
+    assert_eq!(sa_items[0].id.len(), 24);
+    assert_eq!(
+        sa_items[0].url.as_deref(),
+        Some("https://seekingalpha.com/article/4700001-nvidia-ai-data-center")
+    );
+    assert_eq!(
+        sa_items[0].title_or_text,
+        "Nvidia: AI Data Center Demand & Margin Outlook"
+    );
+}
+
+#[test]
+fn errors_on_malformed_json_in_parsers() {
+    assert!(polymarket::parse_gamma_search_json("not-json").is_err());
+    assert!(kalshi::parse_kalshi_events_filtered("{broken", "fed").is_err());
+}
+
+#[test]
+fn parses_finnhub_recommendations_and_flags_crowded_buy() {
+    let json = r#"[
+      {"symbol":"NVDA","period":"2026-11-01","strongBuy":25,"buy":41,"hold":2,"sell":1,"strongSell":0},
+      {"symbol":"NVDA","period":"2026-12-01","strongBuy":21,"buy":37,"hold":11,"sell":1,"strongSell":1}
+    ]"#;
+    let rows = finnhub::parse_recommendations_json(json, "nvda").unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].period, "2026-12-01", "must sort newest first");
+
+    let st = compute_analyst_rating_stats(&rows);
+    assert_eq!(st.total_analysts, Some(71));
+    assert!((st.buy_pct.unwrap() - 81.69).abs() < 0.01);
+    // Nov: 66/69 = 95.65% -> Dec 81.69% => ~ -13.96pp
+    assert!((st.buy_pct_delta_1m_pp.unwrap() - (-13.96)).abs() < 0.02);
+
+    let mut flags = Vec::new();
+    append_extended_empirical_flags(&mut flags, Some(&st));
+    assert!(flags.is_empty(), "81.7% buy must not trip the 85% crowded threshold");
+
+    let crowded = vec![AnalystRecommendationRecord {
+        symbol: "X".into(),
+        period: "2026-12-01".into(),
+        strong_buy: 10,
+        buy: 8,
+        hold: 1,
+        sell: 0,
+        strong_sell: 0,
+        updated_at: 0,
+    }];
+    let st2 = compute_analyst_rating_stats(&crowded);
+    let mut flags2 = Vec::new();
+    append_extended_empirical_flags(&mut flags2, Some(&st2));
+    assert!(flags2.contains(&"analyst_crowded_buy".to_string()));
+}
+
+#[test]
+fn parses_finnhub_earnings_calendar_quote_and_news() {
+    let surprises = r#"[
+      {"symbol":"NVDA","estimate":2.5252,"actual":2.68,"period":"2026-09-30","surprise":0.1548,"surprisePercent":6.1302,"year":2027,"quarter":3},
+      {"symbol":"NVDA","estimate":2.20,"actual":2.10,"period":"2026-06-30","surprise":-0.10,"surprisePercent":-4.5,"year":2027,"quarter":2}
+    ]"#;
+    let mut rows = finnhub::parse_earnings_surprises_json(surprises, "NVDA").unwrap();
+    assert_eq!(rows.len(), 2);
+
+    let cal = r#"{"earningsCalendar":[
+      {"symbol":"NVDA","date":"2099-02-23","hour":"amc","quarter":4,"year":2027,"epsEstimate":2.9375,"epsActual":null,"revenueEstimate":133377095853,"revenueActual":null},
+      {"symbol":"NVDA","date":"2026-11-17","hour":"amc","quarter":3,"year":2027,"epsEstimate":2.5252,"epsActual":2.68,"revenueEstimate":111294878734,"revenueActual":115844000000}
+    ]}"#;
+    let upcoming = finnhub::parse_earnings_calendar_json(cal, "NVDA", "2026-12-04").unwrap();
+    assert_eq!(upcoming.len(), 1, "reported/past calendar rows must be dropped");
+    rows.extend(upcoming);
+
+    let st = compute_earnings_stats(&rows);
+    assert_eq!(st.beats_count, Some(1));
+    assert_eq!(st.misses_count, Some(1));
+    let next = st.upcoming.unwrap();
+    assert_eq!(next.date, "2099-02-23");
+    assert_eq!(next.hour.as_deref(), Some("amc"));
+
+    let quote = r#"{"c":150.57,"d":-1.15,"dp":-0.758,"h":152.33,"l":146.1,"o":146.17,"pc":151.72,"t":1796331600}"#;
+    let q = finnhub::parse_quote_json(quote, "nvda").unwrap().unwrap();
+    assert_eq!(q.symbol, "NVDA");
+    assert!((q.price - 150.57).abs() < 1e-9);
+    assert!(
+        finnhub::parse_quote_json(
+            r#"{"c":0,"d":null,"dp":null,"h":0,"l":0,"o":0,"pc":0,"t":0}"#,
+            "BAD"
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    let news = r#"[{"category":"company","datetime":1796362560,"headline":"Asian shares fall &amp; Nvidia zigzags","id":144343617,"related":"NVDA","source":"Yahoo","summary":"...","url":"https://example.com/a"}]"#;
+    let items = finnhub::parse_company_news_json(news, "NVDA", 5).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].source, "finnhub");
+    assert!(items[0].title_or_text.starts_with("[Yahoo] "));
+    assert!(items[0].title_or_text.contains("& Nvidia"));
+}
+
+#[test]
+fn parses_cftc_cot_and_computes_52w_percentile() {
+    let json = r#"[
+      {"cftc_contract_market_code":"13874A","contract_market_name":"E-MINI S&P 500","report_date_as_yyyy_mm_dd":"2026-11-24T00:00:00.000","open_interest_all":"3314897","noncomm_positions_long_all":"305699","noncomm_positions_short_all":"341919","comm_positions_long_all":"1886007","comm_positions_short_all":"1700000"},
+      {"cftc_contract_market_code":"13874A","contract_market_name":"E-MINI S&P 500","report_date_as_yyyy_mm_dd":"2026-11-17T00:00:00.000","open_interest_all":"3244953","noncomm_positions_long_all":"259143","noncomm_positions_short_all":"327989"}
+    ]"#;
+    let rows = cftc::parse_cftc_cot_json(json).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].report_date, "2026-11-17", "must sort ascending");
+    assert!((rows[1].noncomm_net - (305_699.0 - 341_919.0)).abs() < 1e-6);
+
+    // 30 weeks of rising spec net -> latest is top decile
+    let series: Vec<CftcCotRecord> = (0..30)
+        .map(|i| CftcCotRecord {
+            contract_code: "088691".into(),
+            report_date: format!("2026-{:02}-{:02}", 1 + i / 4, 1 + (i % 4) * 7),
+            market_name: "GOLD".into(),
+            open_interest: 500_000.0,
+            noncomm_long: 100_000.0 + i as f64 * 5_000.0,
+            noncomm_short: 50_000.0,
+            noncomm_net: 50_000.0 + i as f64 * 5_000.0,
+            comm_long: None,
+            comm_short: None,
+            updated_at: 0,
+        })
+        .collect();
+    let st = compute_cftc_cot_stats(&series, "088691", "GOLD");
+    assert_eq!(st.sample_weeks, 30);
+    assert!(st.percentile_52w.unwrap() >= 90.0);
+    assert!((st.noncomm_net_4w_change_contracts.unwrap() - 20_000.0).abs() < 1e-6);
+
+    // Sample guard: < 26 weeks must null percentile
+    let st_short = compute_cftc_cot_stats(&series[..10], "088691", "GOLD");
+    assert!(st_short.percentile_52w.is_none());
+}
+
+#[test]
+fn parses_sec_xbrl_quarters_and_skips_ytd_cumulative() {
+    let json = r#"{
+      "entityName": "TEST CORP",
+      "facts": {
+        "us-gaap": {
+          "RevenueFromContractWithCustomerExcludingAssessedTax": {
+            "units": {"USD": [
+              {"start":"2025-04-28","end":"2025-07-27","val":40000000000,"fp":"Q2","form":"10-Q","filed":"2025-08-27","frame":"CY2025Q2"},
+              {"start":"2026-04-27","end":"2026-07-26","val":60000000000,"fp":"Q2","form":"10-Q","filed":"2026-08-26","frame":"CY2026Q2"},
+              {"start":"2026-01-26","end":"2026-07-26","val":110000000000,"fp":"Q2","form":"10-Q","filed":"2026-08-26"},
+              {"start":"2025-01-27","end":"2026-01-25","val":180000000000,"fp":"FY","form":"10-K","filed":"2026-02-25","frame":"CY2025"}
+            ]}
+          },
+          "EarningsPerShareDiluted": {
+            "units": {"USD/shares": [
+              {"start":"2026-04-27","end":"2026-07-26","val":2.46,"fp":"Q2","form":"10-Q","filed":"2026-08-26","frame":"CY2026Q2"},
+              {"start":"2026-01-26","end":"2026-07-26","val":4.85,"fp":"Q2","form":"10-Q","filed":"2026-08-26"}
+            ]}
+          }
+        }
+      }
+    }"#;
+    let rows = edgar::parse_xbrl_company_facts_json(json, "test").unwrap();
+    assert_eq!(rows.len(), 3, "6-month YTD figure must be skipped");
+    let latest_q = rows
+        .iter()
+        .find(|r| r.period_end == "2026-07-26" && r.fiscal_period == "Q2")
+        .unwrap();
+    assert_eq!(latest_q.revenue_usd, Some(60_000_000_000.0));
+    assert_eq!(latest_q.eps_diluted, Some(2.46));
+
+    let st = compute_sec_fundamentals_stats(&rows);
+    assert_eq!(st.latest_quarterly_eps_diluted_usd, Some(2.46));
+    assert!((st.yoy_revenue_growth_pct.unwrap() - 50.0).abs() < 1e-6);
+}
+
+#[test]
+fn extracts_material_sec_filings_and_rss_feeds() {
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let subs = format!(
+        r#"{{"filings":{{"recent":{{
+          "accessionNumber":["0001045810-26-000100","0001045810-26-000099","0001045810-26-000098"],
+          "filingDate":["{today}","{today}","{today}"],
+          "form":["8-K","4","SC 13D"],
+          "primaryDocument":["nvda-8k.htm","xslF345X05/form4.xml","sc13d.htm"],
+          "items":[["2.02","9.01"],"",[]],
+          "primaryDocDescription":["8-K","FORM 4","SC 13D"]
+        }}}}}}"#
+    );
+    let items = edgar::parse_submissions_material_filings(&subs, "NVDA", 1_045_810).unwrap();
+    assert_eq!(items.len(), 2, "Form 4 must be excluded from material filings");
+    assert!(items[0].title_or_text.contains("2.02 Earnings / Results of Operations"));
+    assert!(items[0]
+        .url
+        .as_deref()
+        .unwrap()
+        .ends_with("/1045810/000104581026000100/nvda-8k.htm"));
+    assert!(items[1].title_or_text.contains("Activist"));
+
+    let yahoo = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <item>
+    <title>Nvidia stock slips as hyperscalers trim capex</title>
+    <link>https://finance.yahoo.com/news/nvda-1.html</link>
+    <pubDate>Thu, 03 Dec 2026 14:30:00 +0000</pubDate>
+  </item>
+</channel></rss>"#;
+    let y = social::parse_rss_feed(yahoo, "nvda", "yahoo", "yahoo_rss", 5);
+    assert_eq!(y.len(), 1);
+    assert_eq!(y[0].source, "yahoo");
+    assert_eq!(y[0].symbol, "NVDA");
+}
+
+#[tokio::test]
+async fn extended_sources_tables_roundtrip() {
+    let db = Db::open_in_memory().await.unwrap();
+    db.upsert_cftc_cot_reports(&[CftcCotRecord {
+        contract_code: "088691".into(),
+        report_date: "2026-11-24".into(),
+        market_name: "GOLD".into(),
+        open_interest: 521_746.0,
+        noncomm_long: 200_687.0,
+        noncomm_short: 49_302.0,
+        noncomm_net: 151_385.0,
+        comm_long: None,
+        comm_short: None,
+        updated_at: 0,
+    }])
+    .await
+    .unwrap();
+    let rows = db.get_cftc_cot_reports("088691", 52).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].market_name, "GOLD");
+}
+
+#[test]
+fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
+    use crowd_vs_cash::sources::polymarket::PredictionMarketCandidate;
+    use crowd_vs_cash::sources::{candidate_matches_query, extract_news_catalyst_queries};
+    use crowd_vs_cash::stats::{attach_candidate_markets, compute_prediction_markets_stats, MetricStatus};
+
+    let headlines = [
+        "Nvidia CEO Jensen Huang warns of tighter China export controls - Reuters",
+        "White House weighs stricter China export ban on Nvidia GPUs - Bloomberg",
+        "Jensen Huang meets suppliers in Taipei amid AI demand - Yahoo Finance",
+        "Wall Street analysts raise NVDA price target - Motley Fool",
+        "Wall Street upbeat on NVDA earnings - Seeking Alpha",
+    ];
+    let kws = extract_news_catalyst_queries(&headlines, "NVDA", "Nvidia", 3);
+    assert!(
+        kws.iter().any(|k| k == "export controls"),
+        "expected 'export controls' in {kws:?}"
+    );
+    assert!(
+        kws.iter().any(|k| k == "Jensen Huang"),
+        "expected 'Jensen Huang' in {kws:?}"
+    );
+    assert!(
+        !kws.iter().any(|k| k.to_lowercase().contains("wall street")),
+        "financial/media stopwords must be excluded: {kws:?}"
+    );
+    assert!(
+        !kws.iter().any(|k| k.to_lowercase().contains("nvidia")),
+        "subject company name must be excluded from catalyst queries: {kws:?}"
+    );
+
+    // Relevance guards for short tickers vs company/catalyst queries
+    assert!(candidate_matches_query(
+        "Will NVIDIA (NVDA) hit (HIGH) $200?",
+        "NVDA",
+        true
+    ));
+    assert!(candidate_matches_query("Will SPY close above 600?", "SPY", true));
+    assert!(!candidate_matches_query("Will a spy balloon enter US airspace?", "SPY", true));
+    assert!(!candidate_matches_query("Will Red Sox win the World Series?", "SOX", true));
+    assert!(!candidate_matches_query("Will Giant steps win?", "ANT", true));
+    assert!(candidate_matches_query(
+        "Will US impose new China tariffs in 2026?",
+        "China tariffs",
+        false
+    ));
+    assert!(!candidate_matches_query(
+        "Will China win the most gold medals?",
+        "China tariffs",
+        false
+    ));
+
+    // Kalshi volume_fp parsing
+    let k_json = r#"{
+      "markets": [{
+        "ticker": "KXFED-27APR-T4.25",
+        "event_ticker": "KXFED-27APR",
+        "title": "Fed rate above 4.25%",
+        "yes_bid_dollars": "0.40",
+        "yes_ask_dollars": "0.44",
+        "volume_fp": "125432.50"
+      }]
+    }"#;
+    let parsed_k = kalshi::parse_kalshi_markets_json(k_json, "").unwrap();
+    assert_eq!(parsed_k.len(), 1);
+    assert_eq!(parsed_k[0].volume_usd, Some(125432.5));
+
+    // Candidate attachment keeps MetricStatus::Missing when linked_count == 0
+    let mut pm = compute_prediction_markets_stats(&[]);
+    attach_candidate_markets(
+        &mut pm,
+        &[PredictionMarketCandidate {
+            venue: "polymarket".into(),
+            external_id: "tok123".into(),
+            title: "Another NVIDIA board member announced resignation?".into(),
+            yes_prob: Some(0.155),
+            volume_usd: Some(310_809.42),
+            end_date: None,
+            url: None,
+            matched_query: Some("Nvidia".into()),
+        }],
+        5,
+    );
+    assert_eq!(pm.status, MetricStatus::Missing);
+    assert_eq!(pm.linked_count, 0);
+    let tbl = pm.candidate_markets.expect("candidate_markets table attached");
+    assert_eq!(tbl.rows.len(), 1);
+    assert_eq!(tbl.rows[0][3], serde_json::json!(15.5));
+    assert_eq!(tbl.rows[0][5], serde_json::json!("Nvidia"));
+
+    // Merged volume-first ranking: higher-volume news catalyst ranks ahead of thinner direct hit,
+    // while capping to 1 contract per event URL.
+    let merged = crowd_vs_cash::service::rank_and_dedupe_candidates(
+        vec![
+            (
+                0,
+                PredictionMarketCandidate {
+                    venue: "polymarket".into(),
+                    external_id: "tok_thin_direct".into(),
+                    title: "Will NVIDIA (NVDA) hit $200?".into(),
+                    yes_prob: Some(0.05),
+                    volume_usd: Some(1_500.0),
+                    end_date: None,
+                    url: Some("https://polymarket.com/event/nvda-price".into()),
+                    matched_query: Some("NVDA".into()),
+                },
+            ),
+            (
+                1,
+                PredictionMarketCandidate {
+                    venue: "polymarket".into(),
+                    external_id: "tok_big_news".into(),
+                    title: "Will US impose new China tariffs?".into(),
+                    yes_prob: Some(0.45),
+                    volume_usd: Some(950_000.0),
+                    end_date: None,
+                    url: Some("https://polymarket.com/event/china-tariffs".into()),
+                    matched_query: Some("news: China tariffs".into()),
+                },
+            ),
+            (
+                1,
+                PredictionMarketCandidate {
+                    venue: "polymarket".into(),
+                    external_id: "tok_big_news_dup_event".into(),
+                    title: "Will US impose 50% China tariffs?".into(),
+                    yes_prob: Some(0.20),
+                    volume_usd: Some(400_000.0),
+                    end_date: None,
+                    url: Some("https://polymarket.com/event/china-tariffs".into()),
+                    matched_query: Some("news: China tariffs".into()),
+                },
+            ),
+            (
+                0,
+                PredictionMarketCandidate {
+                    venue: "polymarket".into(),
+                    external_id: "tok_board".into(),
+                    title: "Another NVIDIA board member resignation?".into(),
+                    yes_prob: Some(0.155),
+                    volume_usd: Some(310_823.0),
+                    end_date: None,
+                    url: Some("https://polymarket.com/event/nvda-board".into()),
+                    matched_query: Some("Nvidia".into()),
+                },
+            ),
+        ],
+        5,
+    );
+    assert_eq!(merged.len(), 3, "duplicate event URL must collapse to highest-volume bucket");
+    assert_eq!(merged[0].external_id, "tok_big_news");
+    assert_eq!(merged[1].external_id, "tok_board");
+    assert_eq!(merged[2].external_id, "tok_thin_direct");
+}
+
+#[test]
+fn parses_and_matches_kalshi_series_catalog_and_yes_sub_title() {
+    let series_json = r#"{
+      "series": [
+        {"ticker":"KXEARNINGSMENTIONORCL","title":"What will Oracle say in their earnings call","tags":["Oracle","Earnings"],"volume_fp":"657140.00"},
+        {"ticker":"KXORCLEPS","title":"Oracle GAAP diluted EPS","tags":["KPIs"],"volume_fp":"1685.00"},
+        {"ticker":"KXORCLREV","title":"Oracle total revenue","tags":["KPIs"],"volume_fp":"1569.00"},
+        {"ticker":"KXIPOOPENAI","title":"When will OPENAI Announce IPO?","tags":["AI"],"volume_fp":"1475454.00"},
+        {"ticker":"OAIAGI","title":"OpenAI achieves AGI","tags":["AI"],"volume_fp":"0.00"},
+        {"ticker":"KXMETAL","title":"Precious metals index","tags":["Commodities"],"volume_fp":"50000.00"}
+      ]
+    }"#;
+    let catalog = kalshi::parse_kalshi_series_json(series_json).unwrap();
+    assert_eq!(catalog.len(), 6);
+
+    // Company-name match sorted by volume DESC
+    let oracle_hits = kalshi::match_series_entries(&catalog, "Oracle", 8);
+    assert_eq!(oracle_hits.len(), 3);
+    assert_eq!(oracle_hits[0].ticker, "KXEARNINGSMENTIONORCL");
+    assert_eq!(oracle_hits[1].ticker, "KXORCLEPS");
+    assert_eq!(oracle_hits[2].ticker, "KXORCLREV");
+
+    // Ticker pattern match finds ORCL series without false-matching META -> KXMETAL
+    let orcl_hits = kalshi::match_series_entries(&catalog, "ORCL", 8);
+    assert_eq!(orcl_hits.len(), 3);
+    let meta_hits = kalshi::match_series_entries(&catalog, "META", 8);
+    assert!(meta_hits.is_empty(), "META must not false-match KXMETAL: {meta_hits:?}");
+
+    // Catalyst match ranks high-volume KX series ahead of zero-volume legacy series
+    let openai_hits = kalshi::match_series_entries(&catalog, "OpenAI", 8);
+    assert_eq!(openai_hits.len(), 2);
+    assert_eq!(openai_hits[0].ticker, "KXIPOOPENAI");
+    assert_eq!(openai_hits[1].ticker, "OAIAGI");
+
+    // yes_sub_title appends distinct label without duplicating already-present thresholds
+    let mkts_json = r#"{
+      "markets": [
+        {
+          "ticker": "KXEARNINGSMENTIONORCL-26DEC10-DEBT",
+          "event_ticker": "KXEARNINGSMENTIONORCL-26DEC10",
+          "title": "What will Oracle say during their next earnings call?",
+          "yes_sub_title": "Debt",
+          "yes_bid_dollars": "0.78",
+          "yes_ask_dollars": "0.79",
+          "volume_fp": "521.02"
+        },
+        {
+          "ticker": "KXORCLREV-27Q2-21680M",
+          "event_ticker": "KXORCLREV-27Q2",
+          "title": "Will Oracle’s total revenue be above $21.68 billion in Q2 2027?",
+          "yes_sub_title": "Above $21.68 billion",
+          "yes_bid_dollars": "0.06",
+          "yes_ask_dollars": "0.07",
+          "volume_fp": "1569.37"
+        }
+      ]
+    }"#;
+    let mkts = kalshi::parse_kalshi_markets_json(mkts_json, "").unwrap();
+    assert_eq!(mkts.len(), 2);
+    assert_eq!(
+        mkts[0].title,
+        "What will Oracle say during their next earnings call? (Debt)"
+    );
+    assert_eq!(
+        mkts[1].title,
+        "Will Oracle’s total revenue be above $21.68 billion in Q2 2027?"
+    );
+}
+
+#[test]
+fn parses_notes_loans_xbrl_debt_polymarket_spread_and_market_calendar() {
+    // 1. Oracle-style XBRL debt tags (LongTermNotesAndLoans + NotesPayableCurrent)
+    let xbrl = r#"{
+      "entityName": "ORACLE CORP",
+      "facts": {
+        "us-gaap": {
+          "Revenues": {"units": {"USD": [
+            {"start":"2026-06-01","end":"2026-08-31","val":19350000000,"fp":"Q1","form":"10-Q","filed":"2026-09-11"}
+          ]}},
+          "CashAndCashEquivalentsAtCarryingValue": {"units": {"USD": [
+            {"end":"2026-08-31","val":36372000000,"fp":"Q1","form":"10-Q","filed":"2026-09-11"}
+          ]}},
+          "AvailableForSaleSecuritiesDebtSecuritiesCurrent": {"units": {"USD": [
+            {"end":"2026-08-31","val":708000000,"fp":"Q1","form":"10-Q","filed":"2026-09-11"}
+          ]}},
+          "LongTermNotesAndLoans": {"units": {"USD": [
+            {"end":"2026-08-31","val":117712000000,"fp":"Q1","form":"10-Q","filed":"2026-09-11"}
+          ]}},
+          "NotesPayableCurrent": {"units": {"USD": [
+            {"end":"2026-08-31","val":7625000000,"fp":"Q1","form":"10-Q","filed":"2026-09-11"}
+          ]}}
+        }
+      }
+    }"#;
+    let rows = edgar::parse_xbrl_company_facts_json(xbrl, "ORCL").unwrap();
+    let q1 = rows
+        .iter()
+        .find(|r| r.period_end == "2026-08-31")
+        .expect("ORCL Q1 row must exist");
+    assert!((q1.total_debt_usd.unwrap() - 125_337_000_000.0).abs() < 1.0);
+    assert!((q1.cash_st_inv_usd.unwrap() - 37_080_000_000.0).abs() < 1.0);
+
+    // 2. Polymarket Gamma quote parsing (string-encoded bestBid/bestAsk & spread fallback) + CLOB /spread
+    let gamma_str = r#"[{
+      "id": "7359100",
+      "slug": "will-oracle-get-a-credit-rating-downgrade-before-2028",
+      "question": "Will Oracle (ORCL) get a credit rating downgrade before 2028?",
+      "clobTokenIds": "[\"67936429041607039227236610257471312695499454372532531744881918326332187803983\"]",
+      "outcomePrices": "[\"0.8\", \"0.2\"]",
+      "volume": "58678.27",
+      "bestBid": "0.77",
+      "bestAsk": "0.83"
+    }]"#;
+    let (tok, prob, vol, spread) =
+        polymarket::parse_gamma_market_quote_json(gamma_str, "orcl").unwrap();
+    assert!(tok.starts_with("679364"));
+    assert!((prob.unwrap() - 0.80).abs() < 1e-6);
+    assert!((vol.unwrap() - 58_678.27).abs() < 1e-2);
+    assert!((spread.unwrap() - 0.06).abs() < 1e-6);
+
+    let gamma_direct_spread = r#"[{"clobTokenIds":"[\"123\"]","volumeNum":25000.0,"spread":"0.04"}]"#;
+    let (_, _, vol2, sp2) =
+        polymarket::parse_gamma_market_quote_json(gamma_direct_spread, "x").unwrap();
+    assert!((vol2.unwrap() - 25_000.0).abs() < 1e-6);
+    assert!((sp2.unwrap() - 0.04).abs() < 1e-6);
+
+    assert!((polymarket::parse_clob_spread_json(r#"{"spread":"0.06"}"#).unwrap() - 0.06).abs() < 1e-6);
+    assert!(polymarket::parse_clob_spread_json(r#"{"spread":"invalid"}"#).is_none());
+
+    // 3. Finnhub symbol-less market-wide earnings calendar parser
+    let mkt_cal = r#"{"earningsCalendar":[
+      {"symbol":"ORCL","date":"2026-12-14","hour":"","quarter":2,"year":2027,"epsEstimate":1.9338,"epsActual":null,"revenueEstimate":21747851113},
+      {"symbol":"ORCL","date":"2027-03-08","hour":"","quarter":3,"year":2027,"epsEstimate":2.0664,"epsActual":null,"revenueEstimate":23817327124},
+      {"symbol":"NVDA","date":"2026-11-17","hour":"amc","quarter":3,"year":2027,"epsEstimate":2.52,"epsActual":2.68},
+      {"symbol":"NOEST","date":"2026-12-20","quarter":4,"year":2026,"epsEstimate":null,"epsActual":null},
+      {"symbol":"BAD:SYM","date":"2026-12-20","quarter":4,"year":2026,"epsEstimate":1.0,"epsActual":null}
+    ]}"#;
+    let snaps = finnhub::parse_market_earnings_calendar_snapshots(mkt_cal, "2026-12-05").unwrap();
+    assert_eq!(snaps.len(), 2);
+    assert_eq!(snaps[0].symbol, "ORCL");
+    assert_eq!(snaps[0].target_period, "2027Q2");
+    assert_eq!(snaps[0].captured_date, "2026-12-05");
+    assert!((snaps[0].eps_estimate - 1.9338).abs() < 1e-6);
+    assert_eq!(snaps[1].target_period, "2027Q3");
+}
+
+#[test]
+fn fcf_yield_uses_equity_pfcf_but_never_ev_fcf() {
+    let ev_only = r#"{"metric":{"peTTM":15.0,"currentEv/freeCashFlowTTM":10.0}}"#;
+    let cache = finnhub::parse_basic_financials_json(ev_only, "TEST")
+        .unwrap()
+        .unwrap();
+    let stats = compute_valuation_stats(None, Some(&cache), &[]);
+    assert_eq!(stats.pe_ttm, Some(15.0));
+    assert_eq!(stats.fcf_yield_pct, None);
+
+    let equity_pfcf = r#"{"metric":{"peTTM":15.0,"pfcfShareTTM":25.0}}"#;
+    let cache = finnhub::parse_basic_financials_json(equity_pfcf, "TEST")
+        .unwrap()
+        .unwrap();
+    let stats = compute_valuation_stats(None, Some(&cache), &[]);
+    assert_eq!(stats.fcf_yield_pct, Some(4.0));
+}
+
+#[test]
+fn finnhub_annual_series_is_limited_to_actual_five_year_window() {
+    let today = Utc::now().date_naive();
+    let points: Vec<serde_json::Value> = (0..20u32)
+        .map(|i| {
+            serde_json::json!({
+                "period": today.checked_sub_months(Months::new(i * 12 + 1)).unwrap().format("%Y-%m-%d").to_string(),
+                "v": 10.0 + f64::from(i)
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "metric": {"peTTM": 15.0},
+        "series": {"annual": {"pe": points}}
+    })
+    .to_string();
+
+    let cache = finnhub::parse_basic_financials_json(&body, "TEST")
+        .unwrap()
+        .unwrap();
+    let series: finnhub::FinnhubMetricSeries =
+        serde_json::from_str(cache.series_json.as_deref().unwrap()).unwrap();
+    assert_eq!(series.pe.len(), 5);
+}
+
+#[tokio::test]
+async fn cached_get_retries_5xx_and_429_then_serves_cached_body() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for attempt in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            let (status, extra_header, body) = match attempt {
+                0 => ("500 Internal Server Error", "", "retry"),
+                1 => ("429 Too Many Requests", "Retry-After: 0\r\n", "retry"),
+                _ => ("200 OK", "", "fresh body"),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let db = Db::open_in_memory().await.unwrap();
+    let cfg = crowd_vs_cash::config::AppConfig::load();
+    let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{address}/retry");
+    let fetch = |force_refresh| {
+        crowd_vs_cash::sources::FetchSpec::new(
+            "retry_test",
+            "retry:test",
+            &url,
+            3600,
+            force_refresh,
+        )
+    };
+    let (body, cached) = clients
+        .cached_get(&db, &client, None, fetch(true))
+        .await
+        .unwrap();
+    assert_eq!(body, "fresh body");
+    assert!(!cached);
+
+    let (body, cached) = clients
+        .cached_get(&db, &client, None, fetch(false))
+        .await
+        .unwrap();
+    assert_eq!(body, "fresh body");
+    assert!(cached);
+    server.join().unwrap();
+}
+
+#[test]
+fn rss_items_without_valid_pubdate_are_dropped() {
+    let undated = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <item><title>Undated Acme headline</title><link>https://news.test/undated</link></item>
+  <item><title>Invalid Acme headline</title><link>https://news.test/invalid</link><pubDate>not-a-date</pubDate></item>
+</channel></rss>"#;
+    assert!(social::parse_rss_feed(undated, "ACME", "test", "test", 5).is_empty());
+
+    let dated = undated.replace("not-a-date", "Thu, 03 Dec 2026 14:30:00 +0000");
+    let items = social::parse_rss_feed(&dated, "ACME", "test", "test", 5);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].title_or_text, "Invalid Acme headline");
+}
