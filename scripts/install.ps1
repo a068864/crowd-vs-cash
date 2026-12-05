@@ -63,7 +63,11 @@ $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 if ($LASTEXITCODE -ne 0) {
     throw "failed to reset permissions on $DataDir"
 }
-& icacls $DataDir /inheritance:r /grant:r "${CurrentUser}:(OI)(CI)(F)" /T | Out-Null
+& icacls $DataDir /inheritance:r /grant:r "${CurrentUser}:(F)" /T | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "failed to grant existing data files access"
+}
+& icacls $DataDir /inheritance:r /grant:r "${CurrentUser}:(OI)(CI)(F)" | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "failed to restrict permissions on $DataDir"
 }
