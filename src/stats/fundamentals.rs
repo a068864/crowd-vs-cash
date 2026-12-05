@@ -1,0 +1,524 @@
+use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::db::repo::{
+    AnalystRecommendationRecord, EarningsRecord, MarketQuoteRecord, SecXbrlQuarterRecord,
+};
+
+use super::{ANALYST_MIN_COUNT, CompactTable, MetricStatus, round2, round4};
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Latest cached market price quote.")]
+pub struct MarketQuoteStats {
+    #[schemars(description = "Hygiene status: ok or missing.")]
+    pub status: MetricStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Human-readable explanation when status is not ok.")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "ISO-8601 UTC timestamp of the market quote.")]
+    pub as_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Quote provider identifier (e.g. 'finnhub').")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Last traded price (USD).")]
+    pub price_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Session price change vs. previous close (USD).")]
+    pub change_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Session percentage price change vs. previous close (%).")]
+    pub change_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Session intraday high price (USD).")]
+    pub high_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Session intraday low price (USD).")]
+    pub low_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Session opening price (USD).")]
+    pub open_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Previous trading session closing price (USD).")]
+    pub prev_close_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Sell-side Wall Street recommendation consensus (professional consensus, not skin-in-the-game)."
+)]
+pub struct AnalystRatingStats {
+    #[schemars(description = "Hygiene status: ok, thin (<5 analysts), or missing.")]
+    pub status: MetricStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Human-readable explanation when status is not ok.")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Latest ISO month/date (YYYY-MM-DD) of sell-side recommendation distribution."
+    )]
+    pub as_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Number of Strong Buy recommendations.")]
+    pub strong_buy: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Number of Buy recommendations.")]
+    pub buy: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Number of Hold recommendations.")]
+    pub hold: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Number of Sell recommendations.")]
+    pub sell: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Number of Strong Sell recommendations.")]
+    pub strong_sell: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Total covering sell-side analysts.")]
+    pub total_analysts: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Share of covering analysts rating Strong Buy or Buy (0..100%).")]
+    pub buy_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Share of covering analysts rating Sell or Strong Sell (0..100%).")]
+    pub sell_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Month-over-month change in buy_pct (percentage points).")]
+    pub buy_pct_delta_1m_pp: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Number of monthly consensus snapshots stored.")]
+    pub history_months: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Next scheduled earnings release date and consensus estimates.")]
+pub struct UpcomingEarningsSummary {
+    #[schemars(description = "Scheduled ISO release date (YYYY-MM-DD).")]
+    pub date: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Release session timing ('bmo', 'amc', or 'dmh').")]
+    pub hour: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Fiscal quarter number (1..4).")]
+    pub quarter: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Fiscal year.")]
+    pub year: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Consensus EPS estimate (USD/share).")]
+    pub eps_estimate_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Consensus revenue estimate (USD).")]
+    pub revenue_estimate_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Upcoming earnings expectations and recent quarterly EPS surprise track record."
+)]
+pub struct EarningsStats {
+    #[schemars(description = "Hygiene status: ok or missing.")]
+    pub status: MetricStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Human-readable explanation when status is not ok.")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "ISO date (YYYY-MM-DD) when cached earnings expectations/surprises were last updated."
+    )]
+    pub as_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Next upcoming scheduled earnings release and consensus estimates.")]
+    pub upcoming: Option<UpcomingEarningsSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Count of EPS beats across the last up to 4 reported quarters.")]
+    pub beats_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Count of EPS misses across the last up to 4 reported quarters.")]
+    pub misses_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Compact table of up to 4 recent EPS surprises.")]
+    pub recent_surprises: Option<CompactTable>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Primary SEC EDGAR XBRL reported GAAP/IFRS quarterly and annual revenue and diluted EPS actuals."
+)]
+pub struct SecFundamentalsStats {
+    #[schemars(description = "Hygiene status: ok or missing.")]
+    pub status: MetricStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Human-readable explanation when status is not ok.")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "ISO period-end date (YYYY-MM-DD) of the most recent reported quarterly filing."
+    )]
+    pub as_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Most recent reported single-quarter GAAP/IFRS revenue (USD).")]
+    pub latest_quarterly_revenue_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Most recent reported single-quarter GAAP/IFRS diluted EPS (USD/share)."
+    )]
+    pub latest_quarterly_eps_diluted_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Year-over-year single-quarter revenue growth vs. same fiscal quarter one year prior (%)."
+    )]
+    pub yoy_revenue_growth_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Compact table of up to 4 recent quarterly periods plus latest annual 10-K/20-F period."
+    )]
+    pub recent_periods: Option<CompactTable>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Recent material SEC EDGAR filings (8-K decoded item codes, SC 13D/13G, 10-Q/10-K)."
+)]
+pub struct RecentFilingsStats {
+    #[schemars(description = "Hygiene status: ok or missing.")]
+    pub status: MetricStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Human-readable explanation when status is not ok.")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "ISO filing date (YYYY-MM-DD) of the most recent material SEC filing."
+    )]
+    pub as_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Compact table of recent material SEC filings (`date`, `summary`).")]
+    pub items: Option<CompactTable>,
+}
+
+pub fn compute_quote_stats(rec: Option<&MarketQuoteRecord>) -> MarketQuoteStats {
+    let Some(rec) = rec else {
+        return MarketQuoteStats {
+            status: MetricStatus::Missing,
+            reason: Some("no cached market quote (configure FINNHUB_API_KEY)".to_string()),
+            as_of: None,
+            source: None,
+            price_usd: None,
+            change_usd: None,
+            change_pct: None,
+            high_usd: None,
+            low_usd: None,
+            open_usd: None,
+            prev_close_usd: None,
+        };
+    };
+
+    let as_of = rec
+        .quote_ts
+        .or(Some(rec.updated_at))
+        .and_then(|ts| DateTime::from_timestamp(ts, 0))
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+
+    MarketQuoteStats {
+        status: MetricStatus::Ok,
+        reason: None,
+        as_of,
+        source: Some(rec.source.clone()),
+        price_usd: Some(round2(rec.price)),
+        change_usd: rec.change.map(round2),
+        change_pct: rec.change_pct.map(round2),
+        high_usd: rec.high.map(round2),
+        low_usd: rec.low.map(round2),
+        open_usd: rec.open.map(round2),
+        prev_close_usd: rec.prev_close.map(round2),
+    }
+}
+
+pub fn compute_analyst_rating_stats(rows: &[AnalystRecommendationRecord]) -> AnalystRatingStats {
+    let Some(latest) = rows.first() else {
+        return AnalystRatingStats {
+            status: MetricStatus::Missing,
+            reason: Some("no Finnhub analyst recommendations cached".to_string()),
+            as_of: None,
+            strong_buy: None,
+            buy: None,
+            hold: None,
+            sell: None,
+            strong_sell: None,
+            total_analysts: None,
+            buy_pct: None,
+            sell_pct: None,
+            buy_pct_delta_1m_pp: None,
+            history_months: None,
+        };
+    };
+
+    let total = latest.strong_buy + latest.buy + latest.hold + latest.sell + latest.strong_sell;
+    if total <= 0 {
+        return AnalystRatingStats {
+            status: MetricStatus::Missing,
+            reason: Some("analyst recommendation counts are zero".to_string()),
+            as_of: Some(latest.period.clone()),
+            strong_buy: None,
+            buy: None,
+            hold: None,
+            sell: None,
+            strong_sell: None,
+            total_analysts: Some(0),
+            buy_pct: None,
+            sell_pct: None,
+            buy_pct_delta_1m_pp: None,
+            history_months: Some(rows.len()),
+        };
+    }
+
+    let buy_pct = ((latest.strong_buy + latest.buy) as f64 / total as f64) * 100.0;
+    let sell_pct = ((latest.sell + latest.strong_sell) as f64 / total as f64) * 100.0;
+    let buy_pct_delta_1m_pp = rows.get(1).and_then(|prev| {
+        let pt = prev.strong_buy + prev.buy + prev.hold + prev.sell + prev.strong_sell;
+        if pt > 0 {
+            let prev_pct = ((prev.strong_buy + prev.buy) as f64 / pt as f64) * 100.0;
+            Some(round2(buy_pct - prev_pct))
+        } else {
+            None
+        }
+    });
+
+    let (status, reason) = if total < ANALYST_MIN_COUNT {
+        (
+            MetricStatus::Thin,
+            Some(format!(
+                "total_analysts ({total}) below {ANALYST_MIN_COUNT}-analyst guard"
+            )),
+        )
+    } else {
+        (MetricStatus::Ok, None)
+    };
+
+    AnalystRatingStats {
+        status,
+        reason,
+        as_of: Some(latest.period.clone()),
+        strong_buy: Some(latest.strong_buy),
+        buy: Some(latest.buy),
+        hold: Some(latest.hold),
+        sell: Some(latest.sell),
+        strong_sell: Some(latest.strong_sell),
+        total_analysts: Some(total),
+        buy_pct: Some(round2(buy_pct)),
+        sell_pct: Some(round2(sell_pct)),
+        buy_pct_delta_1m_pp,
+        history_months: Some(rows.len()),
+    }
+}
+
+pub fn compute_earnings_stats(rows: &[EarningsRecord]) -> EarningsStats {
+    if rows.is_empty() {
+        return EarningsStats {
+            status: MetricStatus::Missing,
+            reason: Some("no Finnhub earnings data cached".to_string()),
+            as_of: None,
+            upcoming: None,
+            beats_count: None,
+            misses_count: None,
+            recent_surprises: None,
+        };
+    }
+
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+
+    let upcoming = rows
+        .iter()
+        .filter(|r| r.record_type == "upcoming" && r.period.as_str() >= today.as_str())
+        .min_by(|a, b| a.period.cmp(&b.period))
+        .map(|r| UpcomingEarningsSummary {
+            date: r.period.clone(),
+            hour: r.hour.clone(),
+            quarter: r.quarter,
+            year: r.year,
+            eps_estimate_usd: r.estimate_eps.map(round4),
+            revenue_estimate_usd: r.revenue_estimate.map(round2),
+        });
+
+    let mut surprises: Vec<&EarningsRecord> = rows
+        .iter()
+        .filter(|r| r.record_type == "surprise")
+        .collect();
+    surprises.sort_by(|a, b| b.period.cmp(&a.period));
+    surprises.truncate(4);
+
+    let mut beats_count = 0usize;
+    let mut misses_count = 0usize;
+    let surprise_rows: Vec<Vec<Value>> = surprises
+        .iter()
+        .map(|r| {
+            if let Some(s) = r.surprise {
+                if s > 1e-6 {
+                    beats_count += 1;
+                } else if s < -1e-6 {
+                    misses_count += 1;
+                }
+            }
+            vec![
+                json!(r.period),
+                json!(r.quarter),
+                json!(r.year),
+                json!(r.actual_eps.map(round4)),
+                json!(r.estimate_eps.map(round4)),
+                json!(r.surprise.map(round4)),
+                json!(r.surprise_pct.map(round2)),
+            ]
+        })
+        .collect();
+
+    if upcoming.is_none() && surprise_rows.is_empty() {
+        return EarningsStats {
+            status: MetricStatus::Missing,
+            reason: Some("no upcoming or historical earnings rows".to_string()),
+            as_of: None,
+            upcoming: None,
+            beats_count: None,
+            misses_count: None,
+            recent_surprises: None,
+        };
+    }
+
+    // Use updated_at date if present (>0), avoiding future fiscal-quarter-end dates in Finnhub payloads
+    let as_of = rows
+        .iter()
+        .map(|r| r.updated_at)
+        .filter(|ts| *ts > 0)
+        .max()
+        .and_then(|ts| DateTime::from_timestamp(ts, 0))
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .or_else(|| {
+            surprises
+                .first()
+                .map(|s| s.period.clone())
+                .or_else(|| upcoming.as_ref().map(|u| u.date.clone()))
+        });
+
+    let recent_surprises = if surprise_rows.is_empty() {
+        None
+    } else {
+        Some(CompactTable::new(
+            &[
+                "period",
+                "quarter",
+                "year",
+                "actual_eps_usd",
+                "estimate_eps_usd",
+                "surprise_usd",
+                "surprise_pct",
+            ],
+            surprise_rows,
+        ))
+    };
+
+    EarningsStats {
+        status: MetricStatus::Ok,
+        reason: None,
+        as_of,
+        upcoming,
+        beats_count: Some(beats_count),
+        misses_count: Some(misses_count),
+        recent_surprises,
+    }
+}
+
+pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFundamentalsStats {
+    if rows.is_empty() {
+        return SecFundamentalsStats {
+            status: MetricStatus::Missing,
+            reason: Some("no SEC XBRL quarterly facts cached".to_string()),
+            as_of: None,
+            latest_quarterly_revenue_usd: None,
+            latest_quarterly_eps_diluted_usd: None,
+            yoy_revenue_growth_pct: None,
+            recent_periods: None,
+        };
+    }
+
+    let quarterly: Vec<&SecXbrlQuarterRecord> =
+        rows.iter().filter(|r| r.fiscal_period != "FY").collect();
+    let annual: Vec<&SecXbrlQuarterRecord> =
+        rows.iter().filter(|r| r.fiscal_period == "FY").collect();
+
+    let latest_q = quarterly.first().copied();
+    let latest_quarterly_revenue_usd = latest_q.and_then(|q| q.revenue_usd).map(round2);
+    let latest_quarterly_eps_diluted_usd = latest_q.and_then(|q| q.eps_diluted).map(round4);
+
+    let yoy_revenue_growth_pct = latest_q.and_then(|cur| {
+        let cur_rev = cur.revenue_usd.filter(|v| *v > 0.0)?;
+        let cur_year: i32 = cur.period_end.get(..4)?.parse().ok()?;
+        let prior = quarterly.iter().skip(1).find(|p| {
+            p.fiscal_period == cur.fiscal_period
+                && p.period_end
+                    .get(..4)
+                    .and_then(|y| y.parse::<i32>().ok())
+                    .map(|py| py == cur_year - 1)
+                    .unwrap_or(false)
+        })?;
+        let prev_rev = prior.revenue_usd.filter(|v| *v > 0.0)?;
+        Some(round2(((cur_rev - prev_rev) / prev_rev) * 100.0))
+    });
+
+    let mut period_rows: Vec<Vec<Value>> = quarterly
+        .into_iter()
+        .take(4)
+        .map(|r| {
+            vec![
+                json!(r.period_end),
+                json!(r.fiscal_period),
+                json!(r.form),
+                json!(r.revenue_usd.map(round2)),
+                json!(r.eps_diluted.map(round4)),
+                json!(r.filed_date),
+            ]
+        })
+        .collect();
+
+    if let Some(fy) = annual.first() {
+        period_rows.push(vec![
+            json!(fy.period_end),
+            json!(fy.fiscal_period),
+            json!(fy.form),
+            json!(fy.revenue_usd.map(round2)),
+            json!(fy.eps_diluted.map(round4)),
+            json!(fy.filed_date),
+        ]);
+    }
+
+    let as_of = latest_q
+        .map(|q| q.period_end.clone())
+        .or_else(|| annual.first().map(|a| a.period_end.clone()));
+
+    let recent_periods = if period_rows.is_empty() {
+        None
+    } else {
+        Some(CompactTable::new(
+            &[
+                "period_end",
+                "fiscal_period",
+                "form",
+                "revenue_usd",
+                "eps_diluted_usd",
+                "filed_date",
+            ],
+            period_rows,
+        ))
+    };
+
+    SecFundamentalsStats {
+        status: MetricStatus::Ok,
+        reason: None,
+        as_of,
+        latest_quarterly_revenue_usd,
+        latest_quarterly_eps_diluted_usd,
+        yoy_revenue_growth_pct,
+        recent_periods,
+    }
+}

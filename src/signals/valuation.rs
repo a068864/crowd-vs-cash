@@ -1,0 +1,576 @@
+use chrono::{DateTime, NaiveDate};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::db::repo::{CompanyValuationRecord, MarketQuoteRecord, SecXbrlQuarterRecord};
+use crate::sources::finnhub::FinnhubMetricSeries;
+use crate::stats::{MetricStatus, empirical_percentile, median, round2};
+
+use super::VALUATION_MIN_HISTORY_POINTS;
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Valuation multiples, 5-year historical medians/percentiles, and capital-return metrics grounded in SEC EDGAR XBRL and Finnhub free endpoints."
+)]
+pub struct ValuationStats {
+    #[schemars(
+        description = "Hygiene status: ok, thin (partial coverage), missing (no quote/XBRL/Finnhub metrics), or suspect (currency/share-class anomaly)."
+    )]
+    pub status: MetricStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Human-readable explanation when status is not ok or specific multiples are excluded."
+    )]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Latest ISO date (YYYY-MM-DD) of underlying market or XBRL valuation inputs."
+    )]
+    pub as_of: Option<String>,
+    #[schemars(
+        description = "Upstream sources contributing to valuation figures (e.g. 'sec_xbrl', 'finnhub_metric', 'finnhub_profile2')."
+    )]
+    pub sources: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Categorical hygiene flag ('high', 'share_class_or_adr_mismatch', 'currency_mismatch', 'negative_book_equity', 'financial_sector_ev_excluded')."
+    )]
+    pub confidence_flag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Consolidated equity market capitalization (USD).")]
+    pub market_cap_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Enterprise value: Market Cap + Total Debt - Unrestricted Cash & ST Investments (USD)."
+    )]
+    pub enterprise_value_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Trailing 12-month Price / Earnings multiple (null when TTM earnings <= 0 or > 200x)."
+    )]
+    pub pe_ttm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "5-year historical median P/E from Finnhub series (null when < 4 historical points)."
+    )]
+    pub pe_ttm_5y_median: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Guarded 5-year empirical percentile (0..100) of current P/E vs historical series."
+    )]
+    pub pe_ttm_5y_pctl: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Forward P/E consensus multiple when populated by Finnhub free metrics; null otherwise."
+    )]
+    pub forward_pe: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Price / Book multiple (null when stockholders' equity <= 0).")]
+    pub pb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "5-year historical median P/B from Finnhub series.")]
+    pub pb_5y_median: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Guarded 5-year empirical percentile (0..100) of current P/B vs historical series."
+    )]
+    pub pb_5y_pctl: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Enterprise Value / TTM GAAP EBITDA (null for financial/REIT sectors or non-positive EBITDA)."
+    )]
+    pub ev_ebitda: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "5-year historical median EV/EBITDA when available.")]
+    pub ev_ebitda_5y_median: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Guarded 5-year empirical percentile (0..100) of current EV/EBITDA.")]
+    pub ev_ebitda_5y_pctl: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Trailing 12-month Free Cash Flow Yield: (TTM OCF - |TTM CapEx|) / Market Cap (%)."
+    )]
+    pub fcf_yield_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Trailing 12-month GAAP operating margin (%).")]
+    pub operating_margin_ttm_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Net cash (Cash & ST Investments minus Total Debt) as % of Market Cap (negative = net debt)."
+    )]
+    pub net_cash_pct_mcap: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Trailing 12-month gross share repurchases as % of Market Cap (%).")]
+    pub gross_buyback_yield_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Year-over-year percentage change in SEC XBRL diluted share count (negative = net share shrinkage)."
+    )]
+    pub net_diluted_share_chg_yoy_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "52-week price high (USD) from Finnhub basic financials.")]
+    pub week_52_high_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "52-week price low (USD) from Finnhub basic financials.")]
+    pub week_52_low_usd: Option<f64>,
+}
+
+/// Computes valuation multiples, 5-year historical percentiles/medians, and capital-return metrics
+/// combining SEC EDGAR XBRL actuals with Finnhub free `/stock/profile2` & `/stock/metric`.
+pub fn compute_valuation_stats(
+    quote: Option<&MarketQuoteRecord>,
+    val_cache: Option<&CompanyValuationRecord>,
+    xbrl_rows: &[SecXbrlQuarterRecord],
+) -> ValuationStats {
+    if quote.is_none() && val_cache.is_none() && xbrl_rows.is_empty() {
+        return ValuationStats {
+            status: MetricStatus::Missing,
+            reason: Some("no quote, SEC XBRL, or Finnhub valuation metrics cached".to_string()),
+            as_of: None,
+            sources: Vec::new(),
+            confidence_flag: None,
+            market_cap_usd: None,
+            enterprise_value_usd: None,
+            pe_ttm: None,
+            pe_ttm_5y_median: None,
+            pe_ttm_5y_pctl: None,
+            forward_pe: None,
+            pb: None,
+            pb_5y_median: None,
+            pb_5y_pctl: None,
+            ev_ebitda: None,
+            ev_ebitda_5y_median: None,
+            ev_ebitda_5y_pctl: None,
+            fcf_yield_pct: None,
+            operating_margin_ttm_pct: None,
+            net_cash_pct_mcap: None,
+            gross_buyback_yield_pct: None,
+            net_diluted_share_chg_yoy_pct: None,
+            week_52_high_usd: None,
+            week_52_low_usd: None,
+        };
+    }
+
+    let mut sources: Vec<String> = Vec::new();
+    if !xbrl_rows.is_empty() {
+        sources.push("sec_xbrl".to_string());
+    }
+    if val_cache.is_some() {
+        sources.push("finnhub".to_string());
+    }
+
+    let quarterly: Vec<&SecXbrlQuarterRecord> = xbrl_rows
+        .iter()
+        .filter(|r| r.fiscal_period != "FY")
+        .collect();
+    let annual: Vec<&SecXbrlQuarterRecord> = xbrl_rows
+        .iter()
+        .filter(|r| r.fiscal_period == "FY")
+        .collect();
+
+    let latest_q = quarterly
+        .first()
+        .copied()
+        .or_else(|| annual.first().copied());
+    let xbrl_ccy = latest_q
+        .and_then(|q| q.currency.as_deref())
+        .unwrap_or("USD")
+        .to_uppercase();
+    let is_currency_mismatch = xbrl_ccy != "USD";
+
+    let ttm_sum = |extract: fn(&SecXbrlQuarterRecord) -> Option<f64>| -> Option<f64> {
+        let latest_fy = annual.first();
+        let latest_quarter = quarterly.first();
+        let prefer_fy = match (latest_fy, latest_quarter) {
+            (Some(fy), Some(q)) => {
+                fy.period_end > q.period_end
+                    || (fy.period_end == q.period_end && q.fiscal_period != "Q4")
+            }
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if prefer_fy {
+            return latest_fy.and_then(|fy| extract(fy));
+        }
+
+        let four: Vec<&&SecXbrlQuarterRecord> = quarterly.iter().take(4).collect();
+        let consecutive = four.len() == 4
+            && four.windows(2).all(|pair| {
+                match (
+                    NaiveDate::parse_from_str(&pair[0].period_end, "%Y-%m-%d"),
+                    NaiveDate::parse_from_str(&pair[1].period_end, "%Y-%m-%d"),
+                ) {
+                    (Ok(newer), Ok(older)) => (60..=115).contains(&(newer - older).num_days()),
+                    _ => false,
+                }
+            })
+            && match (
+                NaiveDate::parse_from_str(&four[0].period_end, "%Y-%m-%d"),
+                NaiveDate::parse_from_str(&four[3].period_end, "%Y-%m-%d"),
+            ) {
+                // Four consecutive quarter-ends span three quarter gaps (~273 days;
+                // 245..=300 tolerates 52/53-week fiscal calendars).
+                (Ok(newest), Ok(oldest)) => (245..=300).contains(&(newest - oldest).num_days()),
+                _ => false,
+            };
+        if consecutive {
+            let vals: Vec<f64> = four.iter().filter_map(|r| extract(r)).collect();
+            if vals.len() == 4 {
+                return Some(vals.iter().sum());
+            }
+        }
+
+        let fy_is_recent = match (latest_fy, latest_quarter) {
+            (Some(fy), Some(q)) => match (
+                NaiveDate::parse_from_str(&fy.period_end, "%Y-%m-%d"),
+                NaiveDate::parse_from_str(&q.period_end, "%Y-%m-%d"),
+            ) {
+                (Ok(fy_date), Ok(q_date)) => (q_date - fy_date).num_days() <= 400,
+                _ => false,
+            },
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if fy_is_recent {
+            latest_fy.and_then(|fy| extract(fy))
+        } else {
+            None
+        }
+    };
+
+    let ttm_rev = ttm_sum(|r| r.revenue_usd);
+    let ttm_opinc = ttm_sum(|r| r.operating_income_usd);
+    let ttm_da = ttm_sum(|r| r.da_usd);
+    let ttm_ni = ttm_sum(|r| r.net_income_usd);
+    let ttm_ocf = ttm_sum(|r| r.ocf_usd);
+    let ttm_capex = ttm_sum(|r| r.capex_usd);
+    let ttm_buybacks = ttm_sum(|r| r.buybacks_usd);
+    let ttm_fcf = match (ttm_ocf, ttm_capex) {
+        (Some(ocf), Some(capex)) => Some(ocf - capex.abs()),
+        _ => None,
+    };
+
+    let latest_bs = quarterly
+        .iter()
+        .chain(annual.iter())
+        .find(|r| {
+            r.cash_st_inv_usd.is_some() || r.total_debt_usd.is_some() || r.equity_usd.is_some()
+        })
+        .copied();
+    let cash_st = latest_bs.and_then(|b| b.cash_st_inv_usd);
+    let total_debt = latest_bs.and_then(|b| b.total_debt_usd);
+    let equity = latest_bs.and_then(|b| b.equity_usd);
+    let latest_shares = quarterly
+        .first()
+        .and_then(|q| q.diluted_shares)
+        .or_else(|| annual.first().and_then(|a| a.diluted_shares));
+
+    // YoY diluted share count reduction/dilution %
+    let quarterly_yoy = quarterly.first().and_then(|cur| {
+        let cur_sh = cur.diluted_shares.filter(|v| *v > 0.0)?;
+        let cur_year: i32 = cur.period_end.get(..4)?.parse().ok()?;
+        let prior = quarterly.iter().skip(1).find(|p| {
+            p.fiscal_period == cur.fiscal_period
+                && p.period_end
+                    .get(..4)
+                    .and_then(|y| y.parse::<i32>().ok())
+                    .map(|py| py == cur_year - 1)
+                    .unwrap_or(false)
+        })?;
+        let prev_sh = prior.diluted_shares.filter(|v| *v > 0.0)?;
+        Some(round2(((cur_sh - prev_sh) / prev_sh) * 100.0))
+    });
+    let net_diluted_share_chg_yoy_pct = quarterly_yoy.or_else(|| {
+        let cur = annual.first()?;
+        let cur_sh = cur.diluted_shares.filter(|v| *v > 0.0)?;
+        let cur_year: i32 = cur.period_end.get(..4)?.parse().ok()?;
+        let prior = annual.iter().skip(1).find(|p| {
+            p.period_end
+                .get(..4)
+                .and_then(|y| y.parse::<i32>().ok())
+                .map(|py| py == cur_year - 1)
+                .unwrap_or(false)
+        })?;
+        let prev_sh = prior.diluted_shares.filter(|v| *v > 0.0)?;
+        Some(round2(((cur_sh - prev_sh) / prev_sh) * 100.0))
+    });
+
+    let finnhub_mcap = val_cache
+        .and_then(|v| v.market_cap_usd)
+        .filter(|v| *v > 0.0);
+    let implied_xbrl_mcap = match (quote.map(|q| q.price), latest_shares) {
+        (Some(px), Some(sh)) if px > 0.0 && sh > 0.0 => Some(px * sh),
+        _ => None,
+    };
+
+    let mut confidence_flag: Option<String> = None;
+    let mut notes: Vec<String> = Vec::new();
+
+    if let (Some(fm), Some(im)) = (finnhub_mcap, implied_xbrl_mcap)
+        && ((im / fm) - 1.0).abs() > 0.15
+    {
+        confidence_flag = Some("share_class_or_adr_mismatch".to_string());
+        notes.push("price*XBRL_shares diverges >15% from consolidated market cap (multi-class or ADR); using consolidated market cap".to_string());
+    }
+    if is_currency_mismatch {
+        confidence_flag = Some("currency_mismatch".to_string());
+        notes.push(format!(
+            "SEC XBRL reports in {xbrl_ccy} (non-USD); suppressing raw USD/FX ratio division and deferring to Finnhub normalized multiples"
+        ));
+    }
+
+    let market_cap_usd = finnhub_mcap.or(implied_xbrl_mcap);
+
+    let is_financial_sector = val_cache
+        .and_then(|v| v.finnhub_industry.as_deref())
+        .map(|ind| {
+            let l = ind.to_lowercase();
+            l.contains("bank")
+                || l.contains("insurance")
+                || l.contains("financial")
+                || l.contains("reit")
+                || l.contains("real estate")
+        })
+        .unwrap_or(false);
+
+    let missing_debt_for_ev = !is_currency_mismatch
+        && market_cap_usd.is_some()
+        && cash_st.is_some()
+        && total_debt.is_none();
+    if missing_debt_for_ev {
+        notes.push(
+            "total debt unavailable in SEC XBRL; enterprise value and net cash omitted".to_string(),
+        );
+    }
+
+    let enterprise_value_usd = if !is_currency_mismatch {
+        match (market_cap_usd, total_debt, cash_st) {
+            (Some(mc), Some(debt), Some(cash)) => Some(round2(mc + debt - cash)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // Multiples: prefer Finnhub normalized when available or non-USD, else compute entity-level from XBRL
+    let xbrl_pe = if !is_currency_mismatch {
+        match (market_cap_usd, ttm_ni) {
+            (Some(mc), Some(ni)) if ni > 0.0 => {
+                let pe = mc / ni;
+                if pe <= 200.0 { Some(round2(pe)) } else { None }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let pe_ttm = val_cache
+        .and_then(|v| v.pe_ttm)
+        .filter(|v| *v > 0.0 && *v <= 200.0)
+        .map(round2)
+        .or(xbrl_pe);
+
+    let forward_pe = val_cache
+        .and_then(|v| v.forward_pe)
+        .filter(|v| *v > 0.0 && *v <= 200.0)
+        .map(round2);
+
+    let mut pb = None;
+    if !is_currency_mismatch && let Some(eq) = equity {
+        if eq <= 0.0 {
+            if confidence_flag.is_none() {
+                confidence_flag = Some("negative_book_equity".to_string());
+            }
+            notes.push("negative book equity; P/B nulled".to_string());
+        } else if let Some(mc) = market_cap_usd {
+            let multiple = mc / eq;
+            pb = (multiple > 0.0 && multiple <= 200.0).then(|| round2(multiple));
+        }
+    }
+    if pb.is_none() && confidence_flag.as_deref() != Some("negative_book_equity") {
+        pb = val_cache
+            .and_then(|v| v.pb_annual)
+            .filter(|v| *v > 0.0 && *v <= 200.0)
+            .map(round2);
+    }
+
+    let ev_ebitda = if is_financial_sector {
+        notes.push("financial/REIT sector excluded from EV/EBITDA".to_string());
+        None
+    } else {
+        let xbrl_ev_ebitda = if !is_currency_mismatch {
+            match (enterprise_value_usd, ttm_opinc, ttm_da) {
+                (Some(ev), Some(op), Some(da)) if ev > 0.0 && (op + da) > 0.0 => {
+                    let multiple = ev / (op + da);
+                    (multiple <= 200.0).then(|| round2(multiple))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        xbrl_ev_ebitda.or_else(|| {
+            val_cache
+                .and_then(|v| v.ev_to_ebitda_ttm)
+                .filter(|v| *v > 0.0 && *v <= 200.0)
+                .map(round2)
+        })
+    };
+
+    let fcf_yield_pct = if !is_currency_mismatch {
+        match (ttm_fcf, market_cap_usd) {
+            (Some(fcf), Some(mc)) if mc > 0.0 => Some(round2((fcf / mc) * 100.0)),
+            _ => val_cache
+                .and_then(|v| v.ev_to_fcf_ttm)
+                .filter(|v| *v > 0.0)
+                .map(|mult| round2(100.0 / mult)),
+        }
+    } else {
+        val_cache
+            .and_then(|v| v.ev_to_fcf_ttm)
+            .filter(|v| *v > 0.0)
+            .map(|mult| round2(100.0 / mult))
+    };
+
+    let operating_margin_ttm_pct = match (ttm_opinc, ttm_rev) {
+        (Some(op), Some(rev)) if rev > 0.0 => Some(round2((op / rev) * 100.0)),
+        _ => val_cache
+            .and_then(|v| v.operating_margin_ttm_pct)
+            .map(round2),
+    };
+
+    let net_cash_pct_mcap = if !is_currency_mismatch {
+        match (cash_st, total_debt, market_cap_usd) {
+            (Some(cash), Some(debt), Some(mc)) if mc > 0.0 => {
+                Some(round2(((cash - debt) / mc) * 100.0))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let gross_buyback_yield_pct = if !is_currency_mismatch {
+        match (ttm_buybacks, market_cap_usd) {
+            (Some(bb), Some(mc)) if mc > 0.0 && bb >= 0.0 => Some(round2((bb / mc) * 100.0)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // 5-year historical medians & percentiles from Finnhub series (guarded by >= 4 points)
+    let series: FinnhubMetricSeries = val_cache
+        .and_then(|v| v.series_json.as_deref())
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    let (pe_ttm_5y_median, pe_ttm_5y_pctl) = compute_series_5y_stats(&series.pe, pe_ttm);
+    let (pb_5y_median, pb_5y_pctl) = compute_series_5y_stats(&series.pb, pb);
+    let (ev_ebitda_5y_median, ev_ebitda_5y_pctl) =
+        compute_series_5y_stats(&series.ev_ebitda, ev_ebitda);
+
+    let has_any_multiple = pe_ttm.is_some()
+        || forward_pe.is_some()
+        || pb.is_some()
+        || ev_ebitda.is_some()
+        || fcf_yield_pct.is_some()
+        || operating_margin_ttm_pct.is_some();
+
+    let status = if !has_any_multiple {
+        MetricStatus::Thin
+    } else if is_currency_mismatch && val_cache.is_none() {
+        MetricStatus::Suspect
+    } else {
+        MetricStatus::Ok
+    };
+
+    let week_52_high_usd = val_cache.and_then(|v| v.week_52_high).map(round2);
+    let week_52_low_usd = val_cache.and_then(|v| v.week_52_low).map(round2);
+    if let (Some(px), Some(lo), Some(hi)) = (
+        quote.map(|q| q.price).filter(|v| *v > 0.0),
+        week_52_low_usd.filter(|v| *v > 0.0),
+        week_52_high_usd.filter(|v| *v > 0.0),
+    ) && (px * 3.0 < lo || px > hi * 3.0)
+    {
+        if confidence_flag.is_none() {
+            confidence_flag = Some("share_class_or_adr_mismatch".to_string());
+        }
+        notes.push(format!(
+            "Finnhub 52w range (${lo}..${hi}) diverges >3x from quote price (${px:.2}); Finnhub per-share metrics (52w range/EPS) may reflect another share class"
+        ));
+    }
+
+    let as_of = quote
+        .and_then(|q| q.quote_ts.or(Some(q.updated_at)))
+        .and_then(|ts| DateTime::from_timestamp(ts, 0))
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .or_else(|| latest_q.map(|q| q.period_end.clone()));
+
+    ValuationStats {
+        status,
+        reason: if notes.is_empty() {
+            if status == MetricStatus::Thin {
+                Some("partial valuation inputs; configure FINNHUB_API_KEY for full multiples & 5y series".to_string())
+            } else {
+                None
+            }
+        } else {
+            Some(notes.join("; "))
+        },
+        as_of,
+        sources,
+        confidence_flag: confidence_flag.or_else(|| {
+            if status == MetricStatus::Ok {
+                Some("high".to_string())
+            } else {
+                None
+            }
+        }),
+        market_cap_usd: market_cap_usd.map(round2),
+        enterprise_value_usd,
+        pe_ttm,
+        pe_ttm_5y_median,
+        pe_ttm_5y_pctl,
+        forward_pe,
+        pb,
+        pb_5y_median,
+        pb_5y_pctl,
+        ev_ebitda,
+        ev_ebitda_5y_median,
+        ev_ebitda_5y_pctl,
+        fcf_yield_pct,
+        operating_margin_ttm_pct,
+        net_cash_pct_mcap,
+        gross_buyback_yield_pct,
+        net_diluted_share_chg_yoy_pct,
+        week_52_high_usd,
+        week_52_low_usd,
+    }
+}
+
+fn compute_series_5y_stats(
+    series: &[(String, f64)],
+    current: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    let dropped = series
+        .iter()
+        .filter(|(_, v)| !v.is_finite() || *v <= 0.0 || *v > 200.0)
+        .count();
+    if dropped * 4 >= series.len() {
+        return (None, None);
+    }
+    let vals: Vec<f64> = series
+        .iter()
+        .map(|(_, v)| *v)
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 200.0)
+        .collect();
+    if vals.len() < VALUATION_MIN_HISTORY_POINTS {
+        return (None, None);
+    }
+    let med = median(&vals).map(round2);
+    let pctl = current
+        .filter(|c| c.is_finite() && *c > 0.0 && *c <= 200.0)
+        .and_then(|c| empirical_percentile(&vals, c));
+    (med, pctl)
+}

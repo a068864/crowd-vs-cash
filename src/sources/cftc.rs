@@ -1,10 +1,10 @@
 use chrono::Utc;
 use serde::Deserialize;
 
-use crate::db::repo::CftcCotRecord;
 use crate::db::Db;
-use crate::error::{CvcError, Result};
-use crate::sources::{parse_json_f64, FetchSpec, SourceClients};
+use crate::db::repo::CftcCotRecord;
+use crate::error::Result;
+use crate::sources::{FetchSpec, SourceClients, parse_json_f64, parse_source_json};
 
 /// CFTC Legacy Combined (Futures + Options) Socrata Open Data endpoint (zero-key public API).
 const CFTC_LEGACY_COMBINED_URL: &str = "https://publicreporting.cftc.gov/resource/jun7-fc8e.json";
@@ -63,10 +63,7 @@ pub async fn sync_cftc_cot(
 
 /// Pure JSON parser for CFTC Legacy Combined Socrata rows.
 pub fn parse_cftc_cot_json(body: &str) -> Result<Vec<CftcCotRecord>> {
-    let raw_rows: Vec<CftcRow> = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "cftc_cot".into(),
-        message: format!("failed parsing CFTC COT JSON: {e}"),
-    })?;
+    let raw_rows: Vec<CftcRow> = parse_source_json("cftc_cot", "CFTC COT JSON", body)?;
 
     let now = Utc::now().timestamp();
     let mut out = Vec::with_capacity(raw_rows.len());

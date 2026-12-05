@@ -1,0 +1,282 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::db::repo::DailyMetricRow;
+
+use super::{
+    MetricStatus, WIKI_MIN_SAMPLE_DAYS, empirical_percentile, mean, median, rolling_means, round2,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Deterministic spike-context classification for Wikipedia pageview surges."
+)]
+pub enum WikiSpikeContext {
+    Normal,
+    ConfirmedFinancial,
+    UnconfirmedCulturalOrBrand,
+    ObituaryOrBiography,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "90-day English Wikipedia daily user pageviews attention summary with slug verification, cultural/obituary spike filter, and 30-day sample guard."
+)]
+pub struct WikiStats {
+    #[schemars(
+        description = "Hygiene status: ok, thin (<30 sample days), missing (no data), or suspect (unverified/redirect/broken/non-company slug)."
+    )]
+    pub status: MetricStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Human-readable explanation when status is not ok or spike flag was suppressed."
+    )]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Latest ISO date (YYYY-MM-DD) of Wikipedia pageview data.")]
+    pub as_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Configured English Wikipedia article slug.")]
+    pub slug: Option<String>,
+    #[schemars(
+        description = "True when the Wikipedia slug passes deterministic sanity checks (no percent-encoding, non-generic, matches ticker/name, non-zero baseline views)."
+    )]
+    pub slug_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Deterministic spike context after MediaWiki category/revision audit and financial co-movement gating."
+    )]
+    pub spike_context: Option<WikiSpikeContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Trailing 7-day arithmetic mean of daily Wikipedia user views (views/day)."
+    )]
+    pub avg_7d_views_per_day: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "90-day empirical median of daily Wikipedia user views (views/day).")]
+    pub median_90d_views_per_day: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Ratio of trailing 7-day average views to 90-day median views (dimensionless multiplier)."
+    )]
+    pub ratio_7d_to_90d_median: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Empirical 90-day mid-rank percentile (0..100 scale) of trailing 7-day average views; null when sample_days < 30 or slug_verified is false."
+    )]
+    pub percentile_90d: Option<f64>,
+    #[schemars(description = "Number of daily Wikipedia observations in the 90-day window.")]
+    pub sample_days: usize,
+}
+
+/// Deterministic sanity verification for a ticker's Wikipedia article slug.
+/// Catches percent-encoding bugs, generic fallbacks, near-zero legal-entity redirects,
+/// and slug-to-company token mismatches without requiring extra API calls.
+pub fn verify_wiki_slug(
+    slug: Option<&str>,
+    symbol: &str,
+    name: &str,
+    median_90d_views: f64,
+    avg_7d_views: f64,
+) -> (bool, Option<String>) {
+    let Some(raw) = slug.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (false, Some("no Wikipedia slug configured".to_string()));
+    };
+
+    if raw.contains('%') {
+        return (
+            false,
+            Some(format!(
+                "slug '{raw}' contains percent-encoding artifact; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
+            )),
+        );
+    }
+
+    let low = raw.to_lowercase();
+    let generic_fallbacks = [
+        "stock_market",
+        "exchange-traded_fund",
+        "public_company",
+        "corporation",
+        "stock",
+    ];
+    if generic_fallbacks.contains(&low.as_str()) {
+        return (
+            false,
+            Some(format!(
+                "generic fallback slug '{raw}' does not represent {symbol}; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
+            )),
+        );
+    }
+
+    if median_90d_views < 5.0 && avg_7d_views < 10.0 {
+        return (
+            false,
+            Some(format!(
+                "near-zero pageviews (median {}/day, 7d avg {}/day) suggest redirect or wrong article for slug '{raw}'; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`",
+                round2(median_90d_views),
+                round2(avg_7d_views)
+            )),
+        );
+    }
+
+    let has_legal_clutter = raw.contains(',')
+        || low.ends_with("_pbc")
+        || low.ends_with("_llc")
+        || low.ends_with("_lp")
+        || low.ends_with("_nv")
+        || low.ends_with("_plc");
+    if has_legal_clutter && median_90d_views < 50.0 {
+        return (
+            false,
+            Some(format!(
+                "legal-entity slug '{raw}' with low traffic (median {}/day) suggests redirect; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`",
+                round2(median_90d_views)
+            )),
+        );
+    }
+
+    // Token overlap check against symbol and cleaned company name
+    let slug_tokens = normalized_match_tokens(raw);
+    let expected_text = format!("{symbol} {name}");
+    let expected_tokens = normalized_match_tokens(&expected_text);
+    if !slug_tokens.is_empty() && !expected_tokens.is_empty() {
+        let overlap = slug_tokens.iter().any(|st| {
+            expected_tokens.iter().any(|et| {
+                st == et
+                    || (st.len() >= 4 && et.contains(st.as_str()))
+                    || (et.len() >= 4 && st.contains(et.as_str()))
+            })
+        });
+        if !overlap {
+            return (
+                false,
+                Some(format!(
+                    "slug '{raw}' tokens do not match ticker '{symbol}' / '{name}'; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
+                )),
+            );
+        }
+    }
+
+    (true, None)
+}
+
+fn normalized_match_tokens(text: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the",
+        "of",
+        "and",
+        "for",
+        "inc",
+        "corp",
+        "corporation",
+        "incorporated",
+        "ltd",
+        "plc",
+        "llc",
+        "pbc",
+        "co",
+        "company",
+        "holdings",
+        "group",
+        "etf",
+        "fund",
+        "trust",
+        "ishares",
+        "spdr",
+        "vanguard",
+        "invesco",
+        "select",
+        "sector",
+        "united",
+        "states",
+        "american",
+    ];
+    text.replace(['_', '&'], " ")
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| tok.len() >= 2 && !STOP.contains(tok))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+pub fn compute_wiki_stats(
+    rows: &[DailyMetricRow],
+    slug: Option<String>,
+    symbol: &str,
+    name: &str,
+) -> WikiStats {
+    let series: Vec<(&str, f64)> = rows
+        .iter()
+        .filter_map(|r| r.wiki_views.map(|v| (r.trade_date.as_str(), v as f64)))
+        .collect();
+    if series.is_empty() {
+        return WikiStats {
+            status: MetricStatus::Missing,
+            reason: Some("no Wikipedia pageviews cached".to_string()),
+            as_of: None,
+            slug,
+            slug_verified: false,
+            spike_context: None,
+            avg_7d_views_per_day: None,
+            median_90d_views_per_day: None,
+            ratio_7d_to_90d_median: None,
+            percentile_90d: None,
+            sample_days: 0,
+        };
+    }
+
+    let vals: Vec<f64> = series.iter().map(|(_, v)| *v).collect();
+    let tail_n = vals.len().min(7);
+    let latest_7d_avg = mean(&vals[vals.len() - tail_n..]).unwrap_or(0.0);
+    let baseline_90d_median = median(&vals).unwrap_or(0.0);
+    let ratio = if baseline_90d_median > 0.0 {
+        Some(round2(latest_7d_avg / baseline_90d_median))
+    } else {
+        None
+    };
+
+    let (slug_verified, slug_reason) = verify_wiki_slug(
+        slug.as_deref(),
+        symbol,
+        name,
+        baseline_90d_median,
+        latest_7d_avg,
+    );
+
+    let sample_days = vals.len();
+    let (status, reason) = if !slug_verified {
+        (MetricStatus::Suspect, slug_reason)
+    } else if sample_days < WIKI_MIN_SAMPLE_DAYS {
+        (
+            MetricStatus::Thin,
+            Some(format!(
+                "sample_days ({sample_days}) below {WIKI_MIN_SAMPLE_DAYS}-day guard"
+            )),
+        )
+    } else {
+        (MetricStatus::Ok, None)
+    };
+
+    let rolling_7d = rolling_means(&vals, 7);
+    let percentile_90d = if status == MetricStatus::Ok && !rolling_7d.is_empty() {
+        empirical_percentile(&rolling_7d, latest_7d_avg)
+    } else {
+        None
+    };
+
+    WikiStats {
+        status,
+        reason,
+        as_of: series.last().map(|(d, _)| (*d).to_string()),
+        slug,
+        slug_verified,
+        spike_context: None,
+        avg_7d_views_per_day: Some(round2(latest_7d_avg)),
+        median_90d_views_per_day: Some(round2(baseline_90d_median)),
+        ratio_7d_to_90d_median: ratio,
+        percentile_90d,
+        sample_days,
+    }
+}

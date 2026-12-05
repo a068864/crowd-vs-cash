@@ -1,0 +1,732 @@
+use std::collections::BTreeSet;
+
+use chrono::{DateTime, NaiveDate};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::db::repo::TextEvidenceRecord;
+use crate::stats::{MetricStatus, empirical_percentile, median, round2, round4};
+
+use super::NEWS_VELOCITY_MIN_SAMPLE_DAYS;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Deterministic 6-class catalyst breakdown of deduplicated story clusters over the trailing 3-day window."
+)]
+pub struct EventBreakdown3d {
+    #[schemars(
+        description = "Clusters classified as earnings, revenue prints, or guidance updates."
+    )]
+    pub earnings_guidance: usize,
+    #[schemars(
+        description = "Clusters classified as M&A, buybacks, splits, offerings, or restructuring."
+    )]
+    pub ma_corporate_action: usize,
+    #[schemars(
+        description = "Clusters classified as SEC/FTC/DOJ/FDA, litigation, tariffs, or restatements."
+    )]
+    pub regulatory_legal: usize,
+    #[schemars(
+        description = "Clusters classified as executive turnover, obituaries, layoffs, outages, or cultural scandals."
+    )]
+    pub executive_obituary_cultural: usize,
+    #[schemars(
+        description = "Clusters classified as sell-side analyst upgrades/downgrades, price targets, or activist short reports."
+    )]
+    pub analyst_action: usize,
+    #[schemars(
+        description = "Clusters with no hard corporate/regulatory catalyst (pure narrative, wrap-ups, or crowd commentary)."
+    )]
+    pub unclassified_narrative: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Deduplicated multi-source news velocity and anomaly statistics over a homogeneous 90-day baseline with 6-class catalyst classification."
+)]
+pub struct NewsVelocityStats {
+    #[schemars(
+        description = "Hygiene status: ok (>=30 baseline days), thin (<30 days; anomaly stats nulled), or missing (no news items cached)."
+    )]
+    pub status: MetricStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Human-readable explanation when status is not ok.")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Latest ISO date (YYYY-MM-DD) across baseline news articles.")]
+    pub as_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Homogeneous baseline source used for velocity math (e.g. 'finnhub' or 'rss_local')."
+    )]
+    pub baseline_source: Option<String>,
+    #[schemars(description = "Observed calendar-day span of the homogeneous baseline window.")]
+    pub sample_days: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Categorical confidence/hygiene flag ('high', 'thin_baseline', 'low_volume_floor')."
+    )]
+    pub confidence_flag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Deduplicated canonical story clusters in the trailing 3-calendar-day window."
+    )]
+    pub unique_clusters_3d: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Raw article count before deduplication in the trailing 3-calendar-day window."
+    )]
+    pub raw_articles_3d: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Syndication amplification ratio (raw_articles_3d / max(unique_clusters_3d, 1))."
+    )]
+    pub syndication_ratio_3d: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Number of distinct publishers represented in the trailing 3-day window."
+    )]
+    pub distinct_publishers_3d: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "90-day empirical median of rolling 3-day deduplicated cluster counts."
+    )]
+    pub median_90d_3d_clusters: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Smoothed velocity multiplier: unique_clusters_3d / max(median_90d_3d_clusters, 1.0)."
+    )]
+    pub ratio_3d_to_90d_median: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Guarded 90-day empirical mid-rank percentile (0..100) of rolling 3-day cluster count; null when sample_days < 30."
+    )]
+    pub percentile_90d: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Variance-stabilized log(1+count) modified MAD z-score; null when sample_days < 30."
+    )]
+    pub log_mad_z: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Exact Poisson upper-tail p-value P(X >= unique_clusters_3d | lambda_trimmed); null when sample_days < 30."
+    )]
+    pub poisson_tail_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Dominant catalyst category across trailing 3-day story clusters.")]
+    pub dominant_event_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Percentage (0..100%) of trailing 3-day story clusters matching a hard corporate/regulatory/analyst catalyst."
+    )]
+    pub catalyst_share_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Per-category cluster counts over the trailing 3-day window.")]
+    pub event_breakdown_3d: Option<EventBreakdown3d>,
+}
+
+#[derive(Debug, Clone)]
+struct StoryCluster {
+    published_at: i64,
+    latest_article_at: i64,
+    day: String,
+    canonical_url: Option<String>,
+    norm_text: String,
+    tokens: BTreeSet<String>,
+    raw_text: String,
+    publishers: BTreeSet<String>,
+    raw_count: usize,
+}
+
+/// Computes deduplicated `news_volume_spike` velocity, Poisson upper-tail p-value,
+/// log-MAD z-score, and 6-class catalyst breakdown over a homogeneous news baseline.
+pub fn compute_news_velocity_stats(
+    rows: &[TextEvidenceRecord],
+    baseline_source: &str,
+    symbol: &str,
+    company_name: &str,
+    recent_8k_dates_items: &[(String, String)],
+    now_ts: i64,
+) -> NewsVelocityStats {
+    if rows.is_empty() {
+        return NewsVelocityStats {
+            status: MetricStatus::Missing,
+            reason: Some("no news items cached for velocity baseline".to_string()),
+            as_of: None,
+            baseline_source: None,
+            sample_days: 0,
+            confidence_flag: None,
+            unique_clusters_3d: None,
+            raw_articles_3d: None,
+            syndication_ratio_3d: None,
+            distinct_publishers_3d: None,
+            median_90d_3d_clusters: None,
+            ratio_3d_to_90d_median: None,
+            percentile_90d: None,
+            log_mad_z: None,
+            poisson_tail_p: None,
+            dominant_event_type: None,
+            catalyst_share_pct: None,
+            event_breakdown_3d: None,
+        };
+    }
+
+    let cutoff_90d = now_ts - 90 * 86_400;
+    let mut filtered: Vec<&TextEvidenceRecord> = rows
+        .iter()
+        .filter(|r| r.published_at >= cutoff_90d && r.published_at <= now_ts + 86_400)
+        .collect();
+    if filtered.is_empty() {
+        filtered = rows.iter().collect();
+    }
+    filtered.sort_by_key(|a| a.published_at);
+
+    let sym_low = symbol.trim().to_lowercase();
+    let company_tokens: BTreeSet<String> = company_name
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 3)
+        .map(String::from)
+        .collect();
+
+    // Stage 1-4: ±48h story clustering with canonical URL + wire stripping + containment/Jaccard
+    let mut clusters: Vec<StoryCluster> = Vec::new();
+    for r in &filtered {
+        let canon_url = r.url.as_deref().and_then(canonicalize_news_url);
+        let pub_name = extract_publisher_name(&r.title_or_text, &r.source);
+        let (norm_text, tokens) = crate::sources::normalize_headline_tokens(
+            &r.title_or_text,
+            Some(&sym_low),
+            Some(&company_tokens),
+            true,
+        );
+        if norm_text.is_empty() {
+            continue;
+        }
+        let day = DateTime::from_timestamp(r.published_at, 0)
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let matched_idx = clusters.iter().rposition(|c| {
+            if (r.published_at - c.latest_article_at).abs() > 48 * 3_600 {
+                return false;
+            }
+            if let (Some(u1), Some(u2)) = (&canon_url, &c.canonical_url)
+                && u1 == u2
+            {
+                return true;
+            }
+            crate::sources::is_duplicate_headline(
+                &c.norm_text,
+                &c.tokens,
+                &norm_text,
+                &tokens,
+                0.60,
+                3,
+                Some(0.78),
+            )
+        });
+
+        if let Some(idx) = matched_idx {
+            let c = &mut clusters[idx];
+            c.raw_count += 1;
+            c.latest_article_at = r.published_at;
+            c.publishers.insert(pub_name);
+        } else {
+            let mut pubs = BTreeSet::new();
+            pubs.insert(pub_name);
+            clusters.push(StoryCluster {
+                published_at: r.published_at,
+                latest_article_at: r.published_at,
+                day,
+                canonical_url: canon_url,
+                norm_text,
+                tokens,
+                raw_text: r.title_or_text.clone(),
+                publishers: pubs,
+                raw_count: 1,
+            });
+        }
+    }
+
+    if clusters.is_empty() {
+        return NewsVelocityStats {
+            status: MetricStatus::Missing,
+            reason: Some("no valid headlines after normalization".to_string()),
+            as_of: None,
+            baseline_source: Some(baseline_source.to_string()),
+            sample_days: 0,
+            confidence_flag: None,
+            unique_clusters_3d: None,
+            raw_articles_3d: None,
+            syndication_ratio_3d: None,
+            distinct_publishers_3d: None,
+            median_90d_3d_clusters: None,
+            ratio_3d_to_90d_median: None,
+            percentile_90d: None,
+            log_mad_z: None,
+            poisson_tail_p: None,
+            dominant_event_type: None,
+            catalyst_share_pct: None,
+            event_breakdown_3d: None,
+        };
+    }
+
+    let earliest_ts = clusters
+        .iter()
+        .map(|c| c.published_at)
+        .min()
+        .unwrap_or(now_ts);
+    let latest_ts = clusters
+        .iter()
+        .map(|c| c.published_at)
+        .max()
+        .unwrap_or(now_ts);
+    let as_of = DateTime::from_timestamp(latest_ts, 0).map(|dt| dt.format("%Y-%m-%d").to_string());
+
+    // For full-archive Finnhub sync (90d queried), sample_days is full 90 if span >= 30d or finnhub covers >= 30d;
+    // for local RSS accumulation, sample_days is strictly the observed span in calendar days.
+    let observed_span_days = ((now_ts - earliest_ts).max(0) / 86_400) as usize + 1;
+    let sample_days = observed_span_days.min(90);
+
+    // Non-overlapping 72h blocks aligned to now; the current block is excluded from baseline.
+    let window_secs = 3 * 86_400;
+    let window_len = sample_days.clamp(3, 90);
+    let baseline_window_count = (window_len / 3).saturating_sub(1);
+    let mut baseline_3d: Vec<f64> = Vec::with_capacity(baseline_window_count);
+    for block in 1..=baseline_window_count {
+        let end = now_ts - block as i64 * window_secs;
+        let start = end - window_secs;
+        let count = clusters
+            .iter()
+            .filter(|c| c.published_at >= start && c.published_at < end)
+            .count();
+        baseline_3d.push(count as f64);
+    }
+
+    // Trailing 72h exact cluster subset for publisher/syndication/catalyst metrics
+    let cutoff_3d = now_ts - window_secs;
+    let recent_clusters: Vec<&StoryCluster> = clusters
+        .iter()
+        .filter(|c| c.published_at >= cutoff_3d && c.published_at <= now_ts)
+        .collect();
+    let unique_clusters_3d = recent_clusters.len();
+    let raw_articles_3d: usize = recent_clusters.iter().map(|c| c.raw_count).sum();
+    let syndication_ratio_3d = round2(raw_articles_3d as f64 / unique_clusters_3d.max(1) as f64);
+    let mut pubs_3d: BTreeSet<&str> = BTreeSet::new();
+    let mut breakdown = EventBreakdown3d::default();
+    for c in &recent_clusters {
+        for p in &c.publishers {
+            pubs_3d.insert(p.as_str());
+        }
+        match classify_headline_event_type(&c.raw_text, &c.day, recent_8k_dates_items) {
+            "earnings_guidance" => breakdown.earnings_guidance += 1,
+            "ma_corporate_action" => breakdown.ma_corporate_action += 1,
+            "regulatory_legal" => breakdown.regulatory_legal += 1,
+            "executive_obituary_cultural" => breakdown.executive_obituary_cultural += 1,
+            "analyst_action" => breakdown.analyst_action += 1,
+            _ => breakdown.unclassified_narrative += 1,
+        }
+    }
+    let distinct_publishers_3d = pubs_3d.len();
+
+    let (dominant_event_type, catalyst_share_pct) = if unique_clusters_3d > 0 {
+        let cats = [
+            ("earnings_guidance", breakdown.earnings_guidance),
+            ("ma_corporate_action", breakdown.ma_corporate_action),
+            ("regulatory_legal", breakdown.regulatory_legal),
+            (
+                "executive_obituary_cultural",
+                breakdown.executive_obituary_cultural,
+            ),
+            ("analyst_action", breakdown.analyst_action),
+            ("unclassified_narrative", breakdown.unclassified_narrative),
+        ];
+        let dom = cats
+            .iter()
+            .max_by_key(|(_, cnt)| *cnt)
+            .map(|(name, _)| (*name).to_string());
+        let non_unclass = unique_clusters_3d.saturating_sub(breakdown.unclassified_narrative);
+        let share = round2((non_unclass as f64 / unique_clusters_3d as f64) * 100.0);
+        (dom, Some(share))
+    } else {
+        (None, None)
+    };
+
+    let median_90d = median(&baseline_3d).unwrap_or(0.0);
+    let ratio_3d = round2(unique_clusters_3d as f64 / median_90d.max(1.0));
+
+    let meets_guard = sample_days >= NEWS_VELOCITY_MIN_SAMPLE_DAYS && baseline_3d.len() >= 10;
+    let (status, reason, confidence_flag, percentile_90d, log_mad_z, poisson_tail_p) =
+        if !meets_guard {
+            (
+                MetricStatus::Thin,
+                Some(format!(
+                    "sample_days ({sample_days}) below {NEWS_VELOCITY_MIN_SAMPLE_DAYS}-day guard"
+                )),
+                Some("thin_baseline".to_string()),
+                None,
+                None,
+                None,
+            )
+        } else {
+            let pctl = empirical_percentile(&baseline_3d, unique_clusters_3d as f64);
+
+            // Variance-stabilized log-MAD z-score with Iglewicz-Hoaglin zero-MAD fallback
+            let y: Vec<f64> = baseline_3d.iter().map(|v| (1.0 + v).ln()).collect();
+            let med_y = median(&y).unwrap_or(0.0);
+            let abs_devs: Vec<f64> = y.iter().map(|v| (v - med_y).abs()).collect();
+            let mad_y = median(&abs_devs).unwrap_or(0.0);
+            let scale = if mad_y > 1e-9 {
+                1.4826 * mad_y
+            } else {
+                let mean_ad = abs_devs.iter().sum::<f64>() / abs_devs.len().max(1) as f64;
+                (1.2533 * mean_ad).max(0.25)
+            };
+            let y_now = (1.0 + unique_clusters_3d as f64).ln();
+            let z = round2((y_now - med_y) / scale);
+
+            // Exact Poisson upper-tail p-value using 5%-upper-trimmed baseline lambda
+            let lambda = upper_trimmed_mean(&baseline_3d, 0.05).max(0.15);
+            let p_pois = round4(poisson_upper_tail(unique_clusters_3d, lambda));
+
+            let conf = if unique_clusters_3d < 4 || distinct_publishers_3d < 2 {
+                "low_volume_floor"
+            } else {
+                "high"
+            };
+            (
+                MetricStatus::Ok,
+                None,
+                Some(conf.to_string()),
+                pctl,
+                Some(z),
+                Some(p_pois),
+            )
+        };
+
+    NewsVelocityStats {
+        status,
+        reason,
+        as_of,
+        baseline_source: Some(baseline_source.to_string()),
+        sample_days,
+        confidence_flag,
+        unique_clusters_3d: Some(unique_clusters_3d),
+        raw_articles_3d: Some(raw_articles_3d),
+        syndication_ratio_3d: Some(syndication_ratio_3d),
+        distinct_publishers_3d: Some(distinct_publishers_3d),
+        median_90d_3d_clusters: Some(round2(median_90d)),
+        ratio_3d_to_90d_median: Some(ratio_3d),
+        percentile_90d,
+        log_mad_z,
+        poisson_tail_p,
+        dominant_event_type,
+        catalyst_share_pct,
+        event_breakdown_3d: Some(breakdown),
+    }
+}
+
+/// Deterministic 6-class catalyst event classifier with SEC 8-K item cross-check within ±2 days.
+pub fn classify_headline_event_type(
+    headline: &str,
+    headline_day: &str,
+    recent_8k_dates_items: &[(String, String)],
+) -> &'static str {
+    let low = headline.to_lowercase();
+
+    // Cross-check SEC 8-K items within ±2 days when headline mentions filing/SEC/results/agreement
+    let h_date = NaiveDate::parse_from_str(headline_day, "%Y-%m-%d").ok();
+    let has_nearby_8k_item = |code: &str| -> bool {
+        let Some(hd) = h_date else { return false };
+        recent_8k_dates_items.iter().any(|(f_date, text)| {
+            NaiveDate::parse_from_str(f_date, "%Y-%m-%d")
+                .map(|fd| (hd - fd).num_days().abs() <= 2 && text.contains(code))
+                .unwrap_or(false)
+        })
+    };
+
+    // 1. Earnings / Guidance
+    if contains_any_word(
+        &low,
+        &[
+            "earnings",
+            "eps",
+            "quarterly results",
+            "revenue beat",
+            "revenue miss",
+            "revenue tops",
+            "guidance",
+            "outlook",
+            "forecast",
+            "same-store sales",
+            "comp sales",
+            "preliminary results",
+            "10-q",
+            "10-k",
+            "q1 ",
+            "q2 ",
+            "q3 ",
+            "q4 ",
+        ],
+    ) || (has_nearby_8k_item("2.02")
+        && (low.contains("quarter") || low.contains("revenue") || low.contains("profit")))
+    {
+        return "earnings_guidance";
+    }
+
+    // 2. M&A / Corporate Action
+    if contains_any_word(
+        &low,
+        &[
+            "acquire",
+            "acquires",
+            "acquired",
+            "acquisition",
+            "merger",
+            "buyout",
+            "takeover",
+            "tender offer",
+            "spin-off",
+            "spinoff",
+            "divest",
+            "going private",
+            "stock split",
+            "reverse split",
+            "buyback",
+            "share repurchase",
+            "special dividend",
+            "dividend hike",
+            "dividend cut",
+            "secondary offering",
+            "shelf offering",
+            "convertible notes",
+            "chapter 11",
+            "bankruptcy",
+            "restructuring",
+        ],
+    ) {
+        return "ma_corporate_action";
+    }
+
+    // 3. Regulatory / Legal
+    if contains_any_word(
+        &low,
+        &[
+            "sec ",
+            "ftc ",
+            "doj ",
+            "fda ",
+            "cfpb",
+            "antitrust",
+            "subpoena",
+            "investigation",
+            "probe",
+            "lawsuit",
+            "litigation",
+            "class action",
+            "settlement",
+            "fined",
+            "penalty",
+            "recall",
+            "warning letter",
+            "pdufa",
+            "clinical trial",
+            "phase 3",
+            "phase 2",
+            "fda approval",
+            "tariff",
+            "export control",
+            "sanction",
+            "whistleblower",
+            "restatement",
+            "accounting irregularity",
+        ],
+    ) || has_nearby_8k_item("4.02")
+    {
+        return "regulatory_legal";
+    }
+
+    // 4. Executive / Obituary / Cultural
+    let has_exec = contains_any_word(
+        &low,
+        &[
+            "ceo",
+            "cfo",
+            "cto",
+            "coo",
+            "chairman",
+            "founder",
+            "president",
+            "director",
+            "board",
+        ],
+    );
+    let has_exec_event = contains_any_word(
+        &low,
+        &[
+            "resign",
+            "step down",
+            "stepping down",
+            "ousted",
+            "fired",
+            "retire",
+            "appointed",
+            "named ",
+            "dies",
+            "died",
+            "death",
+            "obituary",
+            "passes away",
+            "passed away",
+            "passing away",
+        ],
+    );
+    if (has_exec && has_exec_event)
+        || contains_any_word(
+            &low,
+            &[
+                "obituary",
+                "passes away",
+                "passed away",
+                "passing away",
+                "following his passing",
+                "following her passing",
+                "on his passing",
+                "on her passing",
+                "died at",
+                "dies at",
+                "pay tribute",
+                "pays tribute",
+                "in memoriam",
+                "layoff",
+                "job cuts",
+                "workforce reduction",
+                "strike",
+                "unioniz",
+                "boycott",
+                "backlash",
+                "scandal",
+                "data breach",
+                "cyberattack",
+                "ransomware",
+                "outage",
+            ],
+        )
+    {
+        return "executive_obituary_cultural";
+    }
+
+    // 5. Analyst Action / Short Report
+    if contains_any_word(
+        &low,
+        &[
+            "upgrade",
+            "downgrade",
+            "initiates coverage",
+            "price target",
+            "overweight",
+            "underweight",
+            "outperform",
+            "underperform",
+            "equal weight",
+            "market perform",
+            "reiterates buy",
+            "reiterates sell",
+            "short seller",
+            "short-seller",
+            "short report",
+        ],
+    ) {
+        return "analyst_action";
+    }
+
+    "unclassified_narrative"
+}
+
+fn contains_any_word(haystack: &str, patterns: &[&str]) -> bool {
+    patterns.iter().any(|p| haystack.contains(p))
+}
+
+fn canonicalize_news_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (base, query) = match no_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (no_frag, None),
+    };
+    let clean_base = base
+        .trim_end_matches('/')
+        .replace("://www.", "://")
+        .to_lowercase();
+    if let Some(q) = query {
+        let kept: Vec<&str> = q
+            .split('&')
+            .filter(|kv| {
+                let k = kv.split('=').next().unwrap_or("").to_lowercase();
+                !k.starts_with("utm_")
+                    && !matches!(k.as_str(), "yptr" | "guccounter" | "ncid" | "cmpid" | "ref")
+            })
+            .collect();
+        if kept.is_empty() {
+            Some(clean_base)
+        } else {
+            Some(format!("{clean_base}?{}", kept.join("&")))
+        }
+    } else {
+        Some(clean_base)
+    }
+}
+
+fn extract_publisher_name(title_or_text: &str, fallback_source: &str) -> String {
+    let s = title_or_text.trim();
+    if s.starts_with('[')
+        && let Some(end) = s.find("] ")
+    {
+        let p = s[1..end].trim();
+        if !p.is_empty() {
+            return p.to_lowercase();
+        }
+    }
+    if let Some(idx) = s.rfind(" - ") {
+        let suffix = s[idx + 3..].trim();
+        if !suffix.is_empty() && suffix.len() <= 45 && !suffix.contains('?') {
+            return suffix.to_lowercase();
+        }
+    }
+    fallback_source.to_lowercase()
+}
+
+fn upper_trimmed_mean(values: &[f64], trim_frac: f64) -> f64 {
+    let mut clean: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if clean.is_empty() {
+        return 0.0;
+    }
+    clean.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let drop_top = ((clean.len() as f64) * trim_frac).floor() as usize;
+    let keep = clean.len().saturating_sub(drop_top).max(1);
+    clean[..keep].iter().sum::<f64>() / keep as f64
+}
+
+/// Computes exact Poisson upper-tail probability `P(X >= k | lambda)` safely without overflow.
+pub fn poisson_upper_tail(k: usize, lambda: f64) -> f64 {
+    if k == 0 {
+        return 1.0;
+    }
+    if !lambda.is_finite() || lambda <= 0.0 {
+        return 0.0;
+    }
+    let mut term = (-lambda).exp();
+    let mut cdf = term;
+    for i in 1..k {
+        term *= lambda / (i as f64);
+        cdf += term;
+        if cdf >= 1.0 {
+            return 0.0;
+        }
+    }
+    (1.0 - cdf).clamp(0.0, 1.0)
+}

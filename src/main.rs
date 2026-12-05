@@ -1,7 +1,7 @@
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use crowd_vs_cash::cli::{run_cli, Cli};
+use crowd_vs_cash::cli::{Cli, run_cli};
 use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::service::CvcService;
 

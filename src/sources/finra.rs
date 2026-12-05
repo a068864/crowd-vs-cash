@@ -1,11 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Duration as StdDuration;
 
 use chrono::{Datelike, Duration, NaiveDate, Timelike, Utc, Weekday};
 use futures::stream::{self, StreamExt};
 
 use crate::db::Db;
-use crate::error::Result;
+use crate::error::{CvcError, Result};
 use crate::sources::SourceClients;
 
 const TTL_FINRA_HISTORICAL_SECS: i64 = 30 * 86_400;
@@ -28,7 +27,7 @@ pub struct FinraShortRow {
 /// Returns true if `date` is a recurring NYSE full-day holiday or a known one-off closure.
 pub fn is_us_market_holiday(date: NaiveDate) -> bool {
     // National Day of Mourning for Jimmy Carter; one-off closures cannot be derived from rules.
-    if date == NaiveDate::from_ymd_opt(2025, 1, 9).unwrap() {
+    if NaiveDate::from_ymd_opt(2025, 1, 9) == Some(date) {
         return true;
     }
 
@@ -37,45 +36,42 @@ pub fn is_us_market_holiday(date: NaiveDate) -> bool {
         .into_iter()
         .chain((year >= 2022).then_some((6, 19)))
         .any(|(month, day)| {
-            observed_fixed_holiday(year, month, day) == date
-                || (month == 1 && observed_fixed_holiday(year + 1, month, day) == date)
+            observed_fixed_holiday(year, month, day) == Some(date)
+                || (month == 1 && observed_fixed_holiday(year + 1, month, day) == Some(date))
         });
 
+    let good_friday = easter_sunday(year).map(|d| d - Duration::days(2));
+    let memorial_day = NaiveDate::from_ymd_opt(year, 5, 31)
+        .map(|d| d - Duration::days(i64::from(d.weekday().num_days_from_monday())));
+
     fixed_holiday
-        || nth_weekday(year, 1, Weekday::Mon, 3) == date
-        || nth_weekday(year, 2, Weekday::Mon, 3) == date
-        || easter_sunday(year) - Duration::days(2) == date
-        || NaiveDate::from_ymd_opt(year, 5, 31).unwrap()
-            - Duration::days(i64::from(
-                NaiveDate::from_ymd_opt(year, 5, 31)
-                    .unwrap()
-                    .weekday()
-                    .num_days_from_monday(),
-            ))
-            == date
-        || nth_weekday(year, 9, Weekday::Mon, 1) == date
-        || nth_weekday(year, 11, Weekday::Thu, 4) == date
+        || nth_weekday(year, 1, Weekday::Mon, 3) == Some(date)
+        || nth_weekday(year, 2, Weekday::Mon, 3) == Some(date)
+        || good_friday == Some(date)
+        || memorial_day == Some(date)
+        || nth_weekday(year, 9, Weekday::Mon, 1) == Some(date)
+        || nth_weekday(year, 11, Weekday::Thu, 4) == Some(date)
 }
 
-fn observed_fixed_holiday(year: i32, month: u32, day: u32) -> NaiveDate {
-    let actual = NaiveDate::from_ymd_opt(year, month, day).unwrap();
-    match actual.weekday() {
+fn observed_fixed_holiday(year: i32, month: u32, day: u32) -> Option<NaiveDate> {
+    let actual = NaiveDate::from_ymd_opt(year, month, day)?;
+    Some(match actual.weekday() {
         // NYSE does not observe a Saturday New Year's Day on the preceding Friday.
         Weekday::Sat if month == 1 && day == 1 => actual,
         Weekday::Sat => actual - Duration::days(1),
         Weekday::Sun => actual + Duration::days(1),
         _ => actual,
-    }
+    })
 }
 
-fn nth_weekday(year: i32, month: u32, weekday: Weekday, nth: u32) -> NaiveDate {
-    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+fn nth_weekday(year: i32, month: u32, weekday: Weekday, nth: u32) -> Option<NaiveDate> {
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
     let offset = (7 + weekday.num_days_from_monday() - first.weekday().num_days_from_monday()) % 7;
-    first + Duration::days(i64::from(offset + 7 * (nth - 1)))
+    Some(first + Duration::days(i64::from(offset + 7 * (nth - 1))))
 }
 
 /// Gregorian Easter computus, used only to derive Good Friday.
-fn easter_sunday(year: i32) -> NaiveDate {
+fn easter_sunday(year: i32) -> Option<NaiveDate> {
     let a = year % 19;
     let b = year / 100;
     let c = year % 100;
@@ -90,22 +86,17 @@ fn easter_sunday(year: i32) -> NaiveDate {
     let m = (a + 11 * h + 22 * l) / 451;
     let month = (h + l - 7 * m + 114) / 31;
     let day = (h + l - 7 * m + 114) % 31 + 1;
-    NaiveDate::from_ymd_opt(year, month as u32, day as u32).unwrap()
+    NaiveDate::from_ymd_opt(year, month as u32, day as u32)
 }
 
 /// Computes the latest trading date expected after FINRA's conservative 19:00 US/Eastern cutoff.
 pub fn latest_expected_finra_trade_date(now_utc: chrono::DateTime<Utc>) -> NaiveDate {
     let year = now_utc.year();
-    let dst_start = nth_weekday(year, 3, Weekday::Sun, 2)
-        .and_hms_opt(7, 0, 0)
-        .unwrap();
-    let dst_end = nth_weekday(year, 11, Weekday::Sun, 1)
-        .and_hms_opt(6, 0, 0)
-        .unwrap();
-    let eastern_offset_hours = if (dst_start..dst_end).contains(&now_utc.naive_utc()) {
-        4
-    } else {
-        5
+    let dst_start = nth_weekday(year, 3, Weekday::Sun, 2).and_then(|d| d.and_hms_opt(7, 0, 0));
+    let dst_end = nth_weekday(year, 11, Weekday::Sun, 1).and_then(|d| d.and_hms_opt(6, 0, 0));
+    let eastern_offset_hours = match (dst_start, dst_end) {
+        (Some(start), Some(end)) if (start..end).contains(&now_utc.naive_utc()) => 4,
+        _ => 5,
     };
     let eastern = now_utc - Duration::hours(eastern_offset_hours);
     let mut day = eastern.date_naive();
@@ -181,13 +172,13 @@ pub async fn sync_finra_short_volume(
     if n > 0 {
         db.upsert_finra_short_rows(&batch).await?;
     } else if net_err_count >= 3 {
-        return Err(crate::error::CvcError::Source {
-            source_name: "finra".into(),
-            message: format!(
+        return Err(CvcError::source(
+            "finra",
+            format!(
                 "failed after {net_err_count} network errors: {}",
                 last_err_msg.unwrap_or_else(|| "unknown error".into())
             ),
-        });
+        ));
     }
 
     Ok(n)
@@ -241,42 +232,22 @@ async fn fetch_finra_prefix(
     let mut last_err: Option<String> = None;
 
     let results = stream::iter(to_fetch.into_iter().map(|(offset, cache_key, url, ttl)| {
-        let http = clients.default_http.clone();
+        let clients = clients.clone();
         async move {
-            let mut attempt_err = None;
-            for attempt in 0..2 {
-                match http.get(&url).send().await {
-                    Ok(resp) => {
-                        let status = resp.status().as_u16();
-                        if (status == 429 || status >= 500) && attempt == 0 {
-                            tokio::time::sleep(StdDuration::from_millis(600)).await;
-                            continue;
-                        }
-                        if status == 403 || status == 404 {
-                            return (offset, cache_key, ttl, Ok(None));
-                        }
-                        if !resp.status().is_success() {
-                            return (offset, cache_key, ttl, Err(format!("HTTP {status}")));
-                        }
-                        match resp.text().await {
-                            Ok(body) => return (offset, cache_key, ttl, Ok(Some(body))),
-                            Err(e) => return (offset, cache_key, ttl, Err(e.to_string())),
-                        }
-                    }
-                    Err(e) => {
-                        attempt_err = Some(e.to_string());
-                        if attempt == 0 {
-                            tokio::time::sleep(StdDuration::from_millis(500)).await;
-                        }
-                    }
-                }
-            }
-            (
-                offset,
-                cache_key,
-                ttl,
-                Err(attempt_err.unwrap_or_else(|| "request failed".into())),
-            )
+            let res = clients
+                .fetch_optional_text_with_retry(
+                    &clients.default_http,
+                    None,
+                    "finra",
+                    &cache_key,
+                    &url,
+                )
+                .await
+                .map_err(|e| match e {
+                    CvcError::Source { message, .. } => message,
+                    other => other.to_string(),
+                });
+            (offset, cache_key, ttl, res)
         }
     }))
     .buffer_unordered(FINRA_CONCURRENCY)

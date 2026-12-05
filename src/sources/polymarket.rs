@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
 use crate::error::{CvcError, Result};
-use crate::sources::{parse_json_f64, FetchSpec, SourceClients};
+use crate::sources::{FetchSpec, SourceClients, parse_json_f64, parse_source_json};
 
 const GAMMA_BASE: &str = "https://gamma-api.polymarket.com";
 const CLOB_BASE: &str = "https://clob.polymarket.com";
@@ -102,7 +102,13 @@ pub async fn search_markets(
             db,
             &clients.default_http,
             Some(&clients.poly_limiter),
-            FetchSpec::new("polymarket", &cache_key, &search_url, TTL_SEARCH_SECS, false),
+            FetchSpec::new(
+                "polymarket",
+                &cache_key,
+                &search_url,
+                TTL_SEARCH_SECS,
+                false,
+            ),
         )
         .await;
 
@@ -115,8 +121,9 @@ pub async fn search_markets(
     }
 
     // Fallback: query active high-volume events and match locally by keyword
-    let fallback_url =
-        format!("{GAMMA_BASE}/events?active=true&closed=false&order=volume24hr&ascending=false&limit=100");
+    let fallback_url = format!(
+        "{GAMMA_BASE}/events?active=true&closed=false&order=volume24hr&ascending=false&limit=100"
+    );
     let (body, _) = clients
         .cached_get(
             db,
@@ -145,20 +152,23 @@ pub async fn fetch_market_quote(
     external_id: &str,
     force_refresh: bool,
 ) -> Result<MarketQuote> {
-    let (token_id, meta_prob, volume_usd, mut spread) =
-        if external_id.len() > 20 && external_id.chars().all(|c| c.is_ascii_digit()) {
-            let url = format!("{GAMMA_BASE}/markets?clob_token_ids={external_id}");
-            let cache_key = format!("poly:gamma_tok:{external_id}");
-            match resolve_gamma_market_by_url(clients, db, &cache_key, &url, external_id, force_refresh).await {
-                Ok((_, prob, vol, sp)) => (external_id.to_string(), prob, vol, sp),
-                Err(e) => {
-                    tracing::warn!(external_id, error = %e, "Polymarket Gamma metadata lookup failed for CLOB token");
-                    (external_id.to_string(), None, None, None)
-                }
+    let (token_id, meta_prob, volume_usd, mut spread) = if external_id.len() > 20
+        && external_id.chars().all(|c| c.is_ascii_digit())
+    {
+        let url = format!("{GAMMA_BASE}/markets?clob_token_ids={external_id}");
+        let cache_key = format!("poly:gamma_tok:{external_id}");
+        match resolve_gamma_market_by_url(clients, db, &cache_key, &url, external_id, force_refresh)
+            .await
+        {
+            Ok((_, prob, vol, sp)) => (external_id.to_string(), prob, vol, sp),
+            Err(e) => {
+                tracing::warn!(external_id, error = %e, "Polymarket Gamma metadata lookup failed for CLOB token");
+                (external_id.to_string(), None, None, None)
             }
-        } else {
-            resolve_gamma_market(clients, db, external_id, force_refresh).await?
-        };
+        }
+    } else {
+        resolve_gamma_market(clients, db, external_id, force_refresh).await?
+    };
 
     // Fetch live CLOB buy/midpoint price if we have a token_id
     let mut yes_prob = meta_prob;
@@ -170,7 +180,13 @@ pub async fn fetch_market_quote(
                 db,
                 &clients.default_http,
                 Some(&clients.poly_limiter),
-                FetchSpec::new("polymarket", &cache_key, &price_url, TTL_QUOTE_SECS, force_refresh),
+                FetchSpec::new(
+                    "polymarket",
+                    &cache_key,
+                    &price_url,
+                    TTL_QUOTE_SECS,
+                    force_refresh,
+                ),
             )
             .await
             && let Ok(resp) = serde_json::from_str::<ClobPriceResp>(&body)
@@ -187,7 +203,13 @@ pub async fn fetch_market_quote(
                     db,
                     &clients.default_http,
                     Some(&clients.poly_limiter),
-                    FetchSpec::new("polymarket", &spread_key, &spread_url, TTL_QUOTE_SECS, force_refresh),
+                    FetchSpec::new(
+                        "polymarket",
+                        &spread_key,
+                        &spread_url,
+                        TTL_QUOTE_SECS,
+                        force_refresh,
+                    ),
                 )
                 .await
             {
@@ -196,9 +218,11 @@ pub async fn fetch_market_quote(
         }
     }
 
-    let prob = yes_prob.ok_or_else(|| CvcError::Source {
-        source_name: "polymarket".into(),
-        message: format!("unable to resolve price for {external_id}"),
+    let prob = yes_prob.ok_or_else(|| {
+        CvcError::source(
+            "polymarket",
+            format!("unable to resolve price for {external_id}"),
+        )
     })?;
 
     // Fetch 14d CLOB history for delta calculations
@@ -230,7 +254,10 @@ async fn resolve_gamma_market(
     let url = if slug_or_id.chars().all(|c| c.is_ascii_digit()) {
         format!("{GAMMA_BASE}/markets/{slug_or_id}")
     } else {
-        format!("{GAMMA_BASE}/markets?slug={}", urlencoding::encode(slug_or_id))
+        format!(
+            "{GAMMA_BASE}/markets?slug={}",
+            urlencoding::encode(slug_or_id)
+        )
     };
     let cache_key = format!("poly:gamma_mkt:{slug_or_id}");
     resolve_gamma_market_by_url(clients, db, &cache_key, &url, slug_or_id, force_refresh).await
@@ -260,10 +287,9 @@ async fn resolve_gamma_market_by_url(
 pub fn parse_gamma_market_quote_json(body: &str, label: &str) -> Result<GammaMarketQuoteFields> {
     let mkt: GammaMarket = if body.trim_start().starts_with('[') {
         let list: Vec<GammaMarket> = serde_json::from_str(body)?;
-        list.into_iter().next().ok_or_else(|| CvcError::Source {
-            source_name: "polymarket".into(),
-            message: format!("no market found for {label}"),
-        })?
+        list.into_iter()
+            .next()
+            .ok_or_else(|| CvcError::source("polymarket", format!("no market found for {label}")))?
     } else {
         serde_json::from_str(body)?
     };
@@ -300,7 +326,13 @@ async fn fetch_clob_deltas(
             db,
             &clients.default_http,
             Some(&clients.poly_limiter),
-            FetchSpec::new("polymarket", &cache_key, &url, TTL_QUOTE_SECS, force_refresh),
+            FetchSpec::new(
+                "polymarket",
+                &cache_key,
+                &url,
+                TTL_QUOTE_SECS,
+                force_refresh,
+            ),
         )
         .await
     {
@@ -338,10 +370,7 @@ fn nearest_prob_before(pts: &[ClobHistoryPoint], target_ts: i64) -> Option<f64> 
 }
 
 pub fn parse_gamma_search_json(body: &str) -> Result<Vec<PredictionMarketCandidate>> {
-    let val: serde_json::Value = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "polymarket".into(),
-        message: format!("failed parsing Gamma search JSON: {e}"),
-    })?;
+    let val: serde_json::Value = parse_source_json("polymarket", "Gamma search JSON", body)?;
 
     let mut out = Vec::new();
     if let Some(events) = val.get("events").and_then(|e| e.as_array()) {
@@ -369,10 +398,7 @@ pub fn parse_gamma_events_filtered(
     body: &str,
     query: &str,
 ) -> Result<Vec<PredictionMarketCandidate>> {
-    let events: Vec<GammaEvent> = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "polymarket".into(),
-        message: format!("failed parsing Gamma events JSON: {e}"),
-    })?;
+    let events: Vec<GammaEvent> = parse_source_json("polymarket", "Gamma events JSON", body)?;
     let terms: Vec<String> = query
         .to_lowercase()
         .split_whitespace()

@@ -131,7 +131,14 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             } else {
                 println!(
                     "{:<8} {:<6} {:<9} {:<9} {:<9} {:<11} {:<9} {:<8} ACTIVE_FLAGS",
-                    "SYMBOL", "FLAGS", "WIKI_PCT", "NEWS_PCT", "SHORT_PCT", "BUY_USD", "ANALYST%", "PE"
+                    "SYMBOL",
+                    "FLAGS",
+                    "WIKI_PCT",
+                    "NEWS_PCT",
+                    "SHORT_PCT",
+                    "BUY_USD",
+                    "ANALYST%",
+                    "PE"
                 );
                 for r in rows {
                     println!(
@@ -270,7 +277,10 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                 for m in r.kalshi_macro.iter().take(5) {
                     println!("  - {} ({}) | YES={:?}", m.title, m.external_id, m.yes_prob);
                 }
-                println!("CFTC COT speculative positioning ({} contracts):", r.cftc_macro_cot.len());
+                println!(
+                    "CFTC COT speculative positioning ({} contracts):",
+                    r.cftc_macro_cot.len()
+                );
                 for c in &r.cftc_macro_cot {
                     println!(
                         "  - {} ({}) [{:?}] | net {} ({}% OI) | 4w chg {} | {} pctl 52w (n={})",
@@ -439,9 +449,15 @@ fn print_dossier(d: &crate::service::TickerDossier) {
             println!(
                 "  - {} | actual {} vs est {} | surprise {}%",
                 row.first().and_then(|v| v.as_str()).unwrap_or("-"),
-                row.get(3).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                row.get(4).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                row.get(6).map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                row.get(3)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                row.get(4)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                row.get(6)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
             );
         }
     }

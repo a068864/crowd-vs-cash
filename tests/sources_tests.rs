@@ -1,12 +1,10 @@
 use std::collections::HashSet;
 
 use chrono::{Months, Utc};
-use crowd_vs_cash::db::repo::{AnalystRecommendationRecord, CftcCotRecord};
 use crowd_vs_cash::db::Db;
+use crowd_vs_cash::db::repo::{AnalystRecommendationRecord, CftcCotRecord};
 use crowd_vs_cash::signals::compute_valuation_stats;
-use crowd_vs_cash::sources::{
-    cftc, edgar, finnhub, finra, kalshi, polymarket, social, wikipedia,
-};
+use crowd_vs_cash::sources::{cftc, edgar, finnhub, finra, kalshi, polymarket, social, wikipedia};
 use crowd_vs_cash::stats::{
     append_extended_empirical_flags, compute_analyst_rating_stats, compute_cftc_cot_stats,
     compute_earnings_stats, compute_sec_fundamentals_stats,
@@ -64,7 +62,11 @@ fn parses_sec_form4_open_market_only_and_10b5_1() {
 </ownershipDocument>"#;
 
     let rows = edgar::parse_form4_xml(xml, "0001234567-26-000001", "NVDA", "2026-11-24");
-    assert_eq!(rows.len(), 2, "must include only P and S open-market trades");
+    assert_eq!(
+        rows.len(),
+        2,
+        "must include only P and S open-market trades"
+    );
     assert_eq!(rows[0].tx_code, "P");
     assert_eq!(rows[0].insider_name, "JANE DOE");
     assert_eq!(rows[0].insider_title, "Chief Financial Officer, Director");
@@ -222,7 +224,10 @@ fn parses_finnhub_recommendations_and_flags_crowded_buy() {
 
     let mut flags = Vec::new();
     append_extended_empirical_flags(&mut flags, Some(&st));
-    assert!(flags.is_empty(), "81.7% buy must not trip the 85% crowded threshold");
+    assert!(
+        flags.is_empty(),
+        "81.7% buy must not trip the 85% crowded threshold"
+    );
 
     let crowded = vec![AnalystRecommendationRecord {
         symbol: "X".into(),
@@ -254,7 +259,11 @@ fn parses_finnhub_earnings_calendar_quote_and_news() {
       {"symbol":"NVDA","date":"2026-11-17","hour":"amc","quarter":3,"year":2027,"epsEstimate":2.5252,"epsActual":2.68,"revenueEstimate":111294878734,"revenueActual":115844000000}
     ]}"#;
     let upcoming = finnhub::parse_earnings_calendar_json(cal, "NVDA", "2026-12-04").unwrap();
-    assert_eq!(upcoming.len(), 1, "reported/past calendar rows must be dropped");
+    assert_eq!(
+        upcoming.len(),
+        1,
+        "reported/past calendar rows must be dropped"
+    );
     rows.extend(upcoming);
 
     let st = compute_earnings_stats(&rows);
@@ -372,13 +381,23 @@ fn extracts_material_sec_filings_and_rss_feeds() {
         }}}}}}"#
     );
     let items = edgar::parse_submissions_material_filings(&subs, "NVDA", 1_045_810).unwrap();
-    assert_eq!(items.len(), 2, "Form 4 must be excluded from material filings");
-    assert!(items[0].title_or_text.contains("2.02 Earnings / Results of Operations"));
-    assert!(items[0]
-        .url
-        .as_deref()
-        .unwrap()
-        .ends_with("/1045810/000104581026000100/nvda-8k.htm"));
+    assert_eq!(
+        items.len(),
+        2,
+        "Form 4 must be excluded from material filings"
+    );
+    assert!(
+        items[0]
+            .title_or_text
+            .contains("2.02 Earnings / Results of Operations")
+    );
+    assert!(
+        items[0]
+            .url
+            .as_deref()
+            .unwrap()
+            .ends_with("/1045810/000104581026000100/nvda-8k.htm")
+    );
     assert!(items[1].title_or_text.contains("Activist"));
 
     let yahoo = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -421,7 +440,9 @@ async fn extended_sources_tables_roundtrip() {
 fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
     use crowd_vs_cash::sources::polymarket::PredictionMarketCandidate;
     use crowd_vs_cash::sources::{candidate_matches_query, extract_news_catalyst_queries};
-    use crowd_vs_cash::stats::{attach_candidate_markets, compute_prediction_markets_stats, MetricStatus};
+    use crowd_vs_cash::stats::{
+        MetricStatus, attach_candidate_markets, compute_prediction_markets_stats,
+    };
 
     let headlines = [
         "Nvidia CEO Jensen Huang warns of tighter China export controls - Reuters",
@@ -454,10 +475,26 @@ fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
         "NVDA",
         true
     ));
-    assert!(candidate_matches_query("Will SPY close above 600?", "SPY", true));
-    assert!(!candidate_matches_query("Will a spy balloon enter US airspace?", "SPY", true));
-    assert!(!candidate_matches_query("Will Red Sox win the World Series?", "SOX", true));
-    assert!(!candidate_matches_query("Will Giant steps win?", "ANT", true));
+    assert!(candidate_matches_query(
+        "Will SPY close above 600?",
+        "SPY",
+        true
+    ));
+    assert!(!candidate_matches_query(
+        "Will a spy balloon enter US airspace?",
+        "SPY",
+        true
+    ));
+    assert!(!candidate_matches_query(
+        "Will Red Sox win the World Series?",
+        "SOX",
+        true
+    ));
+    assert!(!candidate_matches_query(
+        "Will Giant steps win?",
+        "ANT",
+        true
+    ));
     assert!(candidate_matches_query(
         "Will US impose new China tariffs in 2026?",
         "China tariffs",
@@ -502,7 +539,9 @@ fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
     );
     assert_eq!(pm.status, MetricStatus::Missing);
     assert_eq!(pm.linked_count, 0);
-    let tbl = pm.candidate_markets.expect("candidate_markets table attached");
+    let tbl = pm
+        .candidate_markets
+        .expect("candidate_markets table attached");
     assert_eq!(tbl.rows.len(), 1);
     assert_eq!(tbl.rows[0][3], serde_json::json!(15.5));
     assert_eq!(tbl.rows[0][5], serde_json::json!("Nvidia"));
@@ -566,7 +605,11 @@ fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
         ],
         5,
     );
-    assert_eq!(merged.len(), 3, "duplicate event URL must collapse to highest-volume bucket");
+    assert_eq!(
+        merged.len(),
+        3,
+        "duplicate event URL must collapse to highest-volume bucket"
+    );
     assert_eq!(merged[0].external_id, "tok_big_news");
     assert_eq!(merged[1].external_id, "tok_board");
     assert_eq!(merged[2].external_id, "tok_thin_direct");
@@ -598,7 +641,10 @@ fn parses_and_matches_kalshi_series_catalog_and_yes_sub_title() {
     let orcl_hits = kalshi::match_series_entries(&catalog, "ORCL", 8);
     assert_eq!(orcl_hits.len(), 3);
     let meta_hits = kalshi::match_series_entries(&catalog, "META", 8);
-    assert!(meta_hits.is_empty(), "META must not false-match KXMETAL: {meta_hits:?}");
+    assert!(
+        meta_hits.is_empty(),
+        "META must not false-match KXMETAL: {meta_hits:?}"
+    );
 
     // Catalyst match ranks high-volume KX series ahead of zero-volume legacy series
     let openai_hits = kalshi::match_series_entries(&catalog, "OpenAI", 8);
@@ -692,13 +738,16 @@ fn parses_notes_loans_xbrl_debt_polymarket_spread_and_market_calendar() {
     assert!((vol.unwrap() - 58_678.27).abs() < 1e-2);
     assert!((spread.unwrap() - 0.06).abs() < 1e-6);
 
-    let gamma_direct_spread = r#"[{"clobTokenIds":"[\"123\"]","volumeNum":25000.0,"spread":"0.04"}]"#;
+    let gamma_direct_spread =
+        r#"[{"clobTokenIds":"[\"123\"]","volumeNum":25000.0,"spread":"0.04"}]"#;
     let (_, _, vol2, sp2) =
         polymarket::parse_gamma_market_quote_json(gamma_direct_spread, "x").unwrap();
     assert!((vol2.unwrap() - 25_000.0).abs() < 1e-6);
     assert!((sp2.unwrap() - 0.04).abs() < 1e-6);
 
-    assert!((polymarket::parse_clob_spread_json(r#"{"spread":"0.06"}"#).unwrap() - 0.06).abs() < 1e-6);
+    assert!(
+        (polymarket::parse_clob_spread_json(r#"{"spread":"0.06"}"#).unwrap() - 0.06).abs() < 1e-6
+    );
     assert!(polymarket::parse_clob_spread_json(r#"{"spread":"invalid"}"#).is_none());
 
     // 3. Finnhub symbol-less market-wide earnings calendar parser

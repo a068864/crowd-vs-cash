@@ -1,6 +1,31 @@
 use std::env;
 use std::path::PathBuf;
 
+const DEFAULT_DATA_DIR_NAME: &str = ".crowd-vs-cash";
+pub(crate) const DEFAULT_DB_FILENAME: &str = "data.db";
+pub(crate) const MACRO_REGIME_SYMBOL: &str = "__MACRO__";
+
+const DEFAULT_SEC_USER_AGENT: &str = "CrowdVsCash/0.1 (contact@crowd-vs-cash.local)";
+const DEFAULT_WIKI_USER_AGENT: &str =
+    "CrowdVsCash/0.1 (https://github.com/crowd-vs-cash/crowd-vs-cash; contact@crowd-vs-cash.local)";
+const DEFAULT_HTTP_USER_AGENT: &str =
+    "CrowdVsCash/0.1 (+https://github.com/crowd-vs-cash/crowd-vs-cash)";
+
+pub(crate) const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 15;
+pub(crate) const SEC_HTTP_TIMEOUT_SECS: u64 = 20;
+pub(crate) const MAX_FETCH_RETRIES: u32 = 2;
+pub(crate) const MAX_RETRY_AFTER_SECS: u64 = 30;
+
+pub(crate) const SEC_RATE_LIMIT_RPS: u32 = 8;
+pub(crate) const WIKI_RATE_LIMIT_RPS: u32 = 2;
+pub(crate) const WIKI_MAX_CONCURRENT_REQUESTS: usize = 2;
+pub(crate) const POLYMARKET_RATE_LIMIT_RPS: u32 = 15;
+pub(crate) const KALSHI_RATE_LIMIT_RPS: u32 = 12;
+pub(crate) const SOCIAL_RATE_LIMIT_RPS: u32 = 5;
+pub(crate) const CFTC_RATE_LIMIT_RPS: u32 = 4;
+// Finnhub free tier allows 60 calls/min; cap conservatively at 25/min.
+pub(crate) const FINNHUB_RATE_LIMIT_RPM: u32 = 25;
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub db_path: PathBuf,
@@ -18,7 +43,7 @@ impl AppConfig {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let data_dir = env::var("CVC_DATA_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| home.join(".crowd-vs-cash"));
+            .unwrap_or_else(|_| home.join(DEFAULT_DATA_DIR_NAME));
 
         // Load trusted ~/.crowd-vs-cash/.env only (do not load untrusted CWD .env)
         let global_env = data_dir.join(".env");
@@ -28,7 +53,7 @@ impl AppConfig {
 
         let db_path = env::var("CVC_DB_PATH")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| data_dir.join("data.db"));
+            .unwrap_or_else(|_| data_dir.join(DEFAULT_DB_FILENAME));
 
         let sec_env = non_empty_env("SEC_USER_AGENT");
         let wiki_env = non_empty_env("WIKI_USER_AGENT");
@@ -36,11 +61,8 @@ impl AppConfig {
         let has_custom_sec_ua = sec_env.as_deref().is_some_and(is_real_custom_user_agent);
         let has_custom_wiki_ua = wiki_env.as_deref().is_some_and(is_real_custom_user_agent);
 
-        let sec_user_agent =
-            sec_env.unwrap_or_else(|| "CrowdVsCash/0.1 (contact@crowd-vs-cash.local)".to_string());
-        let wiki_user_agent = wiki_env.unwrap_or_else(|| {
-            "CrowdVsCash/0.1 (https://github.com/crowd-vs-cash/crowd-vs-cash; contact@crowd-vs-cash.local)".to_string()
-        });
+        let sec_user_agent = sec_env.unwrap_or_else(|| DEFAULT_SEC_USER_AGENT.to_string());
+        let wiki_user_agent = wiki_env.unwrap_or_else(|| DEFAULT_WIKI_USER_AGENT.to_string());
 
         let enable_seeking_alpha = bool_env("CVC_ENABLE_SEEKING_ALPHA");
 
@@ -48,8 +70,7 @@ impl AppConfig {
             db_path,
             sec_user_agent,
             wiki_user_agent,
-            default_user_agent: "CrowdVsCash/0.1 (+https://github.com/crowd-vs-cash/crowd-vs-cash)"
-                .to_string(),
+            default_user_agent: DEFAULT_HTTP_USER_AGENT.to_string(),
             has_custom_sec_ua,
             has_custom_wiki_ua,
             finnhub_api_key: non_empty_env("FINNHUB_API_KEY"),
@@ -82,7 +103,7 @@ fn bool_env(key: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn is_real_custom_user_agent(ua: &str) -> bool {
+fn is_real_custom_user_agent(ua: &str) -> bool {
     let low = ua.trim().to_lowercase();
     !low.is_empty()
         && !low.contains("your-email@example.com")
@@ -104,7 +125,10 @@ mod tests {
             "CrowdVsCash/0.1 (contact@crowd-vs-cash.local)",
             "CrowdVsCash/0.1 (https://example.com/contact)",
         ] {
-            assert!(!is_real_custom_user_agent(ua), "placeholder accepted: {ua:?}");
+            assert!(
+                !is_real_custom_user_agent(ua),
+                "placeholder accepted: {ua:?}"
+            );
         }
         assert!(is_real_custom_user_agent(
             "CrowdVsCash/0.1 (research@my-company.io)"

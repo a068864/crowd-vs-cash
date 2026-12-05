@@ -1,0 +1,208 @@
+use rusqlite::params;
+
+use crate::db::Db;
+use crate::error::Result;
+
+use super::{CftcCotRecord, EventLinkRecord, PredictionSnapshotRecord};
+
+impl Db {
+    pub async fn upsert_event_link(
+        &self,
+        symbol: &str,
+        venue: &str,
+        external_id: &str,
+        title: &str,
+        relation: &str,
+    ) -> Result<EventLinkRecord> {
+        let symbol = symbol.to_string();
+        let venue = venue.to_string();
+        let external_id = external_id.to_string();
+        let title = title.to_string();
+        let relation = relation.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                r#"
+                INSERT INTO ticker_event_links (symbol, venue, external_id, title, relation, active)
+                VALUES (?1, ?2, ?3, ?4, ?5, 1)
+                ON CONFLICT(symbol, venue, external_id) DO UPDATE SET
+                    title = excluded.title,
+                    relation = excluded.relation,
+                    active = 1
+                "#,
+                params![symbol, venue, external_id, title, relation],
+            )?;
+            conn.query_row(
+                "SELECT id, symbol, venue, external_id, title, relation, active FROM ticker_event_links WHERE symbol = ?1 AND venue = ?2 AND external_id = ?3",
+                params![symbol, venue, external_id],
+                row_to_event_link,
+            )
+        })
+        .await
+    }
+
+    pub async fn list_event_links(&self, symbol: &str) -> Result<Vec<EventLinkRecord>> {
+        let symbol = symbol.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, symbol, venue, external_id, title, relation, active FROM ticker_event_links WHERE symbol = ?1 AND active = 1 ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![symbol], row_to_event_link)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn insert_prediction_snapshot(
+        &self,
+        link_id: i64,
+        captured_at: i64,
+        yes_prob: f64,
+        volume_usd: Option<f64>,
+        spread: Option<f64>,
+    ) -> Result<()> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                r#"
+                INSERT INTO prediction_snapshots (link_id, captured_at, yes_prob, volume_usd, spread)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                "#,
+                params![link_id, captured_at, yes_prob, volume_usd, spread],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_prediction_snapshots(
+        &self,
+        link_id: i64,
+        since_ts: i64,
+    ) -> Result<Vec<PredictionSnapshotRecord>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, link_id, captured_at, yes_prob, volume_usd, spread
+                FROM prediction_snapshots
+                WHERE link_id = ?1 AND captured_at >= ?2
+                ORDER BY captured_at ASC
+                "#,
+            )?;
+            let rows = stmt
+                .query_map(params![link_id, since_ts], |r| {
+                    Ok(PredictionSnapshotRecord {
+                        id: r.get(0)?,
+                        link_id: r.get(1)?,
+                        captured_at: r.get(2)?,
+                        yes_prob: r.get(3)?,
+                        volume_usd: r.get(4)?,
+                        spread: r.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn upsert_cftc_cot_reports(&self, rows: &[CftcCotRecord]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let rows = rows.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO cftc_cot_reports
+                        (contract_code, report_date, market_name, open_interest, noncomm_long, noncomm_short, noncomm_net, comm_long, comm_short, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    ON CONFLICT(contract_code, report_date) DO UPDATE SET
+                        market_name = excluded.market_name,
+                        open_interest = excluded.open_interest,
+                        noncomm_long = excluded.noncomm_long,
+                        noncomm_short = excluded.noncomm_short,
+                        noncomm_net = excluded.noncomm_net,
+                        comm_long = excluded.comm_long,
+                        comm_short = excluded.comm_short,
+                        updated_at = excluded.updated_at
+                    "#,
+                )?;
+                for row in &rows {
+                    stmt.execute(params![
+                        row.contract_code,
+                        row.report_date,
+                        row.market_name,
+                        row.open_interest,
+                        row.noncomm_long,
+                        row.noncomm_short,
+                        row.noncomm_net,
+                        row.comm_long,
+                        row.comm_short,
+                        row.updated_at,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_cftc_cot_reports(
+        &self,
+        contract_code: &str,
+        limit: i64,
+    ) -> Result<Vec<CftcCotRecord>> {
+        let contract_code = contract_code.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT contract_code, report_date, market_name, open_interest, noncomm_long,
+                       noncomm_short, noncomm_net, comm_long, comm_short, updated_at
+                FROM (
+                    SELECT contract_code, report_date, market_name, open_interest, noncomm_long,
+                           noncomm_short, noncomm_net, comm_long, comm_short, updated_at
+                    FROM cftc_cot_reports
+                    WHERE contract_code = ?1
+                    ORDER BY report_date DESC
+                    LIMIT ?2
+                )
+                ORDER BY report_date ASC
+                "#,
+            )?;
+            let rows = stmt
+                .query_map(params![contract_code, limit], |r| {
+                    Ok(CftcCotRecord {
+                        contract_code: r.get(0)?,
+                        report_date: r.get(1)?,
+                        market_name: r.get(2)?,
+                        open_interest: r.get(3)?,
+                        noncomm_long: r.get(4)?,
+                        noncomm_short: r.get(5)?,
+                        noncomm_net: r.get(6)?,
+                        comm_long: r.get(7)?,
+                        comm_short: r.get(8)?,
+                        updated_at: r.get(9)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+}
+
+fn row_to_event_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventLinkRecord> {
+    Ok(EventLinkRecord {
+        id: r.get(0)?,
+        symbol: r.get(1)?,
+        venue: r.get(2)?,
+        external_id: r.get(3)?,
+        title: r.get(4)?,
+        relation: r.get(5)?,
+        active: r.get::<_, i64>(6)? != 0,
+    })
+}

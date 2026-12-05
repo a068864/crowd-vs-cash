@@ -2,13 +2,13 @@ use chrono::{Duration, Months, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::db::repo::{
-    AnalystRecommendationRecord, CompanyValuationRecord, EarningsRecord,
-    EpsEstimateSnapshotRecord, MarketQuoteRecord, TextEvidenceRecord,
-};
 use crate::db::Db;
+use crate::db::repo::{
+    AnalystRecommendationRecord, CompanyValuationRecord, EarningsRecord, EpsEstimateSnapshotRecord,
+    MarketQuoteRecord, TextEvidenceRecord,
+};
 use crate::error::{CvcError, Result, SourceErrorRecord};
-use crate::sources::{clean_snippet, evidence_id, FetchSpec, SourceClients};
+use crate::sources::{FetchSpec, SourceClients, clean_snippet, evidence_id, parse_source_json};
 
 const FINNHUB_BASE: &str = "https://finnhub.io/api/v1";
 const TTL_QUOTE_SECS: i64 = 15 * 60;
@@ -164,10 +164,10 @@ async fn finnhub_get(
     ttl_secs: i64,
     force_refresh: bool,
 ) -> Result<String> {
-    let client = clients.finnhub_http.as_ref().ok_or_else(|| CvcError::Source {
-        source_name: "finnhub".into(),
-        message: "FINNHUB_API_KEY not configured".into(),
-    })?;
+    let client = clients
+        .finnhub_http
+        .as_ref()
+        .ok_or_else(|| CvcError::source("finnhub", "FINNHUB_API_KEY not configured"))?;
 
     let (body, was_cached) = clients
         .cached_get(
@@ -290,7 +290,15 @@ pub async fn sync_earnings_surprises(
     let encoded = urlencoding::encode(&sym);
     let url = format!("{FINNHUB_BASE}/stock/earnings?symbol={encoded}");
     let cache_key = format!("finnhub:earnings:{sym}");
-    let body = finnhub_get(clients, db, &cache_key, &url, TTL_EARNINGS_SECS, force_refresh).await?;
+    let body = finnhub_get(
+        clients,
+        db,
+        &cache_key,
+        &url,
+        TTL_EARNINGS_SECS,
+        force_refresh,
+    )
+    .await?;
 
     let rows = parse_earnings_surprises_json(&body, &sym)?;
     let n = rows.len();
@@ -310,9 +318,18 @@ pub async fn sync_earnings_calendar(
     let to_date = (Utc::now() + Duration::days(195))
         .format("%Y-%m-%d")
         .to_string();
-    let url = format!("{FINNHUB_BASE}/calendar/earnings?symbol={encoded}&from={today}&to={to_date}");
+    let url =
+        format!("{FINNHUB_BASE}/calendar/earnings?symbol={encoded}&from={today}&to={to_date}");
     let cache_key = format!("finnhub:cal:{sym}:{today}");
-    let body = finnhub_get(clients, db, &cache_key, &url, TTL_CALENDAR_SECS, force_refresh).await?;
+    let body = finnhub_get(
+        clients,
+        db,
+        &cache_key,
+        &url,
+        TTL_CALENDAR_SECS,
+        force_refresh,
+    )
+    .await?;
 
     let rows = parse_earnings_calendar_json(&body, &sym, &today)?;
     let n = rows.len();
@@ -370,7 +387,16 @@ pub async fn sync_market_earnings_calendar_snapshots(
         let url = format!("{FINNHUB_BASE}/calendar/earnings?from={from_str}&to={to_str}");
         let cache_key = format!("finnhub:cal_mkt:{today}:{from_str}:{to_str}");
 
-        match finnhub_get(clients, db, &cache_key, &url, TTL_CALENDAR_SECS, force_refresh).await {
+        match finnhub_get(
+            clients,
+            db,
+            &cache_key,
+            &url,
+            TTL_CALENDAR_SECS,
+            force_refresh,
+        )
+        .await
+        {
             Ok(body) => match parse_market_earnings_calendar_snapshots(&body, &today) {
                 Ok(snaps) => all_snaps.extend(snaps),
                 Err(e) => last_err = Some(e),
@@ -435,7 +461,8 @@ pub async fn sync_company_news_90d(
         let from_str = start.format("%Y-%m-%d").to_string();
         let to_str = end.format("%Y-%m-%d").to_string();
         let encoded = urlencoding::encode(&sym);
-        let url = format!("{FINNHUB_BASE}/company-news?symbol={encoded}&from={from_str}&to={to_str}");
+        let url =
+            format!("{FINNHUB_BASE}/company-news?symbol={encoded}&from={from_str}&to={to_str}");
         let cache_key = format!("finnhub:news:{sym}:{from_str}:{to_str}");
         let ttl = if is_current {
             TTL_NEWS_RECENT_SECS
@@ -474,10 +501,7 @@ pub async fn sync_company_news_90d(
 }
 
 pub fn parse_profile2_json(body: &str, symbol: &str) -> Result<Option<CompanyValuationRecord>> {
-    let resp: FinnhubProfile2Resp = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "finnhub".into(),
-        message: format!("failed parsing profile2 JSON: {e}"),
-    })?;
+    let resp: FinnhubProfile2Resp = parse_source_json("finnhub", "profile2 JSON", body)?;
 
     let mcap = resp
         .market_capitalization
@@ -522,10 +546,7 @@ pub fn parse_basic_financials_json(
     body: &str,
     symbol: &str,
 ) -> Result<Option<CompanyValuationRecord>> {
-    let root: Value = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "finnhub".into(),
-        message: format!("failed parsing basic financials JSON: {e}"),
-    })?;
+    let root: Value = parse_source_json("finnhub", "basic financials JSON", body)?;
 
     let metric = root.get("metric").and_then(|v| v.as_object());
     let Some(m) = metric else {
@@ -545,16 +566,13 @@ pub fn parse_basic_financials_json(
             "currentEv/ebitdaTTM",
         ],
     );
-    let operating_margin_ttm_pct =
-        get_f64_any(m, &["operatingMarginTTM", "operatingMarginAnnual"]);
+    let operating_margin_ttm_pct = get_f64_any(m, &["operatingMarginTTM", "operatingMarginAnnual"]);
     let week_52_high = get_f64_any(m, &["52WeekHigh"]);
     let week_52_low = get_f64_any(m, &["52WeekLow"]);
     let mcap = get_f64_any(m, &["marketCapitalization"]).map(|v| v * 1_000_000.0);
 
     let series = extract_metric_series(root.get("series"));
-    let has_series = !series.pe.is_empty()
-        || !series.pb.is_empty()
-        || !series.ev_ebitda.is_empty();
+    let has_series = !series.pe.is_empty() || !series.pb.is_empty() || !series.ev_ebitda.is_empty();
     let series_json = if has_series {
         serde_json::to_string(&series).ok()
     } else {
@@ -656,10 +674,7 @@ fn pick_series_points(
 }
 
 pub fn parse_quote_json(body: &str, symbol: &str) -> Result<Option<MarketQuoteRecord>> {
-    let resp: FinnhubQuoteResp = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "finnhub".into(),
-        message: format!("failed parsing quote JSON: {e}"),
-    })?;
+    let resp: FinnhubQuoteResp = parse_source_json("finnhub", "quote JSON", body)?;
 
     let Some(price) = resp.c.filter(|v| v.is_finite() && *v > 0.0) else {
         return Ok(None);
@@ -684,10 +699,7 @@ pub fn parse_recommendations_json(
     body: &str,
     symbol: &str,
 ) -> Result<Vec<AnalystRecommendationRecord>> {
-    let entries: Vec<FinnhubRecEntry> = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "finnhub".into(),
-        message: format!("failed parsing recommendations JSON: {e}"),
-    })?;
+    let entries: Vec<FinnhubRecEntry> = parse_source_json("finnhub", "recommendations JSON", body)?;
 
     let now = Utc::now().timestamp();
     let sym = symbol.to_uppercase();
@@ -712,11 +724,7 @@ pub fn parse_recommendations_json(
 }
 
 pub fn parse_earnings_surprises_json(body: &str, symbol: &str) -> Result<Vec<EarningsRecord>> {
-    let entries: Vec<FinnhubSurpriseEntry> =
-        serde_json::from_str(body).map_err(|e| CvcError::Source {
-            source_name: "finnhub".into(),
-            message: format!("failed parsing earnings JSON: {e}"),
-        })?;
+    let entries: Vec<FinnhubSurpriseEntry> = parse_source_json("finnhub", "earnings JSON", body)?;
 
     let now = Utc::now().timestamp();
     let sym = symbol.to_uppercase();
@@ -750,10 +758,7 @@ pub fn parse_earnings_calendar_json(
     symbol: &str,
     today: &str,
 ) -> Result<Vec<EarningsRecord>> {
-    let resp: FinnhubCalendarResp = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "finnhub".into(),
-        message: format!("failed parsing earnings calendar JSON: {e}"),
-    })?;
+    let resp: FinnhubCalendarResp = parse_source_json("finnhub", "earnings calendar JSON", body)?;
 
     let now = Utc::now().timestamp();
     let sym = symbol.to_uppercase();
@@ -792,10 +797,8 @@ pub fn parse_market_earnings_calendar_snapshots(
     body: &str,
     today: &str,
 ) -> Result<Vec<EpsEstimateSnapshotRecord>> {
-    let resp: FinnhubCalendarResp = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "finnhub".into(),
-        message: format!("failed parsing market earnings calendar JSON: {e}"),
-    })?;
+    let resp: FinnhubCalendarResp =
+        parse_source_json("finnhub", "market earnings calendar JSON", body)?;
 
     let mut out = Vec::new();
     for e in resp.earnings_calendar {
@@ -856,11 +859,7 @@ fn parse_company_news_with_raw_len(
     company_name: Option<&str>,
     limit: usize,
 ) -> Result<(Vec<TextEvidenceRecord>, usize)> {
-    let entries: Vec<FinnhubNewsEntry> =
-        serde_json::from_str(body).map_err(|e| CvcError::Source {
-            source_name: "finnhub".into(),
-            message: format!("failed parsing company news JSON: {e}"),
-        })?;
+    let entries: Vec<FinnhubNewsEntry> = parse_source_json("finnhub", "company news JSON", body)?;
     let raw_len = entries.len();
 
     let sym = symbol.to_uppercase();
@@ -888,7 +887,12 @@ fn parse_company_news_with_raw_len(
         if company_name.is_some() && !headline_matches_ticker(&cleaned, &sym_low, &name_tokens) {
             continue;
         }
-        let title_or_text = match entry.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let title_or_text = match entry
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(pub_name) => clean_snippet(&format!("[{pub_name}] {cleaned}"), 240),
             None => cleaned,
         };

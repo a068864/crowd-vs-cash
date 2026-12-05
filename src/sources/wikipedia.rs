@@ -1,10 +1,10 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 
-use crate::db::repo::WikiSpikeAuditRecord;
 use crate::db::Db;
-use crate::error::{CvcError, Result};
-use crate::sources::{FetchSpec, SourceClients};
+use crate::db::repo::WikiSpikeAuditRecord;
+use crate::error::Result;
+use crate::sources::{FetchSpec, SourceClients, parse_source_json};
 
 const TTL_WIKI_SECS: i64 = 24 * 3_600;
 const TTL_OPENSEARCH_SECS: i64 = 7 * 86_400;
@@ -71,20 +71,11 @@ pub async fn resolve_wiki_slug(
             db,
             &clients.wiki_http,
             Some(&clients.wiki_limiter),
-            FetchSpec::new(
-                "wikipedia",
-                &cache_key,
-                &url,
-                TTL_OPENSEARCH_SECS,
-                false,
-            ),
+            FetchSpec::new("wikipedia", &cache_key, &url, TTL_OPENSEARCH_SECS, false),
         )
         .await?;
 
-    let val: serde_json::Value = serde_json::from_str(&body).map_err(|e| CvcError::Source {
-        source_name: "wikipedia".into(),
-        message: format!("failed parsing opensearch JSON: {e}"),
-    })?;
+    let val: serde_json::Value = parse_source_json("wikipedia", "opensearch JSON", &body)?;
 
     if let Some(urls) = val.get(3).and_then(|v| v.as_array())
         && let Some(first_url) = urls.first().and_then(|u| u.as_str())
@@ -115,7 +106,9 @@ pub async fn sync_wiki_pageviews(
     wiki_slug: &str,
     force_refresh: bool,
 ) -> Result<usize> {
-    let end = (Utc::now() - Duration::days(1)).format("%Y%m%d").to_string();
+    let end = (Utc::now() - Duration::days(1))
+        .format("%Y%m%d")
+        .to_string();
     let start = (Utc::now() - Duration::days(96))
         .format("%Y%m%d")
         .to_string();
@@ -191,11 +184,7 @@ pub fn parse_wiki_spike_audit_json(
     slug: &str,
     now_ts: i64,
 ) -> Result<WikiSpikeAuditRecord> {
-    let parsed: MediaWikiQueryResp =
-        serde_json::from_str(body).map_err(|e| CvcError::Source {
-            source_name: "wikipedia".into(),
-            message: format!("failed parsing MediaWiki audit JSON: {e}"),
-        })?;
+    let parsed: MediaWikiQueryResp = parse_source_json("wikipedia", "MediaWiki audit JSON", body)?;
 
     let mut is_obituary_or_bio = false;
     let mut has_non_company_cat = false;
@@ -243,10 +232,9 @@ pub fn parse_wiki_spike_audit_json(
 
         for rev in &page.revisions {
             // Skip reverted vandalism
-            let reverted = rev
-                .tags
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case("mw-reverted") || t.eq_ignore_ascii_case("mw-rollback"));
+            let reverted = rev.tags.iter().any(|t| {
+                t.eq_ignore_ascii_case("mw-reverted") || t.eq_ignore_ascii_case("mw-rollback")
+            });
             if reverted {
                 continue;
             }
@@ -359,10 +347,7 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 
 /// Pure parser for Wikimedia REST v1 daily pageviews response.
 pub fn parse_wiki_pageviews_json(body: &str) -> Result<Vec<(String, i64)>> {
-    let parsed: WikiPageviewsResp = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "wikipedia".into(),
-        message: format!("failed parsing pageviews JSON: {e}"),
-    })?;
+    let parsed: WikiPageviewsResp = parse_source_json("wikipedia", "pageviews JSON", body)?;
 
     let mut out = Vec::with_capacity(parsed.items.len());
     for item in parsed.items {

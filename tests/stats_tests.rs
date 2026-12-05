@@ -2,24 +2,24 @@ use std::collections::BTreeMap;
 
 use chrono::{Duration, Months, NaiveDate, TimeZone, Utc};
 use crowd_vs_cash::config::AppConfig;
+use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
     DailyMetricRow, EpsEstimateSnapshotRecord, InsiderTxRecord, MarketQuoteRecord,
     SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord,
 };
-use crowd_vs_cash::db::Db;
 use crowd_vs_cash::service::{
-    build_untrusted_text_table, CvcService, TickerDossier, TICKER_DOSSIER_SCHEMA,
+    CvcService, TICKER_DOSSIER_SCHEMA, TickerDossier, build_untrusted_text_table,
 };
 use crowd_vs_cash::signals::{
     append_empirical_flags, apply_wiki_spike_filter, classify_headline_event_type,
     compute_eps_revision_stats, compute_news_velocity_stats, compute_retail_chatter_stats,
     compute_valuation_stats, poisson_upper_tail,
 };
-use crowd_vs_cash::sources::{apewisdom, edgar, finnhub, finra, wikipedia, SourceClients};
+use crowd_vs_cash::sources::{SourceClients, apewisdom, edgar, finnhub, finra, wikipedia};
 use crowd_vs_cash::stats::{
-    compute_empirical_flags, compute_finra_short_stats, compute_insider_stats,
-    compute_prediction_markets_stats, compute_scan_changes, compute_wiki_stats,
-    empirical_percentile, median, round4, DossierSnapshot, LinkedMarketStats, MetricStatus, WikiSpikeContext,
+    DossierSnapshot, LinkedMarketStats, MetricStatus, WikiSpikeContext, compute_empirical_flags,
+    compute_finra_short_stats, compute_insider_stats, compute_prediction_markets_stats,
+    compute_scan_changes, compute_wiki_stats, empirical_percentile, median, round4,
 };
 
 fn synthetic_daily_rows(days: usize) -> Vec<DailyMetricRow> {
@@ -56,7 +56,12 @@ fn xbrl_row(period_end: &str, fiscal_period: &str) -> SecXbrlQuarterRecord {
         symbol: "TEST".into(),
         period_end: period_end.into(),
         fiscal_period: fiscal_period.into(),
-        form: if fiscal_period == "FY" { "10-K" } else { "10-Q" }.into(),
+        form: if fiscal_period == "FY" {
+            "10-K"
+        } else {
+            "10-Q"
+        }
+        .into(),
         revenue_usd: None,
         eps_diluted: None,
         operating_income_usd: None,
@@ -188,32 +193,28 @@ fn thin_history_recent_ipo_nulls_percentiles_and_marks_suspect_slug_and_ipo_sell
     );
     assert_eq!(wiki.status, MetricStatus::Suspect);
     assert!(!wiki.slug_verified);
-    assert!(wiki.percentile_90d.is_none(), "suspect wiki must null percentile");
+    assert!(
+        wiki.percentile_90d.is_none(),
+        "suspect wiki must null percentile"
+    );
     assert!(wiki.reason.is_some());
 
     // Valid slug with <30 days must be Thin with null percentile
     let valid_thin_rows = synthetic_daily_rows(15);
-    let wiki_thin = compute_wiki_stats(
-        &valid_thin_rows,
-        Some("Nvidia".into()),
-        "NVDA",
-        "Nvidia",
-    );
+    let wiki_thin = compute_wiki_stats(&valid_thin_rows, Some("Nvidia".into()), "NVDA", "Nvidia");
     assert_eq!(wiki_thin.status, MetricStatus::Thin);
     assert!(wiki_thin.slug_verified);
     assert!(wiki_thin.percentile_90d.is_none());
 
     let finra = compute_finra_short_stats(&small_rows);
     assert_eq!(finra.status, MetricStatus::Thin);
-    assert!(finra.percentile_90d.is_none(), "thin FINRA must null percentile");
+    assert!(
+        finra.percentile_90d.is_none(),
+        "thin FINRA must null percentile"
+    );
 
     // Percent-encoded slug (like AT%26T) must also fail slug_verified
-    let encoded_wiki = compute_wiki_stats(
-        &valid_thin_rows,
-        Some("AT%26T".into()),
-        "T",
-        "AT&T",
-    );
+    let encoded_wiki = compute_wiki_stats(&valid_thin_rows, Some("AT%26T".into()), "T", "AT&T");
     assert_eq!(encoded_wiki.status, MetricStatus::Suspect);
     assert!(!encoded_wiki.slug_verified);
     assert!(encoded_wiki.percentile_90d.is_none());
@@ -295,7 +296,10 @@ fn thin_history_recent_ipo_nulls_percentiles_and_marks_suspect_slug_and_ipo_sell
     assert!(pm_none.contracts.is_none());
 
     let flags = compute_empirical_flags(&wiki, &finra, &insiders, &pm_none);
-    assert!(flags.is_empty(), "flags must not fire on thin/suspect/missing metrics");
+    assert!(
+        flags.is_empty(),
+        "flags must not fire on thin/suspect/missing metrics"
+    );
 }
 
 #[test]
@@ -391,7 +395,8 @@ fn untrusted_text_dedups_strips_html_urls_and_assigns_stable_ids() {
             symbol: "NVDA".into(),
             source: "finnhub".into(),
             published_at: 1_796_362_000,
-            title_or_text: "[Yahoo] Nvidia shares slip after <b>AI report</b> https://spam.example/x".into(),
+            title_or_text:
+                "[Yahoo] Nvidia shares slip after <b>AI report</b> https://spam.example/x".into(),
             url: Some("https://finnhub.io/api/news?id=123".into()),
         },
         TextEvidenceRecord {
@@ -476,7 +481,10 @@ fn scan_changes_diffs_flags_metrics_and_market_odds() {
     assert_eq!(diff.flags_removed, vec!["wiki_attention_spike"]);
     assert_eq!(diff.metric_deltas.get("quote_price_usd"), Some(&4.25));
     assert_eq!(diff.metric_deltas.get("wiki_percentile_90d"), Some(&-12.0));
-    assert_eq!(diff.metric_deltas.get("insider_discretionary_buys_usd"), Some(&250_000.0));
+    assert_eq!(
+        diff.metric_deltas.get("insider_discretionary_buys_usd"),
+        Some(&250_000.0)
+    );
     assert_eq!(diff.market_odds_deltas_pp.get("kalshi:KX1"), Some(&13.5));
 }
 
@@ -547,7 +555,9 @@ async fn sqlite_migrations_snapshot_diff_and_untrusted_text_last_work() {
     );
 
     let d2 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
-    let diff = d2.changes_since_last_scan.expect("second scan must emit diff");
+    let diff = d2
+        .changes_since_last_scan
+        .expect("second scan must emit diff");
     assert!(diff.unchanged);
 }
 
@@ -613,7 +623,9 @@ fn form4_rejects_non_issuer_holding_company_trades_and_handles_per_tx_10b5_1_neg
 
     let ins_oxy = compute_insider_stats(&accepted_oxy.transactions, true, 60);
     assert_eq!(ins_oxy.discretionary_buys.tx_count, 0);
-    let ten_pct = ins_oxy.ten_pct_owner_summary.expect("10% owner summary present");
+    let ten_pct = ins_oxy
+        .ten_pct_owner_summary
+        .expect("10% owner summary present");
     assert!((ten_pct.buys_usd - 26_000_000.0).abs() < 1e-4);
 
     // 2. Mixed Form 4 with multiple reportingOwner blocks, self-closing `<footnoteId id="F1"/>`,
@@ -711,11 +723,19 @@ fn form4_rejects_non_issuer_holding_company_trades_and_handles_per_tx_10b5_1_neg
         false,
     );
     assert!(res.issuer_matches);
-    assert_eq!(res.transactions.len(), 2, "equity swap row must be excluded");
+    assert_eq!(
+        res.transactions.len(),
+        2,
+        "equity swap row must be excluded"
+    );
     // Multi-owner preservation: trailing trust must NOT wipe out CEO flags
     assert!(res.transactions[0].is_corporate_insider);
     assert_eq!(res.transactions[0].insider_name, "JENSEN HUANG");
-    assert!(res.transactions[0].insider_title.contains("President and CEO"));
+    assert!(
+        res.transactions[0]
+            .insider_title
+            .contains("President and CEO")
+    );
     // Row 0 linked F1 -> 10b5-1 = true; Row 1 linked F2 (negated) -> 10b5-1 = false!
     assert!(res.transactions[0].is_10b5_1);
     assert!(!res.transactions[1].is_10b5_1);
@@ -736,8 +756,16 @@ fn form4_rejects_non_issuer_holding_company_trades_and_handles_per_tx_10b5_1_neg
     dup_batch.push(amend);
 
     let deduped = edgar::dedup_form4_transactions(dup_batch);
-    assert_eq!(deduped.len(), 2, "joint indirect duplicate and superseded Form 4 must be removed");
-    assert!(deduped.iter().any(|t| t.is_amendment && (t.price - 138.50).abs() < 1e-6));
+    assert_eq!(
+        deduped.len(),
+        2,
+        "joint indirect duplicate and superseded Form 4 must be removed"
+    );
+    assert!(
+        deduped
+            .iter()
+            .any(|t| t.is_amendment && (t.price - 138.50).abs() < 1e-6)
+    );
 }
 
 #[test]
@@ -806,7 +834,10 @@ fn deterministic_8k_summary_strips_ixbrl_hidden_and_extracts_exhibit_99_1() {
 
     let summary = edgar::extract_8k_one_line_summary(html_502, &["5.02".to_string()]).unwrap();
     assert!(summary.contains("appointed Jane Doe as Chief Financial Officer"));
-    assert!(!summary.contains("0001045810"), "ix:hidden block must be stripped");
+    assert!(
+        !summary.contains("0001045810"),
+        "ix:hidden block must be stripped"
+    );
 
     let html_202 = r#"<html><body>
       <p>Item 9.01 Financial Statements and Exhibits.</p>
@@ -936,7 +967,11 @@ fn expanded_xbrl_derives_ytd_cash_flows_and_computes_valuation_anchors_with_guar
     assert_eq!(v.pe_ttm, Some(15.0));
     assert_eq!(v.forward_pe, Some(13.5));
     assert_eq!(v.pe_ttm_5y_median, Some(24.0));
-    assert_eq!(v.pe_ttm_5y_pctl, Some(0.0), "15x vs [20..26] must be 0th percentile");
+    assert_eq!(
+        v.pe_ttm_5y_pctl,
+        Some(0.0),
+        "15x vs [20..26] must be 0th percentile"
+    );
     assert!((v.ev_ebitda.unwrap() - 8.83).abs() < 0.02);
     assert!((v.fcf_yield_pct.unwrap() - 8.0).abs() < 0.01);
     assert!((v.net_cash_pct_mcap.unwrap() - 11.67).abs() < 0.02);
@@ -945,7 +980,10 @@ fn expanded_xbrl_derives_ytd_cash_flows_and_computes_valuation_anchors_with_guar
 
 #[test]
 fn news_velocity_dedups_syndication_fires_spike_and_classifies_catalysts() {
-    let now_ts = Utc.with_ymd_and_hms(2026, 12, 4, 16, 0, 0).unwrap().timestamp();
+    let now_ts = Utc
+        .with_ymd_and_hms(2026, 12, 4, 16, 0, 0)
+        .unwrap()
+        .timestamp();
     let mut rows: Vec<TextEvidenceRecord> = Vec::new();
 
     for d in (4..=64).step_by(5) {
@@ -960,13 +998,34 @@ fn news_velocity_dedups_syndication_fires_spike_and_classifies_catalysts() {
     }
 
     let burst_headlines = [
-        ("[Bloomberg] Why Acme stock is surging in retail chatter today", "https://bloomberg.com/1?utm_source=x"),
-        ("Why Acme stock is surging in retail chatter today - Bloomberg", "https://bloomberg.com/1?utm_source=y"),
-        ("[CNBC] Traders pile into Acme momentum trade ahead of holiday week", "https://cnbc.com/2"),
-        ("[MarketWatch] Is Acme the next big meme rally on Wall Street?", "https://mw.com/3"),
-        ("[Barrons] Retail investors debate Acme valuation after sharp run", "https://barrons.com/4"),
-        ("[Yahoo] Three reasons Acme shares are trending across social media", "https://yahoo.com/5"),
-        ("[Reuters] Acme shares climb for fifth straight session on heavy buzz", "https://reuters.com/6"),
+        (
+            "[Bloomberg] Why Acme stock is surging in retail chatter today",
+            "https://bloomberg.com/1?utm_source=x",
+        ),
+        (
+            "Why Acme stock is surging in retail chatter today - Bloomberg",
+            "https://bloomberg.com/1?utm_source=y",
+        ),
+        (
+            "[CNBC] Traders pile into Acme momentum trade ahead of holiday week",
+            "https://cnbc.com/2",
+        ),
+        (
+            "[MarketWatch] Is Acme the next big meme rally on Wall Street?",
+            "https://mw.com/3",
+        ),
+        (
+            "[Barrons] Retail investors debate Acme valuation after sharp run",
+            "https://barrons.com/4",
+        ),
+        (
+            "[Yahoo] Three reasons Acme shares are trending across social media",
+            "https://yahoo.com/5",
+        ),
+        (
+            "[Reuters] Acme shares climb for fifth straight session on heavy buzz",
+            "https://reuters.com/6",
+        ),
     ];
     for (i, (title, url)) in burst_headlines.iter().enumerate() {
         rows.push(TextEvidenceRecord {
@@ -981,12 +1040,19 @@ fn news_velocity_dedups_syndication_fires_spike_and_classifies_catalysts() {
 
     let vel = compute_news_velocity_stats(&rows, "finnhub", "ACME", "Acme", &[], now_ts);
     assert_eq!(vel.status, MetricStatus::Ok);
-    assert_eq!(vel.unique_clusters_3d, Some(6), "canonical URL duplicate must collapse");
+    assert_eq!(
+        vel.unique_clusters_3d,
+        Some(6),
+        "canonical URL duplicate must collapse"
+    );
     assert_eq!(vel.raw_articles_3d, Some(7));
     assert!(vel.distinct_publishers_3d.unwrap() >= 4);
     assert!(vel.percentile_90d.unwrap() >= 95.0);
     assert!(vel.poisson_tail_p.unwrap() <= 0.005);
-    assert_eq!(vel.dominant_event_type.as_deref(), Some("unclassified_narrative"));
+    assert_eq!(
+        vel.dominant_event_type.as_deref(),
+        Some("unclassified_narrative")
+    );
     assert_eq!(vel.catalyst_share_pct, Some(0.0));
 
     let chatter = compute_retail_chatter_stats(&[], &[], true);
@@ -1000,11 +1066,19 @@ fn news_velocity_dedups_syndication_fires_spike_and_classifies_catalysts() {
         "earnings_guidance"
     );
     assert_eq!(
-        classify_headline_event_type("DOJ launches antitrust investigation into Acme", "2026-12-04", &[]),
+        classify_headline_event_type(
+            "DOJ launches antitrust investigation into Acme",
+            "2026-12-04",
+            &[]
+        ),
         "regulatory_legal"
     );
     assert_eq!(
-        classify_headline_event_type("Acme founder and former CEO passes away at 89", "2026-12-04", &[]),
+        classify_headline_event_type(
+            "Acme founder and former CEO passes away at 89",
+            "2026-12-04",
+            &[]
+        ),
         "executive_obituary_cultural"
     );
 }
@@ -1026,7 +1100,10 @@ fn wikipedia_obituary_spike_is_suppressed_without_financial_co_movement() {
     let mut wiki = compute_wiki_stats(&rows, Some("Obit_Corp".into()), "OBIT", "Obit Corp");
     assert!(wiki.percentile_90d.unwrap() >= 90.0);
 
-    let now_ts = Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap().timestamp();
+    let now_ts = Utc
+        .with_ymd_and_hms(2026, 12, 4, 12, 0, 0)
+        .unwrap()
+        .timestamp();
     let mw_json = r#"{
       "query": {
         "pages": [{
@@ -1040,11 +1117,15 @@ fn wikipedia_obituary_spike_is_suppressed_without_financial_co_movement() {
         }]
       }
     }"#;
-    let audit = wikipedia::parse_wiki_spike_audit_json(mw_json, "OBIT", "Obit_Corp", now_ts).unwrap();
+    let audit =
+        wikipedia::parse_wiki_spike_audit_json(mw_json, "OBIT", "Obit_Corp", now_ts).unwrap();
     assert!(audit.is_obituary_or_bio);
 
     apply_wiki_spike_filter(&mut wiki, Some(&audit), false);
-    assert_eq!(wiki.spike_context, Some(WikiSpikeContext::ObituaryOrBiography));
+    assert_eq!(
+        wiki.spike_context,
+        Some(WikiSpikeContext::ObituaryOrBiography)
+    );
 
     let finra = compute_finra_short_stats(&[]);
     let ins = compute_insider_stats(&[], true, 0);
@@ -1054,7 +1135,10 @@ fn wikipedia_obituary_spike_is_suppressed_without_financial_co_movement() {
 
     let mut wiki_fin = compute_wiki_stats(&rows, Some("Obit_Corp".into()), "OBIT", "Obit Corp");
     apply_wiki_spike_filter(&mut wiki_fin, Some(&audit), true);
-    assert_eq!(wiki_fin.spike_context, Some(WikiSpikeContext::ConfirmedFinancial));
+    assert_eq!(
+        wiki_fin.spike_context,
+        Some(WikiSpikeContext::ConfirmedFinancial)
+    );
     let flags_fin = compute_empirical_flags(&wiki_fin, &finra, &ins, &pm);
     assert!(flags_fin.contains(&"wiki_attention_spike".to_string()));
 }
@@ -1107,8 +1191,12 @@ fn finra_calendar_handles_post_2027_holidays_and_eastern_dst() {
 
 #[test]
 fn finra_holiday_apewisdom_and_eps_revisions_work() {
-    assert!(finra::is_us_market_holiday(NaiveDate::from_ymd_opt(2026, 11, 26).unwrap()));
-    assert!(!finra::is_us_market_holiday(NaiveDate::from_ymd_opt(2026, 11, 27).unwrap()));
+    assert!(finra::is_us_market_holiday(
+        NaiveDate::from_ymd_opt(2026, 11, 26).unwrap()
+    ));
+    assert!(!finra::is_us_market_holiday(
+        NaiveDate::from_ymd_opt(2026, 11, 27).unwrap()
+    ));
     let before_cutoff = Utc.with_ymd_and_hms(2026, 12, 4, 16, 0, 0).unwrap();
     assert_eq!(
         finra::latest_expected_finra_trade_date(before_cutoff),
@@ -1164,7 +1252,10 @@ fn finra_holiday_apewisdom_and_eps_revisions_work() {
     ];
     let rev_z = compute_eps_revision_stats(&near_zero_snaps, Some("2027Q1"));
     assert!(rev_z.rev_30d_pct.is_none());
-    assert_eq!(rev_z.confidence_flag.as_deref(), Some("near_zero_eps_denominator"));
+    assert_eq!(
+        rev_z.confidence_flag.as_deref(),
+        Some("near_zero_eps_denominator")
+    );
 }
 
 #[tokio::test]
@@ -1189,12 +1280,23 @@ async fn hygiene_valuation_tables_and_issuer_replace_roundtrip() {
     db.replace_insider_transactions_for_symbol("BRK.B", "2026-09-01", &poisoned)
         .await
         .unwrap();
-    assert_eq!(db.get_insider_transactions("BRK.B", "2026-09-01").await.unwrap().len(), 1);
+    assert_eq!(
+        db.get_insider_transactions("BRK.B", "2026-09-01")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     db.replace_insider_transactions_for_symbol("BRK.B", "2026-09-01", &[])
         .await
         .unwrap();
-    assert!(db.get_insider_transactions("BRK.B", "2026-09-01").await.unwrap().is_empty());
+    assert!(
+        db.get_insider_transactions("BRK.B", "2026-09-01")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1214,7 +1316,10 @@ fn edgar_8k_strips_head_title_and_item_header_boilerplate() {
       <p>On November 12, 2026, Apple Inc. announced that Chief Operating Officer Jane Doe will retire effective January 2027.</p>
     </body></html>"#;
     let summary = edgar::extract_8k_one_line_summary(primary_502, &["5.02".into()]).unwrap();
-    assert!(!summary.starts_with("Departure of Directors"), "got {summary}");
+    assert!(
+        !summary.starts_with("Departure of Directors"),
+        "got {summary}"
+    );
     assert!(summary.contains("Jane Doe will retire"));
 }
 
@@ -1225,9 +1330,14 @@ fn finnhub_company_news_filters_off_topic_headlines() {
       {"id": 2, "datetime": 1796000010, "headline": "Gold, Silver, Bitcoin Plunge After Fed Remarks", "source": "Yahoo", "related": "AAPL", "url": "https://ex.com/2"},
       {"id": 3, "datetime": 1796000020, "headline": "Anthropic hires IPO lawyers ahead of listing", "source": "Reuters", "related": "AAPL", "url": "https://ex.com/3"}
     ]"#;
-    let rows = finnhub::parse_company_news_json_filtered(json, "AAPL", Some("Apple Inc."), 100).unwrap();
+    let rows =
+        finnhub::parse_company_news_json_filtered(json, "AAPL", Some("Apple Inc."), 100).unwrap();
     assert_eq!(rows.len(), 1);
-    assert!(rows[0].title_or_text.contains("Apple launches next-gen MacBook Pro"));
+    assert!(
+        rows[0]
+            .title_or_text
+            .contains("Apple launches next-gen MacBook Pro")
+    );
 }
 
 #[tokio::test]
@@ -1335,10 +1445,17 @@ async fn scan_watchlist_and_dossier_share_flags_prune_cache_and_reject_manifold(
     db.upsert_eps_estimate_snapshots(&snaps).await.unwrap();
 
     let scan = svc.scan_watchlist("flag_count", 10).await.unwrap();
-    let dossier = svc.build_ticker_dossier(&ticker, false, vec![]).await.unwrap();
+    let dossier = svc
+        .build_ticker_dossier(&ticker, false, vec![])
+        .await
+        .unwrap();
     assert_eq!(scan.len(), 1);
     assert_eq!(scan[0].empirical_flags, dossier.empirical_flags);
-    assert!(dossier.empirical_flags.contains(&"valuation_dislocation_positive_revisions".to_string()));
+    assert!(
+        dossier
+            .empirical_flags
+            .contains(&"valuation_dislocation_positive_revisions".to_string())
+    );
 }
 
 #[tokio::test]
@@ -1428,11 +1545,15 @@ fn obituary_headlines_share_class_mismatch_and_mixed_valuation_quintiles_are_cau
         updated_at: 1_796_300_000,
     };
     let val = compute_valuation_stats(Some(&quote), Some(&val_cache), &[]);
-    assert_eq!(val.confidence_flag.as_deref(), Some("share_class_or_adr_mismatch"));
+    assert_eq!(
+        val.confidence_flag.as_deref(),
+        Some("share_class_or_adr_mismatch")
+    );
     assert!(val.reason.as_deref().unwrap_or("").contains("diverges >3x"));
 
     // 3. Mixed valuation quintiles (cheap P/E <= 20th pctl AND rich P/B >= 80th pctl) emit both flags
-    let vel = compute_news_velocity_stats(&[], "rss_local", "BRK-B", "Berkshire", &[], 1_796_300_000);
+    let vel =
+        compute_news_velocity_stats(&[], "rss_local", "BRK-B", "Berkshire", &[], 1_796_300_000);
     let chatter = compute_retail_chatter_stats(&[], &[], true);
     let mut flags = Vec::new();
     append_empirical_flags(&mut flags, &vel, &chatter, Some(&val), None);
@@ -1475,7 +1596,10 @@ async fn dossier_omits_none_fields_roundtrips_and_skips_unchanged_snapshot_inser
         })
         .await
         .unwrap();
-    assert_eq!(snap_count, 1, "unchanged repeat scan must not append duplicate snapshot rows");
+    assert_eq!(
+        snap_count, 1,
+        "unchanged repeat scan must not append duplicate snapshot rows"
+    );
 }
 
 #[test]
@@ -1517,7 +1641,11 @@ fn valuation_omits_ev_and_net_cash_when_xbrl_debt_is_missing() {
         val.net_cash_pct_mcap.is_none(),
         "missing XBRL total_debt must never fabricate positive net_cash_pct_mcap"
     );
-    assert_eq!(val.ev_ebitda, Some(21.5), "EV/EBITDA falls back cleanly to Finnhub");
+    assert_eq!(
+        val.ev_ebitda,
+        Some(21.5),
+        "EV/EBITDA falls back cleanly to Finnhub"
+    );
     assert!(
         val.reason
             .as_deref()
@@ -1530,7 +1658,11 @@ fn valuation_omits_ev_and_net_cash_when_xbrl_debt_is_missing() {
 fn retail_chatter_zero_day_fill_unbiases_percentile_and_clears_stale_spikes() {
     let base_date = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
     let sync_dates_30: Vec<String> = (0..30)
-        .map(|i| (base_date + chrono::Duration::days(i)).format("%Y-%m-%d").to_string())
+        .map(|i| {
+            (base_date + chrono::Duration::days(i))
+                .format("%Y-%m-%d")
+                .to_string()
+        })
         .collect();
 
     // Ticker only appeared in ApeWisdom top-200 on 3 of 30 synced days, spiking on day 30
@@ -1716,7 +1848,10 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .get_retail_chatter_sync_dates("apewisdom", "2026-11-01")
         .await
         .unwrap();
-    assert_eq!(sync_dates, vec!["2026-12-04".to_string(), "2026-12-05".to_string()]);
+    assert_eq!(
+        sync_dates,
+        vec!["2026-12-04".to_string(), "2026-12-05".to_string()]
+    );
 }
 
 #[test]
@@ -1750,7 +1885,10 @@ fn rolling_average_percentiles_ignore_raw_single_day_spike_rank() {
         })
         .collect();
 
-    let raw_wiki: Vec<f64> = rows.iter().filter_map(|r| r.wiki_views.map(|v| v as f64)).collect();
+    let raw_wiki: Vec<f64> = rows
+        .iter()
+        .filter_map(|r| r.wiki_views.map(|v| v as f64))
+        .collect();
     let raw_finra: Vec<f64> = rows.iter().filter_map(|r| r.finra_short_ratio).collect();
     assert!(empirical_percentile(&raw_wiki, 1_000.0).unwrap() < 90.0);
     assert!(empirical_percentile(&raw_finra, 0.20).unwrap() < 90.0);
@@ -1858,7 +1996,9 @@ fn valuation_5y_percentile_rejects_quarter_invalid_history() {
         "series": {"annual": {"pe": points}}
     })
     .to_string();
-    let cache = finnhub::parse_basic_financials_json(&body, "TEST").unwrap().unwrap();
+    let cache = finnhub::parse_basic_financials_json(&body, "TEST")
+        .unwrap()
+        .unwrap();
     let stats = compute_valuation_stats(None, Some(&cache), &[]);
     assert_eq!(stats.pe_ttm, Some(15.0));
     assert_eq!(stats.pe_ttm_5y_median, None);
@@ -1867,7 +2007,10 @@ fn valuation_5y_percentile_rejects_quarter_invalid_history() {
 
 #[test]
 fn syndicated_story_cluster_stays_anchored_to_first_article() {
-    let now_ts = Utc.with_ymd_and_hms(2026, 12, 7, 0, 0, 0).unwrap().timestamp();
+    let now_ts = Utc
+        .with_ymd_and_hms(2026, 12, 7, 0, 0, 0)
+        .unwrap()
+        .timestamp();
     let rows: Vec<TextEvidenceRecord> = (0..5)
         .map(|i| TextEvidenceRecord {
             id: format!("syndicated_{i}"),
@@ -1887,7 +2030,10 @@ fn syndicated_story_cluster_stays_anchored_to_first_article() {
 
 #[test]
 fn current_news_spike_is_excluded_from_its_own_baseline() {
-    let now_ts = Utc.with_ymd_and_hms(2026, 12, 4, 16, 0, 0).unwrap().timestamp();
+    let now_ts = Utc
+        .with_ymd_and_hms(2026, 12, 4, 16, 0, 0)
+        .unwrap()
+        .timestamp();
     let mut rows = vec![TextEvidenceRecord {
         id: "baseline".into(),
         symbol: "ACME".into(),
@@ -1913,7 +2059,10 @@ fn current_news_spike_is_excluded_from_its_own_baseline() {
     let stats = compute_news_velocity_stats(&rows, "finnhub", "ACME", "Acme", &[], now_ts);
     assert_eq!(stats.status, MetricStatus::Ok);
     assert_eq!(stats.unique_clusters_3d, Some(4));
-    assert_eq!(stats.poisson_tail_p, Some(round4(poisson_upper_tail(4, 0.15))));
+    assert_eq!(
+        stats.poisson_tail_p,
+        Some(round4(poisson_upper_tail(4, 0.15)))
+    );
 
     let chatter = compute_retail_chatter_stats(&[], &[], true);
     let mut flags = Vec::new();

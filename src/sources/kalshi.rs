@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::Db;
 use crate::error::{CvcError, Result};
 use crate::sources::polymarket::{MarketQuote, PredictionMarketCandidate};
-use crate::sources::{candidate_matches_query, FetchSpec, SourceClients};
+use crate::sources::{FetchSpec, SourceClients, candidate_matches_query, parse_source_json};
 
 const KALSHI_PRIMARY: &str = "https://api.elections.kalshi.com/trade-api/v2";
 const KALSHI_ALT: &str = "https://external-api.kalshi.com/trade-api/v2";
@@ -191,7 +191,15 @@ pub async fn search_markets(
     // Fallback: fetch first page of open events/markets and filter locally
     // (covers categories outside the investment series catalog, e.g. politics/sports).
     let path = "/events?status=open&with_nested_markets=true&limit=100";
-    let body = kalshi_get(clients, db, "kalshi:open_events", path, TTL_SEARCH_SECS, false).await?;
+    let body = kalshi_get(
+        clients,
+        db,
+        "kalshi:open_events",
+        path,
+        TTL_SEARCH_SECS,
+        false,
+    )
+    .await?;
     let mut results = parse_kalshi_events_filtered(&body, q_trim)?;
 
     // Also probe open markets endpoint if event search had few hits
@@ -241,19 +249,16 @@ pub async fn fetch_market_quote(
     )
     .await?;
 
-    let resp: KalshiSingleMarketResp = serde_json::from_str(&body).map_err(|e| CvcError::Source {
-        source_name: "kalshi".into(),
-        message: format!("failed parsing market JSON: {e}"),
-    })?;
-    let mkt = resp.market.ok_or_else(|| CvcError::Source {
-        source_name: "kalshi".into(),
-        message: format!("market {market_ticker} missing in payload"),
+    let resp: KalshiSingleMarketResp = parse_source_json("kalshi", "market JSON", &body)?;
+    let mkt = resp.market.ok_or_else(|| {
+        CvcError::source(
+            "kalshi",
+            format!("market {market_ticker} missing in payload"),
+        )
     })?;
 
-    let yes_prob = extract_kalshi_prob(&mkt).ok_or_else(|| CvcError::Source {
-        source_name: "kalshi".into(),
-        message: format!("no price fields on {market_ticker}"),
-    })?;
+    let yes_prob = extract_kalshi_prob(&mkt)
+        .ok_or_else(|| CvcError::source("kalshi", format!("no price fields on {market_ticker}")))?;
 
     let spread = match (extract_bid(&mkt), extract_ask(&mkt)) {
         (Some(b), Some(a)) if a >= b => Some(a - b),
@@ -303,50 +308,31 @@ pub async fn fetch_market_quote(
 }
 
 async fn kalshi_get_raw(clients: &SourceClients, path: &str) -> Result<String> {
-    let urls = [format!("{KALSHI_PRIMARY}{path}"), format!("{KALSHI_ALT}{path}")];
+    let urls = [
+        format!("{KALSHI_PRIMARY}{path}"),
+        format!("{KALSHI_ALT}{path}"),
+    ];
     let mut last_err: Option<CvcError> = None;
 
     for url in urls {
-        clients.kalshi_limiter.until_ready().await;
-        match clients.default_http.get(&url).send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                match resp.text().await {
-                    Ok(body) if status.is_success() => return Ok(body),
-                    Ok(body) => {
-                        let preview: String = body.chars().take(160).collect();
-                        last_err = Some(CvcError::Source {
-                            source_name: "kalshi".into(),
-                            message: format!("HTTP {}: {}", status.as_u16(), preview),
-                        });
-                    }
-                    Err(e) => {
-                        last_err = Some(CvcError::Source {
-                            source_name: "kalshi".into(),
-                            message: format!("failed reading body: {e}"),
-                        });
-                    }
-                }
-            }
-            Err(e) => {
-                last_err = Some(CvcError::Source {
-                    source_name: "kalshi".into(),
-                    message: format!("request failed: {e}"),
-                });
-            }
+        match clients
+            .fetch_text_once(
+                &clients.default_http,
+                Some(&clients.kalshi_limiter),
+                "kalshi",
+                &url,
+            )
+            .await
+        {
+            Ok(body) => return Ok(body),
+            Err(e) => last_err = Some(e),
         }
     }
 
-    Err(last_err.unwrap_or_else(|| CvcError::Source {
-        source_name: "kalshi".into(),
-        message: "kalshi request failed".into(),
-    }))
+    Err(last_err.unwrap_or_else(|| CvcError::source("kalshi", "kalshi request failed")))
 }
 
-async fn load_series_catalog(
-    clients: &SourceClients,
-    db: &Db,
-) -> Result<Vec<KalshiSeriesEntry>> {
+async fn load_series_catalog(clients: &SourceClients, db: &Db) -> Result<Vec<KalshiSeriesEntry>> {
     if let Some(hit) = db.cache_get(SERIES_CATALOG_CACHE_KEY, false).await?
         && let Ok(entries) = serde_json::from_str::<Vec<KalshiSeriesEntry>>(&hit.body_text)
     {
@@ -418,26 +404,26 @@ async fn load_series_catalog(
         {
             return Ok(entries);
         }
-        return Err(last_err.unwrap_or_else(|| CvcError::Source {
-            source_name: "kalshi".into(),
-            message: "failed loading Kalshi series catalog".into(),
+        return Err(last_err.unwrap_or_else(|| {
+            CvcError::source("kalshi", "failed loading Kalshi series catalog")
         }));
     }
 
     let entries: Vec<KalshiSeriesEntry> = dedup.into_values().collect();
     if let Ok(serialized) = serde_json::to_string(&entries) {
         let _ = db
-            .cache_put(SERIES_CATALOG_CACHE_KEY, &serialized, TTL_SERIES_CATALOG_SECS)
+            .cache_put(
+                SERIES_CATALOG_CACHE_KEY,
+                &serialized,
+                TTL_SERIES_CATALOG_SECS,
+            )
             .await;
     }
     Ok(entries)
 }
 
 pub fn parse_kalshi_series_json(body: &str) -> Result<Vec<KalshiSeriesEntry>> {
-    let parsed: KalshiSeriesListResp = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "kalshi".into(),
-        message: format!("failed parsing series JSON: {e}"),
-    })?;
+    let parsed: KalshiSeriesListResp = parse_source_json("kalshi", "series JSON", body)?;
     let mut out = Vec::new();
     for s in parsed.series.unwrap_or_default() {
         let ticker = s.ticker.trim().to_string();
@@ -476,8 +462,9 @@ pub fn match_series_entries(
     }
     let single_word = !q_trim.contains(char::is_whitespace);
     let q_up = q_trim.to_uppercase();
-    let is_alnum_token =
-        single_word && (2..=6).contains(&q_up.len()) && q_up.chars().all(|c| c.is_ascii_alphanumeric());
+    let is_alnum_token = single_word
+        && (2..=6).contains(&q_up.len())
+        && q_up.chars().all(|c| c.is_ascii_alphanumeric());
 
     let mut matched: Vec<KalshiSeriesEntry> = catalog
         .iter()
@@ -619,10 +606,7 @@ pub fn parse_kalshi_events_filtered(
     body: &str,
     query: &str,
 ) -> Result<Vec<PredictionMarketCandidate>> {
-    let parsed: KalshiEventsResp = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "kalshi".into(),
-        message: format!("failed parsing events JSON: {e}"),
-    })?;
+    let parsed: KalshiEventsResp = parse_source_json("kalshi", "events JSON", body)?;
     let terms: Vec<String> = query
         .to_lowercase()
         .split_whitespace()
@@ -666,10 +650,7 @@ pub fn parse_kalshi_markets_json(
     body: &str,
     query: &str,
 ) -> Result<Vec<PredictionMarketCandidate>> {
-    let parsed: KalshiMarketsResp = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "kalshi".into(),
-        message: format!("failed parsing markets JSON: {e}"),
-    })?;
+    let parsed: KalshiMarketsResp = parse_source_json("kalshi", "markets JSON", body)?;
     let terms: Vec<String> = query
         .to_lowercase()
         .split_whitespace()

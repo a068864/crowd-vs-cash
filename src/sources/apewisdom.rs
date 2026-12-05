@@ -1,10 +1,10 @@
 use chrono::Utc;
 use serde::Deserialize;
 
-use crate::db::repo::RetailChatterRecord;
 use crate::db::Db;
+use crate::db::repo::RetailChatterRecord;
 use crate::error::{CvcError, Result};
-use crate::sources::{parse_json_i64, FetchSpec, SourceClients};
+use crate::sources::{FetchSpec, SourceClients, parse_json_i64, parse_source_json};
 
 const APEWISDOM_BASE: &str = "https://apewisdom.io/api/v1.0/filter/all-stocks/page";
 const TTL_APEWISDOM_SECS: i64 = 4 * 3_600;
@@ -82,10 +82,7 @@ pub fn parse_apewisdom_json(
     trade_date: &str,
     now_ts: i64,
 ) -> Result<Vec<RetailChatterRecord>> {
-    let parsed: ApeWisdomResp = serde_json::from_str(body).map_err(|e| CvcError::Source {
-        source_name: "apewisdom".into(),
-        message: format!("failed parsing ApeWisdom JSON: {e}"),
-    })?;
+    let parsed: ApeWisdomResp = parse_source_json("apewisdom", "ApeWisdom JSON", body)?;
 
     let mut out = Vec::with_capacity(parsed.results.len());
     for row in parsed.results {

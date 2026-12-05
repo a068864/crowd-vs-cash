@@ -1,9 +1,9 @@
 use rmcp::{
+    ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{Implementation, ServerCapabilities, ServerConfig},
     tool, tool_handler, tool_router,
     transport::stdio,
-    ServerHandler, ServiceExt,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -11,7 +11,7 @@ use serde::Deserialize;
 use crate::service::CvcService;
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct AnalyzeTickerArgs {
+pub(crate) struct AnalyzeTickerArgs {
     /// US stock ticker symbol (e.g. NVDA, TSLA, AAPL)
     pub symbol: String,
     /// Force bypass of SQLite TTL cache and re-fetch upstream sources (default: false)
@@ -20,7 +20,7 @@ pub struct AnalyzeTickerArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ScanWatchlistArgs {
+pub(crate) struct ScanWatchlistArgs {
     /// Sort criterion: flag_count (default), wiki_pct_desc, news_vel_desc, short_pct_desc, insider_buys_desc, odds_move_desc, analyst_buy_desc, analyst_buy_asc, pe_asc, fcf_yield_desc
     #[serde(default = "default_sort")]
     pub sort_by: String,
@@ -30,7 +30,7 @@ pub struct ScanWatchlistArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct SearchMarketsArgs {
+pub(crate) struct SearchMarketsArgs {
     /// Search terms or Kalshi series prefix (e.g. "Fed", "NVDA", "recession", "KXFED")
     pub query: String,
     /// Venue filter: all (default), polymarket, or kalshi
@@ -42,7 +42,7 @@ pub struct SearchMarketsArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct LinkMarketArgs {
+pub(crate) struct LinkMarketArgs {
     /// Ticker symbol to attach the contract to (e.g. NVDA, AAPL)
     pub symbol: String,
     /// Prediction market venue: polymarket or kalshi
@@ -57,7 +57,7 @@ pub struct LinkMarketArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ManageWatchlistArgs {
+pub(crate) struct ManageWatchlistArgs {
     /// Operation: add, update, remove, or list
     pub action: String,
     /// Ticker symbol (required for add, update, remove)
@@ -67,14 +67,14 @@ pub struct ManageWatchlistArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct MacroRegimeArgs {
+pub(crate) struct MacroRegimeArgs {
     /// Force bypass of SQLite TTL cache (default: false)
     #[serde(default)]
     pub refresh: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct SyncStatusArgs {
+pub(crate) struct SyncStatusArgs {
     /// Optional list of specific symbols to refresh (defaults to entire watchlist)
     pub symbols: Option<Vec<String>>,
     /// If true, only report DB/cache/config health without making network calls (default: false)
@@ -99,13 +99,13 @@ fn default_relation() -> String {
 }
 
 #[derive(Clone)]
-pub struct CvcMcpServer {
+pub(crate) struct CvcMcpServer {
     service: CvcService,
     tool_router: ToolRouter<Self>,
 }
 
 impl CvcMcpServer {
-    pub fn new(service: CvcService) -> Self {
+    pub(crate) fn new(service: CvcService) -> Self {
         Self {
             service,
             tool_router: Self::tool_router(),
@@ -369,5 +369,87 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("unknown action 'invalid'"));
+
+        // Missing symbol validation for add and remove
+        let add_err = server
+            .manage_watchlist(Parameters(ManageWatchlistArgs {
+                action: "add".into(),
+                symbol: None,
+                wiki_slug: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(add_err.contains("symbol is required"));
+
+        let remove_res = server
+            .manage_watchlist(Parameters(ManageWatchlistArgs {
+                action: "remove".into(),
+                symbol: Some("nvda".into()),
+                wiki_slug: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&remove_res).unwrap(),
+            serde_json::json!({ "symbol": "NVDA", "removed": false })
+        );
+
+        // scan_watchlist empty + invalid sort_by
+        let scan_empty = server
+            .scan_watchlist(Parameters(ScanWatchlistArgs {
+                sort_by: "flag_count".into(),
+                limit: 10,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&scan_empty).unwrap(),
+            serde_json::json!([])
+        );
+        let sort_err = server
+            .scan_watchlist(Parameters(ScanWatchlistArgs {
+                sort_by: "bogus".into(),
+                limit: 10,
+            }))
+            .await
+            .unwrap_err();
+        assert!(sort_err.contains("unsupported sort_by"));
+
+        // link_prediction_market validation errors (no network hit)
+        let bad_venue = server
+            .link_prediction_market(Parameters(LinkMarketArgs {
+                symbol: "NVDA".into(),
+                venue: "manifold".into(),
+                external_id: "123".into(),
+                title: "Test".into(),
+                relation: "bullish".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(bad_venue.contains("unsupported venue"));
+
+        let bad_rel = server
+            .link_prediction_market(Parameters(LinkMarketArgs {
+                symbol: "NVDA".into(),
+                venue: "kalshi".into(),
+                external_id: "KX1".into(),
+                title: "Test".into(),
+                relation: "neutral".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(bad_rel.contains("unsupported relation"));
+
+        // sync_and_status dry_run returns valid JSON without network calls
+        let status_json = server
+            .sync_and_status(Parameters(SyncStatusArgs {
+                symbols: None,
+                dry_run: true,
+            }))
+            .await
+            .unwrap();
+        let status_val: serde_json::Value = serde_json::from_str(&status_json).unwrap();
+        assert_eq!(status_val["tracked_tickers"], 0);
+        assert_eq!(status_val["synced_symbols"], serde_json::json!([]));
     }
 }

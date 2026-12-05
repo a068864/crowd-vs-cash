@@ -1,11 +1,11 @@
 use chrono::DateTime;
-use quick_xml::events::Event;
 use quick_xml::Reader;
+use quick_xml::events::Event;
 
-use crate::db::repo::TextEvidenceRecord;
 use crate::db::Db;
+use crate::db::repo::TextEvidenceRecord;
 use crate::error::Result;
-use crate::sources::{clean_snippet, evidence_id, FetchSpec, SourceClients};
+use crate::sources::{FetchSpec, SourceClients, clean_snippet, evidence_id};
 
 const TTL_SOCIAL_SECS: i64 = 6 * 3_600;
 
@@ -18,9 +18,7 @@ pub async fn sync_google_news_rss(
     force_refresh: bool,
 ) -> Result<usize> {
     let encoded = urlencoding::encode(query.trim());
-    let url = format!(
-        "https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en"
-    );
+    let url = format!("https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en");
     let cache_key = format!("gnews:rss:{}", query.trim().to_lowercase());
 
     let (body, _) = clients

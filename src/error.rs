@@ -32,12 +32,23 @@ pub enum CvcError {
     },
 }
 
+impl CvcError {
+    pub(crate) fn source(source_name: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Source {
+            source_name: source_name.into(),
+            message: message.into(),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, CvcError>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(description = "Non-fatal upstream source fetch or parse failure recorded during sync.")]
 pub struct SourceErrorRecord {
-    #[schemars(description = "Upstream source identifier that failed (e.g. 'wikipedia', 'finnhub_quote').")]
+    #[schemars(
+        description = "Upstream source identifier that failed (e.g. 'wikipedia', 'finnhub_quote')."
+    )]
     pub source: String,
     #[schemars(description = "Concise human-readable error message stripped of raw query URLs.")]
     pub message: String,

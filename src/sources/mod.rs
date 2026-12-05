@@ -16,18 +16,21 @@ use std::time::Duration;
 use governor::clock::DefaultClock;
 use governor::state::{InMemoryState, NotKeyed};
 use governor::{Quota, RateLimiter};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use reqwest::Client;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
 
-use crate::config::AppConfig;
+use crate::config::{
+    AppConfig, CFTC_RATE_LIMIT_RPS, DEFAULT_HTTP_TIMEOUT_SECS, FINNHUB_RATE_LIMIT_RPM,
+    KALSHI_RATE_LIMIT_RPS, MAX_FETCH_RETRIES, MAX_RETRY_AFTER_SECS, POLYMARKET_RATE_LIMIT_RPS,
+    SEC_HTTP_TIMEOUT_SECS, SEC_RATE_LIMIT_RPS, SOCIAL_RATE_LIMIT_RPS, WIKI_MAX_CONCURRENT_REQUESTS,
+    WIKI_RATE_LIMIT_RPS,
+};
 use crate::db::Db;
 use crate::error::{CvcError, Result};
 
 pub type DirectLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
-
-const MAX_FETCH_RETRIES: u32 = 2;
-const MAX_RETRY_AFTER_SECS: u64 = 30;
 
 pub struct FetchSpec<'a> {
     pub source: &'a str,
@@ -58,35 +61,25 @@ impl<'a> FetchSpec<'a> {
 #[derive(Clone)]
 pub struct SourceClients {
     pub default_http: Client,
-    pub sec_http: Client,
-    pub wiki_http: Client,
-    pub finnhub_http: Option<Client>,
-    pub sec_limiter: Arc<DirectLimiter>,
-    pub wiki_limiter: Arc<DirectLimiter>,
-    pub wiki_sem: Arc<Semaphore>,
-    pub poly_limiter: Arc<DirectLimiter>,
-    pub kalshi_limiter: Arc<DirectLimiter>,
-    pub social_limiter: Arc<DirectLimiter>,
-    pub cftc_limiter: Arc<DirectLimiter>,
-    pub finnhub_limiter: Arc<DirectLimiter>,
+    pub(crate) sec_http: Client,
+    pub(crate) wiki_http: Client,
+    pub(crate) finnhub_http: Option<Client>,
+    pub(crate) sec_limiter: Arc<DirectLimiter>,
+    pub(crate) wiki_limiter: Arc<DirectLimiter>,
+    pub(crate) wiki_sem: Arc<Semaphore>,
+    pub(crate) poly_limiter: Arc<DirectLimiter>,
+    pub(crate) kalshi_limiter: Arc<DirectLimiter>,
+    pub(crate) social_limiter: Arc<DirectLimiter>,
+    pub(crate) cftc_limiter: Arc<DirectLimiter>,
+    pub(crate) finnhub_limiter: Arc<DirectLimiter>,
 }
 
 impl SourceClients {
     pub fn new(cfg: &AppConfig) -> Result<Self> {
-        let default_http = Client::builder()
-            .user_agent(&cfg.default_user_agent)
-            .timeout(Duration::from_secs(15))
-            .build()?;
-
-        let sec_http = Client::builder()
-            .user_agent(&cfg.sec_user_agent)
-            .timeout(Duration::from_secs(20))
-            .build()?;
-
-        let wiki_http = Client::builder()
-            .user_agent(&cfg.wiki_user_agent)
-            .timeout(Duration::from_secs(15))
-            .build()?;
+        let default_http =
+            build_http_client(&cfg.default_user_agent, DEFAULT_HTTP_TIMEOUT_SECS, None)?;
+        let sec_http = build_http_client(&cfg.sec_user_agent, SEC_HTTP_TIMEOUT_SECS, None)?;
+        let wiki_http = build_http_client(&cfg.wiki_user_agent, DEFAULT_HTTP_TIMEOUT_SECS, None)?;
 
         let finnhub_http = if let Some(api_key) = &cfg.finnhub_api_key {
             let mut headers = HeaderMap::new();
@@ -95,13 +88,11 @@ impl SourceClients {
             })?;
             val.set_sensitive(true);
             headers.insert(HeaderName::from_static("x-finnhub-token"), val);
-            Some(
-                Client::builder()
-                    .user_agent(&cfg.default_user_agent)
-                    .default_headers(headers)
-                    .timeout(Duration::from_secs(15))
-                    .build()?,
-            )
+            Some(build_http_client(
+                &cfg.default_user_agent,
+                DEFAULT_HTTP_TIMEOUT_SECS,
+                Some(headers),
+            )?)
         } else {
             None
         };
@@ -111,29 +102,14 @@ impl SourceClients {
             sec_http,
             wiki_http,
             finnhub_http,
-            sec_limiter: Arc::new(RateLimiter::direct(Quota::per_second(
-                NonZeroU32::new(8).unwrap(),
-            ))),
-            wiki_limiter: Arc::new(RateLimiter::direct(Quota::per_second(
-                NonZeroU32::new(2).unwrap(),
-            ))),
-            wiki_sem: Arc::new(Semaphore::new(2)),
-            poly_limiter: Arc::new(RateLimiter::direct(Quota::per_second(
-                NonZeroU32::new(15).unwrap(),
-            ))),
-            kalshi_limiter: Arc::new(RateLimiter::direct(Quota::per_second(
-                NonZeroU32::new(12).unwrap(),
-            ))),
-            social_limiter: Arc::new(RateLimiter::direct(Quota::per_second(
-                NonZeroU32::new(5).unwrap(),
-            ))),
-            cftc_limiter: Arc::new(RateLimiter::direct(Quota::per_second(
-                NonZeroU32::new(4).unwrap(),
-            ))),
-            // Free tier allows 60 calls/min; cap conservatively at 25/min
-            finnhub_limiter: Arc::new(RateLimiter::direct(Quota::per_minute(
-                NonZeroU32::new(25).unwrap(),
-            ))),
+            sec_limiter: rate_limiter(SEC_RATE_LIMIT_RPS, Quota::per_second)?,
+            wiki_limiter: rate_limiter(WIKI_RATE_LIMIT_RPS, Quota::per_second)?,
+            wiki_sem: Arc::new(Semaphore::new(WIKI_MAX_CONCURRENT_REQUESTS)),
+            poly_limiter: rate_limiter(POLYMARKET_RATE_LIMIT_RPS, Quota::per_second)?,
+            kalshi_limiter: rate_limiter(KALSHI_RATE_LIMIT_RPS, Quota::per_second)?,
+            social_limiter: rate_limiter(SOCIAL_RATE_LIMIT_RPS, Quota::per_second)?,
+            cftc_limiter: rate_limiter(CFTC_RATE_LIMIT_RPS, Quota::per_second)?,
+            finnhub_limiter: rate_limiter(FINNHUB_RATE_LIMIT_RPM, Quota::per_minute)?,
         })
     }
 
@@ -150,69 +126,155 @@ impl SourceClients {
             return Ok((hit.body_text, true));
         }
 
+        let body = self
+            .fetch_text_inner(
+                client,
+                limiter,
+                spec.source,
+                spec.cache_key,
+                spec.url,
+                MAX_FETCH_RETRIES,
+                false,
+            )
+            .await?
+            .ok_or_else(|| CvcError::source(spec.source, "unexpected empty response"))?;
+        db.cache_put(spec.cache_key, &body, spec.ttl_secs).await?;
+        Ok((body, false))
+    }
+
+    pub(crate) async fn fetch_text_once(
+        &self,
+        client: &Client,
+        limiter: Option<&DirectLimiter>,
+        source: &str,
+        url: &str,
+    ) -> Result<String> {
+        self.fetch_text_inner(client, limiter, source, url, url, 0, false)
+            .await?
+            .ok_or_else(|| CvcError::source(source, "unexpected empty response"))
+    }
+
+    pub(crate) async fn fetch_optional_text_with_retry(
+        &self,
+        client: &Client,
+        limiter: Option<&DirectLimiter>,
+        source: &str,
+        retry_key: &str,
+        url: &str,
+    ) -> Result<Option<String>> {
+        self.fetch_text_inner(
+            client,
+            limiter,
+            source,
+            retry_key,
+            url,
+            MAX_FETCH_RETRIES,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_text_inner(
+        &self,
+        client: &Client,
+        limiter: Option<&DirectLimiter>,
+        source: &str,
+        retry_key: &str,
+        url: &str,
+        max_retries: u32,
+        treat_not_found_as_none: bool,
+    ) -> Result<Option<String>> {
         let mut retry_attempt = 0;
         loop {
             if let Some(rl) = limiter {
                 rl.until_ready().await;
             }
 
-            let resp = match client.get(spec.url).send().await {
+            let resp = match client.get(url).send().await {
                 Ok(resp) => resp,
-                Err(e) if retry_attempt < MAX_FETCH_RETRIES && is_transient_http_error(&e) => {
-                    tokio::time::sleep(jittered_backoff(spec.cache_key, retry_attempt)).await;
+                Err(e) if retry_attempt < max_retries && is_transient_http_error(&e) => {
+                    tokio::time::sleep(jittered_backoff(retry_key, retry_attempt)).await;
                     retry_attempt += 1;
                     continue;
                 }
                 Err(e) => {
-                    return Err(CvcError::Source {
-                        source_name: spec.source.to_string(),
-                        message: format!("request failed: {e}"),
-                    });
+                    return Err(CvcError::source(source, format!("request failed: {e}")));
                 }
             };
 
             let status = resp.status();
-            if retry_attempt < MAX_FETCH_RETRIES
-                && (status.as_u16() == 429 || status.is_server_error())
-            {
+            if retry_attempt < max_retries && (status.as_u16() == 429 || status.is_server_error()) {
                 let delay = if status.as_u16() == 429 {
                     retry_after_delay(resp.headers())
-                        .unwrap_or_else(|| jittered_backoff(spec.cache_key, retry_attempt))
+                        .unwrap_or_else(|| jittered_backoff(retry_key, retry_attempt))
                 } else {
-                    jittered_backoff(spec.cache_key, retry_attempt)
+                    jittered_backoff(retry_key, retry_attempt)
                 };
                 tokio::time::sleep(delay).await;
                 retry_attempt += 1;
                 continue;
             }
 
+            if treat_not_found_as_none && matches!(status.as_u16(), 403 | 404) {
+                return Ok(None);
+            }
+
             let body = match resp.text().await {
                 Ok(body) => body,
-                Err(e) if retry_attempt < MAX_FETCH_RETRIES && is_transient_http_error(&e) => {
-                    tokio::time::sleep(jittered_backoff(spec.cache_key, retry_attempt)).await;
+                Err(e) if retry_attempt < max_retries && is_transient_http_error(&e) => {
+                    tokio::time::sleep(jittered_backoff(retry_key, retry_attempt)).await;
                     retry_attempt += 1;
                     continue;
                 }
                 Err(e) => {
-                    return Err(CvcError::Source {
-                        source_name: spec.source.to_string(),
-                        message: format!("failed reading body: {e}"),
-                    });
+                    return Err(CvcError::source(
+                        source,
+                        format!("failed reading body: {e}"),
+                    ));
                 }
             };
 
             if !status.is_success() {
                 let preview: String = body.chars().take(160).collect();
-                return Err(CvcError::Source {
-                    source_name: spec.source.to_string(),
-                    message: format!("HTTP {}: {}", status.as_u16(), preview),
-                });
+                return Err(CvcError::source(
+                    source,
+                    format!("HTTP {}: {}", status.as_u16(), preview),
+                ));
             }
 
-            db.cache_put(spec.cache_key, &body, spec.ttl_secs).await?;
-            return Ok((body, false));
+            return Ok(Some(body));
         }
     }
+}
+
+fn build_http_client(
+    user_agent: &str,
+    timeout_secs: u64,
+    headers: Option<HeaderMap>,
+) -> Result<Client> {
+    let mut builder = Client::builder()
+        .user_agent(user_agent)
+        .timeout(Duration::from_secs(timeout_secs));
+    if let Some(h) = headers {
+        builder = builder.default_headers(h);
+    }
+    Ok(builder.build()?)
+}
+
+fn rate_limiter(limit: u32, make_quota: fn(NonZeroU32) -> Quota) -> Result<Arc<DirectLimiter>> {
+    let nz = NonZeroU32::new(limit)
+        .ok_or_else(|| CvcError::InvalidArg("rate limit must be > 0".into()))?;
+    Ok(Arc::new(RateLimiter::direct(make_quota(nz))))
+}
+
+pub(crate) fn parse_source_json<T: DeserializeOwned>(
+    source: &str,
+    context: &str,
+    body: &str,
+) -> Result<T> {
+    serde_json::from_str(body)
+        .map_err(|e| CvcError::source(source, format!("failed parsing {context}: {e}")))
 }
 
 fn is_transient_http_error(error: &reqwest::Error) -> bool {
@@ -239,7 +301,7 @@ fn jittered_backoff(cache_key: &str, retry_attempt: u32) -> Duration {
     Duration::from_millis(base_ms + jitter_ms)
 }
 
-pub fn decode_html_entities(raw: &str) -> String {
+pub(crate) fn decode_html_entities(raw: &str) -> String {
     raw.replace("&amp;", "&")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
@@ -261,7 +323,7 @@ pub fn decode_html_entities(raw: &str) -> String {
         .replace("&gt;", ">")
 }
 
-pub fn strip_html_tags(raw: &str) -> String {
+pub(crate) fn strip_html_tags(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(64_000));
     let mut in_tag = false;
     for ch in raw.chars() {
@@ -278,7 +340,7 @@ pub fn strip_html_tags(raw: &str) -> String {
     out
 }
 
-pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
+pub(crate) fn clean_snippet(raw: &str, max_chars: usize) -> String {
     let decoded = decode_html_entities(&strip_html_tags(raw));
     // Strip any tags that appeared after entity decoding (e.g. &lt;p&gt;)
     let no_tags = strip_html_tags(&decoded);
@@ -289,7 +351,10 @@ pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
         .filter(|tok| {
             let trimmed = tok
                 .trim_matches(|c: char| {
-                    matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | '<' | '>' | ',' | '.')
+                    matches!(
+                        c,
+                        '(' | ')' | '[' | ']' | '"' | '\'' | '<' | '>' | ',' | '.'
+                    )
                 })
                 .to_lowercase();
             !trimmed.starts_with("http://")
@@ -310,7 +375,7 @@ pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
 
 /// Strips `[Publisher] `, trailing ` - Publisher`, and optional wire prefixes,
 /// returning normalized text and token set for deduplication/clustering.
-pub fn normalize_headline_tokens(
+pub(crate) fn normalize_headline_tokens(
     text: &str,
     sym_low: Option<&str>,
     company_tokens: Option<&BTreeSet<String>>,
@@ -343,7 +408,7 @@ pub fn normalize_headline_tokens(
     (norm, set)
 }
 
-pub fn token_overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> (f64, f64) {
+pub(crate) fn token_overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> (f64, f64) {
     let min_len = a.len().min(b.len());
     if min_len == 0 {
         return (0.0, 0.0);
@@ -360,7 +425,7 @@ pub fn token_overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> (f64, f64) {
 }
 
 /// Shared normalized-headline duplicate check used by narrative output and story clustering.
-pub fn is_duplicate_headline(
+pub(crate) fn is_duplicate_headline(
     previous_norm: &str,
     previous_tokens: &BTreeSet<String>,
     candidate_norm: &str,
@@ -380,7 +445,7 @@ pub fn is_duplicate_headline(
         || containment_threshold.is_some_and(|threshold| containment >= threshold)
 }
 
-pub fn parse_json_f64(val: Option<&serde_json::Value>) -> Option<f64> {
+pub(crate) fn parse_json_f64(val: Option<&serde_json::Value>) -> Option<f64> {
     match val? {
         serde_json::Value::Number(n) => n.as_f64().filter(|v| v.is_finite()),
         serde_json::Value::String(s) => s
@@ -393,17 +458,15 @@ pub fn parse_json_f64(val: Option<&serde_json::Value>) -> Option<f64> {
     }
 }
 
-pub fn parse_json_i64(val: Option<&serde_json::Value>) -> Option<i64> {
+pub(crate) fn parse_json_i64(val: Option<&serde_json::Value>) -> Option<i64> {
     match val? {
-        serde_json::Value::Number(n) => {
-            n.as_i64().or_else(|| n.as_f64().map(|f| f.round() as i64))
-        }
+        serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.round() as i64)),
         serde_json::Value::String(s) => s.trim().replace(',', "").parse::<i64>().ok(),
         _ => None,
     }
 }
 
-pub fn evidence_id(source: &str, unique_key: &str) -> String {
+pub(crate) fn evidence_id(source: &str, unique_key: &str) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(source.as_bytes());
     hasher.update(b"::");
@@ -483,27 +546,197 @@ pub fn extract_news_catalyst_queries(
     ];
 
     const ENTITY_STOP: &[&str] = &[
-        "the", "a", "an", "to", "of", "in", "on", "for", "with", "at", "by", "from", "as", "is",
-        "are", "was", "be", "why", "how", "what", "when", "where", "who", "will", "can", "could",
-        "should", "would", "may", "might", "this", "that", "these", "those", "here", "there",
-        "top", "best", "new", "big", "high", "low", "more", "most", "after", "before", "amid",
-        "over", "under", "into", "out", "about", "against", "between", "stock", "stocks", "share",
-        "shares", "market", "markets", "wall", "street", "analyst", "analysts", "investor",
-        "investors", "trader", "traders", "quarter", "quarterly", "earnings", "revenue", "profit",
-        "price", "target", "targets", "rating", "ratings", "buy", "sell", "hold", "bull", "bear",
-        "growth", "value", "fund", "funds", "etf", "index", "dow", "jones", "nasdaq", "nyse",
-        "sec", "inc", "corp", "corporation", "company", "companies", "group", "holdings", "capital",
-        "partners", "bank", "financial", "finance", "research", "news", "report", "reports",
-        "update", "alert", "breaking", "exclusive", "analysis", "opinion", "today", "week",
-        "month", "year", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
-        "sunday", "january", "february", "march", "april", "june", "july", "august", "september",
-        "october", "november", "december", "reuters", "bloomberg", "cnbc", "wsj", "forbes",
-        "barron", "barrons", "yahoo", "google", "seeking", "alpha", "motley", "fool", "benzinga",
-        "tipranks", "zacks", "barchart", "marketwatch", "investorplace", "associated", "press",
-        "business", "wire", "globenewswire", "newswire", "ceo", "cfo", "cto", "coo", "chief",
-        "executive", "officer", "data", "center", "artificial", "intelligence", "tech",
-        "technology", "semiconductor", "semiconductors", "chip", "chips", "global", "united",
-        "states", "american", "first", "second", "third", "fourth", "record", "million", "billion",
+        "the",
+        "a",
+        "an",
+        "to",
+        "of",
+        "in",
+        "on",
+        "for",
+        "with",
+        "at",
+        "by",
+        "from",
+        "as",
+        "is",
+        "are",
+        "was",
+        "be",
+        "why",
+        "how",
+        "what",
+        "when",
+        "where",
+        "who",
+        "will",
+        "can",
+        "could",
+        "should",
+        "would",
+        "may",
+        "might",
+        "this",
+        "that",
+        "these",
+        "those",
+        "here",
+        "there",
+        "top",
+        "best",
+        "new",
+        "big",
+        "high",
+        "low",
+        "more",
+        "most",
+        "after",
+        "before",
+        "amid",
+        "over",
+        "under",
+        "into",
+        "out",
+        "about",
+        "against",
+        "between",
+        "stock",
+        "stocks",
+        "share",
+        "shares",
+        "market",
+        "markets",
+        "wall",
+        "street",
+        "analyst",
+        "analysts",
+        "investor",
+        "investors",
+        "trader",
+        "traders",
+        "quarter",
+        "quarterly",
+        "earnings",
+        "revenue",
+        "profit",
+        "price",
+        "target",
+        "targets",
+        "rating",
+        "ratings",
+        "buy",
+        "sell",
+        "hold",
+        "bull",
+        "bear",
+        "growth",
+        "value",
+        "fund",
+        "funds",
+        "etf",
+        "index",
+        "dow",
+        "jones",
+        "nasdaq",
+        "nyse",
+        "sec",
+        "inc",
+        "corp",
+        "corporation",
+        "company",
+        "companies",
+        "group",
+        "holdings",
+        "capital",
+        "partners",
+        "bank",
+        "financial",
+        "finance",
+        "research",
+        "news",
+        "report",
+        "reports",
+        "update",
+        "alert",
+        "breaking",
+        "exclusive",
+        "analysis",
+        "opinion",
+        "today",
+        "week",
+        "month",
+        "year",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "january",
+        "february",
+        "march",
+        "april",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "reuters",
+        "bloomberg",
+        "cnbc",
+        "wsj",
+        "forbes",
+        "barron",
+        "barrons",
+        "yahoo",
+        "google",
+        "seeking",
+        "alpha",
+        "motley",
+        "fool",
+        "benzinga",
+        "tipranks",
+        "zacks",
+        "barchart",
+        "marketwatch",
+        "investorplace",
+        "associated",
+        "press",
+        "business",
+        "wire",
+        "globenewswire",
+        "newswire",
+        "ceo",
+        "cfo",
+        "cto",
+        "coo",
+        "chief",
+        "executive",
+        "officer",
+        "data",
+        "center",
+        "artificial",
+        "intelligence",
+        "tech",
+        "technology",
+        "semiconductor",
+        "semiconductors",
+        "chip",
+        "chips",
+        "global",
+        "united",
+        "states",
+        "american",
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "record",
+        "million",
+        "billion",
         "trillion",
     ];
 
@@ -603,7 +836,11 @@ pub fn extract_news_catalyst_queries(
         .map(|(cnt, bonus, label)| (cnt * 10 + bonus, cnt, label))
         .collect();
 
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
     let mut selected: Vec<String> = Vec::new();
     for (_, _, label) in ranked {
@@ -710,7 +947,9 @@ pub fn candidate_matches_query(title: &str, query: &str, is_ticker: bool) -> boo
             .any(|tok| tok == sym_low);
     }
 
-    const Q_STOP: &[&str] = &["the", "and", "for", "with", "inc", "corp", "ltd", "plc", "will"];
+    const Q_STOP: &[&str] = &[
+        "the", "and", "for", "with", "inc", "corp", "ltd", "plc", "will",
+    ];
     let q_words: Vec<String> = q
         .to_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -759,4 +998,74 @@ pub fn candidate_matches_query(title: &str, query: &str, is_ticker: bool) -> boo
         2
     };
     hits >= required
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    fn serve_responses(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, std::thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut served = 0;
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf);
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                served += 1;
+            }
+            served
+        });
+        (format!("http://{addr}/test"), handle)
+    }
+
+    #[tokio::test]
+    async fn fetch_optional_treats_403_and_404_as_none_without_retry_and_retries_500() {
+        let cfg = AppConfig::load();
+        let clients = SourceClients::new(&cfg).unwrap();
+        let http = Client::builder().no_proxy().build().unwrap();
+
+        let (url, handle) = serve_responses(vec![
+            ("404 Not Found", "missing"),
+            ("403 Forbidden", "denied"),
+            ("500 Internal Server Error", "err"),
+            ("200 OK", "ok-body"),
+        ]);
+
+        assert_eq!(
+            clients
+                .fetch_optional_text_with_retry(&http, None, "finra", "k404", &url)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            clients
+                .fetch_optional_text_with_retry(&http, None, "finra", "k403", &url)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            clients
+                .fetch_optional_text_with_retry(&http, None, "finra", "k500", &url)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("ok-body")
+        );
+        assert_eq!(handle.join().unwrap(), 4);
+    }
 }

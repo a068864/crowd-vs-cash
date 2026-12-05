@@ -85,7 +85,7 @@ if (-not (Test-Path $EnvFile)) {
 $StageSuffix = [System.IO.Path]::GetRandomFileName()
 $StageDir = Join-Path ([System.IO.Path]::GetTempPath()) "crowd-vs-cash-plugin-stage-$StageSuffix"
 New-Item -ItemType Directory -Path $StageDir | Out-Null
-foreach ($item in @('plugin.json','mcp.json','mcp_config.json','.mcp.json','.claude-plugin','gemini-extension.json','rules','skills','README.md')) {
+foreach ($item in @('plugin.json','mcp.json','.mcp.json','.claude-plugin','gemini-extension.json','rules','skills','README.md')) {
     $src = Join-Path $RepoRoot $item
     if (Test-Path $src) {
         Copy-Item $src -Destination (Join-Path $StageDir $item) -Recurse -Force

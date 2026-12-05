@@ -129,7 +129,17 @@ Every command below can be run directly in your terminal. Most data commands sup
 | `cvc status` | Inspect the local DB filename, cache stats, and configured headers/keys offline |
 | `cvc mcp` | Start the stdio MCP server for AI assistants |
 
-The three MCP JSON files are intentionally kept for different hosts: `.mcp.json` for project-level Claude Code registration, `mcp.json` for plugin/Cursor-compatible registration, and `mcp_config.json` for legacy generic MCP clients. They contain the same local `cvc mcp` launch command rather than separate server implementations.
+### Client Manifests
+
+Each manifest points to the same local `cvc mcp` stdio command and is retained only for the client ecosystem that requires its filename/schema:
+
+| File | Required By |
+|---|---|
+| `.mcp.json` | Claude Code project-level MCP auto-discovery |
+| `mcp.json` | Antigravity / agent-plugins.org (`$schema`) and Cursor (`~/.cursor/mcp.json`) |
+| `plugin.json` | Antigravity / agent-plugins.org plugin metadata |
+| `.claude-plugin/plugin.json` | Claude Code plugin registry (`claude plugin add`) |
+| `gemini-extension.json` | Gemini CLI extension (`gemini extensions link`) |
 
 ---
 

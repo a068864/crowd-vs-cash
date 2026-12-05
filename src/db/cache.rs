@@ -1,5 +1,5 @@
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 
 use crate::db::Db;
 use crate::error::Result;
@@ -10,25 +10,34 @@ pub struct CachedHttpBody {
 }
 
 impl Db {
-    pub async fn cache_get(&self, key: &str, ignore_expiry: bool) -> Result<Option<CachedHttpBody>> {
+    pub async fn cache_get(
+        &self,
+        key: &str,
+        ignore_expiry: bool,
+    ) -> Result<Option<CachedHttpBody>> {
         let key = key.to_string();
         let now = Utc::now().timestamp();
         self.with_conn(move |conn| {
-            let row = if ignore_expiry {
-                conn.query_row(
-                    "SELECT body_text FROM raw_http_cache WHERE cache_key = ?1",
-                    params![key],
-                    |r| Ok(CachedHttpBody { body_text: r.get(0)? }),
-                )
-                .optional()?
-            } else {
-                conn.query_row(
+            let row =
+                if ignore_expiry {
+                    conn.query_row(
+                        "SELECT body_text FROM raw_http_cache WHERE cache_key = ?1",
+                        params![key],
+                        |r| {
+                            Ok(CachedHttpBody {
+                                body_text: r.get(0)?,
+                            })
+                        },
+                    )
+                    .optional()?
+                } else {
+                    conn.query_row(
                     "SELECT body_text FROM raw_http_cache WHERE cache_key = ?1 AND expires_at > ?2",
                     params![key, now],
                     |r| Ok(CachedHttpBody { body_text: r.get(0)? }),
                 )
                 .optional()?
-            };
+                };
             Ok(row)
         })
         .await
@@ -69,7 +78,7 @@ impl Db {
         .await
     }
 
-    pub async fn cache_stats(&self) -> Result<(i64, i64)> {
+    pub(crate) async fn cache_stats(&self) -> Result<(i64, i64)> {
         let now = Utc::now().timestamp();
         self.with_conn(move |conn| {
             let total: i64 =
@@ -84,7 +93,7 @@ impl Db {
         .await
     }
 
-    pub async fn quota_increment(&self, source: &str, period_key: &str) -> Result<i64> {
+    pub(crate) async fn quota_increment(&self, source: &str, period_key: &str) -> Result<i64> {
         let source = source.to_string();
         let period_key = period_key.to_string();
         self.with_conn(move |conn| {
@@ -107,7 +116,7 @@ impl Db {
         .await
     }
 
-    pub async fn quota_list(&self) -> Result<Vec<(String, String, i64)>> {
+    pub(crate) async fn quota_list(&self) -> Result<Vec<(String, String, i64)>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT source, period_key, call_count FROM api_quota_ledger ORDER BY period_key DESC, source ASC",
