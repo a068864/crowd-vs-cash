@@ -59,6 +59,10 @@ if (-not (Test-Path $DataDir)) {
     New-Item -ItemType Directory -Path $DataDir | Out-Null
 }
 $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+& icacls $DataDir /reset /T | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "failed to reset permissions on $DataDir"
+}
 & icacls $DataDir /inheritance:r /grant:r "${CurrentUser}:(OI)(CI)(F)" /T | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "failed to restrict permissions on $DataDir"
