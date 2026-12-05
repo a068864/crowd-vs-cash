@@ -4,9 +4,23 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AnalystRatingStats, FinraShortStats, InsiderStats, MetricStatus, PredictionMarketsStats,
+    AnalystRatingStats, EpsRevisionStats, FinraShortStats, InsiderStats, MetricStatus,
+    NewsVelocityStats, PredictionMarketsStats, RetailChatterStats, ValuationStats,
     WikiSpikeContext, WikiStats, round2,
 };
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct EmpiricalFlagInputs<'a> {
+    pub wiki: Option<&'a WikiStats>,
+    pub finra: Option<&'a FinraShortStats>,
+    pub insiders: Option<&'a InsiderStats>,
+    pub prediction_markets: Option<&'a PredictionMarketsStats>,
+    pub analyst_ratings: Option<&'a AnalystRatingStats>,
+    pub news_velocity: Option<&'a NewsVelocityStats>,
+    pub retail_chatter: Option<&'a RetailChatterStats>,
+    pub valuation: Option<&'a ValuationStats>,
+    pub eps_revisions: Option<&'a EpsRevisionStats>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DossierSnapshot {
@@ -64,17 +78,14 @@ pub struct ScanChanges {
     pub market_odds_deltas_pp: BTreeMap<String, f64>,
 }
 
-/// Emits purely factual, non-parametric empirical flags from each source's own distribution.
-/// Zero cross-signal weights or synthetic composite scores. Respects sample/hygiene guards.
-pub fn compute_empirical_flags(
-    wiki: &WikiStats,
-    finra: &FinraShortStats,
-    insiders: &InsiderStats,
-    prediction_markets: &PredictionMarketsStats,
-) -> Vec<String> {
+/// Unified entry point for emitting purely factual, sample-guarded empirical flags across
+/// all attention, positioning, prediction-market, consensus, and valuation dimensions.
+pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String> {
     let mut flags = Vec::new();
 
-    if wiki.status == MetricStatus::Ok {
+    if let Some(wiki) = inputs.wiki
+        && wiki.status == MetricStatus::Ok
+    {
         let suppressed = matches!(
             wiki.spike_context,
             Some(
@@ -90,7 +101,8 @@ pub fn compute_empirical_flags(
         }
     }
 
-    if finra.status == MetricStatus::Ok
+    if let Some(finra) = inputs.finra
+        && finra.status == MetricStatus::Ok
         && let Some(p) = finra.percentile_90d
     {
         if p >= 90.0 {
@@ -100,7 +112,9 @@ pub fn compute_empirical_flags(
         }
     }
 
-    if insiders.status == MetricStatus::Ok {
+    if let Some(insiders) = inputs.insiders
+        && insiders.status == MetricStatus::Ok
+    {
         if insiders.discretionary_buys.distinct_insiders >= 2 {
             flags.push("insider_cluster_buying".to_string());
         }
@@ -109,22 +123,15 @@ pub fn compute_empirical_flags(
         }
     }
 
-    if prediction_markets.status == MetricStatus::Ok
+    if let Some(prediction_markets) = inputs.prediction_markets
+        && prediction_markets.status == MetricStatus::Ok
         && let Some(d) = prediction_markets.max_abs_delta_7d_pp
         && d >= 10.0
     {
         flags.push("odds_sharp_move".to_string());
     }
 
-    flags
-}
-
-/// Appends sample-guarded empirical flags for sell-side recommendation consensus.
-pub fn append_extended_empirical_flags(
-    flags: &mut Vec<String>,
-    ratings: Option<&AnalystRatingStats>,
-) {
-    if let Some(r) = ratings
+    if let Some(r) = inputs.analyst_ratings
         && r.status == MetricStatus::Ok
         && let Some(buy_pct) = r.buy_pct
     {
@@ -134,6 +141,71 @@ pub fn append_extended_empirical_flags(
             flags.push("analyst_crowded_sell_or_hold".to_string());
         }
     }
+
+    if let Some(news_vel) = inputs.news_velocity
+        && news_vel.status == MetricStatus::Ok
+    {
+        let clusters = news_vel.unique_clusters_3d.unwrap_or(0);
+        let pubs = news_vel.distinct_publishers_3d.unwrap_or(0);
+        let pctl = news_vel.percentile_90d.unwrap_or(0.0);
+        let z = news_vel.log_mad_z.unwrap_or(0.0);
+        let pois = news_vel.poisson_tail_p.unwrap_or(1.0);
+        if clusters >= 4 && pubs >= 2 && pctl >= 95.0 && (z >= 2.5 || pois <= 0.005) {
+            flags.push("news_volume_spike".to_string());
+            if news_vel.catalyst_share_pct.unwrap_or(100.0) < 40.0 {
+                flags.push("news_narrative_spike_no_catalyst".to_string());
+            }
+        }
+    }
+
+    if let Some(chatter) = inputs.retail_chatter
+        && chatter.status == MetricStatus::Ok
+    {
+        let pctl_spike = chatter.percentile_90d.map(|p| p >= 90.0).unwrap_or(false);
+        let rank_surge = match (chatter.rank, chatter.mentions_24h, chatter.mentions_24h_ago) {
+            (Some(r), Some(m), Some(prev)) => r <= 25 && m >= (prev.max(10) * 2),
+            _ => false,
+        };
+        if pctl_spike || rank_surge {
+            flags.push("retail_chatter_spike".to_string());
+        }
+    }
+
+    if let Some(val) = inputs.valuation
+        && val.status == MetricStatus::Ok
+    {
+        let cheap_multiple = val.pe_ttm_5y_pctl.map(|p| p <= 20.0).unwrap_or(false)
+            || val.pb_5y_pctl.map(|p| p <= 20.0).unwrap_or(false)
+            || val.ev_ebitda_5y_pctl.map(|p| p <= 20.0).unwrap_or(false);
+        let rich_multiple = val.pe_ttm_5y_pctl.map(|p| p >= 80.0).unwrap_or(false)
+            || val.pb_5y_pctl.map(|p| p >= 80.0).unwrap_or(false)
+            || val.ev_ebitda_5y_pctl.map(|p| p >= 80.0).unwrap_or(false);
+
+        if cheap_multiple {
+            flags.push("valuation_bottom_quintile_5y".to_string());
+        }
+        if rich_multiple {
+            flags.push("valuation_top_quintile_5y".to_string());
+        }
+
+        if let Some(rev) = inputs.eps_revisions
+            && rev.status == MetricStatus::Ok
+        {
+            let rising = rev.rev_30d_pct.map(|r| r >= 2.0).unwrap_or(false);
+            let falling = rev.rev_30d_pct.map(|r| r <= -3.0).unwrap_or(false)
+                || rev.rev_90d_pct.map(|r| r <= -5.0).unwrap_or(false);
+            if cheap_multiple && rising {
+                flags.push("valuation_dislocation_positive_revisions".to_string());
+            } else if cheap_multiple && falling {
+                flags.push("valuation_cheap_falling_estimates".to_string());
+            }
+            if rich_multiple && falling {
+                flags.push("valuation_rich_falling_estimates".to_string());
+            }
+        }
+    }
+
+    flags
 }
 
 /// Computes a deterministic diff between a previous `DossierSnapshot` and the current one.

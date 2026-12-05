@@ -5,21 +5,19 @@ use serde_json::json;
 
 use crate::db::repo::{TextEvidenceRecord, TickerRecord};
 use crate::error::{CvcError, Result, SourceErrorRecord};
-use crate::signals::{
-    EpsRevisionStats, NewsVelocityStats, RetailChatterStats, ValuationStats,
-    append_empirical_flags, apply_wiki_spike_filter, compute_eps_revision_stats,
-    compute_news_velocity_stats, compute_retail_chatter_stats, compute_valuation_stats,
-};
 use crate::sources::clean_snippet;
 use crate::sources::polymarket::PredictionMarketCandidate;
 use crate::stats::{
-    AnalystRatingStats, CompactTable, DossierSnapshot, EarningsStats, FinraShortStats,
-    InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricStatus, PredictionMarketsStats,
-    RecentFilingsStats, SecFundamentalsStats, WikiStats, append_extended_empirical_flags,
-    apply_insider_sync_meta, attach_candidate_markets, compute_analyst_rating_stats,
-    compute_earnings_stats, compute_empirical_flags, compute_finra_short_stats,
-    compute_insider_stats, compute_prediction_markets_stats, compute_quote_stats,
-    compute_scan_changes, compute_sec_fundamentals_stats, compute_wiki_stats, median,
+    AnalystRatingStats, CompactTable, DossierSnapshot, EarningsStats, EmpiricalFlagInputs,
+    EpsRevisionStats, FinraShortStats, InsiderStats, LinkedMarketStats, MarketQuoteStats,
+    MetricStatus, NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats,
+    RetailChatterStats, SecFundamentalsStats, ValuationStats, WikiStats, apply_insider_sync_meta,
+    apply_wiki_spike_filter, attach_candidate_markets, compute_analyst_rating_stats,
+    compute_earnings_stats, compute_eps_revision_stats, compute_finra_short_stats,
+    compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
+    compute_quote_stats, compute_retail_chatter_stats, compute_scan_changes,
+    compute_sec_fundamentals_stats, compute_valuation_stats, compute_wiki_stats,
+    detect_financial_co_movement, evaluate_empirical_flags,
 };
 
 use super::markets::MarketDiscoveryOpts;
@@ -334,16 +332,17 @@ impl CvcService {
         );
         apply_wiki_spike_filter(&mut wiki, wiki_audit.as_ref(), has_fin_comove);
 
-        let mut empirical_flags =
-            compute_empirical_flags(&wiki, &short_volume, &insiders, &prediction_markets);
-        append_extended_empirical_flags(&mut empirical_flags, Some(&analyst_ratings));
-        append_empirical_flags(
-            &mut empirical_flags,
-            &news_velocity,
-            &retail_chatter,
-            Some(&valuation),
-            Some(&eps_revisions),
-        );
+        let empirical_flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+            wiki: Some(&wiki),
+            finra: Some(&short_volume),
+            insiders: Some(&insiders),
+            prediction_markets: Some(&prediction_markets),
+            analyst_ratings: Some(&analyst_ratings),
+            news_velocity: Some(&news_velocity),
+            retail_chatter: Some(&retail_chatter),
+            valuation: Some(&valuation),
+            eps_revisions: Some(&eps_revisions),
+        });
 
         Ok(ComputedTickerState {
             wiki,
@@ -655,84 +654,6 @@ struct ComputedTickerState {
     sec_fundamentals: SecFundamentalsStats,
     recent_filings: RecentFilingsStats,
     empirical_flags: Vec<String>,
-}
-
-fn detect_financial_co_movement(
-    daily: &[crate::db::repo::DailyMetricRow],
-    quote: Option<&crate::db::repo::MarketQuoteRecord>,
-    news_vel: &NewsVelocityStats,
-    filing_dates_items: &[(String, String)],
-    upcoming_earnings_date: Option<&str>,
-    wiki_as_of: Option<&str>,
-) -> bool {
-    let Some(anchor_date) =
-        wiki_as_of.and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-    else {
-        return false;
-    };
-    let near_anchor = |date: chrono::NaiveDate| (anchor_date - date).num_days().abs() <= 3;
-
-    // 1. Trading volume surge: latest FINRA total volume >= 1.5x 90d median
-    let vols: Vec<f64> = daily
-        .iter()
-        .filter_map(|r| r.finra_total_vol.filter(|v| *v > 0.0))
-        .collect();
-    let latest_vol = daily
-        .iter()
-        .rev()
-        .find(|r| r.finra_total_vol.is_some_and(|v| v > 0.0));
-    if let (Some(latest), Some(med_vol)) = (latest_vol, median(&vols))
-        && chrono::NaiveDate::parse_from_str(&latest.trade_date, "%Y-%m-%d").is_ok_and(near_anchor)
-        && med_vol > 0.0
-        && latest.finra_total_vol.unwrap_or(0.0) >= 1.5 * med_vol
-    {
-        return true;
-    }
-
-    // 2. Price volatility move: |change_pct| >= 3.0%
-    if quote.is_some_and(|q| {
-        q.change_pct.is_some_and(|c| c.abs() >= 3.0)
-            && q.quote_ts
-                .and_then(|ts| DateTime::from_timestamp(ts, 0))
-                .is_some_and(|ts| near_anchor(ts.date_naive()))
-    }) {
-        return true;
-    }
-
-    // 3. Elevated catalyst-driven financial news velocity (ignore pure obituary/cultural or non-catalyst chatter)
-    if news_vel.percentile_90d.map(|p| p >= 85.0).unwrap_or(false)
-        && news_vel.dominant_event_type.as_deref() != Some("executive_obituary_cultural")
-        && news_vel.catalyst_share_pct.unwrap_or(0.0) >= 40.0
-        && news_vel
-            .as_of
-            .as_deref()
-            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-            .is_some_and(near_anchor)
-    {
-        return true;
-    }
-
-    // 4. Material 8-K filed within ±3 days
-    for (f_date, text) in filing_dates_items {
-        if text.starts_with("8-K")
-            && let Ok(fd) = chrono::NaiveDate::parse_from_str(f_date, "%Y-%m-%d")
-            && (anchor_date - fd).num_days().abs() <= 3
-        {
-            return true;
-        }
-    }
-
-    // 5. Upcoming earnings release within 7 calendar days
-    if let Some(ed_str) = upcoming_earnings_date
-        && let Ok(ed) = chrono::NaiveDate::parse_from_str(ed_str, "%Y-%m-%d")
-    {
-        let diff = (ed - anchor_date).num_days();
-        if (0..=7).contains(&diff) {
-            return true;
-        }
-    }
-
-    false
 }
 
 fn sort_rows_by_f64(

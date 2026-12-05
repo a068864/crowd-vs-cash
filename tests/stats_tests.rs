@@ -10,16 +10,14 @@ use crowd_vs_cash::db::repo::{
 use crowd_vs_cash::service::{
     CvcService, TICKER_DOSSIER_SCHEMA, TickerDossier, build_untrusted_text_table,
 };
-use crowd_vs_cash::signals::{
-    append_empirical_flags, apply_wiki_spike_filter, classify_headline_event_type,
-    compute_eps_revision_stats, compute_news_velocity_stats, compute_retail_chatter_stats,
-    compute_valuation_stats, poisson_upper_tail,
-};
 use crowd_vs_cash::sources::{SourceClients, apewisdom, edgar, finnhub, finra, wikipedia};
 use crowd_vs_cash::stats::{
-    DossierSnapshot, LinkedMarketStats, MetricStatus, WikiSpikeContext, compute_empirical_flags,
-    compute_finra_short_stats, compute_insider_stats, compute_prediction_markets_stats,
-    compute_scan_changes, compute_wiki_stats, empirical_percentile, median, round4,
+    DossierSnapshot, EmpiricalFlagInputs, LinkedMarketStats, MetricStatus, WikiSpikeContext,
+    apply_wiki_spike_filter, classify_headline_event_type, compute_eps_revision_stats,
+    compute_finra_short_stats, compute_insider_stats, compute_news_velocity_stats,
+    compute_prediction_markets_stats, compute_retail_chatter_stats, compute_scan_changes,
+    compute_valuation_stats, compute_wiki_stats, empirical_percentile, evaluate_empirical_flags,
+    median, poisson_upper_tail, round4,
 };
 
 fn synthetic_daily_rows(days: usize) -> Vec<DailyMetricRow> {
@@ -171,7 +169,13 @@ fn empirical_percentiles_and_flags_work_without_composite_weights() {
     assert_eq!(pm.status, MetricStatus::Ok);
     assert_eq!(pm.max_abs_delta_7d_pp, Some(14.0));
 
-    let flags = compute_empirical_flags(&wiki, &finra, &insiders, &pm);
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        wiki: Some(&wiki),
+        finra: Some(&finra),
+        insiders: Some(&insiders),
+        prediction_markets: Some(&pm),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(flags.contains(&"wiki_attention_spike".to_string()));
     assert!(flags.contains(&"finra_short_top_decile".to_string()));
     assert!(flags.contains(&"insider_cluster_buying".to_string()));
@@ -214,12 +218,16 @@ fn prediction_markets_require_known_liquidity_and_spread_for_moves() {
     ]);
     assert_eq!(mixed.status, MetricStatus::Ok);
     assert_eq!(mixed.max_abs_delta_7d_pp, Some(3.0));
-    let flags = compute_empirical_flags(
-        &compute_wiki_stats(&[], None, "X", "X"),
-        &compute_finra_short_stats(&[]),
-        &compute_insider_stats(&[], true, 0),
-        &mixed,
-    );
+    let wiki_empty = compute_wiki_stats(&[], None, "X", "X");
+    let finra_empty = compute_finra_short_stats(&[]);
+    let insiders_empty = compute_insider_stats(&[], true, 0);
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        wiki: Some(&wiki_empty),
+        finra: Some(&finra_empty),
+        insiders: Some(&insiders_empty),
+        prediction_markets: Some(&mixed),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(!flags.contains(&"odds_sharp_move".to_string()));
 }
 
@@ -343,7 +351,13 @@ fn thin_history_recent_ipo_nulls_percentiles_and_marks_suspect_slug_and_ipo_sell
     assert_eq!(pm_none.linked_count, 0);
     assert!(pm_none.contracts.is_none());
 
-    let flags = compute_empirical_flags(&wiki, &finra, &insiders, &pm_none);
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        wiki: Some(&wiki),
+        finra: Some(&finra),
+        insiders: Some(&insiders),
+        prediction_markets: Some(&pm_none),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(
         flags.is_empty(),
         "flags must not fire on thin/suspect/missing metrics"
@@ -428,7 +442,13 @@ fn insider_buckets_separate_10b5_1_from_discretionary_and_ignore_routine_selling
     let wiki = compute_wiki_stats(&rows, None, "NVDA", "Nvidia");
     let finra = compute_finra_short_stats(&rows);
     let pm = compute_prediction_markets_stats(&[]);
-    let flags = compute_empirical_flags(&wiki, &finra, &ins, &pm);
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        wiki: Some(&wiki),
+        finra: Some(&finra),
+        insiders: Some(&ins),
+        prediction_markets: Some(&pm),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(
         !flags.contains(&"insider_heavy_selling".to_string()),
         "routine 10b5-1 sales must not fire insider_heavy_selling"
@@ -1104,8 +1124,11 @@ fn news_velocity_dedups_syndication_fires_spike_and_classifies_catalysts() {
     assert_eq!(vel.catalyst_share_pct, Some(0.0));
 
     let chatter = compute_retail_chatter_stats(&[], &[], true);
-    let mut flags = Vec::new();
-    append_empirical_flags(&mut flags, &vel, &chatter, None, None);
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        news_velocity: Some(&vel),
+        retail_chatter: Some(&chatter),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(flags.contains(&"news_volume_spike".to_string()));
     assert!(flags.contains(&"news_narrative_spike_no_catalyst".to_string()));
 
@@ -1178,7 +1201,13 @@ fn wikipedia_obituary_spike_is_suppressed_without_financial_co_movement() {
     let finra = compute_finra_short_stats(&[]);
     let ins = compute_insider_stats(&[], true, 0);
     let pm = compute_prediction_markets_stats(&[]);
-    let flags = compute_empirical_flags(&wiki, &finra, &ins, &pm);
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        wiki: Some(&wiki),
+        finra: Some(&finra),
+        insiders: Some(&ins),
+        prediction_markets: Some(&pm),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(!flags.contains(&"wiki_attention_spike".to_string()));
 
     let mut wiki_fin = compute_wiki_stats(&rows, Some("Obit_Corp".into()), "OBIT", "Obit Corp");
@@ -1187,7 +1216,13 @@ fn wikipedia_obituary_spike_is_suppressed_without_financial_co_movement() {
         wiki_fin.spike_context,
         Some(WikiSpikeContext::ConfirmedFinancial)
     );
-    let flags_fin = compute_empirical_flags(&wiki_fin, &finra, &ins, &pm);
+    let flags_fin = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        wiki: Some(&wiki_fin),
+        finra: Some(&finra),
+        insiders: Some(&ins),
+        prediction_markets: Some(&pm),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(flags_fin.contains(&"wiki_attention_spike".to_string()));
 }
 
@@ -1202,11 +1237,23 @@ fn wiki_ratio_trigger_and_suppression_match_the_documented_threshold() {
     let insiders = compute_insider_stats(&[], true, 0);
     let markets = compute_prediction_markets_stats(&[]);
 
-    let flags = compute_empirical_flags(&wiki, &finra, &insiders, &markets);
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        wiki: Some(&wiki),
+        finra: Some(&finra),
+        insiders: Some(&insiders),
+        prediction_markets: Some(&markets),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(flags.contains(&"wiki_attention_spike".to_string()));
 
     wiki.spike_context = Some(WikiSpikeContext::ObituaryOrBiography);
-    let suppressed = compute_empirical_flags(&wiki, &finra, &insiders, &markets);
+    let suppressed = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        wiki: Some(&wiki),
+        finra: Some(&finra),
+        insiders: Some(&insiders),
+        prediction_markets: Some(&markets),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(!suppressed.contains(&"wiki_attention_spike".to_string()));
 }
 
@@ -1664,8 +1711,12 @@ fn obituary_headlines_share_class_mismatch_and_mixed_valuation_quintiles_are_cau
     let vel =
         compute_news_velocity_stats(&[], "rss_local", "BRK-B", "Berkshire", &[], 1_796_300_000);
     let chatter = compute_retail_chatter_stats(&[], &[], true);
-    let mut flags = Vec::new();
-    append_empirical_flags(&mut flags, &vel, &chatter, Some(&val), None);
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        news_velocity: Some(&vel),
+        retail_chatter: Some(&chatter),
+        valuation: Some(&val),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(flags.contains(&"valuation_bottom_quintile_5y".to_string()));
     assert!(flags.contains(&"valuation_top_quintile_5y".to_string()));
 }
@@ -1819,8 +1870,11 @@ fn retail_chatter_zero_day_fill_unbiases_percentile_and_clears_stale_spikes() {
     assert!(st_spike.reason.is_none());
 
     let vel = compute_news_velocity_stats(&[], "rss_local", "ORCL", "Oracle", &[], 1_796_400_000);
-    let mut flags_spike = Vec::new();
-    append_empirical_flags(&mut flags_spike, &vel, &st_spike, None, None);
+    let flags_spike = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        news_velocity: Some(&vel),
+        retail_chatter: Some(&st_spike),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(flags_spike.contains(&"retail_chatter_spike".to_string()));
 
     // Next day (day 31): ApeWisdom synced globally, ORCL dropped out of top-200
@@ -1838,8 +1892,11 @@ fn retail_chatter_zero_day_fill_unbiases_percentile_and_clears_stale_spikes() {
     assert_eq!(st_quiet.mentions_24h, Some(0));
     assert!(st_quiet.percentile_90d.unwrap() < 60.0);
 
-    let mut flags_quiet = Vec::new();
-    append_empirical_flags(&mut flags_quiet, &vel, &st_quiet, None, None);
+    let flags_quiet = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        news_velocity: Some(&vel),
+        retail_chatter: Some(&st_quiet),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(
         !flags_quiet.contains(&"retail_chatter_spike".to_string()),
         "stale spike must clear once ticker leaves ApeWisdom top-200"
@@ -2264,7 +2321,10 @@ fn current_news_spike_is_excluded_from_its_own_baseline() {
     );
 
     let chatter = compute_retail_chatter_stats(&[], &[], true);
-    let mut flags = Vec::new();
-    append_empirical_flags(&mut flags, &stats, &chatter, None, None);
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        news_velocity: Some(&stats),
+        retail_chatter: Some(&chatter),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(flags.contains(&"news_volume_spike".to_string()));
 }

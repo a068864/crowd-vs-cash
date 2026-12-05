@@ -1,7 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 
 use crate::config::{DEFAULT_DB_FILENAME, MACRO_REGIME_SYMBOL};
-use crate::db::repo::{TextEvidenceRecord, TickerRecord};
+use crate::db::repo::{RetailChatterRecord, TextEvidenceRecord, TickerRecord};
 use crate::error::{Result, SourceErrorRecord};
 use crate::sources::{
     apewisdom, cftc, clean_snippet, edgar, finnhub, finra, kalshi, polymarket, social, wikipedia,
@@ -32,7 +32,7 @@ impl CvcService {
         let (poly_res, kalshi_res, gnews_res, cot_results) = tokio::join!(
             polymarket::search_markets(&self.clients, &self.db, "Fed recession inflation", 8),
             kalshi::search_markets(&self.clients, &self.db, "KXFED", 8),
-            social::sync_google_news_rss(
+            social::fetch_google_news_rss(
                 &self.clients,
                 &self.db,
                 macro_symbol,
@@ -42,7 +42,7 @@ impl CvcService {
             async {
                 let mut res = Vec::with_capacity(cftc::MACRO_COT_CONTRACTS.len());
                 for (code, name) in cftc::MACRO_COT_CONTRACTS {
-                    let r = cftc::sync_cftc_cot(&self.clients, &self.db, code, force_refresh).await;
+                    let r = cftc::fetch_cftc_cot(&self.clients, &self.db, code, force_refresh).await;
                     res.push((*code, *name, r));
                 }
                 res
@@ -63,16 +63,26 @@ impl CvcService {
                 Vec::new()
             }
         };
-        if let Err(e) = gnews_res {
-            errors.push(SourceErrorRecord::new("google_news", e.to_string()));
-        }
+        self.persist_text_items("google_news", gnews_res, &mut errors)
+            .await;
+
         let mut cftc_macro_cot = Vec::new();
         for (code, name, res) in cot_results {
-            if let Err(e) = res {
-                errors.push(SourceErrorRecord::new(
-                    format!("cftc_cot:{code}"),
-                    format!("{name}: {e}"),
-                ));
+            match res {
+                Ok(rows) => {
+                    if let Err(e) = self.db.upsert_cftc_cot_reports(&rows).await {
+                        errors.push(SourceErrorRecord::new(
+                            format!("cftc_cot:{code}"),
+                            format!("{name}: {e}"),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    errors.push(SourceErrorRecord::new(
+                        format!("cftc_cot:{code}"),
+                        format!("{name}: {e}"),
+                    ));
+                }
             }
             if let Ok(rows) = self.db.get_cftc_cot_reports(code, 52).await
                 && !rows.is_empty()
@@ -121,14 +131,26 @@ impl CvcService {
             // Always refresh market-wide daily snapshots (ApeWisdom top-200 + Finnhub earnings calendar)
             // even when the local watchlist is empty, so ad-hoc tickers accumulate history automatically.
             let (ape_res, mkt_eps_res) = tokio::join!(
-                apewisdom::sync_apewisdom_retail_chatter(&self.clients, &self.db, false),
-                finnhub::sync_market_earnings_calendar_snapshots(&self.clients, &self.db, false),
+                apewisdom::fetch_apewisdom_retail_chatter(&self.clients, &self.db, false),
+                finnhub::fetch_market_earnings_calendar_snapshots(&self.clients, &self.db, false),
             );
-            if let Err(e) = ape_res {
-                errors.push(SourceErrorRecord::new("apewisdom", e.to_string()));
-            }
-            if let Err(e) = mkt_eps_res {
-                errors.push(SourceErrorRecord::new("finnhub_calendar", e.to_string()));
+            self.persist_apewisdom(ape_res, &mut errors).await;
+            match mkt_eps_res {
+                Ok(Some(cal_data)) => {
+                    if let Err(e) = self
+                        .db
+                        .upsert_eps_estimate_snapshots(&cal_data.snapshots)
+                        .await
+                    {
+                        errors.push(SourceErrorRecord::new("finnhub_calendar", e.to_string()));
+                    } else if let Err(e) =
+                        self.db.prune_old_eps_snapshots(&cal_data.prune_before).await
+                    {
+                        tracing::warn!(error = %e, "failed pruning old EPS estimate snapshots");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => errors.push(SourceErrorRecord::new("finnhub_calendar", e.to_string())),
             }
 
             let targets: Vec<TickerRecord> = match symbols {
@@ -152,14 +174,12 @@ impl CvcService {
 
             if !targets.is_empty() {
                 let sym_names: Vec<String> = targets.iter().map(|t| t.symbol.clone()).collect();
-                if let Err(e) =
-                    finra::sync_finra_short_volume(&self.clients, &self.db, &sym_names, false).await
-                {
+                if let Err(e) = self.sync_and_persist_finra(&sym_names, false).await {
                     errors.push(SourceErrorRecord::new("finra", e.to_string()));
                 }
 
                 for t in &targets {
-                    self.sync_ticker_sources_without_finra(t, false, &mut errors)
+                    self.sync_ticker_sources_with_apewisdom(t, false, false, &mut errors)
                         .await;
                     synced.push(t.symbol.clone());
                 }
@@ -199,18 +219,41 @@ impl CvcService {
     ) {
         let sym_slice = vec![ticker.symbol.clone()];
         let (finra_res, ()) = tokio::join!(
-            finra::sync_finra_short_volume(&self.clients, &self.db, &sym_slice, force_refresh),
-            self.sync_ticker_sources_without_finra(ticker, force_refresh, errors)
+            self.sync_and_persist_finra(&sym_slice, force_refresh),
+            self.sync_ticker_sources_with_apewisdom(ticker, force_refresh, true, errors)
         );
         if let Err(e) = finra_res {
             errors.push(SourceErrorRecord::new("finra", e.to_string()));
         }
     }
 
-    async fn sync_ticker_sources_without_finra(
+    async fn sync_and_persist_finra(&self, symbols: &[String], force_refresh: bool) -> Result<()> {
+        let rows =
+            finra::fetch_finra_short_volume(&self.clients, &self.db, symbols, force_refresh)
+                .await?;
+        if !rows.is_empty() {
+            let batch: Vec<(String, String, f64, f64, f64)> = rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.symbol,
+                        r.trade_date,
+                        r.short_vol,
+                        r.total_vol,
+                        r.short_ratio,
+                    )
+                })
+                .collect();
+            self.db.upsert_finra_short_rows(&batch).await?;
+        }
+        Ok(())
+    }
+
+    async fn sync_ticker_sources_with_apewisdom(
         &self,
         ticker: &TickerRecord,
         force_refresh: bool,
+        sync_apewisdom: bool,
         errors: &mut Vec<SourceErrorRecord>,
     ) {
         let gnews_query = if ticker.name != ticker.symbol {
@@ -228,99 +271,115 @@ impl CvcService {
 
         let enable_sa = self.config.enable_seeking_alpha;
 
-        let (wiki_res, edgar_res, xbrl_res, gnews_res, yahoo_res, sa_res, ape_res, finnhub_errs) = tokio::join!(
+        let (wiki_res, edgar_res, xbrl_res, gnews_res, yahoo_res, sa_res, ape_res, finnhub_data) = tokio::join!(
             async {
-                if let Some(slug) = &ticker.wiki_slug {
-                    let pv_res = wikipedia::sync_wiki_pageviews(
-                        &self.clients,
-                        &self.db,
-                        &ticker.symbol,
-                        slug,
-                        force_refresh,
-                    )
-                    .await;
-                    if pv_res.is_ok() {
-                        // Conditional single-call MediaWiki audit only when pageviews are elevated
-                        let since = (Utc::now() - Duration::days(95))
-                            .format("%Y-%m-%d")
-                            .to_string();
-                        if let Ok(daily) = self.db.get_daily_metrics(&ticker.symbol, &since).await {
-                            let st = compute_wiki_stats(
-                                &daily,
-                                Some(slug.clone()),
+                let Some(slug) = &ticker.wiki_slug else {
+                    return None;
+                };
+                let pv_res = wikipedia::fetch_wiki_pageviews(
+                    &self.clients,
+                    &self.db,
+                    slug,
+                    force_refresh,
+                )
+                .await;
+                if let Ok(ref points) = pv_res {
+                    if let Err(e) = self.db.upsert_wiki_views(&ticker.symbol, points).await {
+                        return Some(Err(e));
+                    }
+                    // Conditional single-call MediaWiki audit only when pageviews are elevated
+                    let since = (Utc::now() - Duration::days(95))
+                        .format("%Y-%m-%d")
+                        .to_string();
+                    if let Ok(daily) = self.db.get_daily_metrics(&ticker.symbol, &since).await {
+                        let st = compute_wiki_stats(
+                            &daily,
+                            Some(slug.clone()),
+                            &ticker.symbol,
+                            &ticker.name,
+                        );
+                        let spiking = st.status == MetricStatus::Ok
+                            && (st.percentile_90d.unwrap_or(0.0) >= 90.0
+                                || st.ratio_7d_to_90d_median.unwrap_or(0.0) >= 1.75);
+                        if spiking {
+                            match wikipedia::fetch_wiki_spike_audit(
+                                &self.clients,
+                                &self.db,
                                 &ticker.symbol,
-                                &ticker.name,
-                            );
-                            let spiking = st.status == MetricStatus::Ok
-                                && (st.percentile_90d.unwrap_or(0.0) >= 90.0
-                                    || st.ratio_7d_to_90d_median.unwrap_or(0.0) >= 1.75);
-                            if spiking
-                                && let Err(e) = wikipedia::sync_wiki_spike_audit(
-                                    &self.clients,
-                                    &self.db,
-                                    &ticker.symbol,
-                                    slug,
-                                    force_refresh,
-                                )
-                                .await
+                                slug,
+                                force_refresh,
+                            )
+                            .await
                             {
-                                tracing::warn!(
-                                    symbol = %ticker.symbol,
-                                    error = %e,
-                                    "failed persisting Wikipedia spike audit"
-                                );
+                                Ok(rec) => {
+                                    if let Err(e) = self.db.upsert_wiki_spike_audit(&rec).await {
+                                        tracing::warn!(
+                                            symbol = %ticker.symbol,
+                                            error = %e,
+                                            "failed persisting Wikipedia spike audit"
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        symbol = %ticker.symbol,
+                                        error = %e,
+                                        "failed fetching Wikipedia spike audit"
+                                    );
+                                }
                             }
                         }
                     }
-                    Some(pv_res)
-                } else {
-                    None
                 }
+                Some(pv_res.map(|pts| pts.len()))
             },
             async {
-                if let Some(cik) = &ticker.cik {
-                    Some(
-                        edgar::sync_form4_transactions(
-                            &self.clients,
-                            &self.db,
-                            &ticker.symbol,
-                            cik,
-                            force_refresh,
-                        )
-                        .await,
+                let Some(cik) = &ticker.cik else {
+                    return None;
+                };
+                Some(
+                    edgar::fetch_form4_transactions(
+                        &self.clients,
+                        &self.db,
+                        &ticker.symbol,
+                        cik,
+                        force_refresh,
                     )
-                } else {
-                    None
-                }
+                    .await,
+                )
             },
             async {
-                if let Some(cik) = &ticker.cik {
-                    Some(
-                        edgar::sync_xbrl_company_facts(
-                            &self.clients,
-                            &self.db,
-                            &ticker.symbol,
-                            cik,
-                            force_refresh,
-                        )
-                        .await,
+                let Some(cik) = &ticker.cik else {
+                    return None;
+                };
+                Some(
+                    edgar::fetch_xbrl_company_facts(
+                        &self.clients,
+                        &self.db,
+                        &ticker.symbol,
+                        cik,
+                        force_refresh,
                     )
-                } else {
-                    None
-                }
+                    .await,
+                )
             },
-            social::sync_google_news_rss(
+            social::fetch_google_news_rss(
                 &self.clients,
                 &self.db,
                 &ticker.symbol,
                 &gnews_query,
                 force_refresh,
             ),
-            social::sync_yahoo_finance_rss(&self.clients, &self.db, &ticker.symbol, force_refresh,),
+            social::fetch_yahoo_finance_rss(
+                &self.clients,
+                &self.db,
+                &ticker.symbol,
+                force_refresh,
+            ),
             async {
                 if enable_sa {
                     Some(
-                        social::sync_seeking_alpha_rss(
+                        social::fetch_seeking_alpha_rss(
                             &self.clients,
                             &self.db,
                             &ticker.symbol,
@@ -332,8 +391,21 @@ impl CvcService {
                     None
                 }
             },
-            apewisdom::sync_apewisdom_retail_chatter(&self.clients, &self.db, force_refresh),
-            finnhub::sync_finnhub_for_ticker(
+            async {
+                if sync_apewisdom {
+                    Some(
+                        apewisdom::fetch_apewisdom_retail_chatter(
+                            &self.clients,
+                            &self.db,
+                            force_refresh,
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                }
+            },
+            finnhub::fetch_finnhub_for_ticker(
                 &self.clients,
                 &self.db,
                 &ticker.symbol,
@@ -345,25 +417,141 @@ impl CvcService {
         if let Some(Err(e)) = wiki_res {
             errors.push(SourceErrorRecord::new("wikipedia", e.to_string()));
         }
-        if let Some(Err(e)) = edgar_res {
-            errors.push(SourceErrorRecord::new("edgar", e.to_string()));
+        if let Some(res) = edgar_res {
+            match res {
+                Ok(data) => {
+                    if let Err(e) = self.persist_form4_data(&ticker.symbol, data).await {
+                        errors.push(SourceErrorRecord::new("edgar", e.to_string()));
+                    }
+                }
+                Err(e) => errors.push(SourceErrorRecord::new("edgar", e.to_string())),
+            }
         }
-        if let Some(Err(e)) = xbrl_res {
-            errors.push(SourceErrorRecord::new("edgar_xbrl", e.to_string()));
+        if let Some(res) = xbrl_res {
+            match res {
+                Ok(rows) => {
+                    if let Err(e) = self.db.upsert_sec_xbrl_quarters(&rows).await {
+                        errors.push(SourceErrorRecord::new("edgar_xbrl", e.to_string()));
+                    }
+                }
+                Err(e) => errors.push(SourceErrorRecord::new("edgar_xbrl", e.to_string())),
+            }
         }
-        if let Err(e) = gnews_res {
-            errors.push(SourceErrorRecord::new("google_news", e.to_string()));
+        self.persist_text_items("google_news", gnews_res, errors)
+            .await;
+        self.persist_text_items("yahoo", yahoo_res, errors).await;
+        if let Some(res) = sa_res {
+            self.persist_text_items("seeking_alpha", res, errors).await;
         }
-        if let Err(e) = yahoo_res {
-            errors.push(SourceErrorRecord::new("yahoo", e.to_string()));
+        if let Some(res) = ape_res {
+            self.persist_apewisdom(res, errors).await;
         }
-        if let Some(Err(e)) = sa_res {
-            errors.push(SourceErrorRecord::new("seeking_alpha", e.to_string()));
+        self.persist_finnhub_data(finnhub_data, errors).await;
+    }
+
+    async fn persist_apewisdom(
+        &self,
+        res: Result<Vec<RetailChatterRecord>>,
+        errors: &mut Vec<SourceErrorRecord>,
+    ) {
+        match res {
+            Ok(rows) => {
+                if let Err(e) = self.db.upsert_retail_chatter_daily(&rows).await {
+                    errors.push(SourceErrorRecord::new("apewisdom", e.to_string()));
+                }
+            }
+            Err(e) => errors.push(SourceErrorRecord::new("apewisdom", e.to_string())),
         }
-        if let Err(e) = ape_res {
-            errors.push(SourceErrorRecord::new("apewisdom", e.to_string()));
+    }
+
+    async fn persist_form4_data(&self, symbol: &str, data: edgar::Form4SyncData) -> Result<()> {
+        self.db
+            .replace_insider_transactions_for_symbol(symbol, &data.cutoff_date, &data.transactions)
+            .await?;
+        self.db.upsert_insider_sync_meta(&data.sync_meta).await?;
+        if !data.material_filings.is_empty() {
+            self.db.upsert_text_evidence(&data.material_filings).await?;
         }
-        errors.extend(finnhub_errs);
+        Ok(())
+    }
+
+    async fn persist_text_items(
+        &self,
+        source: &str,
+        res: Result<Vec<TextEvidenceRecord>>,
+        errors: &mut Vec<SourceErrorRecord>,
+    ) {
+        match res {
+            Ok(items) => {
+                if !items.is_empty()
+                    && let Err(e) = self.db.upsert_text_evidence(&items).await
+                {
+                    errors.push(SourceErrorRecord::new(source, e.to_string()));
+                }
+            }
+            Err(e) => errors.push(SourceErrorRecord::new(source, e.to_string())),
+        }
+    }
+
+    async fn persist_finnhub_data(
+        &self,
+        data: finnhub::FinnhubTickerData,
+        errors: &mut Vec<SourceErrorRecord>,
+    ) {
+        errors.extend(data.errors);
+        if let Some(q) = data.quote
+            && let Err(e) = self.db.upsert_market_quote(&q).await
+        {
+            errors.push(SourceErrorRecord::new("finnhub_quote", e.to_string()));
+        }
+        if !data.news.is_empty()
+            && let Err(e) = self.db.upsert_text_evidence(&data.news).await
+        {
+            errors.push(SourceErrorRecord::new("finnhub_news", e.to_string()));
+        }
+        if !data.recommendations.is_empty()
+            && let Err(e) = self
+                .db
+                .upsert_analyst_recommendations(&data.recommendations)
+                .await
+        {
+            errors.push(SourceErrorRecord::new("finnhub_ratings", e.to_string()));
+        }
+        if !data.earnings_surprises.is_empty()
+            && let Err(e) = self
+                .db
+                .upsert_earnings_records(&data.earnings_surprises)
+                .await
+        {
+            errors.push(SourceErrorRecord::new("finnhub_earnings", e.to_string()));
+        }
+        if let Some(cal) = data.earnings_calendar {
+            if let Err(e) = self
+                .db
+                .replace_upcoming_earnings_records(&cal.symbol, &cal.upcoming_records)
+                .await
+            {
+                errors.push(SourceErrorRecord::new("finnhub_calendar", e.to_string()));
+            }
+            if !cal.eps_snapshots.is_empty()
+                && let Err(e) = self
+                    .db
+                    .upsert_eps_estimate_snapshots(&cal.eps_snapshots)
+                    .await
+            {
+                errors.push(SourceErrorRecord::new("finnhub_calendar", e.to_string()));
+            }
+        }
+        if let Some(prof) = data.profile2
+            && let Err(e) = self.db.upsert_company_valuation(&prof).await
+        {
+            errors.push(SourceErrorRecord::new("finnhub_profile2", e.to_string()));
+        }
+        if let Some(metric) = data.basic_financials
+            && let Err(e) = self.db.upsert_company_valuation(&metric).await
+        {
+            errors.push(SourceErrorRecord::new("finnhub_metrics", e.to_string()));
+        }
     }
 }
 
@@ -381,4 +569,282 @@ fn to_evidence_items(rows: Vec<TextEvidenceRecord>) -> Vec<EvidenceItem> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, Utc};
+
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::db::Db;
+    use crate::db::repo::{
+        AnalystRecommendationRecord, CompanyValuationRecord, EarningsRecord,
+        EpsEstimateSnapshotRecord, InsiderSyncMetaRecord, InsiderTxRecord, MarketQuoteRecord,
+        TickerRecord,
+    };
+    use crate::sources::SourceClients;
+    use crate::sources::edgar::Form4SyncData;
+    use crate::sources::finnhub::{EarningsCalendarData, FinnhubTickerData};
+    use crate::sources::finra::latest_expected_finra_trade_date;
+
+    #[tokio::test]
+    async fn persist_helpers_and_cached_sync_write_domain_tables() {
+        let db = Db::open_in_memory().await.unwrap();
+        let cfg = AppConfig::default();
+        let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
+        let now = Utc::now().timestamp();
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+
+        db.upsert_ticker(&TickerRecord {
+            symbol: "ACME".into(),
+            name: "Acme Corp".into(),
+            cik: Some("0000123456".into()),
+            wiki_slug: Some("Acme_Corp".into()),
+            added_at: now,
+        })
+        .await
+        .unwrap();
+
+        // 1. persist_form4_data writes insider transactions, sync meta, and material filings
+        let form4 = Form4SyncData {
+            cutoff_date: "2026-01-01".into(),
+            transactions: vec![InsiderTxRecord {
+                accession_no: "0000123456-26-000001".into(),
+                line_idx: 0,
+                symbol: "ACME".into(),
+                filing_date: today.clone(),
+                trade_date: today.clone(),
+                insider_name: "JANE DOE".into(),
+                insider_title: "CEO".into(),
+                tx_code: "P".into(),
+                shares: 100.0,
+                price: 50.0,
+                usd_value: 5_000.0,
+                is_10b5_1: false,
+                is_corporate_insider: true,
+                is_ten_pct_owner: false,
+                ownership_type: "D".into(),
+                nature_of_ownership: None,
+                post_tx_shares: Some(1_000.0),
+                rpt_owner_cik: Some("0000999999".into()),
+                is_amendment: false,
+            }],
+            sync_meta: InsiderSyncMetaRecord {
+                symbol: "ACME".into(),
+                skipped_non_issuer_filings: 2,
+                truncated_by_fetch_cap: false,
+                updated_at: now,
+            },
+            material_filings: vec![TextEvidenceRecord {
+                id: "sec_8k_1".into(),
+                symbol: "ACME".into(),
+                source: "sec_filing".into(),
+                published_at: now,
+                title_or_text: "8-K [2.02]: Beat estimates".into(),
+                url: Some("https://www.sec.gov/8k.htm".into()),
+            }],
+        };
+        svc.persist_form4_data("ACME", form4).await.unwrap();
+        assert_eq!(
+            db.get_insider_transactions("ACME", "2026-01-01")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.get_insider_sync_meta("ACME")
+                .await
+                .unwrap()
+                .unwrap()
+                .skipped_non_issuer_filings,
+            2
+        );
+        assert_eq!(
+            db.get_recent_text_evidence("ACME", &["sec_filing"], 5)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. persist_finnhub_data writes quote, news, ratings, surprises, replaces stale upcoming earnings, and merges profile2 + metrics
+        db.replace_upcoming_earnings_records(
+            "ACME",
+            &[EarningsRecord {
+                symbol: "ACME".into(),
+                period: "2099-01-01".into(),
+                record_type: "upcoming".into(),
+                quarter: Some(1),
+                year: Some(2099),
+                actual_eps: None,
+                estimate_eps: Some(1.0),
+                surprise: None,
+                surprise_pct: None,
+                revenue_estimate: None,
+                revenue_actual: None,
+                hour: None,
+                updated_at: now,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let mut fh_errors = Vec::new();
+        svc.persist_finnhub_data(
+            FinnhubTickerData {
+                quote: Some(MarketQuoteRecord {
+                    symbol: "ACME".into(),
+                    source: "finnhub".into(),
+                    price: 55.0,
+                    change: Some(2.0),
+                    change_pct: Some(3.8),
+                    high: Some(56.0),
+                    low: Some(53.0),
+                    open: Some(53.5),
+                    prev_close: Some(53.0),
+                    quote_ts: Some(now),
+                    updated_at: now,
+                }),
+                news: vec![TextEvidenceRecord {
+                    id: "fh_1".into(),
+                    symbol: "ACME".into(),
+                    source: "finnhub".into(),
+                    published_at: now,
+                    title_or_text: "[Reuters] Acme ships product".into(),
+                    url: Some("https://reuters.com/acme".into()),
+                }],
+                recommendations: vec![AnalystRecommendationRecord {
+                    symbol: "ACME".into(),
+                    period: "2026-12-01".into(),
+                    strong_buy: 5,
+                    buy: 5,
+                    hold: 2,
+                    sell: 0,
+                    strong_sell: 0,
+                    updated_at: now,
+                }],
+                earnings_surprises: vec![EarningsRecord {
+                    symbol: "ACME".into(),
+                    period: "2026-09-30".into(),
+                    record_type: "surprise".into(),
+                    quarter: Some(3),
+                    year: Some(2026),
+                    actual_eps: Some(1.2),
+                    estimate_eps: Some(1.1),
+                    surprise: Some(0.1),
+                    surprise_pct: Some(9.09),
+                    revenue_estimate: None,
+                    revenue_actual: None,
+                    hour: None,
+                    updated_at: now,
+                }],
+                earnings_calendar: Some(EarningsCalendarData {
+                    symbol: "ACME".into(),
+                    upcoming_records: vec![EarningsRecord {
+                        symbol: "ACME".into(),
+                        period: "2099-02-15".into(),
+                        record_type: "upcoming".into(),
+                        quarter: Some(1),
+                        year: Some(2099),
+                        actual_eps: None,
+                        estimate_eps: Some(1.3),
+                        surprise: None,
+                        surprise_pct: None,
+                        revenue_estimate: Some(1_000_000.0),
+                        revenue_actual: None,
+                        hour: Some("amc".into()),
+                        updated_at: now,
+                    }],
+                    eps_snapshots: vec![EpsEstimateSnapshotRecord {
+                        symbol: "ACME".into(),
+                        target_period: "2099Q1".into(),
+                        captured_date: today.clone(),
+                        eps_estimate: 1.3,
+                        revenue_est: Some(1_000_000.0),
+                    }],
+                }),
+                profile2: Some(CompanyValuationRecord {
+                    symbol: "ACME".into(),
+                    source: "finnhub".into(),
+                    currency: Some("USD".into()),
+                    finnhub_industry: Some("Technology".into()),
+                    market_cap_usd: Some(5_000_000_000.0),
+                    shares_outstanding: Some(100_000_000.0),
+                    pe_ttm: None,
+                    forward_pe: None,
+                    pb_annual: None,
+                    ev_to_fcf_ttm: None,
+                    ev_to_ebitda_ttm: None,
+                    operating_margin_ttm_pct: None,
+                    week_52_high: None,
+                    week_52_low: None,
+                    series_json: None,
+                    updated_at: now,
+                }),
+                basic_financials: Some(CompanyValuationRecord {
+                    symbol: "ACME".into(),
+                    source: "finnhub".into(),
+                    currency: None,
+                    finnhub_industry: None,
+                    market_cap_usd: None,
+                    shares_outstanding: None,
+                    pe_ttm: Some(22.5),
+                    forward_pe: Some(19.0),
+                    pb_annual: Some(4.0),
+                    ev_to_fcf_ttm: Some(25.0),
+                    ev_to_ebitda_ttm: Some(14.0),
+                    operating_margin_ttm_pct: Some(20.0),
+                    week_52_high: Some(60.0),
+                    week_52_low: Some(35.0),
+                    series_json: None,
+                    updated_at: now,
+                }),
+                errors: vec![SourceErrorRecord::new("finnhub_note", "nonfatal")],
+            },
+            &mut fh_errors,
+        )
+        .await;
+
+        assert_eq!(fh_errors.len(), 1);
+        assert_eq!(
+            db.get_market_quote("ACME").await.unwrap().unwrap().price,
+            55.0
+        );
+        let earn = db.get_earnings_records("ACME").await.unwrap();
+        assert_eq!(earn.len(), 2);
+        assert!(earn.iter().all(|e| e.period != "2099-01-01"));
+        assert_eq!(
+            db.get_eps_estimate_snapshots("ACME", "2099Q1")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let val = db.get_company_valuation("ACME").await.unwrap().unwrap();
+        assert_eq!(val.finnhub_industry.as_deref(), Some("Technology"));
+        assert_eq!(val.pe_ttm, Some(22.5));
+
+        // 3. sync_and_persist_finra reads cached FINRA files and upserts daily_metrics without network
+        let anchor = latest_expected_finra_trade_date(Utc::now());
+        for offset in 0..95_i64 {
+            let day = anchor - Duration::days(offset);
+            let ymd_compact = day.format("%Y%m%d").to_string();
+            let cache_key = format!("finra:cnms:{ymd_compact}");
+            let body = if offset == 0 {
+                format!("Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market\n{ymd_compact}|ACME|400|0|1000|Q\n")
+            } else {
+                "__HOLIDAY__".to_string()
+            };
+            db.cache_put(&cache_key, &body, 3600).await.unwrap();
+        }
+        svc.sync_and_persist_finra(&["ACME".into()], false)
+            .await
+            .unwrap();
+        let daily = db.get_daily_metrics("ACME", "2000-01-01").await.unwrap();
+        assert_eq!(daily.len(), 1);
+        assert_eq!(daily[0].finra_short_vol, Some(400.0));
+        assert_eq!(daily[0].finra_total_vol, Some(1000.0));
+    }
 }

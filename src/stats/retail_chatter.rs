@@ -5,9 +5,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::db::repo::RetailChatterRecord;
-use crate::stats::{MetricStatus, empirical_percentile};
 
-use super::RETAIL_CHATTER_MIN_SAMPLE_DAYS;
+use super::{MetricStatus, RETAIL_CHATTER_MIN_SAMPLE_DAYS, empirical_percentile};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(

@@ -5,7 +5,9 @@ use chrono::{Duration, Utc};
 use serde::Deserialize;
 
 use crate::db::Db;
-use crate::db::repo::{InsiderSyncMetaRecord, InsiderTxRecord, TextEvidenceRecord};
+use crate::db::repo::{
+    InsiderSyncMetaRecord, InsiderTxRecord, SecXbrlQuarterRecord, TextEvidenceRecord,
+};
 use crate::error::Result;
 use crate::sources::{FetchSpec, SourceClients, clean_snippet, evidence_id, parse_source_json};
 
@@ -109,16 +111,24 @@ pub async fn resolve_cik_and_name(
     Ok(result)
 }
 
-/// Syncs Form 4 open-market insider transactions (`P` and `S` codes) from the last 90 days
+#[derive(Debug, Clone)]
+pub struct Form4SyncData {
+    pub cutoff_date: String,
+    pub transactions: Vec<InsiderTxRecord>,
+    pub sync_meta: InsiderSyncMetaRecord,
+    pub material_filings: Vec<TextEvidenceRecord>,
+}
+
+/// Fetches and parses Form 4 open-market insider transactions (`P` and `S` codes) from the last 90 days
 /// with strict `<issuerCik>` gating, `filings.files` overflow pagination, per-transaction
 /// `10b5-1` footnote & negation guards, 10%-owner separation, and deterministic 8-K summaries.
-pub async fn sync_form4_transactions(
+pub async fn fetch_form4_transactions(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
     cik_padded: &str,
     force_refresh: bool,
-) -> Result<usize> {
+) -> Result<Form4SyncData> {
     let url = format!("https://data.sec.gov/submissions/CIK{cik_padded}.json");
     let cache_key = format!("sec:submissions:{cik_padded}");
     let (body, _) = clients
@@ -264,25 +274,23 @@ pub async fn sync_form4_transactions(
     }
 
     let deduped = dedup_form4_transactions(parsed_all);
-    let count = deduped.len();
-    db.replace_insider_transactions_for_symbol(symbol, &cutoff, &deduped)
-        .await?;
-    db.upsert_insider_sync_meta(&InsiderSyncMetaRecord {
+    let sync_meta = InsiderSyncMetaRecord {
         symbol: symbol.to_uppercase(),
         skipped_non_issuer_filings,
         truncated_by_fetch_cap,
         updated_at: Utc::now().timestamp(),
-    })
-    .await?;
+    };
 
     // Extract recent material SEC filings (8-K with deterministic 1-line summaries, SC 13D/G, 10-Q/K)
-    let mut material_items = extract_material_filings_from_entries(&entries, symbol, cik_num);
-    enrich_recent_8k_summaries(clients, db, &entries, cik_num, &mut material_items).await;
-    if !material_items.is_empty() {
-        db.upsert_text_evidence(&material_items).await?;
-    }
+    let mut material_filings = extract_material_filings_from_entries(&entries, symbol, cik_num);
+    enrich_recent_8k_summaries(clients, db, &entries, cik_num, &mut material_filings).await;
 
-    Ok(count)
+    Ok(Form4SyncData {
+        cutoff_date: cutoff,
+        transactions: deduped,
+        sync_meta,
+        material_filings,
+    })
 }
 
 async fn enrich_recent_8k_summaries(
@@ -399,15 +407,15 @@ async fn enrich_recent_8k_summaries(
     }
 }
 
-/// Syncs official GAAP/IFRS quarterly & annual fundamentals (Revenue, OpInc, D&A, Net Income,
+/// Fetches and parses official GAAP/IFRS quarterly & annual fundamentals (Revenue, OpInc, D&A, Net Income,
 /// EPS, OCF, CapEx, Share Repurchases, Cash+ST Inv, Total Debt, Equity, Diluted Shares) from SEC XBRL.
-pub async fn sync_xbrl_company_facts(
+pub async fn fetch_xbrl_company_facts(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
     cik_padded: &str,
     force_refresh: bool,
-) -> Result<usize> {
+) -> Result<Vec<SecXbrlQuarterRecord>> {
     let url = format!("https://data.sec.gov/api/xbrl/companyfacts/CIK{cik_padded}.json");
     let cache_key = format!("sec:xbrl:{cik_padded}");
     let (body, _) = clients
@@ -430,10 +438,7 @@ pub async fn sync_xbrl_company_facts(
         )
         .await?;
 
-    let rows = parse_xbrl_company_facts_json(&body, symbol)?;
-    let n = rows.len();
-    db.upsert_sec_xbrl_quarters(&rows).await?;
-    Ok(n)
+    parse_xbrl_company_facts_json(&body, symbol)
 }
 
 #[cfg(test)]

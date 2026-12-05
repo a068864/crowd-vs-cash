@@ -10,13 +10,13 @@ use crate::sources::{FetchSpec, SourceClients, clean_snippet, evidence_id};
 const TTL_SOCIAL_SECS: i64 = 6 * 3_600;
 
 /// Fetches recent financial/news headlines via zero-key Google News RSS.
-pub async fn sync_google_news_rss(
+pub async fn fetch_google_news_rss(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
     query: &str,
     force_refresh: bool,
-) -> Result<usize> {
+) -> Result<Vec<TextEvidenceRecord>> {
     let encoded = urlencoding::encode(query.trim());
     let url = format!("https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en");
     let cache_key = format!("gnews:rss:{}", query.trim().to_lowercase());
@@ -37,19 +37,16 @@ pub async fn sync_google_news_rss(
         )
         .await?;
 
-    let items = parse_google_news_rss(&body, symbol, 8);
-    let n = items.len();
-    db.upsert_text_evidence(&items).await?;
-    Ok(n)
+    Ok(parse_google_news_rss(&body, symbol, 8))
 }
 
 /// Fetches recent ticker-specific financial news headlines via zero-key Yahoo Finance RSS.
-pub async fn sync_yahoo_finance_rss(
+pub async fn fetch_yahoo_finance_rss(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
     force_refresh: bool,
-) -> Result<usize> {
+) -> Result<Vec<TextEvidenceRecord>> {
     let sym = symbol.trim().to_uppercase();
     let encoded = urlencoding::encode(&sym);
     let url = format!("https://finance.yahoo.com/rss/headline?s={encoded}");
@@ -65,19 +62,16 @@ pub async fn sync_yahoo_finance_rss(
         )
         .await?;
 
-    let items = parse_rss_feed(&body, &sym, "yahoo", "yahoo_rss", 8);
-    let n = items.len();
-    db.upsert_text_evidence(&items).await?;
-    Ok(n)
+    Ok(parse_rss_feed(&body, &sym, "yahoo", "yahoo_rss", 8))
 }
 
 /// Fetches recent ticker-specific analysis & news via zero-key Seeking Alpha RSS (opt-in only).
-pub async fn sync_seeking_alpha_rss(
+pub async fn fetch_seeking_alpha_rss(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
     force_refresh: bool,
-) -> Result<usize> {
+) -> Result<Vec<TextEvidenceRecord>> {
     let sym = symbol.trim().to_uppercase();
     let encoded = urlencoding::encode(&sym);
     let url = format!("https://seekingalpha.com/api/sa/combined/{encoded}.xml");
@@ -99,10 +93,7 @@ pub async fn sync_seeking_alpha_rss(
         )
         .await?;
 
-    let items = parse_seeking_alpha_rss(&body, &sym, 8);
-    let n = items.len();
-    db.upsert_text_evidence(&items).await?;
-    Ok(n)
+    Ok(parse_seeking_alpha_rss(&body, &sym, 8))
 }
 
 pub fn parse_google_news_rss(xml: &str, symbol: &str, limit: usize) -> Vec<TextEvidenceRecord> {

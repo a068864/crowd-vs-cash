@@ -219,15 +219,14 @@ impl CvcService {
                 } else {
                     format!("{symbol} stock")
                 };
-                if social::sync_google_news_rss(&self.clients, &self.db, symbol, &gnews_q, false)
-                    .await
-                    .is_ok()
-                {
-                    raw_headlines = self
-                        .db
-                        .get_recent_text_evidence(symbol, &["google_news"], 12)
+                if let Ok(items) =
+                    social::fetch_google_news_rss(&self.clients, &self.db, symbol, &gnews_q, false)
                         .await
-                        .unwrap_or_default();
+                {
+                    if let Err(e) = self.db.upsert_text_evidence(&items).await {
+                        tracing::warn!(symbol, error = %e, "failed persisting Google News RSS items");
+                    }
+                    raw_headlines = items;
                 }
             }
 

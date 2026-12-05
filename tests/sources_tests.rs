@@ -3,11 +3,14 @@ use std::collections::HashSet;
 use chrono::{Months, Utc};
 use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{AnalystRecommendationRecord, CftcCotRecord};
-use crowd_vs_cash::signals::compute_valuation_stats;
-use crowd_vs_cash::sources::{cftc, edgar, finnhub, finra, kalshi, polymarket, social, wikipedia};
+use crowd_vs_cash::sources::{
+    apewisdom, cftc, clean_snippet, edgar, finnhub, finra, kalshi, normalize_headline_tokens,
+    polymarket, social, wikipedia,
+};
 use crowd_vs_cash::stats::{
-    append_extended_empirical_flags, compute_analyst_rating_stats, compute_cftc_cot_stats,
-    compute_earnings_stats, compute_sec_fundamentals_stats,
+    EmpiricalFlagInputs, compute_analyst_rating_stats, compute_cftc_cot_stats,
+    compute_earnings_stats, compute_sec_fundamentals_stats, compute_valuation_stats,
+    evaluate_empirical_flags,
 };
 
 #[test]
@@ -262,8 +265,10 @@ fn parses_finnhub_recommendations_and_flags_crowded_buy() {
     // Nov: 66/69 = 95.65% -> Dec 81.69% => ~ -13.96pp
     assert!((st.buy_pct_delta_1m_pp.unwrap() - (-13.96)).abs() < 0.02);
 
-    let mut flags = Vec::new();
-    append_extended_empirical_flags(&mut flags, Some(&st));
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        analyst_ratings: Some(&st),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(
         flags.is_empty(),
         "81.7% buy must not trip the 85% crowded threshold"
@@ -280,8 +285,10 @@ fn parses_finnhub_recommendations_and_flags_crowded_buy() {
         updated_at: 0,
     }];
     let st2 = compute_analyst_rating_stats(&crowded);
-    let mut flags2 = Vec::new();
-    append_extended_empirical_flags(&mut flags2, Some(&st2));
+    let flags2 = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        analyst_ratings: Some(&st2),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(flags2.contains(&"analyst_crowded_buy".to_string()));
 }
 
@@ -1081,4 +1088,52 @@ fn rss_items_without_valid_pubdate_are_dropped() {
     let items = social::parse_rss_feed(&dated, "ACME", "test", "test", 5);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].title_or_text, "Invalid Acme headline");
+}
+
+#[test]
+fn parses_apewisdom_wiki_audit_and_text_helpers_without_sqlite() {
+    let ape_json = r#"{
+      "results": [
+        {"rank": 1, "ticker": "$nvda", "mentions": "420", "upvotes": 1500, "rank_24h_ago": 3, "mentions_24h_ago": "210"},
+        {"rank": 2, "ticker": "", "mentions": 10}
+      ]
+    }"#;
+    let ape_rows = apewisdom::parse_apewisdom_json(ape_json, "2026-12-05", 1_796_428_800).unwrap();
+    assert_eq!(ape_rows.len(), 1);
+    assert_eq!(ape_rows[0].symbol, "NVDA");
+    assert_eq!(ape_rows[0].rank, Some(1));
+    assert_eq!(ape_rows[0].mentions_24h, Some(420));
+
+    let wiki_audit_json = r#"{
+      "query": {
+        "pages": [{
+          "categories": [{"title": "Category:Technology companies of the United States"}],
+          "revisions": [
+            {"timestamp": "2026-12-04T12:00:00Z", "comment": "Q3 earnings beat", "tags": []},
+            {"timestamp": "2026-12-04T13:00:00Z", "comment": "vandalism", "tags": ["mw-reverted"]}
+          ]
+        }]
+      }
+    }"#;
+    let audit =
+        wikipedia::parse_wiki_spike_audit_json(wiki_audit_json, "nvda", "Nvidia", 1_796_428_800)
+            .unwrap();
+    assert_eq!(audit.symbol, "NVDA");
+    assert!(!audit.is_non_company_page);
+    assert!(audit.has_financial_edits);
+    assert_eq!(audit.edits_7d, 1);
+
+    assert_eq!(
+        clean_snippet("<b>Hello &amp; world</b> https://example.com/a", 64),
+        "Hello & world"
+    );
+    let (norm, tokens) = normalize_headline_tokens(
+        "[Reuters] Nvidia shares jump - Reuters",
+        Some("nvda"),
+        None,
+        true,
+    );
+    assert_eq!(norm, "nvidia jump");
+    assert!(tokens.contains("nvidia"));
+    assert!(tokens.contains("jump"));
 }

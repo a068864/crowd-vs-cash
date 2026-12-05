@@ -1,11 +1,12 @@
+use chrono::{DateTime, NaiveDate};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::db::repo::DailyMetricRow;
+use crate::db::repo::{DailyMetricRow, MarketQuoteRecord, WikiSpikeAuditRecord};
 
 use super::{
-    MetricStatus, WIKI_MIN_SAMPLE_DAYS, empirical_percentile, mean, median, rolling_dated_means,
-    round2,
+    MetricStatus, NewsVelocityStats, WIKI_MIN_SAMPLE_DAYS, empirical_percentile, mean, median,
+    rolling_dated_means, round2,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -292,4 +293,147 @@ pub fn compute_wiki_stats(
         percentile_90d,
         sample_days,
     }
+}
+
+/// Checks whether a Wikipedia pageview spike is corroborated by financial co-movement
+/// (FINRA volume surge, price volatility, catalyst-driven news spike, material 8-K, or imminent earnings)
+/// within the spike's anchor date window.
+pub fn detect_financial_co_movement(
+    daily: &[DailyMetricRow],
+    quote: Option<&MarketQuoteRecord>,
+    news_vel: &NewsVelocityStats,
+    filing_dates_items: &[(String, String)],
+    upcoming_earnings_date: Option<&str>,
+    wiki_as_of: Option<&str>,
+) -> bool {
+    let Some(anchor_date) = wiki_as_of.and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+    else {
+        return false;
+    };
+    let near_anchor = |date: NaiveDate| (anchor_date - date).num_days().abs() <= 3;
+
+    // 1. Trading volume surge: latest FINRA total volume >= 1.5x 90d median
+    let vols: Vec<f64> = daily
+        .iter()
+        .filter_map(|r| r.finra_total_vol.filter(|v| *v > 0.0))
+        .collect();
+    let latest_vol = daily
+        .iter()
+        .rev()
+        .find(|r| r.finra_total_vol.is_some_and(|v| v > 0.0));
+    if let (Some(latest), Some(med_vol)) = (latest_vol, median(&vols))
+        && NaiveDate::parse_from_str(&latest.trade_date, "%Y-%m-%d").is_ok_and(near_anchor)
+        && med_vol > 0.0
+        && latest.finra_total_vol.unwrap_or(0.0) >= 1.5 * med_vol
+    {
+        return true;
+    }
+
+    // 2. Price volatility move: |change_pct| >= 3.0%
+    if quote.is_some_and(|q| {
+        q.change_pct.is_some_and(|c| c.abs() >= 3.0)
+            && q.quote_ts
+                .and_then(|ts| DateTime::from_timestamp(ts, 0))
+                .is_some_and(|ts| near_anchor(ts.date_naive()))
+    }) {
+        return true;
+    }
+
+    // 3. Elevated catalyst-driven financial news velocity (ignore pure obituary/cultural or non-catalyst chatter)
+    if news_vel.percentile_90d.map(|p| p >= 85.0).unwrap_or(false)
+        && news_vel.dominant_event_type.as_deref() != Some("executive_obituary_cultural")
+        && news_vel.catalyst_share_pct.unwrap_or(0.0) >= 40.0
+        && news_vel
+            .as_of
+            .as_deref()
+            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            .is_some_and(near_anchor)
+    {
+        return true;
+    }
+
+    // 4. Material 8-K filed within ±3 days
+    for (f_date, text) in filing_dates_items {
+        if text.starts_with("8-K")
+            && let Ok(fd) = NaiveDate::parse_from_str(f_date, "%Y-%m-%d")
+            && (anchor_date - fd).num_days().abs() <= 3
+        {
+            return true;
+        }
+    }
+
+    // 5. Upcoming earnings release within 7 calendar days
+    if let Some(ed_str) = upcoming_earnings_date
+        && let Ok(ed) = NaiveDate::parse_from_str(ed_str, "%Y-%m-%d")
+    {
+        let diff = (ed - anchor_date).num_days();
+        if (0..=7).contains(&diff) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Applies deterministic Wikipedia cultural/obituary filtering and cross-source financial
+/// co-movement gating to a computed `WikiStats` struct.
+pub fn apply_wiki_spike_filter(
+    wiki: &mut WikiStats,
+    audit: Option<&WikiSpikeAuditRecord>,
+    has_financial_co_movement: bool,
+) {
+    if wiki.status != MetricStatus::Ok {
+        return;
+    }
+    let is_spiking = wiki.percentile_90d.unwrap_or(0.0) >= 90.0
+        || wiki.ratio_7d_to_90d_median.unwrap_or(0.0) >= 1.75;
+    if !is_spiking {
+        wiki.spike_context = Some(WikiSpikeContext::Normal);
+        return;
+    }
+
+    if let Some(a) = audit {
+        if a.is_non_company_page {
+            wiki.slug_verified = false;
+            wiki.status = MetricStatus::Suspect;
+            wiki.percentile_90d = None;
+            wiki.spike_context = Some(WikiSpikeContext::UnconfirmedCulturalOrBrand);
+            wiki.reason = Some(format!(
+                "Wikipedia article '{}' categorized as non-company/media/disambiguation page; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`",
+                a.slug
+            ));
+            return;
+        }
+        if a.is_obituary_or_bio && !has_financial_co_movement {
+            wiki.spike_context = Some(WikiSpikeContext::ObituaryOrBiography);
+            wiki.reason = Some(format!(
+                "Wikipedia views spiked ({}x median) alongside obituary/biography context ({}) with no volume/price/news co-movement; wiki_attention_spike suppressed",
+                wiki.ratio_7d_to_90d_median.unwrap_or(0.0),
+                a.detail.as_deref().unwrap_or("obituary/biography")
+            ));
+            return;
+        }
+        if a.has_cultural_edits && !a.has_financial_edits && !has_financial_co_movement {
+            wiki.spike_context = Some(WikiSpikeContext::UnconfirmedCulturalOrBrand);
+            wiki.reason = Some(format!(
+                "Wikipedia views spiked ({}x median) alongside cultural/main-page edits with no financial co-movement; wiki_attention_spike suppressed",
+                wiki.ratio_7d_to_90d_median.unwrap_or(0.0)
+            ));
+            return;
+        }
+    }
+
+    if !has_financial_co_movement {
+        let has_fin_edits = audit.map(|a| a.has_financial_edits).unwrap_or(false);
+        if !has_fin_edits {
+            wiki.spike_context = Some(WikiSpikeContext::UnconfirmedCulturalOrBrand);
+            wiki.reason = Some(format!(
+                "Wikipedia views spiked ({}x median) without trading-volume, price-move, news-spike, 8-K, or earnings co-movement; wiki_attention_spike suppressed",
+                wiki.ratio_7d_to_90d_median.unwrap_or(0.0)
+            ));
+            return;
+        }
+    }
+
+    wiki.spike_context = Some(WikiSpikeContext::ConfirmedFinancial);
 }

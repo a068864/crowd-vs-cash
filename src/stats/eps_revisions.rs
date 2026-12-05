@@ -3,9 +3,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::db::repo::EpsEstimateSnapshotRecord;
-use crate::stats::{MetricStatus, round2, round4};
 
-use super::EPS_REVISION_MIN_SPAN_DAYS;
+use super::{EPS_REVISION_MIN_SPAN_DAYS, MetricStatus, round2, round4};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(

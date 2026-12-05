@@ -25,13 +25,13 @@ struct ApeWisdomRow {
     mentions_24h_ago: Option<serde_json::Value>,
 }
 
-/// Syncs zero-key global Reddit + 4chan `/biz` retail mention ranks (top 200 stocks) from ApeWisdom.
+/// Fetches zero-key global Reddit + 4chan `/biz` retail mention ranks (top 200 stocks) from ApeWisdom.
 /// Cached globally for 4 hours so every watchlist ticker shares the same 2 HTTP requests.
-pub async fn sync_apewisdom_retail_chatter(
+pub async fn fetch_apewisdom_retail_chatter(
     clients: &SourceClients,
     db: &Db,
     force_refresh: bool,
-) -> Result<usize> {
+) -> Result<Vec<RetailChatterRecord>> {
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let now = Utc::now().timestamp();
     let mut all_rows: Vec<RetailChatterRecord> = Vec::new();
@@ -64,16 +64,13 @@ pub async fn sync_apewisdom_retail_chatter(
         }
     }
 
-    if all_rows.is_empty() {
-        if let Some(err) = last_err {
-            return Err(err);
-        }
-        return Ok(0);
+    if all_rows.is_empty()
+        && let Some(err) = last_err
+    {
+        return Err(err);
     }
 
-    let n = all_rows.len();
-    db.upsert_retail_chatter_daily(&all_rows).await?;
-    Ok(n)
+    Ok(all_rows)
 }
 
 /// Pure parser for ApeWisdom `all-stocks` JSON page.

@@ -8,12 +8,11 @@ use crowd_vs_cash::db::repo::{
     InsiderTxRecord, MarketQuoteRecord, SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord,
 };
 use crowd_vs_cash::service::{CvcService, normalize_symbol};
-use crowd_vs_cash::signals::{
-    EpsRevisionStats, NewsVelocityStats, RetailChatterStats, ValuationStats,
-    append_empirical_flags, compute_eps_revision_stats,
-};
 use crowd_vs_cash::sources::SourceClients;
-use crowd_vs_cash::stats::{MetricStatus, WikiSpikeContext};
+use crowd_vs_cash::stats::{
+    EmpiricalFlagInputs, EpsRevisionStats, MetricStatus, NewsVelocityStats, RetailChatterStats,
+    ValuationStats, WikiSpikeContext, compute_eps_revision_stats, evaluate_empirical_flags,
+};
 
 fn test_service_config() -> AppConfig {
     AppConfig {
@@ -614,14 +613,13 @@ fn append_empirical_flags_covers_news_chatter_valuation_and_eps_matrix() {
     };
 
     // Catalyst-driven news velocity emits news_volume_spike WITHOUT narrative-no-catalyst
-    let mut flags = Vec::new();
-    append_empirical_flags(
-        &mut flags,
-        &base_news,
-        &chatter_rank_surge,
-        Some(&rich_val),
-        Some(&falling_eps),
-    );
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        news_velocity: Some(&base_news),
+        retail_chatter: Some(&chatter_rank_surge),
+        valuation: Some(&rich_val),
+        eps_revisions: Some(&falling_eps),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(flags.contains(&"news_volume_spike".to_string()));
     assert!(!flags.contains(&"news_narrative_spike_no_catalyst".to_string()));
     assert!(flags.contains(&"retail_chatter_spike".to_string()));
@@ -633,14 +631,13 @@ fn append_empirical_flags_covers_news_chatter_valuation_and_eps_matrix() {
     cheap_val.pe_ttm_5y_pctl = Some(10.0);
     let mut narrative_news = base_news;
     narrative_news.catalyst_share_pct = Some(10.0);
-    let mut flags2 = Vec::new();
-    append_empirical_flags(
-        &mut flags2,
-        &narrative_news,
-        &chatter_rank_surge,
-        Some(&cheap_val),
-        Some(&falling_eps),
-    );
+    let flags2 = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        news_velocity: Some(&narrative_news),
+        retail_chatter: Some(&chatter_rank_surge),
+        valuation: Some(&cheap_val),
+        eps_revisions: Some(&falling_eps),
+        ..EmpiricalFlagInputs::default()
+    });
     assert!(flags2.contains(&"news_narrative_spike_no_catalyst".to_string()));
     assert!(flags2.contains(&"valuation_bottom_quintile_5y".to_string()));
     assert!(flags2.contains(&"valuation_cheap_falling_estimates".to_string()));

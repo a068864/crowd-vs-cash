@@ -5,9 +5,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::db::repo::TextEvidenceRecord;
-use crate::stats::{MetricStatus, empirical_percentile, median, round2, round4};
 
-use super::NEWS_VELOCITY_MIN_SAMPLE_DAYS;
+use super::{
+    MetricStatus, NEWS_VELOCITY_MIN_SAMPLE_DAYS, empirical_percentile, median, round2, round4,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[schemars(

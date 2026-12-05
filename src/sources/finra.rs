@@ -109,17 +109,17 @@ pub fn latest_expected_finra_trade_date(now_utc: chrono::DateTime<Utc>) -> Naive
     day
 }
 
-/// Syncs FINRA Reg SHO consolidated NMS daily short-sale volume files (`CNMSshvolYYYYMMDD.txt`)
+/// Fetches FINRA Reg SHO consolidated NMS daily short-sale volume rows (`CNMSshvolYYYYMMDD.txt`)
 /// over the past ~95 calendar days with US/Eastern publication awareness, algorithmic market-holiday
 /// skipping, bounded concurrency, transient-error retry, and `FORFshvol` OTC fallback.
-pub async fn sync_finra_short_volume(
+pub async fn fetch_finra_short_volume(
     clients: &SourceClients,
     db: &Db,
     symbols: &[String],
     force_refresh_latest: bool,
-) -> Result<usize> {
+) -> Result<Vec<FinraShortRow>> {
     if symbols.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     let wanted: HashSet<String> = symbols.iter().map(|s| s.to_uppercase()).collect();
@@ -145,7 +145,7 @@ pub async fn sync_finra_short_volume(
     .await?;
 
     // Check if any requested symbols received zero CNMS rows (e.g., OTC equities / ADRs)
-    let matched_syms: HashSet<String> = batch.iter().map(|r| r.0.clone()).collect();
+    let matched_syms: HashSet<String> = batch.iter().map(|r| r.symbol.clone()).collect();
     let missing_syms: HashSet<String> = wanted
         .iter()
         .filter(|s| !matched_syms.contains(*s))
@@ -168,10 +168,7 @@ pub async fn sync_finra_short_volume(
         }
     }
 
-    let n = batch.len();
-    if n > 0 {
-        db.upsert_finra_short_rows(&batch).await?;
-    } else if net_err_count >= 3 {
+    if batch.is_empty() && net_err_count >= 3 {
         return Err(CvcError::source(
             "finra",
             format!(
@@ -181,7 +178,7 @@ pub async fn sync_finra_short_volume(
         ));
     }
 
-    Ok(n)
+    Ok(batch)
 }
 
 async fn fetch_finra_prefix(
@@ -191,8 +188,8 @@ async fn fetch_finra_prefix(
     trading_days: &[(usize, NaiveDate)],
     wanted: &HashSet<String>,
     force_refresh_latest: bool,
-) -> Result<(Vec<(String, String, f64, f64, f64)>, usize, Option<String>)> {
-    let mut batch: Vec<(String, String, f64, f64, f64)> = Vec::new();
+) -> Result<(Vec<FinraShortRow>, usize, Option<String>)> {
+    let mut batch: Vec<FinraShortRow> = Vec::new();
     let mut to_fetch: Vec<(usize, String, String, i64)> = Vec::new();
 
     for &(offset, day) in trading_days {
@@ -208,20 +205,12 @@ async fn fetch_finra_prefix(
         };
 
         if !(is_recent && force_refresh_latest)
-            && let Some(hit) = db.cache_get(&cache_key, false).await?
+            && let Some(hit) = clients.cache_get(db, &cache_key, false).await?
         {
             if hit.body_text == "__HOLIDAY__" || hit.body_text == "__UNAVAILABLE__" {
                 continue;
             }
-            for row in parse_finra_short_vol_txt(&hit.body_text, Some(wanted)) {
-                batch.push((
-                    row.symbol,
-                    row.trade_date,
-                    row.short_vol,
-                    row.total_vol,
-                    row.short_ratio,
-                ));
-            }
+            batch.extend(parse_finra_short_vol_txt(&hit.body_text, Some(wanted)));
             continue;
         }
 
@@ -257,18 +246,10 @@ async fn fetch_finra_prefix(
     for (offset, cache_key, ttl, res) in results {
         match res {
             Ok(Some(body)) => {
-                if let Err(e) = db.cache_put(&cache_key, &body, ttl).await {
+                if let Err(e) = clients.cache_put(db, &cache_key, &body, ttl).await {
                     tracing::warn!(cache_key, error = %e, "failed caching FINRA response");
                 }
-                for row in parse_finra_short_vol_txt(&body, Some(wanted)) {
-                    batch.push((
-                        row.symbol,
-                        row.trade_date,
-                        row.short_vol,
-                        row.total_vol,
-                        row.short_ratio,
-                    ));
-                }
+                batch.extend(parse_finra_short_vol_txt(&body, Some(wanted)));
             }
             Ok(None) => {
                 // Never poison historical cache for 30 days on a transient 403/404;
@@ -278,7 +259,10 @@ async fn fetch_finra_prefix(
                 } else {
                     TTL_FINRA_MISSING_HIST_SECS
                 };
-                if let Err(e) = db.cache_put(&cache_key, "__UNAVAILABLE__", neg_ttl).await {
+                if let Err(e) = clients
+                    .cache_put(db, &cache_key, "__UNAVAILABLE__", neg_ttl)
+                    .await
+                {
                     tracing::warn!(cache_key, error = %e, "failed caching FINRA negative response");
                 }
             }

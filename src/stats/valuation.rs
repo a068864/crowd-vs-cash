@@ -4,9 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::repo::{CompanyValuationRecord, MarketQuoteRecord, SecXbrlQuarterRecord};
 use crate::sources::finnhub::FinnhubMetricSeries;
-use crate::stats::{MetricStatus, empirical_percentile, find_prior_year_period, median, round2};
 
-use super::VALUATION_MIN_HISTORY_POINTS;
+use super::{
+    MetricStatus, VALUATION_MIN_HISTORY_POINTS, empirical_percentile, find_prior_year_period,
+    median, round2,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(

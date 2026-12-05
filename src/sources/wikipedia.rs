@@ -110,14 +110,13 @@ pub async fn resolve_wiki_slug(
     Ok(None)
 }
 
-/// Syncs 95 days of daily English Wikipedia user pageviews for `wiki_slug` into `daily_metrics`.
-pub async fn sync_wiki_pageviews(
+/// Fetches 95 days of daily English Wikipedia user pageviews for `wiki_slug`.
+pub async fn fetch_wiki_pageviews(
     clients: &SourceClients,
     db: &Db,
-    symbol: &str,
     wiki_slug: &str,
     force_refresh: bool,
-) -> Result<usize> {
+) -> Result<Vec<(String, i64)>> {
     let end = (Utc::now() - Duration::days(1))
         .format("%Y%m%d")
         .to_string();
@@ -145,15 +144,12 @@ pub async fn sync_wiki_pageviews(
         )
         .await?;
 
-    let points = parse_wiki_pageviews_json(&body)?;
-    let n = points.len();
-    db.upsert_wiki_views(symbol, &points).await?;
-    Ok(n)
+    parse_wiki_pageviews_json(&body)
 }
 
 /// Conditional single-call MediaWiki audit (`prop=categories|revisions`) invoked when Wikipedia
 /// pageviews spike, detecting obituary/biography pages, media/disambiguation pages, and cultural edits.
-pub async fn sync_wiki_spike_audit(
+pub async fn fetch_wiki_spike_audit(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
@@ -189,9 +185,7 @@ pub async fn sync_wiki_spike_audit(
         )
         .await?;
 
-    let rec = parse_wiki_spike_audit_json(&body, symbol, &canonical_slug, Utc::now().timestamp())?;
-    db.upsert_wiki_spike_audit(&rec).await?;
-    Ok(rec)
+    parse_wiki_spike_audit_json(&body, symbol, &canonical_slug, Utc::now().timestamp())
 }
 
 /// Pure parser for MediaWiki `prop=categories|revisions` (`formatversion=2`) JSON.

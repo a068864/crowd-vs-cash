@@ -31,13 +31,13 @@ struct CftcRow {
     comm_positions_short_all: Option<serde_json::Value>,
 }
 
-/// Syncs the last ~60 weekly CFTC Legacy Combined COT reports for a contract code.
-pub async fn sync_cftc_cot(
+/// Fetches the last ~60 weekly CFTC Legacy Combined COT reports for a contract code.
+pub async fn fetch_cftc_cot(
     clients: &SourceClients,
     db: &Db,
     contract_code: &str,
     force_refresh: bool,
-) -> Result<usize> {
+) -> Result<Vec<CftcCotRecord>> {
     let code = contract_code.trim();
     let where_raw = format!("cftc_contract_market_code='{code}'");
     let where_clause = urlencoding::encode(&where_raw);
@@ -56,10 +56,7 @@ pub async fn sync_cftc_cot(
         )
         .await?;
 
-    let rows = parse_cftc_cot_json(&body)?;
-    let n = rows.len();
-    db.upsert_cftc_cot_reports(&rows).await?;
-    Ok(n)
+    parse_cftc_cot_json(&body)
 }
 
 /// Pure JSON parser for CFTC Legacy Combined Socrata rows.

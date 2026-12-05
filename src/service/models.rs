@@ -2,12 +2,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::SourceErrorRecord;
-use crate::signals::{EpsRevisionStats, NewsVelocityStats, RetailChatterStats, ValuationStats};
 use crate::sources::polymarket::PredictionMarketCandidate;
 use crate::stats::{
-    AnalystRatingStats, CftcCotStats, CompactTable, EarningsStats, FinraShortStats, InsiderStats,
-    MarketQuoteStats, MetricStatus, PredictionMarketsStats, RecentFilingsStats, ScanChanges,
-    SecFundamentalsStats, WikiStats,
+    AnalystRatingStats, CftcCotStats, CompactTable, EarningsStats, EpsRevisionStats,
+    FinraShortStats, InsiderStats, MarketQuoteStats, MetricStatus, NewsVelocityStats,
+    PredictionMarketsStats, RecentFilingsStats, RetailChatterStats, ScanChanges,
+    SecFundamentalsStats, ValuationStats, WikiStats,
 };
 
 pub const TICKER_DOSSIER_SCHEMA: &str = "cvc.ticker_dossier";

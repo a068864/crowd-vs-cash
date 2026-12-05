@@ -7,7 +7,9 @@ use serde::Deserialize;
 
 use self::filings::extract_item_codes;
 
-pub use client::{resolve_cik_and_name, sync_form4_transactions, sync_xbrl_company_facts};
+pub use client::{
+    Form4SyncData, fetch_form4_transactions, fetch_xbrl_company_facts, resolve_cik_and_name,
+};
 pub use filings::{
     extract_8k_one_line_summary, extract_exhibit_99_1_headline, find_exhibit_99_1_href,
     html_to_clean_lines, parse_submissions_material_filings,
