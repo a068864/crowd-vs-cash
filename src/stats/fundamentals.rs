@@ -195,7 +195,9 @@ pub struct RecentFilingsStats {
     )]
     pub as_of: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Compact table of recent material SEC filings (`date`, `summary`).")]
+    #[schemars(
+        description = "Compact table of recent material SEC filings (`date`, `summary`, `url`) with nullable original EDGAR document URLs."
+    )]
     pub items: Option<CompactTable>,
 }
 

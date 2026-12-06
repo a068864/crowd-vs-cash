@@ -1,0 +1,1694 @@
+use std::fmt::Write as _;
+use std::path::Path;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use serde_json::Value;
+
+use crate::db::repo::{EventLinkRecord, TickerRecord};
+use crate::error::{SourceErrorRecord, format_source_warning};
+use crate::service::{MacroRegimeReport, SyncStatusReport, TickerDossier, WatchlistScanRow};
+use crate::sources::polymarket::PredictionMarketCandidate;
+use crate::stats::{
+    CompactTable, InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricStatus,
+    PredictionMarketsStats, RecentFilingsStats, ScanChanges,
+};
+
+const MISSING: &str = "Not reported";
+
+pub(crate) fn render_dossier(d: &TickerDossier) -> String {
+    let mut out = String::new();
+    writeln!(out, "{} ({})", d.name, d.symbol).unwrap();
+    writeln!(out, "As of {}", fmt_timestamp(&d.as_of_utc)).unwrap();
+    append_data_status(&mut out, &d.source_errors);
+
+    writeln!(
+        out,
+        "\nKEY SIGNALS — factual indicators, not a recommendation"
+    )
+    .unwrap();
+    writeln!(out, "  Crowd attention   {}", attention_signal(d)).unwrap();
+    writeln!(out, "  Positioning       {}", positioning_signal(d)).unwrap();
+    writeln!(out, "  Cash / insiders   {}", insider_signal(d)).unwrap();
+    writeln!(out, "  Valuation         {}", valuation_signal(d)).unwrap();
+
+    if !d.empirical_flags.is_empty() {
+        writeln!(out, "\nSIGNAL DETAILS").unwrap();
+        for flag in &d.empirical_flags {
+            writeln!(out, "  - {}", human_flag(flag)).unwrap();
+        }
+    }
+
+    if let Some(changes) = &d.changes_since_last_scan {
+        out.push_str(&render_scan_changes(changes));
+    }
+
+    append_market_quote(&mut out, &d.market_context.quote);
+
+    let v = &d.market_context.valuation;
+    writeln!(
+        out,
+        "\nVALUATION [{}]{}",
+        metric_status(v.status),
+        fmt_as_of(v.as_of.as_deref())
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Market cap        {}",
+        fmt_opt_compact_usd(v.market_cap_usd)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Enterprise value  {}",
+        fmt_opt_compact_usd(v.enterprise_value_usd)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  P/E               {} · 5y median {} · {}",
+        fmt_opt_f64(v.pe_ttm, 1),
+        fmt_opt_f64(v.pe_ttm_5y_median, 1),
+        fmt_opt_pctl(v.pe_ttm_5y_pctl)
+    )
+    .unwrap();
+    writeln!(out, "  Forward P/E       {}", fmt_opt_f64(v.forward_pe, 1)).unwrap();
+    writeln!(
+        out,
+        "  Price / book      {} · 5y median {} · {}",
+        fmt_opt_f64(v.pb, 1),
+        fmt_opt_f64(v.pb_5y_median, 1),
+        fmt_opt_pctl(v.pb_5y_pctl)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  EV / EBITDA       {} · 5y median {} · {}",
+        fmt_opt_f64(v.ev_ebitda, 1),
+        fmt_opt_f64(v.ev_ebitda_5y_median, 1),
+        fmt_opt_pctl(v.ev_ebitda_5y_pctl)
+    )
+    .unwrap();
+    writeln!(out, "  FCF yield         {}", fmt_opt_pct(v.fcf_yield_pct)).unwrap();
+    writeln!(
+        out,
+        "  Operating margin  {}",
+        fmt_opt_pct(v.operating_margin_ttm_pct)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Net cash / cap    {}",
+        fmt_opt_pct(v.net_cash_pct_mcap)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Gross buyback     {}",
+        fmt_opt_pct(v.gross_buyback_yield_pct)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Share change YoY  {}",
+        fmt_opt_signed_pct(v.net_diluted_share_chg_yoy_pct)
+    )
+    .unwrap();
+    append_reason(&mut out, v.reason.as_deref());
+
+    let r = &d.market_context.analyst_ratings;
+    writeln!(
+        out,
+        "\nANALYST CONSENSUS [{}]{}",
+        metric_status(r.status),
+        fmt_as_of(r.as_of.as_deref())
+    )
+    .unwrap();
+    writeln!(out, "  Strong buy / buy / hold / sell / strong sell").unwrap();
+    writeln!(
+        out,
+        "  Counts             {} / {} / {} / {} / {}",
+        fmt_opt_i64(r.strong_buy),
+        fmt_opt_i64(r.buy),
+        fmt_opt_i64(r.hold),
+        fmt_opt_i64(r.sell),
+        fmt_opt_i64(r.strong_sell)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Buy / sell        {} / {} · monthly change {}",
+        fmt_opt_pct(r.buy_pct),
+        fmt_opt_pct(r.sell_pct),
+        fmt_opt_pp(r.buy_pct_delta_1m_pp)
+    )
+    .unwrap();
+    append_reason(&mut out, r.reason.as_deref());
+
+    let rev = &d.market_context.eps_revisions;
+    writeln!(out, "\nEARNINGS REVISIONS [{}]", metric_status(rev.status)).unwrap();
+    writeln!(
+        out,
+        "  EPS estimate      {} · 30d {} · 90d {}",
+        fmt_opt_usd(rev.eps_current_usd),
+        fmt_opt_signed_pct(rev.rev_30d_pct),
+        fmt_opt_signed_pct(rev.rev_90d_pct)
+    )
+    .unwrap();
+    append_reason(&mut out, rev.reason.as_deref());
+
+    if let Some(u) = &d.market_context.earnings.upcoming {
+        writeln!(out, "\nUPCOMING EARNINGS").unwrap();
+        writeln!(
+            out,
+            "  {} · EPS estimate {} · revenue estimate {}",
+            fmt_timestamp(&u.date),
+            fmt_opt_usd(u.eps_estimate_usd),
+            fmt_opt_compact_usd(u.revenue_estimate_usd)
+        )
+        .unwrap();
+    }
+    let earnings = &d.market_context.earnings;
+    if earnings.beats_count.is_some() || earnings.misses_count.is_some() {
+        writeln!(
+            out,
+            "\nEARNINGS HISTORY · {} beats · {} misses",
+            fmt_opt_usize(earnings.beats_count),
+            fmt_opt_usize(earnings.misses_count)
+        )
+        .unwrap();
+    }
+    append_reason(&mut out, earnings.reason.as_deref());
+
+    let f = &d.market_context.sec_fundamentals;
+    writeln!(out, "\nSEC FUNDAMENTALS [{}]", metric_status(f.status)).unwrap();
+    writeln!(
+        out,
+        "  Revenue / EPS     {} / {}",
+        fmt_opt_compact_usd(f.latest_quarterly_revenue_usd),
+        fmt_opt_usd(f.latest_quarterly_eps_diluted_usd)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Revenue growth    {}",
+        fmt_opt_signed_pct(f.yoy_revenue_growth_pct)
+    )
+    .unwrap();
+    append_reason(&mut out, f.reason.as_deref());
+
+    let w = &d.attention.wikipedia;
+    writeln!(
+        out,
+        "\nCROWD ATTENTION · Wikipedia [{}]{}",
+        metric_status(w.status),
+        fmt_as_of(w.as_of.as_deref())
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Views / day       {} (7d avg) · {} (90d median)",
+        fmt_opt_count_f64(w.avg_7d_views_per_day),
+        fmt_opt_count_f64(w.median_90d_views_per_day)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Comparison        {} · {}",
+        fmt_opt_ratio(w.ratio_7d_to_90d_median),
+        fmt_opt_pctl(w.percentile_90d)
+    )
+    .unwrap();
+    append_reason(&mut out, w.reason.as_deref());
+
+    let nv = &d.attention.news_velocity;
+    writeln!(
+        out,
+        "\nNEWS ATTENTION [{}]{}",
+        metric_status(nv.status),
+        fmt_as_of(nv.as_of.as_deref())
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Last 3 days       {} clusters · {} articles · {} publishers",
+        fmt_opt_usize(nv.unique_clusters_3d),
+        fmt_opt_usize(nv.raw_articles_3d),
+        fmt_opt_usize(nv.distinct_publishers_3d)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Comparison        {} · {} · catalyst share {}",
+        fmt_opt_ratio(nv.ratio_3d_to_90d_median),
+        fmt_opt_pctl(nv.percentile_90d),
+        fmt_opt_pct(nv.catalyst_share_pct)
+    )
+    .unwrap();
+    append_reason(&mut out, nv.reason.as_deref());
+
+    let rc = &d.attention.retail_chatter;
+    writeln!(
+        out,
+        "\nRETAIL CHATTER [{}]{}",
+        metric_status(rc.status),
+        fmt_as_of(rc.as_of.as_deref())
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Rank              {} · previous {}",
+        fmt_opt_i64(rc.rank),
+        fmt_opt_i64(rc.rank_24h_ago)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Mentions          {} · previous {} · {}",
+        fmt_opt_i64(rc.mentions_24h),
+        fmt_opt_i64(rc.mentions_24h_ago),
+        fmt_opt_pctl(rc.percentile_90d)
+    )
+    .unwrap();
+    append_reason(&mut out, rc.reason.as_deref());
+
+    let f = &d.short_volume;
+    writeln!(
+        out,
+        "\nFINRA SHORT-VOLUME SHARE [{}]{}",
+        metric_status(f.status),
+        fmt_as_of(f.as_of.as_deref())
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Not short interest; this is off-exchange short volume / total volume."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Share             {} (10d avg) · {} (90d median) · {} (latest)",
+        fmt_opt_pct(f.avg_10d_short_pct),
+        fmt_opt_pct(f.median_90d_short_pct),
+        fmt_opt_pct(f.latest_short_pct)
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Comparison        {} vs 10d average · {}",
+        fmt_opt_pp(f.latest_vs_10d_avg_pp),
+        fmt_opt_pctl(f.percentile_90d)
+    )
+    .unwrap();
+    append_reason(&mut out, f.reason.as_deref());
+
+    append_insider_stats(&mut out, &d.insiders);
+
+    render_prediction_markets(&mut out, &d.prediction_markets);
+    render_filings_and_headlines(
+        &mut out,
+        &d.market_context.recent_filings,
+        &d.untrusted_text.headlines,
+    );
+    append_source_errors(&mut out, &d.source_errors);
+    writeln!(out, "\nNext: cvc search-markets {}", d.symbol).unwrap();
+    writeln!(out, "Raw data: cvc analyze {} --json", d.symbol).unwrap();
+    out
+}
+
+fn append_market_quote(out: &mut String, q: &MarketQuoteStats) {
+    writeln!(
+        out,
+        "\nMARKET [{}]{}",
+        metric_status(q.status),
+        fmt_as_of(q.as_of.as_deref())
+    )
+    .unwrap();
+    writeln!(out, "  Price             {}", fmt_opt_usd(q.price_usd)).unwrap();
+    writeln!(
+        out,
+        "  Change            {} ({})",
+        fmt_opt_signed_usd(q.change_usd),
+        fmt_opt_signed_pct(q.change_pct)
+    )
+    .unwrap();
+    writeln!(out, "  Previous close    {}", fmt_opt_usd(q.prev_close_usd)).unwrap();
+    append_reason(out, q.reason.as_deref());
+}
+
+fn append_insider_stats(out: &mut String, ins: &InsiderStats) {
+    writeln!(
+        out,
+        "\nINSIDERS · SEC Form 4, 90 days [{}]",
+        metric_status(ins.status)
+    )
+    .unwrap();
+    if ins.status == MetricStatus::Missing {
+        writeln!(out, "  Activity           Not reported").unwrap();
+        append_reason(out, ins.reason.as_deref());
+        return;
+    }
+    writeln!(
+        out,
+        "  Discretionary buys {} · {} · {} insiders · {} clusters",
+        ins.discretionary_buys.tx_count,
+        fmt_compact_usd(ins.discretionary_buys.total_usd),
+        ins.discretionary_buys.distinct_insiders,
+        ins.discretionary_buys.cluster_count_14d
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  10b5-1 sells       {} · {} · {} insiders",
+        ins.plan_10b5_1_sells.tx_count,
+        fmt_compact_usd(ins.plan_10b5_1_sells.total_usd),
+        ins.plan_10b5_1_sells.distinct_insiders
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Other sells        {} · {} · {} insiders · {} clusters",
+        ins.other_sells.tx_count,
+        fmt_compact_usd(ins.other_sells.total_usd),
+        ins.other_sells.distinct_insiders,
+        ins.other_sells.cluster_count_14d
+    )
+    .unwrap();
+    if let Some(t) = &ins.ten_pct_owner_summary {
+        writeln!(
+            out,
+            "  10% owners         buys {} · sells {} · {} owners",
+            fmt_compact_usd(t.buys_usd),
+            fmt_compact_usd(t.sells_usd),
+            t.distinct_owners
+        )
+        .unwrap();
+    }
+    append_reason(out, ins.reason.as_deref());
+}
+
+fn render_scan_changes(changes: &ScanChanges) -> String {
+    let mut out = String::new();
+    writeln!(
+        out,
+        "\nSINCE LAST SCAN · {}",
+        fmt_timestamp(&changes.previous_scan_utc)
+    )
+    .unwrap();
+    if changes.unchanged {
+        writeln!(
+            out,
+            "  No recorded flags, metrics, or linked-market odds changed."
+        )
+        .unwrap();
+        return out;
+    }
+    if !changes.flags_added.is_empty() {
+        let flags = changes
+            .flags_added
+            .iter()
+            .map(|flag| human_flag(flag))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(out, "  New flags       {flags}").unwrap();
+    }
+    if !changes.flags_removed.is_empty() {
+        let flags = changes
+            .flags_removed
+            .iter()
+            .map(|flag| human_flag(flag))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(out, "  Cleared flags   {flags}").unwrap();
+    }
+    for (metric, delta) in &changes.metric_deltas {
+        writeln!(
+            out,
+            "  {} {}",
+            human_change_metric(metric),
+            fmt_metric_delta(metric, *delta)
+        )
+        .unwrap();
+    }
+    for (market, delta) in &changes.market_odds_deltas_pp {
+        writeln!(out, "  {market} YES {}", fmt_opt_pp(Some(*delta))).unwrap();
+    }
+    out
+}
+
+fn human_change_metric(metric: &str) -> &str {
+    match metric {
+        "quote_price_usd" => "Price",
+        "wiki_percentile_90d" => "Wikipedia 90d percentile",
+        "wiki_ratio_7d_to_90d_median" => "Wikipedia 7d / 90d ratio",
+        "finra_short_percentile_90d" => "FINRA short-volume 90d percentile",
+        "finra_short_10d_avg_pct" => "FINRA short-volume 10d average",
+        "insider_discretionary_buys_usd" => "Discretionary insider buys",
+        "insider_discretionary_buyers" => "Discretionary insider buyers",
+        "insider_other_sells_usd" => "Other insider sells",
+        "insider_plan_10b5_1_sells_usd" => "10b5-1 insider sells",
+        "analyst_buy_pct" => "Analyst buy share",
+        "news_velocity_pctl_90d" => "News velocity 90d percentile",
+        "pe_ttm" => "Trailing P/E",
+        "fcf_yield_pct" => "FCF yield",
+        "retail_chatter_rank" => "Retail chatter rank",
+        _ => metric,
+    }
+}
+
+fn fmt_metric_delta(metric: &str, delta: f64) -> String {
+    if metric.ends_with("_usd") {
+        fmt_opt_signed_usd(Some(delta))
+    } else if metric.ends_with("_pct") {
+        fmt_opt_pp(Some(delta))
+    } else if metric.contains("percentile") || metric.contains("pctl") {
+        format!("{delta:+.1} percentile points")
+    } else if metric.ends_with("buyers") || metric.ends_with("rank") {
+        format!("{delta:+.0}")
+    } else if metric == "pe_ttm" || metric.contains("ratio") {
+        format!("{delta:+.2}x")
+    } else {
+        format!("{delta:+.2}")
+    }
+}
+
+pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str) -> String {
+    if rows.is_empty() {
+        return "Your watchlist is empty or has no cached rows.\n\nGet started:\n  1. cvc watch add NVDA\n  2. cvc sync NVDA\n  3. cvc scan\n".to_string();
+    }
+    let mut out = String::new();
+    writeln!(out, "WATCHLIST SCAN").unwrap();
+    writeln!(
+        out,
+        "{} companies · Sorted by {sort_by} · Cached data only\n",
+        rows.len()
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{:<8} {:>7} {:>10} {:>10} {:>10} {:>14} {:>11} {:>8}  KEY SIGNALS",
+        "Symbol", "Signals", "Attention", "News", "Short", "Insider buys", "Buy ratings", "P/E"
+    )
+    .unwrap();
+    for r in rows {
+        let flags = if r.empirical_flags.is_empty() {
+            MISSING.to_string()
+        } else {
+            r.empirical_flags
+                .iter()
+                .map(|f| human_flag(f))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        writeln!(
+            out,
+            "{:<8} {:>7} {:>10} {:>10} {:>10} {:>14} {:>11} {:>8}  {}",
+            r.symbol,
+            r.flag_count,
+            fmt_wiki_pctl(r.wiki_90d_pctl, r.wiki_status),
+            fmt_opt_pctl_short(r.news_vel_90d_pctl),
+            fmt_opt_pctl_short(r.finra_short_90d_pctl),
+            fmt_opt_compact_usd(r.insider_discretionary_buys_usd_90d),
+            fmt_opt_pct(r.analyst_buy_pct),
+            fmt_opt_f64(r.pe_ttm, 1),
+            flags
+        )
+        .unwrap();
+    }
+    writeln!(
+        out,
+        "\nPercentiles compare each company with its own 90-day history."
+    )
+    .unwrap();
+    writeln!(out, "FINRA short-volume share is not short interest.").unwrap();
+    writeln!(out, "\nNext: cvc analyze {}", rows[0].symbol).unwrap();
+    writeln!(out, "Raw data: cvc scan --sort-by {sort_by} --json").unwrap();
+    out
+}
+
+pub(crate) fn render_markets(
+    query: &str,
+    markets: &[PredictionMarketCandidate],
+    errors: &[SourceErrorRecord],
+) -> String {
+    let mut out = String::new();
+    writeln!(out, "PREDICTION MARKETS — “{query}”").unwrap();
+    writeln!(out, "{} match(es)\n", markets.len()).unwrap();
+    if markets.is_empty() {
+        if errors.is_empty() {
+            writeln!(out, "No active markets matched this search.").unwrap();
+            writeln!(out, "\nHow to fix:").unwrap();
+            writeln!(out, "  Try fewer words, a company name, or --venue all.").unwrap();
+        } else {
+            writeln!(out, "No matches were returned; the search was incomplete.").unwrap();
+            writeln!(out, "\nHow to fix:").unwrap();
+            writeln!(out, "  Review the source warnings below, then retry.").unwrap();
+        }
+    }
+    for (i, m) in markets.iter().enumerate() {
+        writeln!(out, "{}. {}", i + 1, m.title).unwrap();
+        writeln!(
+            out,
+            "   Venue: {} · YES: {} · Volume: {}",
+            m.venue,
+            fmt_opt_probability(m.yes_prob),
+            fmt_opt_compact_usd(m.volume_usd)
+        )
+        .unwrap();
+        writeln!(out, "   Contract ID: {}", m.external_id).unwrap();
+        if let Some(date) = &m.end_date {
+            writeln!(out, "   End date: {}", fmt_timestamp(date)).unwrap();
+        }
+        if let Some(url) = &m.url {
+            writeln!(out, "   URL: {url}").unwrap();
+        }
+        if let Some(via) = &m.matched_query {
+            writeln!(out, "   Matched via: {via}").unwrap();
+        }
+    }
+    append_source_errors(&mut out, errors);
+    if let Some(m) = markets.first() {
+        writeln!(out, "\nLink a market:").unwrap();
+        writeln!(
+            out,
+            "  cvc link <SYMBOL> {} <CONTRACT_ID> \"<TITLE>\" --relation macro",
+            m.venue
+        )
+        .unwrap();
+    }
+    out
+}
+
+pub(crate) fn render_link(
+    link: &EventLinkRecord,
+    snapshot: Option<&LinkedMarketStats>,
+    errors: &[SourceErrorRecord],
+) -> String {
+    let mut out = String::new();
+    writeln!(out, "Linked prediction market to {}", link.symbol).unwrap();
+    writeln!(out, "\n  Market       {}", link.title).unwrap();
+    writeln!(out, "  Venue        {}", link.venue).unwrap();
+    writeln!(out, "  Relationship {}", human_flag(&link.relation)).unwrap();
+    if let Some(snapshot) = snapshot {
+        writeln!(out, "  YES          {}", fmt_opt_pct(snapshot.yes_prob_pct)).unwrap();
+        writeln!(
+            out,
+            "  Volume       {}",
+            fmt_opt_compact_usd(snapshot.volume_usd)
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "  Updated      {}",
+            snapshot
+                .as_of_utc
+                .as_deref()
+                .map(fmt_timestamp)
+                .unwrap_or_else(|| "Not available".to_string())
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "  Initial quote Not available — retry with cvc analyze {} --refresh",
+            link.symbol
+        )
+        .unwrap();
+    }
+    append_source_errors(&mut out, errors);
+    writeln!(out, "\nNext: cvc analyze {} --refresh", link.symbol).unwrap();
+    out
+}
+
+pub(crate) fn render_watch_added(record: &TickerRecord) -> String {
+    let mut out = String::new();
+    let incomplete = record.cik.is_none() || record.wiki_slug.is_none();
+    if incomplete {
+        writeln!(
+            out,
+            "{} is on your watchlist, but some company details are incomplete.",
+            record.symbol
+        )
+        .unwrap();
+    } else {
+        writeln!(out, "{} is on your watchlist", record.symbol).unwrap();
+    }
+    writeln!(out, "\n  Company       {}", record.name).unwrap();
+    writeln!(
+        out,
+        "  SEC company   {}",
+        record.cik.as_deref().unwrap_or("Not found yet")
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Wikipedia     {}",
+        record.wiki_slug.as_deref().unwrap_or("Not found yet")
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Added         {}",
+        fmt_unix_timestamp(record.added_at)
+    )
+    .unwrap();
+    if incomplete {
+        writeln!(out, "\nHow to fix:").unwrap();
+        writeln!(out, "  Retry with: cvc sync {}", record.symbol).unwrap();
+        writeln!(
+            out,
+            "  Or specify a page: cvc watch add {} --wiki-slug <SLUG>",
+            record.symbol
+        )
+        .unwrap();
+    }
+    writeln!(out, "\nNext: cvc sync {}", record.symbol).unwrap();
+    out
+}
+
+pub(crate) fn render_watch_removed(symbol: &str, removed: bool) -> String {
+    if removed {
+        format!(
+            "Removed {symbol} and its local history.\n\nRe-add later with: cvc watch add {symbol}\n"
+        )
+    } else {
+        format!("{symbol} is not on your watchlist; nothing was removed.\n")
+    }
+}
+
+pub(crate) fn render_watchlist(list: &[TickerRecord]) -> String {
+    if list.is_empty() {
+        return "Your watchlist is empty.\n\nGet started:\n  1. cvc watch add NVDA\n  2. cvc sync NVDA\n  3. cvc analyze NVDA\n".to_string();
+    }
+    let mut out = String::new();
+    writeln!(out, "WATCHLIST — {} companies\n", list.len()).unwrap();
+    writeln!(
+        out,
+        "{:<8} {:<24} {:<14} {:<24} ADDED",
+        "Symbol", "Company", "SEC company", "Wikipedia"
+    )
+    .unwrap();
+    for t in list {
+        writeln!(
+            out,
+            "{:<8} {:<24} {:<14} {:<24} {}",
+            t.symbol,
+            truncate(&t.name, 24),
+            t.cik.as_deref().unwrap_or("Not found"),
+            truncate(t.wiki_slug.as_deref().unwrap_or("Not linked"), 24),
+            fmt_unix_timestamp(t.added_at)
+        )
+        .unwrap();
+    }
+    writeln!(out, "\nNext: cvc sync").unwrap();
+    writeln!(out, "Then: cvc scan").unwrap();
+    out
+}
+
+pub(crate) fn render_macro(r: &MacroRegimeReport) -> String {
+    let mut out = String::new();
+    writeln!(out, "US MACRO DASHBOARD").unwrap();
+    writeln!(out, "As of {}", fmt_timestamp(&r.as_of_utc)).unwrap();
+    append_data_status(&mut out, &r.source_errors);
+
+    writeln!(out, "\nPREDICTION MARKETS").unwrap();
+    if r.polymarket_macro.is_empty() && r.kalshi_macro.is_empty() {
+        writeln!(out, "  Not available — no macro markets returned.").unwrap();
+    }
+    for m in r.polymarket_macro.iter().chain(&r.kalshi_macro) {
+        writeln!(out, "  {}", m.title).unwrap();
+        writeln!(
+            out,
+            "    {} · YES {} · volume {}",
+            m.venue,
+            fmt_opt_probability(m.yes_prob),
+            fmt_opt_compact_usd(m.volume_usd)
+        )
+        .unwrap();
+    }
+
+    writeln!(
+        out,
+        "\nFUTURES POSITIONING · non-commercial (large speculators)"
+    )
+    .unwrap();
+    if r.cftc_macro_cot.is_empty() {
+        writeln!(out, "  Not available — no cached CFTC reports.").unwrap();
+    } else {
+        writeln!(
+            out,
+            "{:<8} {:<24} {:>18} {:>16} {:>14} {:>12}",
+            "Code", "Market", "Net position", "% open interest", "4w change", "52w range"
+        )
+        .unwrap();
+        for c in &r.cftc_macro_cot {
+            writeln!(
+                out,
+                "{:<8} {:<24} {:>18} {:>16} {:>14} {:>12}",
+                c.contract_code,
+                truncate(&c.market_name, 24),
+                fmt_opt_contracts(c.noncomm_net_contracts),
+                fmt_opt_signed_pct(c.noncomm_net_pct_oi),
+                fmt_opt_contracts(c.noncomm_net_4w_change_contracts),
+                fmt_opt_pctl_short(c.percentile_52w)
+            )
+            .unwrap();
+            if let Some(date) = &c.as_of {
+                writeln!(
+                    out,
+                    "  Report date: {} · {}",
+                    fmt_timestamp(date),
+                    metric_status(c.status)
+                )
+                .unwrap();
+            }
+            append_reason(&mut out, c.reason.as_deref());
+        }
+    }
+
+    writeln!(out, "\nMACRO HEADLINES").unwrap();
+    if r.macro_headlines.is_empty() {
+        writeln!(out, "  Not reported.").unwrap();
+    }
+    for h in &r.macro_headlines {
+        writeln!(
+            out,
+            "  - {} [{}] {}",
+            fmt_timestamp(&h.date),
+            h.source,
+            h.text
+        )
+        .unwrap();
+    }
+    append_source_errors(&mut out, &r.source_errors);
+    if !r.optional_enhancers_inactive.is_empty() {
+        writeln!(out, "\nOPTIONAL SOURCES NOT CONFIGURED").unwrap();
+        for source in &r.optional_enhancers_inactive {
+            writeln!(out, "  - {source}").unwrap();
+        }
+    }
+    writeln!(out, "\nNext: cvc macro --refresh").unwrap();
+    writeln!(out, "Raw data: cvc macro --json").unwrap();
+    out
+}
+
+pub(crate) fn render_sync(r: &SyncStatusReport) -> String {
+    if r.tracked_tickers == 0 && r.synced_symbols.is_empty() {
+        let mut out = String::from(
+            "Your watchlist is empty; no companies were processed.\nMarket-wide snapshots were attempted.\n",
+        );
+        if !r.source_errors.is_empty() {
+            out.push_str(
+                "\nSome market-wide updates failed. Available cached values were retained.\n",
+            );
+            append_source_errors(&mut out, &r.source_errors);
+        }
+        out.push_str(
+            "\nGet started:\n  1. cvc watch add NVDA\n  2. cvc sync NVDA\n  3. cvc scan\n",
+        );
+        return out;
+    }
+    let mut out = String::new();
+    if r.source_errors.is_empty() {
+        writeln!(out, "WATCHLIST UPDATE — COMPLETE").unwrap();
+    } else {
+        writeln!(out, "WATCHLIST UPDATE — COMPLETED WITH WARNINGS").unwrap();
+    }
+    writeln!(out, "\n  Companies processed   {}", r.synced_symbols.len()).unwrap();
+    writeln!(out, "  Source warnings       {}", r.source_errors.len()).unwrap();
+    writeln!(
+        out,
+        "  Active cache entries  {} of {}",
+        r.cache_entries_active, r.cache_entries_total
+    )
+    .unwrap();
+    if r.source_errors.is_empty() {
+        writeln!(out, "\nNo source warnings were reported.").unwrap();
+    } else {
+        writeln!(out, "\nAvailable cached values were retained.").unwrap();
+        append_source_errors(&mut out, &r.source_errors);
+    }
+    writeln!(out, "\nNext: cvc scan").unwrap();
+    if let Some(symbol) = r.synced_symbols.first() {
+        writeln!(out, "Inspect a company: cvc analyze {symbol}").unwrap();
+    }
+    out
+}
+
+pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path) -> String {
+    let mut out = String::new();
+    let finnhub = r.active_optional_sources.contains(&"finnhub");
+    let seeking_alpha = r.active_optional_sources.contains(&"seeking_alpha");
+    writeln!(out, "LOCAL DATA").unwrap();
+    writeln!(out, "  Database       {}", db_path.display()).unwrap();
+    writeln!(out, "  Watchlist      {} companies", r.tracked_tickers).unwrap();
+    writeln!(
+        out,
+        "  Cache          {} active entries, {} expired",
+        r.cache_entries_active,
+        r.cache_entries_total - r.cache_entries_active
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "\nDATA SOURCES · offline status; no source checks performed"
+    )
+    .unwrap();
+    writeln!(out, "  SEC / Wikipedia       Available").unwrap();
+    writeln!(
+        out,
+        "  Finnhub               {}",
+        if finnhub {
+            "Configured"
+        } else {
+            "Not configured"
+        }
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Seeking Alpha         {}",
+        if seeking_alpha {
+            "Enabled · optional"
+        } else {
+            "Disabled · optional"
+        }
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  SEC identity          {}",
+        if r.has_custom_sec_user_agent {
+            "Custom contact configured"
+        } else {
+            "Using default contact"
+        }
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  Wikipedia identity    {}",
+        if r.has_custom_wiki_user_agent {
+            "Custom contact configured"
+        } else {
+            "Using default contact"
+        }
+    )
+    .unwrap();
+    if !finnhub {
+        writeln!(out, "\nLIMITED DATA").unwrap();
+        writeln!(out, "  Finnhub: Quotes, valuation, analyst, earnings, and company-news sections are limited.").unwrap();
+        writeln!(out, "\nHow to fix:").unwrap();
+        writeln!(
+            out,
+            "  Add FINNHUB_API_KEY to ~/.crowd-vs-cash/.env, then run cvc sync."
+        )
+        .unwrap();
+    }
+    append_source_errors(&mut out, &r.source_errors);
+    writeln!(out, "\nNext: cvc sync").unwrap();
+    writeln!(out, "Raw data: cvc status --json").unwrap();
+    out
+}
+
+fn render_prediction_markets(out: &mut String, pm: &PredictionMarketsStats) {
+    writeln!(out, "\nPREDICTION MARKETS [{}]", metric_status(pm.status)).unwrap();
+    if let Some(tbl) = &pm.contracts {
+        for row in &tbl.rows {
+            writeln!(out, "  - {}", json_str(tbl.cell(row, "title"))).unwrap();
+            writeln!(
+                out,
+                "    {} · {} · YES {} · 7d {}",
+                json_str(tbl.cell(row, "venue")),
+                human_flag(json_str(tbl.cell(row, "relation"))),
+                fmt_opt_pct(json_f64(tbl.cell(row, "yes_prob_pct"))),
+                fmt_opt_pp(json_f64(tbl.cell(row, "delta_7d_pp")))
+            )
+            .unwrap();
+            append_source_url(out, tbl.cell(row, "url"));
+        }
+    } else if let Some(tbl) = &pm.candidate_markets {
+        writeln!(
+            out,
+            "  {} auto-discovered, unlinked candidate(s)",
+            tbl.rows.len()
+        )
+        .unwrap();
+        for row in &tbl.rows {
+            writeln!(out, "  - {}", json_str(tbl.cell(row, "title"))).unwrap();
+            writeln!(
+                out,
+                "    {} · YES {} · volume {} · matched via {}",
+                json_str(tbl.cell(row, "venue")),
+                fmt_opt_pct(json_f64(tbl.cell(row, "yes_prob_pct"))),
+                fmt_opt_compact_usd(json_f64(tbl.cell(row, "volume_usd"))),
+                json_str(tbl.cell(row, "matched_query"))
+            )
+            .unwrap();
+        }
+    } else {
+        writeln!(out, "  No linked market.").unwrap();
+        if let Some(reason) = pm.reason.as_deref()
+            && !reason.starts_with("no prediction markets linked")
+        {
+            append_reason(out, Some(reason));
+        }
+    }
+}
+
+fn render_filings_and_headlines(
+    out: &mut String,
+    recent_filings: &RecentFilingsStats,
+    headlines: &CompactTable,
+) {
+    if let Some(tbl) = &recent_filings.items {
+        writeln!(out, "\nRECENT SEC FILINGS").unwrap();
+        for row in tbl.rows.iter().take(5) {
+            writeln!(
+                out,
+                "  - {} {}",
+                fmt_timestamp(json_str(tbl.cell(row, "date"))),
+                human_filing_summary(json_str(tbl.cell(row, "summary")))
+            )
+            .unwrap();
+            append_source_url(out, tbl.cell(row, "url"));
+        }
+    }
+    if !headlines.rows.is_empty() {
+        writeln!(out, "\nHEADLINES · untrusted source text").unwrap();
+        for row in headlines.rows.iter().take(6) {
+            writeln!(
+                out,
+                "  - [{}] {} [{}] {}",
+                json_str(headlines.cell(row, "id")),
+                fmt_timestamp(json_str(headlines.cell(row, "date"))),
+                json_str(headlines.cell(row, "source")),
+                json_str(headlines.cell(row, "text"))
+            )
+            .unwrap();
+            append_source_url(out, headlines.cell(row, "url"));
+        }
+    }
+}
+
+fn append_source_url(out: &mut String, value: Option<&Value>) {
+    if let Some(url) = value.and_then(Value::as_str).filter(|url| {
+        (url.starts_with("https://") || url.starts_with("http://"))
+            && url.chars().all(|c| !c.is_control() && !c.is_whitespace())
+    }) {
+        writeln!(out, "    URL: {url}").unwrap();
+    }
+}
+
+fn human_filing_summary(summary: &str) -> String {
+    let Some(open) = summary.find(" [") else {
+        return summary.to_string();
+    };
+    let metadata_start = open + 2;
+    let Some(relative_end) = summary[metadata_start..].find("]: ") else {
+        return summary.to_string();
+    };
+    let metadata_end = metadata_start + relative_end;
+    let metadata = &summary[metadata_start..metadata_end];
+    let items = metadata
+        .split_once('|')
+        .map_or(metadata, |(items, _)| items);
+    let items = items
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if items.is_empty() {
+        return summary.to_string();
+    }
+    format!(
+        "{} (Items {}): {}",
+        &summary[..open],
+        items,
+        &summary[metadata_end + 3..]
+    )
+}
+
+fn attention_signal(d: &TickerDossier) -> String {
+    let w = &d.attention.wikipedia;
+    match (w.percentile_90d, w.ratio_7d_to_90d_median) {
+        (Some(p), _) => format!("Wikipedia views: {} of 90-day history", fmt_pctl(p)),
+        (None, Some(r)) => format!("Wikipedia 7d / 90d median: {}", fmt_ratio(r)),
+        _ => unavailable(w.reason.as_deref()),
+    }
+}
+
+fn positioning_signal(d: &TickerDossier) -> String {
+    let f = &d.short_volume;
+    match (f.percentile_90d, f.avg_10d_short_pct) {
+        (Some(p), _) => format!(
+            "FINRA short-volume share: {} of 90-day history",
+            fmt_pctl(p)
+        ),
+        (None, Some(v)) => format!("FINRA short-volume share: {} (10d avg)", fmt_pct(v)),
+        _ => unavailable(f.reason.as_deref()),
+    }
+}
+
+fn insider_signal(d: &TickerDossier) -> String {
+    let i = &d.insiders;
+    if i.status == MetricStatus::Missing {
+        unavailable(i.reason.as_deref())
+    } else {
+        format!(
+            "{} discretionary buyers · {} other sellers",
+            i.discretionary_buys.distinct_insiders, i.other_sells.distinct_insiders
+        )
+    }
+}
+
+fn valuation_signal(d: &TickerDossier) -> String {
+    let v = &d.market_context.valuation;
+    match (v.pe_ttm_5y_pctl, v.pe_ttm) {
+        (Some(p), _) => format!("P/E: {} of 5-year history", fmt_pctl(p)),
+        (None, Some(pe)) => format!("P/E: {}", fmt_f64(pe, 1)),
+        _ => unavailable(v.reason.as_deref()),
+    }
+}
+
+fn append_data_status(out: &mut String, errors: &[SourceErrorRecord]) {
+    if errors.is_empty() {
+        writeln!(out, "Data status: READY — no source warnings").unwrap();
+    } else {
+        writeln!(
+            out,
+            "Data status: PARTIAL — {} source warning(s); available cached values retained",
+            errors.len()
+        )
+        .unwrap();
+    }
+}
+
+fn append_source_errors(out: &mut String, errors: &[SourceErrorRecord]) {
+    if errors.is_empty() {
+        return;
+    }
+    writeln!(out, "\nSOURCE WARNINGS").unwrap();
+    for error in errors {
+        writeln!(
+            out,
+            "  - {}",
+            format_source_warning(&error.source, &error.message)
+        )
+        .unwrap();
+    }
+}
+
+fn append_reason(out: &mut String, reason: Option<&str>) {
+    if let Some(reason) = reason {
+        writeln!(out, "  Note: {}", human_reason(reason)).unwrap();
+    }
+}
+
+fn unavailable(reason: Option<&str>) -> String {
+    reason
+        .map(human_reason)
+        .unwrap_or_else(|| "Not available".to_string())
+}
+
+fn human_reason(reason: &str) -> String {
+    let lower = reason.to_lowercase();
+    if lower.contains("finnhub") && lower.contains("not configured") {
+        "Finnhub is not configured. Add FINNHUB_API_KEY to ~/.crowd-vs-cash/.env.".to_string()
+    } else if reason.starts_with("no prediction markets linked") {
+        "No linked market. Use cvc search-markets, then cvc link.".to_string()
+    } else {
+        reason.replace('_', " ")
+    }
+}
+
+pub(crate) fn human_flag(flag: &str) -> String {
+    match flag {
+        "wiki_attention_spike" => "Wikipedia attention spike".to_string(),
+        "finra_short_top_decile" => "Short-volume share in top 10% of 90-day history".to_string(),
+        "finra_short_bottom_decile" => {
+            "Short-volume share in bottom 10% of 90-day history".to_string()
+        }
+        "insider_cluster_buying" => "Multiple insiders made discretionary buys".to_string(),
+        "insider_heavy_selling" => "Heavy discretionary insider selling".to_string(),
+        "odds_sharp_move" => "Sharp prediction-market odds move".to_string(),
+        "analyst_crowded_buy" => "Crowded analyst buy consensus".to_string(),
+        "analyst_crowded_sell_or_hold" => "Crowded analyst sell/hold consensus".to_string(),
+        "news_volume_spike" => "News volume spike".to_string(),
+        "news_narrative_spike_no_catalyst" => "News spike without a clear catalyst".to_string(),
+        "retail_chatter_spike" => "Retail chatter spike".to_string(),
+        "valuation_bottom_quintile_5y" => "Valuation in bottom 20% of 5-year history".to_string(),
+        "valuation_top_quintile_5y" => "Valuation in top 20% of 5-year history".to_string(),
+        "valuation_dislocation_positive_revisions" => {
+            "Low valuation with positive revisions".to_string()
+        }
+        "valuation_cheap_falling_estimates" => "Low valuation with falling estimates".to_string(),
+        "valuation_rich_falling_estimates" => "High valuation with falling estimates".to_string(),
+        "bullish" => "Bullish".to_string(),
+        "bearish" => "Bearish".to_string(),
+        "macro" => "Macro".to_string(),
+        other => other.replace('_', " "),
+    }
+}
+
+fn metric_status(status: MetricStatus) -> &'static str {
+    match status {
+        MetricStatus::Ok => "OK",
+        MetricStatus::Thin => "LIMITED HISTORY",
+        MetricStatus::Missing => "NOT AVAILABLE",
+        MetricStatus::Suspect => "CHECK SOURCE",
+    }
+}
+
+fn fmt_as_of(as_of: Option<&str>) -> String {
+    as_of
+        .map(|v| format!(" · {}", fmt_timestamp(v)))
+        .unwrap_or_default()
+}
+
+fn json_str(value: Option<&Value>) -> &str {
+    value.and_then(Value::as_str).unwrap_or(MISSING)
+}
+
+fn json_f64(value: Option<&Value>) -> Option<f64> {
+    value.and_then(Value::as_f64).filter(|v| v.is_finite())
+}
+
+fn truncate(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value.to_string()
+    } else {
+        let mut out: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn fmt_opt_f64(value: Option<f64>, decimals: usize) -> String {
+    value
+        .map(|v| fmt_f64(v, decimals))
+        .unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_f64(value: f64, decimals: usize) -> String {
+    if value.is_finite() {
+        let value = if value == 0.0 { 0.0 } else { value };
+        format!("{value:.decimals$}")
+    } else {
+        "Not available".to_string()
+    }
+}
+
+fn fmt_opt_i64(value: Option<i64>) -> String {
+    value.map(fmt_i64).unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_i64(value: i64) -> String {
+    let negative = value < 0;
+    let digits = value.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if negative { format!("-{out}") } else { out }
+}
+
+fn fmt_opt_usize(value: Option<usize>) -> String {
+    value
+        .map(|v| fmt_i64(v as i64))
+        .unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_opt_count_f64(value: Option<f64>) -> String {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| fmt_i64(v.round() as i64))
+        .unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_opt_pct(value: Option<f64>) -> String {
+    value.map(fmt_pct).unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_pct(value: f64) -> String {
+    if value.is_finite() {
+        format!("{:.1}%", value)
+    } else {
+        "Not available".to_string()
+    }
+}
+
+fn fmt_opt_signed_pct(value: Option<f64>) -> String {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{v:+.1}%"))
+        .unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_opt_pp(value: Option<f64>) -> String {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{v:+.2} pp"))
+        .unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_opt_probability(value: Option<f64>) -> String {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{:.1}%", v * 100.0))
+        .unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_opt_pctl(value: Option<f64>) -> String {
+    value.map(fmt_pctl).unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_opt_pctl_short(value: Option<f64>) -> String {
+    value.map(fmt_pctl).unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_wiki_pctl(value: Option<f64>, status: MetricStatus) -> String {
+    if value.is_some() {
+        return fmt_opt_pctl_short(value);
+    }
+    match status {
+        MetricStatus::Thin => "Limited history".to_string(),
+        MetricStatus::Missing => "Not available".to_string(),
+        MetricStatus::Suspect => "Check source".to_string(),
+        MetricStatus::Ok => MISSING.to_string(),
+    }
+}
+
+fn fmt_pctl(value: f64) -> String {
+    if !value.is_finite() {
+        return "Not available".to_string();
+    }
+    let rounded = value.round() as i64;
+    let suffix = if (11..=13).contains(&(rounded % 100)) {
+        "th"
+    } else {
+        match rounded % 10 {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        }
+    };
+    format!("{rounded}{suffix} percentile")
+}
+
+fn fmt_opt_ratio(value: Option<f64>) -> String {
+    value.map(fmt_ratio).unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_ratio(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value:.2}x")
+    } else {
+        "Not available".to_string()
+    }
+}
+
+fn fmt_opt_usd(value: Option<f64>) -> String {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| {
+            if v < 0.0 {
+                format!("-${:.2}", v.abs())
+            } else {
+                format!("${v:.2}")
+            }
+        })
+        .unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_opt_signed_usd(value: Option<f64>) -> String {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| {
+            if v < 0.0 {
+                format!("-${:.2}", v.abs())
+            } else {
+                format!("+${v:.2}")
+            }
+        })
+        .unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_opt_compact_usd(value: Option<f64>) -> String {
+    value
+        .map(fmt_compact_usd)
+        .unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_compact_usd(value: f64) -> String {
+    if !value.is_finite() {
+        return "Not available".to_string();
+    }
+    let abs = value.abs();
+    let (divisor, suffix) = if abs >= 1_000_000_000.0 {
+        (1_000_000_000.0, "B")
+    } else if abs >= 1_000_000.0 {
+        (1_000_000.0, "M")
+    } else if abs >= 1_000.0 {
+        (1_000.0, "K")
+    } else {
+        return format!("${}", fmt_i64(value.round() as i64)).replace("$-", "-$");
+    };
+    format!("${:.2}{suffix}", value / divisor).replace("$-", "-$")
+}
+
+fn fmt_opt_contracts(value: Option<f64>) -> String {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{} contracts", fmt_i64(v.round() as i64)))
+        .unwrap_or_else(|| MISSING.to_string())
+}
+
+pub(crate) fn fmt_timestamp(raw: &str) -> String {
+    if let Ok(value) = DateTime::parse_from_rfc3339(raw) {
+        return value
+            .with_timezone(&Utc)
+            .format("%d %b %Y, %H:%M UTC")
+            .to_string();
+    }
+    if let Ok(value) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        return value.format("%d %b %Y").to_string();
+    }
+    raw.to_string()
+}
+
+fn fmt_unix_timestamp(timestamp: i64) -> String {
+    DateTime::<Utc>::from_timestamp(timestamp, 0)
+        .map(|v| v.format("%d %b %Y, %H:%M UTC").to_string())
+        .unwrap_or_else(|| "Not available".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_finance_values_and_missing_states() {
+        assert_eq!(fmt_compact_usd(1_250_000.0), "$1.25M");
+        assert_eq!(fmt_compact_usd(-1_250_000.0), "-$1.25M");
+        assert_eq!(fmt_opt_signed_usd(Some(-2.29)), "-$2.29");
+        assert_eq!(fmt_opt_probability(Some(0.62)), "62.0%");
+        assert_eq!(fmt_opt_pp(Some(-2.4)), "-2.40 pp");
+        assert_eq!(fmt_opt_f64(Some(f64::NAN), 2), "Not available");
+        assert_eq!(fmt_opt_f64(None, 2), "Not reported");
+    }
+
+    #[test]
+    fn formats_percentile_suffixes_and_dates() {
+        for (value, expected) in [
+            (1.0, "1st"),
+            (2.0, "2nd"),
+            (3.0, "3rd"),
+            (11.0, "11th"),
+            (21.0, "21st"),
+            (92.0, "92nd"),
+        ] {
+            assert!(fmt_pctl(value).starts_with(expected));
+        }
+        assert_eq!(
+            fmt_timestamp("2026-02-14T15:30:00Z"),
+            "14 Feb 2026, 15:30 UTC"
+        );
+        assert_eq!(fmt_timestamp("2026-02-14"), "14 Feb 2026");
+        assert_eq!(
+            fmt_timestamp("2026-02-14T15:30:00+02:00"),
+            "14 Feb 2026, 13:30 UTC"
+        );
+    }
+
+    fn status_report() -> SyncStatusReport {
+        SyncStatusReport {
+            db_path: "test.db".to_string(),
+            tracked_tickers: 1,
+            synced_symbols: vec!["NVDA".to_string()],
+            cache_entries_total: 12,
+            cache_entries_active: 10,
+            has_custom_sec_user_agent: false,
+            has_custom_wiki_user_agent: false,
+            active_optional_sources: vec![],
+            quota_ledger: vec![],
+            source_errors: vec![],
+        }
+    }
+
+    #[test]
+    fn partial_sync_is_not_reported_as_success() {
+        let mut report = status_report();
+        report.source_errors.push(SourceErrorRecord::new(
+            "finnhub_quote",
+            "HTTP 429 for url (https://secret.example/query?key=secret)",
+        ));
+        let output = render_sync(&report);
+        assert!(output.contains("COMPLETED WITH WARNINGS"));
+        assert!(!output.contains("WATCHLIST UPDATE — COMPLETE\n"));
+        assert!(output.contains("Rate limit reached"));
+        assert!(output.contains("cached data is unchanged"));
+        assert!(output.contains("Next: cvc scan"));
+        assert!(!output.contains("secret.example"));
+    }
+
+    #[test]
+    fn empty_sync_and_status_have_clear_next_steps() {
+        let mut report = status_report();
+        report.tracked_tickers = 0;
+        report.synced_symbols.clear();
+        let sync = render_sync(&report);
+        assert!(sync.contains("watchlist is empty"));
+        assert!(sync.contains("cvc watch add NVDA"));
+        assert!(!sync.contains("COMPLETE"));
+
+        let status = render_status(&report, Path::new("test.db"));
+        assert!(status.contains("offline status; no source checks performed"));
+        assert!(status.contains("Finnhub               Not configured"));
+        assert!(status.contains("How to fix:"));
+        assert!(status.contains("FINNHUB_API_KEY"));
+        assert!(status.contains("cvc status --json"));
+    }
+
+    #[test]
+    fn empty_sync_still_reports_market_wide_source_failures() {
+        let mut report = status_report();
+        report.tracked_tickers = 0;
+        report.synced_symbols.clear();
+        report.source_errors.push(SourceErrorRecord::new(
+            "apewisdom",
+            "HTTP 500 for url (https://secret.example/query?key=secret)",
+        ));
+        let output = render_sync(&report);
+        assert!(output.contains("Market-wide snapshots were attempted"));
+        assert!(output.contains("Some market-wide updates failed"));
+        assert!(output.contains("ApeWisdom: Refresh failed"));
+        assert!(!output.contains("secret.example"));
+    }
+
+    #[test]
+    fn quote_keeps_its_timestamp_and_missing_insiders_are_not_zero() {
+        let quote = MarketQuoteStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-02-13T20:00:00Z".to_string()),
+            source: Some("finnhub".to_string()),
+            price_usd: Some(100.0),
+            change_usd: Some(1.0),
+            change_pct: Some(1.0),
+            high_usd: None,
+            low_usd: None,
+            open_usd: None,
+            prev_close_usd: Some(99.0),
+        };
+        let mut output = String::new();
+        append_market_quote(&mut output, &quote);
+        assert!(output.contains("MARKET [OK] · 13 Feb 2026, 20:00 UTC"));
+
+        output.clear();
+        append_insider_stats(
+            &mut output,
+            &crate::stats::compute_insider_stats(&[], false, 0),
+        );
+        assert!(output.contains("Activity           Not reported"));
+        assert!(output.contains("SEC CIK unresolved"));
+        assert!(!output.contains("Discretionary buys 0"));
+        assert!(!output.contains("10b5-1 sells       0"));
+    }
+
+    #[test]
+    fn scan_distinguishes_limited_history_from_missing_data() {
+        assert_eq!(fmt_wiki_pctl(None, MetricStatus::Thin), "Limited history");
+        assert_eq!(fmt_wiki_pctl(None, MetricStatus::Missing), "Not available");
+        assert_eq!(fmt_wiki_pctl(None, MetricStatus::Ok), "Not reported");
+    }
+
+    #[test]
+    fn scan_changes_are_formatted_without_raw_metric_names() {
+        let changes = ScanChanges {
+            previous_scan_utc: "2026-02-14T15:30:00Z".to_string(),
+            unchanged: false,
+            flags_added: vec!["wiki_attention_spike".to_string()],
+            flags_removed: vec![],
+            metric_deltas: std::collections::BTreeMap::from([
+                ("quote_price_usd".to_string(), -2.29),
+                ("wiki_percentile_90d".to_string(), 5.0),
+            ]),
+            market_odds_deltas_pp: std::collections::BTreeMap::from([(
+                "polymarket:contract".to_string(),
+                2.4,
+            )]),
+        };
+        let output = render_scan_changes(&changes);
+        assert!(output.contains("SINCE LAST SCAN · 14 Feb 2026, 15:30 UTC"));
+        assert!(output.contains("Wikipedia attention spike"));
+        assert!(output.contains("Price -$2.29"));
+        assert!(output.contains("Wikipedia 90d percentile +5.0 percentile points"));
+        assert!(output.contains("polymarket:contract YES +2.40 pp"));
+        assert!(!output.contains("wiki_attention_spike"));
+        assert!(!output.contains("quote_price_usd"));
+    }
+
+    #[test]
+    fn empty_watchlist_has_next_steps() {
+        let output = render_watchlist(&[]);
+        assert!(output.contains("Your watchlist is empty"));
+        assert!(output.contains("cvc watch add NVDA"));
+    }
+
+    #[test]
+    fn empty_market_search_distinguishes_no_matches_from_failed_sources() {
+        let output = render_markets("missing", &[], &[]);
+        assert!(output.contains("No active markets matched"));
+        assert!(output.contains("--venue all"));
+
+        let errors = [SourceErrorRecord::new("polymarket", "HTTP 500")];
+        let output = render_markets("missing", &[], &errors);
+        assert!(output.contains("the search was incomplete"));
+        assert!(output.contains("Polymarket: Refresh failed"));
+        assert!(!output.contains("No active markets matched"));
+    }
+
+    #[test]
+    fn command_hints_do_not_interpolate_shell_active_provider_fields() {
+        let markets = [PredictionMarketCandidate {
+            venue: "polymarket".to_string(),
+            external_id: "contract-1$(touch BAD)`whoami`".to_string(),
+            title: "Will BTC reach $100,000? $(touch BAD) `whoami`".to_string(),
+            yes_prob: Some(0.5),
+            volume_usd: Some(1_000.0),
+            end_date: None,
+            url: None,
+            matched_query: None,
+        }];
+        let output = render_markets("bitcoin", &markets, &[]);
+        let command = output
+            .lines()
+            .find(|line| line.trim_start().starts_with("cvc link "))
+            .expect("link command hint");
+        assert_eq!(
+            command.trim(),
+            "cvc link <SYMBOL> polymarket <CONTRACT_ID> \"<TITLE>\" --relation macro"
+        );
+        assert!(!command.contains('$'));
+        assert!(!command.contains('`'));
+        assert!(output.contains("Contract ID: contract-1$(touch BAD)`whoami`"));
+        assert!(output.contains("Will BTC reach $100,000? $(touch BAD) `whoami`"));
+    }
+
+    #[test]
+    fn filing_and_headline_sections_render_optional_source_urls() {
+        let filings = RecentFilingsStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: None,
+            items: Some(CompactTable::new(
+                &["date", "summary", "url"],
+                vec![vec![
+                    serde_json::json!("2026-12-04"),
+                    serde_json::json!(
+                        "8-K [5.02,9.01 | primary_html]: Officer change and exhibits"
+                    ),
+                    serde_json::json!("https://www.sec.gov/Archives/edgar/data/1/filing.htm"),
+                ]],
+            )),
+        };
+        let headlines = CompactTable::new(
+            &["id", "date", "source", "text", "url"],
+            vec![
+                vec![
+                    serde_json::json!("H1"),
+                    serde_json::json!("2026-12-04"),
+                    serde_json::json!("finnhub"),
+                    serde_json::json!("Example article"),
+                    serde_json::json!("https://example.com/article"),
+                ],
+                vec![
+                    serde_json::json!("H2"),
+                    serde_json::json!("2026-12-03"),
+                    serde_json::json!("yahoo"),
+                    serde_json::json!("Legacy article without a URL"),
+                    serde_json::Value::Null,
+                ],
+            ],
+        );
+
+        let mut output = String::new();
+        render_filings_and_headlines(&mut output, &filings, &headlines);
+        assert!(output.contains("8-K (Items 5.02, 9.01): Officer change and exhibits"));
+        assert_eq!(
+            human_filing_summary("8-K [2.02]: Beat estimates"),
+            "8-K (Items 2.02): Beat estimates"
+        );
+        assert!(!output.contains("primary_html"));
+        assert!(output.contains("    URL: https://www.sec.gov/Archives/edgar/data/1/filing.htm\n"));
+        assert!(output.contains("    URL: https://example.com/article\n"));
+        assert_eq!(output.matches("    URL: https://").count(), 2);
+        assert!(output.contains("Legacy article without a URL"));
+    }
+
+    #[test]
+    fn linked_market_section_renders_url_and_omits_legacy_missing_url() {
+        let mut market = LinkedMarketStats {
+            venue: "kalshi".into(),
+            external_id: "KXTEST".into(),
+            title: "Test contract".into(),
+            relation: "macro".into(),
+            yes_prob_pct: Some(50.0),
+            delta_24h_pp: None,
+            delta_7d_pp: None,
+            delta_14d_pp: None,
+            volume_usd: Some(20_000.0),
+            spread_pp: Some(2.0),
+            as_of_utc: None,
+            url: Some("https://kalshi.com/markets/kxtest".into()),
+        };
+        let stats = crate::stats::compute_prediction_markets_stats(std::slice::from_ref(&market));
+        let mut output = String::new();
+        render_prediction_markets(&mut output, &stats);
+        assert!(output.contains("    URL: https://kalshi.com/markets/kxtest\n"));
+
+        market.url = None;
+        let stats = crate::stats::compute_prediction_markets_stats(&[market]);
+        output.clear();
+        render_prediction_markets(&mut output, &stats);
+        assert!(!output.contains("https://"));
+    }
+
+    #[test]
+    fn translates_all_known_flags() {
+        for flag in [
+            "wiki_attention_spike",
+            "finra_short_top_decile",
+            "insider_cluster_buying",
+            "valuation_top_quintile_5y",
+        ] {
+            assert!(!human_flag(flag).contains('_'));
+        }
+    }
+}

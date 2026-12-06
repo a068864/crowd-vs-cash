@@ -39,6 +39,186 @@ impl CvcError {
             message: message.into(),
         }
     }
+
+    fn cli_message(&self) -> String {
+        match self {
+            Self::InvalidArg(message) => {
+                let message = message
+                    .replace("external_id", "contract ID")
+                    .replace("sort_by", "sort field");
+                format!(
+                    "{message}\n\nHow to fix:\n  Check the command arguments with cvc --help and retry."
+                )
+            }
+            Self::Source { source_name, message } => {
+                let source = source_label(source_name);
+                let status = source_http_status(message);
+                let lower = message.to_lowercase();
+                if is_missing_configuration(source_name, message) {
+                    format!(
+                        "{source} is not configured.\n\nHow to fix:\n  Add the provider credentials to ~/.crowd-vs-cash/.env, then retry.\n  Run cvc status to check optional sources."
+                    )
+                } else if status == Some(429) || lower.starts_with("rate limit") {
+                    format!(
+                        "{source} is temporarily rate-limiting requests. Cached data is unchanged.\n\nHow to fix:\n  Wait about a minute, then retry the command."
+                    )
+                } else if matches!(status, Some(401 | 403)) && source_uses_api_key(source_name) {
+                    format!(
+                        "{source} rejected the configured credentials.\n\nHow to fix:\n  Check the provider API key in ~/.crowd-vs-cash/.env, then retry."
+                    )
+                } else if matches!(status, Some(401 | 403)) {
+                    format!(
+                        "{source} rejected the request. Cached data is unchanged.\n\nHow to fix:\n  Retry later. If the problem continues, check the source's access requirements and run with CVC_LOG=debug for technical details."
+                    )
+                } else if status == Some(404)
+                    && source_name.to_ascii_lowercase().starts_with("seeking_alpha")
+                {
+                    format!(
+                        "The {source} RSS feed was not found. Cached data is unchanged.\n\nHow to fix:\n  Retry later. To disable this optional source, set CVC_ENABLE_SEEKING_ALPHA=false."
+                    )
+                } else if status == Some(404) && source_uses_contract_id(source_name) {
+                    format!(
+                        "{source} could not find the requested item.\n\nHow to fix:\n  Check the contract ID, then retry."
+                    )
+                } else if status == Some(404) {
+                    format!(
+                        "{source} could not find the requested data.\n\nHow to fix:\n  Check the symbol or search terms, then retry."
+                    )
+                } else if status.is_none()
+                    && (lower.starts_with("failed parsing")
+                        || lower.starts_with("response json")
+                        || lower.starts_with("response xml"))
+                {
+                    format!(
+                        "{source} returned an unexpected response format. Cached data is unchanged.\n\nHow to fix:\n  Retry later or update cvc."
+                    )
+                } else {
+                    format!(
+                        "Could not refresh {source}. Available cached data is unchanged.\n\nHow to fix:\n  Check your internet or proxy connection, then retry.\n  Run cvc status to review local data and optional sources."
+                    )
+                }
+            }
+            Self::Db(error) if error.to_string().to_lowercase().contains("locked") => {
+                "The local database is in use.\n\nHow to fix:\n  Close other running cvc commands, then retry.".to_string()
+            }
+            Self::Db(_) => {
+                "Could not access the local database.\n\nHow to fix:\n  Close other cvc commands, check that the data directory is writable, then retry.".to_string()
+            }
+            Self::LockPoisoned => {
+                "An internal database operation was interrupted. No remote data was changed.\n\nHow to fix:\n  Retry the command.".to_string()
+            }
+            Self::Join(_) => {
+                "A background operation was interrupted. No remote data was changed.\n\nHow to fix:\n  Retry the command.".to_string()
+            }
+            Self::Http(_) => {
+                "Could not reach a data provider. Cached data is unchanged.\n\nHow to fix:\n  Check your internet or proxy connection, then retry.".to_string()
+            }
+            Self::Json(_) => {
+                "A provider returned an unexpected response format. Cached data is unchanged.\n\nHow to fix:\n  Retry later or update cvc.".to_string()
+            }
+            Self::Io(_) => {
+                "Could not read or write a local file.\n\nHow to fix:\n  Check the file path and directory permissions, then retry.".to_string()
+            }
+        }
+    }
+}
+
+/// Renders actionable CLI text without changing the machine-facing `Display` messages used by MCP.
+pub fn render_cli_error(error: &anyhow::Error) -> String {
+    error.downcast_ref::<CvcError>().map(CvcError::cli_message).unwrap_or_else(|| {
+        "The command could not be completed.\n\nHow to fix:\n  Retry the command. If the problem continues, run with CVC_LOG=debug for technical details.".to_string()
+    })
+}
+
+/// Short, actionable wording for non-fatal source warnings in human output.
+pub fn format_source_warning(source: &str, message: &str) -> String {
+    let label = source_label(source);
+    let message = sanitize_error_message(message);
+    let status = source_http_status(&message);
+    let lower = message.to_lowercase();
+    if is_missing_configuration(source, &message) {
+        format!("{label}: Not configured. Add the provider credentials to ~/.crowd-vs-cash/.env.")
+    } else if status == Some(429) || lower.starts_with("rate limit") {
+        format!(
+            "{label}: Rate limit reached. Wait about a minute and retry; cached data is unchanged."
+        )
+    } else if matches!(status, Some(401 | 403)) && source_uses_api_key(source) {
+        format!("{label}: Credentials rejected. Check the provider API key, then retry.")
+    } else if matches!(status, Some(401 | 403)) {
+        format!(
+            "{label}: Request rejected. Retry later; cached data is unchanged. Check the source's access requirements if the problem continues."
+        )
+    } else if status == Some(404) && source.to_ascii_lowercase().starts_with("seeking_alpha") {
+        format!(
+            "{label}: RSS feed not found. Retry later, or set CVC_ENABLE_SEEKING_ALPHA=false; cached data is unchanged."
+        )
+    } else if status == Some(404) && source_uses_contract_id(source) {
+        format!("{label}: Item not found. Check the contract ID, then retry.")
+    } else if status == Some(404) {
+        format!("{label}: Data not found. Check the symbol or search terms, then retry.")
+    } else if status.is_none()
+        && (lower.starts_with("failed parsing")
+            || lower.starts_with("response json")
+            || lower.starts_with("response xml"))
+    {
+        format!(
+            "{label}: Unexpected response format. Retry later or update cvc; cached data is unchanged."
+        )
+    } else {
+        format!(
+            "{label}: Refresh failed. Check the connection and retry; cached data is unchanged."
+        )
+    }
+}
+
+fn source_http_status(message: &str) -> Option<u16> {
+    message
+        .strip_prefix("HTTP ")?
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn is_missing_configuration(source: &str, message: &str) -> bool {
+    source_uses_api_key(source) && message.eq_ignore_ascii_case("FINNHUB_API_KEY not configured")
+}
+
+fn source_uses_contract_id(source: &str) -> bool {
+    let source = source.to_ascii_lowercase();
+    source.starts_with("polymarket") || source.starts_with("kalshi")
+}
+
+fn source_uses_api_key(source: &str) -> bool {
+    source.to_ascii_lowercase().starts_with("finnhub")
+}
+
+fn source_label(source: &str) -> String {
+    let lower = source.to_lowercase();
+    let label = if lower.starts_with("finnhub") {
+        "Finnhub"
+    } else if lower.starts_with("wikipedia") {
+        "Wikipedia"
+    } else if lower.starts_with("cftc") {
+        "CFTC"
+    } else if lower.starts_with("finra") {
+        "FINRA"
+    } else if lower.starts_with("polymarket") {
+        "Polymarket"
+    } else if lower.starts_with("kalshi") {
+        "Kalshi"
+    } else if lower.starts_with("apewisdom") {
+        "ApeWisdom"
+    } else if lower.starts_with("google_news") {
+        "Google News"
+    } else if lower.starts_with("seeking_alpha") {
+        "Seeking Alpha"
+    } else if lower.starts_with("sec") || lower.starts_with("edgar") {
+        "SEC EDGAR"
+    } else {
+        source
+    };
+    label.to_string()
 }
 
 pub type Result<T> = std::result::Result<T, CvcError>;
@@ -81,5 +261,128 @@ fn sanitize_error_message(raw: &str) -> String {
         t
     } else {
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cli_message(error: CvcError) -> String {
+        render_cli_error(&anyhow::Error::new(error))
+    }
+
+    #[test]
+    fn source_errors_have_recovery_without_changing_display_contract() {
+        let error = CvcError::source(
+            "finnhub_quote",
+            "HTTP 429 for url (https://secret.example/query?key=secret)",
+        );
+        assert_eq!(
+            error.to_string(),
+            "source error (finnhub_quote): HTTP 429 for url (https://secret.example/query?key=secret)"
+        );
+        let output = cli_message(error);
+        assert!(output.contains("Finnhub is temporarily rate-limiting requests"));
+        assert!(output.contains("Wait about a minute"));
+        assert!(!output.contains("secret.example"));
+    }
+
+    #[test]
+    fn invalid_arguments_and_source_warnings_use_plain_language() {
+        let output = cli_message(CvcError::InvalidArg(
+            "external_id must contain ASCII characters".to_string(),
+        ));
+        assert!(output.contains("contract ID"));
+        assert!(!output.contains("external_id"));
+
+        let warning = format_source_warning(
+            "finnhub_quote",
+            "HTTP 500 for url (https://secret.example/query?key=secret)",
+        );
+        assert_eq!(
+            warning,
+            "Finnhub: Refresh failed. Check the connection and retry; cached data is unchanged."
+        );
+        assert!(!warning.contains("secret.example"));
+    }
+
+    #[test]
+    fn credential_advice_is_limited_to_api_key_sources() {
+        let finnhub = cli_message(CvcError::source("finnhub_quote", "HTTP 401"));
+        assert!(finnhub.contains("API key"));
+
+        let sec = cli_message(CvcError::source("sec", "HTTP 403"));
+        assert!(sec.contains("SEC EDGAR rejected the request"));
+        assert!(!sec.contains("API key"));
+        assert!(!sec.contains("credentials"));
+
+        let warning = format_source_warning("wikipedia", "HTTP 403");
+        assert_eq!(
+            warning,
+            "Wikipedia: Request rejected. Retry later; cached data is unchanged. Check the source's access requirements if the problem continues."
+        );
+        assert!(!warning.contains("API key"));
+    }
+
+    #[test]
+    fn provider_response_text_does_not_change_error_category() {
+        let warning = format_source_warning("sec", "HTTP 404: not configured");
+        assert!(warning.starts_with("SEC EDGAR: Data not found."));
+        assert!(!warning.contains("credentials"));
+
+        let error = cli_message(CvcError::source("sec", "HTTP 404: not configured"));
+        assert!(error.contains("could not find the requested data"));
+        assert!(!error.contains("credentials"));
+
+        let warning = format_source_warning("wikipedia", "HTTP 500: rate limit exceeded");
+        assert!(warning.starts_with("Wikipedia: Refresh failed."));
+        assert!(!warning.contains("Rate limit reached"));
+    }
+
+    #[test]
+    fn contract_id_404_advice_is_limited_to_market_venues() {
+        let warning = format_source_warning("wikipedia", "HTTP 404");
+        assert_eq!(
+            warning,
+            "Wikipedia: Data not found. Check the symbol or search terms, then retry."
+        );
+        assert!(!warning.contains("contract ID"));
+
+        let error = cli_message(CvcError::source("edgar", "HTTP 404"));
+        assert!(error.contains("Check the symbol or search terms"));
+        assert!(!error.contains("contract ID"));
+
+        let warning = format_source_warning("polymarket", "HTTP 404");
+        assert_eq!(
+            warning,
+            "Polymarket: Item not found. Check the contract ID, then retry."
+        );
+    }
+
+    #[test]
+    fn seeking_alpha_404_has_feed_specific_recovery() {
+        let warning = format_source_warning("seeking_alpha", "HTTP 404");
+        assert_eq!(
+            warning,
+            "Seeking Alpha: RSS feed not found. Retry later, or set CVC_ENABLE_SEEKING_ALPHA=false; cached data is unchanged."
+        );
+        assert!(!warning.contains("contract ID"));
+
+        let error = cli_message(CvcError::source("seeking_alpha", "HTTP 404"));
+        assert!(error.contains("RSS feed was not found"));
+        assert!(error.contains("CVC_ENABLE_SEEKING_ALPHA=false"));
+        assert!(!error.contains("contract ID"));
+    }
+
+    #[test]
+    fn missing_credentials_name_the_configuration_file() {
+        let output = cli_message(CvcError::source(
+            "finnhub_quote",
+            "FINNHUB_API_KEY not configured",
+        ));
+        assert!(output.contains("Finnhub is not configured"));
+        assert!(output.contains("~/.crowd-vs-cash/.env"));
+        assert!(output.contains("cvc status"));
     }
 }

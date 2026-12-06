@@ -6,7 +6,7 @@ use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::service::CvcService;
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() {
     // Always write logs to stderr so stdout remains pure JSON-RPC in `cvc mcp` mode
     let filter = EnvFilter::try_from_env("CVC_LOG").unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt()
@@ -15,7 +15,16 @@ async fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .init();
 
+    if let Err(error) = run().await {
+        tracing::debug!(?error, "command failed");
+        eprintln!("{}", crowd_vs_cash::error::render_cli_error(&error));
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    cli.validate()?;
     let config = AppConfig::load();
     let service = CvcService::new(config).await?;
     run_cli(cli, service).await

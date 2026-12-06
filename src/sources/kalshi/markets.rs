@@ -245,6 +245,7 @@ pub async fn fetch_market_quote(
         .and_then(|et| et.split('-').next())
         .or_else(|| market_ticker.split('-').next())
         .unwrap_or(market_ticker);
+    let url = kalshi_market_url(Some(mkt.event_ticker.as_deref().unwrap_or(series_ticker)));
 
     let now_sec = Utc::now().timestamp();
     let start_sec = now_sec - 20 * 86_400;
@@ -289,6 +290,7 @@ pub async fn fetch_market_quote(
         delta_24h,
         delta_7d,
         delta_14d,
+        url,
     })
 }
 
@@ -466,10 +468,11 @@ fn kalshi_market_to_candidate(m: KalshiMarket, fallback_title: &str) -> Predicti
     };
     let prob = extract_kalshi_prob(&m);
     let volume_usd = extract_kalshi_volume(&m).map(crate::stats::round2);
-    let url = m
-        .event_ticker
-        .as_deref()
-        .map(|et| format!("https://kalshi.com/markets/{}", et.to_lowercase()));
+    let url = kalshi_market_url(
+        m.event_ticker
+            .as_deref()
+            .or_else(|| m.ticker.split('-').next()),
+    );
     PredictionMarketCandidate {
         venue: "kalshi".to_string(),
         external_id: m.ticker,
@@ -480,6 +483,13 @@ fn kalshi_market_to_candidate(m: KalshiMarket, fallback_title: &str) -> Predicti
         url,
         matched_query: None,
     }
+}
+
+fn kalshi_market_url(event_or_series: Option<&str>) -> Option<String> {
+    event_or_series
+        .map(str::trim)
+        .filter(|ticker| !ticker.is_empty())
+        .map(|ticker| format!("https://kalshi.com/markets/{}", ticker.to_lowercase()))
 }
 
 fn extract_kalshi_volume(m: &KalshiMarket) -> Option<f64> {
@@ -560,4 +570,30 @@ pub fn parse_kalshi_candle_deltas(
         lookup(now_sec - 7 * 86_400, 3 * 86_400),
         lookup(now_sec - 14 * 86_400, 3 * 86_400),
     )
+}
+
+#[cfg(test)]
+mod source_url_tests {
+    use super::parse_kalshi_markets_json;
+
+    #[test]
+    fn market_urls_use_event_or_series_ticker_and_allow_missing_metadata() {
+        let with_event = parse_kalshi_markets_json(
+            r#"{"markets":[{"ticker":"KXFED-26DEC-T4.25","event_ticker":"KXFED-26DEC"}]}"#,
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            with_event[0].url.as_deref(),
+            Some("https://kalshi.com/markets/kxfed-26dec")
+        );
+
+        let series_only =
+            parse_kalshi_markets_json(r#"{"markets":[{"ticker":"KXFED-26DEC-T4.25"}]}"#, "")
+                .unwrap();
+        assert_eq!(
+            series_only[0].url.as_deref(),
+            Some("https://kalshi.com/markets/kxfed")
+        );
+    }
 }

@@ -1,86 +1,210 @@
+use std::io::{self, IsTerminal, Write as _};
+
 use clap::{Parser, Subcommand};
 
+use crate::cli_output as output;
+use crate::error::CvcError;
 use crate::service::CvcService;
+
+const SORT_FIELDS: &[&str] = &[
+    "flag_count",
+    "wiki_pct_desc",
+    "news_vel_desc",
+    "short_pct_desc",
+    "insider_buys_desc",
+    "odds_move_desc",
+    "analyst_buy_desc",
+    "analyst_buy_asc",
+    "pe_asc",
+    "fcf_yield_desc",
+];
 
 #[derive(Debug, Parser)]
 #[command(
     name = "cvc",
     version,
-    about = "Crowd vs. Cash — Contrarian investing data engine (stdio MCP server + CLI)"
+    about = "Compare market attention with real-money positioning for US stocks",
+    after_help = "Get started:\n  cvc watch add NVDA\n  cvc sync NVDA\n  cvc analyze NVDA\n\nEveryday commands:\n  watch add/list/remove   Manage your local watchlist\n  sync                    Update cached watchlist data\n  scan                    Compare cached watchlist signals\n  analyze                 Inspect one company\n  search-markets          Find prediction markets\n  macro                   Review US macro positioning\n\nUse --json on research commands for machine-readable output.\nRun cvc <COMMAND> --help for arguments and examples."
 )]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
 }
 
+impl Cli {
+    /// Validate values before opening the database or making network requests.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        match &self.command {
+            Commands::Scan { sort_by, limit, .. } => {
+                let sort_by = normalize_sort(sort_by);
+                if !SORT_FIELDS.contains(&sort_by.as_str()) {
+                    return Err(CvcError::InvalidArg(format!(
+                        "Unsupported sort field '{sort_by}'. Choose: {}",
+                        SORT_FIELDS.join(", ")
+                    )));
+                }
+                validate_limit("scan", *limit, 100)?;
+            }
+            Commands::SearchMarkets { venue, limit, .. } => {
+                if !matches!(
+                    venue.to_lowercase().as_str(),
+                    "all" | "polymarket" | "kalshi"
+                ) {
+                    return Err(CvcError::InvalidArg(format!(
+                        "Unsupported venue '{venue}'. Choose all, polymarket, or kalshi."
+                    )));
+                }
+                validate_limit("search-markets", *limit, 30)?;
+            }
+            Commands::Link {
+                venue, relation, ..
+            } => {
+                if !matches!(venue.to_lowercase().as_str(), "polymarket" | "kalshi") {
+                    return Err(CvcError::InvalidArg(format!(
+                        "Unsupported venue '{venue}'. Choose polymarket or kalshi."
+                    )));
+                }
+                if !matches!(
+                    relation.to_lowercase().as_str(),
+                    "bullish" | "bearish" | "macro"
+                ) {
+                    return Err(CvcError::InvalidArg(format!(
+                        "Unsupported relation '{relation}'. Choose bullish, bearish, or macro."
+                    )));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn validate_limit(command: &str, limit: usize, max: usize) -> crate::error::Result<()> {
+    if !(1..=max).contains(&limit) {
+        return Err(CvcError::InvalidArg(format!(
+            "Invalid --limit {limit} for {command}. Choose a value from 1 to {max}."
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_sort(sort_by: &str) -> String {
+    if sort_by.eq_ignore_ascii_case("flag-count") {
+        "flag_count".to_string()
+    } else {
+        sort_by.to_lowercase()
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Run as an MCP server over stdio (for Antigravity, Claude Code, Codex, Cursor, Gemini CLI)
+    /// Advanced: connect cvc to an AI assistant using MCP over stdio
+    #[command(
+        after_help = "Standard output is reserved for JSON-RPC messages. Logs use stderr.\nSee README.md for assistant setup instructions."
+    )]
     Mcp,
 
     /// Fetch and display a factual contrarian dossier for a US stock
+    #[command(
+        after_help = "Example:\n  cvc analyze NVDA\n  cvc analyze NVDA --refresh\n  cvc analyze NVDA --json"
+    )]
     Analyze {
+        /// US ticker symbol, such as NVDA, TSLA, or AAPL
         symbol: String,
+        /// Bypass cached data and refresh upstream sources
         #[arg(long)]
         refresh: bool,
+        /// Print the unchanged structured dossier for scripts
         #[arg(long)]
         json: bool,
     },
 
-    /// Scan all cached watchlist tickers sorted by an objective empirical metric
+    /// Rank cached watchlist companies by an empirical metric
+    #[command(
+        after_help = "Sort fields:\n  flag_count (default; alias: flag-count)\n  wiki_pct_desc, news_vel_desc, short_pct_desc\n  insider_buys_desc, odds_move_desc\n  analyst_buy_desc, analyst_buy_asc, pe_asc, fcf_yield_desc\n\nExample:\n  cvc scan --sort-by insider_buys_desc --limit 10"
+    )]
     Scan {
-        #[arg(long, default_value = "flag_count")]
+        /// Sort field; see the list below
+        #[arg(long, default_value = "flag_count", value_name = "FIELD")]
         sort_by: String,
-        #[arg(long, default_value_t = 25)]
+        /// Maximum rows to show (1-100)
+        #[arg(long, default_value_t = 25, value_name = "N")]
         limit: usize,
+        /// Print structured rows for scripts
         #[arg(long)]
         json: bool,
     },
 
     /// Search live Polymarket and Kalshi markets
+    #[command(
+        after_help = "Examples:\n  cvc search-markets \"Fed rate cut\"\n  cvc search-markets NVDA --venue polymarket --limit 5"
+    )]
     SearchMarkets {
+        /// Ticker, company, topic, or Kalshi series prefix
         query: String,
-        #[arg(long, default_value = "all")]
+        /// Venue filter: all, polymarket, or kalshi
+        #[arg(long, default_value = "all", value_name = "VENUE")]
         venue: String,
-        #[arg(long, default_value_t = 10)]
+        /// Maximum matches to show (1-30)
+        #[arg(long, default_value_t = 10, value_name = "N")]
         limit: usize,
+        /// Print structured markets and source_errors for scripts
         #[arg(long)]
         json: bool,
     },
 
     /// Link a Polymarket or Kalshi contract to a ticker
+    #[command(
+        after_help = "Example:\n  cvc link NVDA polymarket CONTRACT_ID \"Market title\" --relation macro\n\nRedirected output remains JSON for compatibility; use --json to request it explicitly."
+    )]
     Link {
+        /// US ticker symbol to associate with the market
         symbol: String,
+        /// Prediction-market venue: polymarket or kalshi
         venue: String,
+        /// Contract ID from cvc search-markets
         external_id: String,
+        /// Human-readable market title
         title: String,
-        #[arg(long, default_value = "macro")]
+        /// YES-outcome relation to the ticker: bullish, bearish, or macro
+        #[arg(long, default_value = "macro", value_name = "RELATION")]
         relation: String,
+        /// Print structured link, initial_snapshot, and source_errors
+        #[arg(long)]
+        json: bool,
     },
 
-    /// Manage the local SQLite watchlist
+    /// Manage the local watchlist
     Watch {
         #[command(subcommand)]
         action: WatchAction,
     },
 
-    /// Display US macro prediction-market probabilities, CFTC COT positioning, and macro headlines
+    /// Display macro prediction markets, CFTC positioning, and headlines
     Macro {
+        /// Bypass cached data and refresh upstream sources
         #[arg(long)]
         refresh: bool,
+        /// Print the unchanged structured macro report
         #[arg(long)]
         json: bool,
     },
 
-    /// Batch-refresh watchlist caches; explicit new symbols are added to the watchlist
+    /// Update watchlist caches using normal cache expiry; new symbols are added
+    #[command(
+        after_help = "Examples:\n  cvc sync                 Update the existing watchlist\n  cvc sync NVDA AAPL       Add or update specific companies\n\nThis respects cache TTLs. Use analyze --refresh or macro --refresh to bypass them."
+    )]
     Sync {
+        /// Optional ticker symbols; defaults to the existing watchlist
         symbols: Vec<String>,
+        /// Print the unchanged structured sync report
         #[arg(long)]
         json: bool,
     },
 
-    /// Show local SQLite filename, cache stats, and configured headers/keys without network calls
+    /// Show local storage, cache statistics, and source configuration offline
     Status {
+        /// Print the unchanged structured status report
         #[arg(long)]
         json: bool,
     },
@@ -88,21 +212,38 @@ pub enum Commands {
 
 #[derive(Debug, Subcommand)]
 pub enum WatchAction {
+    /// Add a company or refresh its company identifiers
     Add {
+        /// US ticker symbol, such as NVDA
         symbol: String,
-        #[arg(long)]
+        /// Optional Wikipedia article slug, such as Nvidia or Apple_Inc.
+        #[arg(long, value_name = "SLUG")]
         wiki_slug: Option<String>,
+        /// Print the unchanged structured ticker record
+        #[arg(long)]
+        json: bool,
     },
+    /// Remove a ticker and permanently delete its linked local history
     Remove {
+        /// US ticker symbol to remove
         symbol: String,
+        /// Skip the interactive confirmation
+        #[arg(long)]
+        yes: bool,
+        /// Print the unchanged structured removal result without prompting
+        #[arg(long)]
+        json: bool,
     },
+    /// Show all companies on the watchlist
     List {
+        /// Print structured ticker records for scripts
         #[arg(long)]
         json: bool,
     },
 }
 
 pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
+    cli.validate()?;
     match cli.command {
         Commands::Mcp => crate::mcp::run_stdio_server(service).await,
         Commands::Analyze {
@@ -114,7 +255,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&d)?);
             } else {
-                print_dossier(&d);
+                print_human(&output::render_dossier(&d));
             }
             Ok(())
         }
@@ -123,53 +264,12 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             limit,
             json,
         } => {
+            let sort_by = normalize_sort(&sort_by);
             let rows = service.scan_watchlist(&sort_by, limit).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
-            } else if rows.is_empty() {
-                println!("Watchlist is empty. Run `cvc watch add NVDA` or `cvc analyze NVDA`.");
             } else {
-                println!(
-                    "{:<8} {:<6} {:<9} {:<9} {:<9} {:<11} {:<9} {:<8} ACTIVE_FLAGS",
-                    "SYMBOL",
-                    "FLAGS",
-                    "WIKI_PCT",
-                    "NEWS_PCT",
-                    "SHORT_PCT",
-                    "BUY_USD",
-                    "ANALYST%",
-                    "PE"
-                );
-                for r in rows {
-                    println!(
-                        "{:<8} {:<6} {:<9} {:<9} {:<9} {:<11} {:<9} {:<8} {}",
-                        r.symbol,
-                        r.flag_count,
-                        r.wiki_90d_pctl
-                            .map(|v| format!("{v:.1}"))
-                            .unwrap_or_else(|| "-".into()),
-                        r.news_vel_90d_pctl
-                            .map(|v| format!("{v:.1}"))
-                            .unwrap_or_else(|| "-".into()),
-                        r.finra_short_90d_pctl
-                            .map(|v| format!("{v:.1}"))
-                            .unwrap_or_else(|| "-".into()),
-                        r.insider_discretionary_buys_usd_90d
-                            .map(|v| format!("${v:.0}"))
-                            .unwrap_or_else(|| "-".into()),
-                        r.analyst_buy_pct
-                            .map(|v| format!("{v:.1}"))
-                            .unwrap_or_else(|| "-".into()),
-                        r.pe_ttm
-                            .map(|v| format!("{v:.1}"))
-                            .unwrap_or_else(|| "-".into()),
-                        if r.empirical_flags.is_empty() {
-                            "-".to_string()
-                        } else {
-                            r.empirical_flags.join(",")
-                        }
-                    );
-                }
+                print_human(&output::render_scan(&rows, &sort_by));
             }
             Ok(())
         }
@@ -191,20 +291,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                     }))?
                 );
             } else {
-                for m in markets {
-                    let via = m
-                        .matched_query
-                        .as_deref()
-                        .map(|q| format!(" | via={q}"))
-                        .unwrap_or_default();
-                    println!(
-                        "[{}] {} | id={} | YES={:?} | vol={:?}{via}",
-                        m.venue, m.title, m.external_id, m.yes_prob, m.volume_usd
-                    );
-                }
-                for e in errors {
-                    eprintln!("warning ({}): {}", e.source, e.message);
-                }
+                print_human(&output::render_markets(&query, &markets, &errors));
             }
             Ok(())
         }
@@ -214,35 +301,58 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             external_id,
             title,
             relation,
+            json,
         } => {
             let (link, snap, errors) = service
                 .link_prediction_market(&symbol, &venue, &external_id, &title, &relation)
                 .await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "link": link,
-                    "initial_snapshot": snap,
-                    "source_errors": errors
-                }))?
-            );
-            Ok(())
-        }
-        Commands::Watch { action } => match action {
-            WatchAction::Add { symbol, wiki_slug } => {
-                let rec = service.add_or_update_ticker(&symbol, wiki_slug).await?;
-                println!("{}", serde_json::to_string_pretty(&rec)?);
-                Ok(())
-            }
-            WatchAction::Remove { symbol } => {
-                let removed = service.remove_ticker(&symbol).await?;
+            if json || !io::stdout().is_terminal() {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
-                        "symbol": symbol.to_uppercase(),
-                        "removed": removed
+                        "link": link,
+                        "initial_snapshot": snap,
+                        "source_errors": errors
                     }))?
                 );
+            } else {
+                print_human(&output::render_link(&link, snap.as_ref(), &errors));
+            }
+            Ok(())
+        }
+        Commands::Watch { action } => match action {
+            WatchAction::Add {
+                symbol,
+                wiki_slug,
+                json,
+            } => {
+                let rec = service.add_or_update_ticker(&symbol, wiki_slug).await?;
+                if json || !io::stdout().is_terminal() {
+                    println!("{}", serde_json::to_string_pretty(&rec)?);
+                } else {
+                    print_human(&output::render_watch_added(&rec));
+                }
+                Ok(())
+            }
+            WatchAction::Remove { symbol, yes, json } => {
+                let interactive = !json && io::stdin().is_terminal() && io::stdout().is_terminal();
+                if interactive && !yes && !confirm_remove(&symbol)? {
+                    print_human("Removal cancelled. No local data was changed.\n");
+                    return Ok(());
+                }
+                let removed = service.remove_ticker(&symbol).await?;
+                if json || !io::stdout().is_terminal() {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "symbol": symbol.to_uppercase(),
+                            "removed": removed
+                        }))?
+                    );
+                } else {
+                    let symbol = symbol.trim().trim_start_matches('$').to_uppercase();
+                    print_human(&output::render_watch_removed(&symbol, removed));
+                }
                 Ok(())
             }
             WatchAction::List { json } => {
@@ -250,15 +360,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&list)?);
                 } else {
-                    for t in list {
-                        println!(
-                            "{:<8} {:<24} cik={:<10} wiki={}",
-                            t.symbol,
-                            t.name,
-                            t.cik.as_deref().unwrap_or("-"),
-                            t.wiki_slug.as_deref().unwrap_or("-")
-                        );
-                    }
+                    print_human(&output::render_watchlist(&list));
                 }
                 Ok(())
             }
@@ -268,456 +370,69 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
-                println!("=== Macro Regime ({}) ===", r.as_of_utc);
-                println!("Polymarket ({} markets):", r.polymarket_macro.len());
-                for m in r.polymarket_macro.iter().take(5) {
-                    println!("  - {} | YES={:?}", m.title, m.yes_prob);
-                }
-                println!("Kalshi ({} markets):", r.kalshi_macro.len());
-                for m in r.kalshi_macro.iter().take(5) {
-                    println!("  - {} ({}) | YES={:?}", m.title, m.external_id, m.yes_prob);
-                }
-                println!(
-                    "CFTC COT speculative positioning ({} contracts):",
-                    r.cftc_macro_cot.len()
-                );
-                for c in &r.cftc_macro_cot {
-                    println!(
-                        "  - {} ({}) [{:?}] | net {} ({}% OI) | 4w chg {} | {} pctl 52w (n={})",
-                        c.market_name,
-                        c.as_of.as_deref().unwrap_or("-"),
-                        c.status,
-                        fmt_opt_f64(c.noncomm_net_contracts, 0),
-                        fmt_opt_f64(c.noncomm_net_pct_oi, 2),
-                        fmt_opt_f64(c.noncomm_net_4w_change_contracts, 0),
-                        fmt_opt_pctl(c.percentile_52w),
-                        c.sample_weeks
-                    );
-                }
-                println!("Macro Headlines ({}):", r.macro_headlines.len());
-                for h in r.macro_headlines.iter().take(5) {
-                    println!("  - {} [{}] {}", h.date, h.source, h.text);
-                }
+                print_human(&output::render_macro(&r));
             }
             Ok(())
         }
         Commands::Sync { symbols, json } => {
-            let sym_opt = if symbols.is_empty() {
-                None
-            } else {
-                Some(symbols)
-            };
-            let report = Box::pin(service.sync_and_status(sym_opt, false)).await?;
+            let r = service
+                .sync_and_status(
+                    if symbols.is_empty() {
+                        None
+                    } else {
+                        Some(symbols)
+                    },
+                    false,
+                )
+                .await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
-                println!(
-                    "Synced {} symbols ({} total tracked). Cache: {}/{} active.",
-                    report.synced_symbols.len(),
-                    report.tracked_tickers,
-                    report.cache_entries_active,
-                    report.cache_entries_total
-                );
+                print_human(&output::render_sync(&r));
             }
             Ok(())
         }
         Commands::Status { json } => {
-            let report = Box::pin(service.sync_and_status(None, true)).await?;
+            let r = service.sync_and_status(None, true).await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
-                println!("DB File: {}", report.db_path);
-                println!("Tracked Tickers: {}", report.tracked_tickers);
-                println!(
-                    "Cache: {} active / {} total",
-                    report.cache_entries_active, report.cache_entries_total
-                );
-                println!(
-                    "Custom User-Agents: SEC={}, Wiki={}",
-                    report.has_custom_sec_user_agent, report.has_custom_wiki_user_agent
-                );
-                println!(
-                    "Active Optional Sources: {:?}",
-                    report.active_optional_sources
-                );
+                print_human(&output::render_status(&r, &service.config.db_path));
             }
             Ok(())
         }
     }
 }
 
-fn print_dossier(d: &crate::service::TickerDossier) {
-    println!("=== {} ({}) [{}] ===", d.symbol, d.name, d.schema);
-    println!(
-        "Flags: {}",
-        if d.empirical_flags.is_empty() {
-            "none".to_string()
+fn confirm_remove(symbol: &str) -> io::Result<bool> {
+    print!(
+        "Remove {symbol} from your watchlist?\n\
+         This permanently deletes its local metrics, dossier history, and linked prediction markets. [y/N] "
+    );
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+fn print_human(text: &str) {
+    let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    if !color {
+        print!("{text}");
+        return;
+    }
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("Data status: READY") || line.starts_with("WATCHLIST UPDATE — COMPLETE")
+        {
+            print!("\x1b[32m{line}\x1b[0m");
+        } else if line.starts_with("Data status: PARTIAL")
+            || line.starts_with("WATCHLIST UPDATE — COMPLETED WITH WARNINGS")
+            || line.starts_with("SOURCE WARNINGS")
+        {
+            print!("\x1b[33m{line}\x1b[0m");
         } else {
-            d.empirical_flags.join(", ")
+            print!("{line}");
         }
-    );
-    if let Some(ch) = &d.changes_since_last_scan {
-        if ch.unchanged {
-            println!("Since last scan ({}): unchanged", ch.previous_scan_utc);
-        } else {
-            println!(
-                "Since last scan ({}): +flags {:?} | -flags {:?} | deltas {:?}",
-                ch.previous_scan_utc, ch.flags_added, ch.flags_removed, ch.metric_deltas
-            );
-        }
-    }
-    let q = &d.market_context.quote;
-    if let Some(price) = q.price_usd {
-        println!(
-            "Quote ({}, {}): ${:.2} | chg {} ({}%) | prev close {}",
-            q.source.as_deref().unwrap_or("-"),
-            q.as_of.as_deref().unwrap_or("-"),
-            price,
-            fmt_opt_f64(q.change_usd, 2),
-            fmt_opt_f64(q.change_pct, 2),
-            fmt_opt_f64(q.prev_close_usd, 2),
-        );
-    }
-    let v = &d.market_context.valuation;
-    println!(
-        "Valuation [{:?}] ({}): P/E {} ({} 5y) | Fwd P/E {} | P/B {} ({} 5y) | EV/EBITDA {} ({} 5y) | FCF yld {}% | OpMgn {}% | NetCash {}% | Buyback {}% | ShareChg {}%{}",
-        v.status,
-        v.as_of.as_deref().unwrap_or("-"),
-        fmt_opt_f64(v.pe_ttm, 1),
-        fmt_opt_pctl(v.pe_ttm_5y_pctl),
-        fmt_opt_f64(v.forward_pe, 1),
-        fmt_opt_f64(v.pb, 1),
-        fmt_opt_pctl(v.pb_5y_pctl),
-        fmt_opt_f64(v.ev_ebitda, 1),
-        fmt_opt_pctl(v.ev_ebitda_5y_pctl),
-        fmt_opt_f64(v.fcf_yield_pct, 2),
-        fmt_opt_f64(v.operating_margin_ttm_pct, 1),
-        fmt_opt_f64(v.net_cash_pct_mcap, 1),
-        fmt_opt_f64(v.gross_buyback_yield_pct, 2),
-        fmt_opt_f64(v.net_diluted_share_chg_yoy_pct, 2),
-        v.confidence_flag
-            .as_deref()
-            .map(|c| format!(" [{c}]"))
-            .unwrap_or_default()
-    );
-    let r = &d.market_context.analyst_ratings;
-    if let Some(total) = r.total_analysts {
-        println!(
-            "Analyst Ratings [{:?}] ({}): SB {} / B {} / H {} / S {} / SS {} | buy {}% | sell {}% | MoM {}pp (n={})",
-            r.status,
-            r.as_of.as_deref().unwrap_or("-"),
-            fmt_opt_i64(r.strong_buy),
-            fmt_opt_i64(r.buy),
-            fmt_opt_i64(r.hold),
-            fmt_opt_i64(r.sell),
-            fmt_opt_i64(r.strong_sell),
-            fmt_opt_f64(r.buy_pct, 1),
-            fmt_opt_f64(r.sell_pct, 1),
-            fmt_opt_f64(r.buy_pct_delta_1m_pp, 2),
-            total
-        );
-    }
-    let rev = &d.market_context.eps_revisions;
-    println!(
-        "EPS Revisions [{:?}] ({}): period {} | est {} | 30d {}% | 90d {}% (snaps={})",
-        rev.status,
-        rev.as_of.as_deref().unwrap_or("-"),
-        rev.target_period.as_deref().unwrap_or("-"),
-        fmt_opt_f64(rev.eps_current_usd, 2),
-        fmt_opt_f64(rev.rev_30d_pct, 2),
-        fmt_opt_f64(rev.rev_90d_pct, 2),
-        rev.snapshot_days
-    );
-    let e = &d.market_context.earnings;
-    if let Some(u) = &e.upcoming {
-        println!(
-            "Next Earnings: {} ({}) | EPS est {} | Rev est {}",
-            u.date,
-            u.hour.as_deref().unwrap_or("-"),
-            fmt_opt_f64(u.eps_estimate_usd, 2),
-            fmt_opt_f64(u.revenue_estimate_usd, 0),
-        );
-    }
-    if let Some(surp) = &e.recent_surprises {
-        println!(
-            "Last {} EPS surprises: {} beats / {} misses",
-            surp.rows.len(),
-            fmt_opt_usize(e.beats_count),
-            fmt_opt_usize(e.misses_count),
-        );
-        for row in &surp.rows {
-            println!(
-                "  - {} | actual {} vs est {} | surprise {}%",
-                surp.cell(row, "period")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-"),
-                surp.cell(row, "actual_eps_usd")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-".into()),
-                surp.cell(row, "estimate_eps_usd")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-".into()),
-                surp.cell(row, "surprise_pct")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-".into()),
-            );
-        }
-    }
-    let f = &d.market_context.sec_fundamentals;
-    if f.latest_quarterly_revenue_usd.is_some() || f.latest_quarterly_eps_diluted_usd.is_some() {
-        println!(
-            "SEC XBRL Actuals ({}): latest Q rev ${} | diluted EPS ${} | YoY rev {}%",
-            f.as_of.as_deref().unwrap_or("-"),
-            fmt_opt_f64(f.latest_quarterly_revenue_usd, 0),
-            fmt_opt_f64(f.latest_quarterly_eps_diluted_usd, 2),
-            fmt_opt_f64(f.yoy_revenue_growth_pct, 1),
-        );
-    }
-    let w = &d.attention.wikipedia;
-    println!(
-        "Wikipedia [{:?}, verified={}] ({}): 7d avg {} | 90d med {} ({}x) | {} pctl (n={}){}{}",
-        w.status,
-        w.slug_verified,
-        w.slug.as_deref().unwrap_or("-"),
-        fmt_opt_f64(w.avg_7d_views_per_day, 1),
-        fmt_opt_f64(w.median_90d_views_per_day, 1),
-        fmt_opt_f64(w.ratio_7d_to_90d_median, 2),
-        fmt_opt_pctl(w.percentile_90d),
-        w.sample_days,
-        w.spike_context
-            .map(|c| format!(" [ctx={c:?}]"))
-            .unwrap_or_default(),
-        w.reason
-            .as_deref()
-            .map(|r| format!(" — {r}"))
-            .unwrap_or_default()
-    );
-    let nv = &d.attention.news_velocity;
-    println!(
-        "News Velocity [{:?}] ({}, {}): 3d={} clusters (raw={}, pubs={}) vs med {} ({}x) | {} pctl | z={} | p={} | dom={:?} ({}%){}",
-        nv.status,
-        nv.baseline_source.as_deref().unwrap_or("-"),
-        nv.as_of.as_deref().unwrap_or("-"),
-        fmt_opt_usize(nv.unique_clusters_3d),
-        fmt_opt_usize(nv.raw_articles_3d),
-        fmt_opt_usize(nv.distinct_publishers_3d),
-        fmt_opt_f64(nv.median_90d_3d_clusters, 1),
-        fmt_opt_f64(nv.ratio_3d_to_90d_median, 2),
-        fmt_opt_pctl(nv.percentile_90d),
-        fmt_opt_f64(nv.log_mad_z, 2),
-        fmt_opt_f64(nv.poisson_tail_p, 4),
-        nv.dominant_event_type.as_deref().unwrap_or("-"),
-        fmt_opt_f64(nv.catalyst_share_pct, 1),
-        nv.reason
-            .as_deref()
-            .map(|r| format!(" — {r}"))
-            .unwrap_or_default()
-    );
-    let rc = &d.attention.retail_chatter;
-    println!(
-        "Retail Chatter (ApeWisdom) [{:?}] ({}): rank {} (prev {}) | mentions {} (prev {}) | {} pctl (n={}){}",
-        rc.status,
-        rc.as_of.as_deref().unwrap_or("-"),
-        fmt_opt_i64(rc.rank),
-        fmt_opt_i64(rc.rank_24h_ago),
-        fmt_opt_i64(rc.mentions_24h),
-        fmt_opt_i64(rc.mentions_24h_ago),
-        fmt_opt_pctl(rc.percentile_90d),
-        rc.sample_days,
-        rc.reason
-            .as_deref()
-            .map(|r| format!(" — {r}"))
-            .unwrap_or_default()
-    );
-    let f = &d.short_volume;
-    println!(
-        "FINRA Short [{:?}] ({}): 10d avg {}% | 90d med {}% | latest {}% ({}pp) | {} pctl (n={}){}",
-        f.status,
-        f.as_of.as_deref().unwrap_or("-"),
-        fmt_opt_f64(f.avg_10d_short_pct, 1),
-        fmt_opt_f64(f.median_90d_short_pct, 1),
-        fmt_opt_f64(f.latest_short_pct, 1),
-        fmt_opt_f64(f.latest_vs_10d_avg_pp, 2),
-        fmt_opt_pctl(f.percentile_90d),
-        f.sample_days,
-        f.reason
-            .as_deref()
-            .map(|r| format!(" — {r}"))
-            .unwrap_or_default()
-    );
-    let ins = &d.insiders;
-    let owner_10pct_note = ins
-        .ten_pct_owner_summary
-        .as_ref()
-        .map(|t| {
-            format!(
-                " | 10%-owner buys ${:.0} / sells ${:.0} ({} owners)",
-                t.buys_usd, t.sells_usd, t.distinct_owners
-            )
-        })
-        .unwrap_or_default();
-    println!(
-        "SEC Form 4 (90d) [{:?}]: disc buys {} (${:.0}, {} ins, {} cl) | 10b5-1 sells {} (${:.0}, {} ins) | other sells {} (${:.0}, {} ins, {} cl){}{}",
-        ins.status,
-        ins.discretionary_buys.tx_count,
-        ins.discretionary_buys.total_usd,
-        ins.discretionary_buys.distinct_insiders,
-        ins.discretionary_buys.cluster_count_14d,
-        ins.plan_10b5_1_sells.tx_count,
-        ins.plan_10b5_1_sells.total_usd,
-        ins.plan_10b5_1_sells.distinct_insiders,
-        ins.other_sells.tx_count,
-        ins.other_sells.total_usd,
-        ins.other_sells.distinct_insiders,
-        ins.other_sells.cluster_count_14d,
-        owner_10pct_note,
-        ins.reason
-            .as_deref()
-            .map(|r| format!(" — {r}"))
-            .unwrap_or_default()
-    );
-    let pm = &d.prediction_markets;
-    if let Some(tbl) = &pm.contracts {
-        println!(
-            "Linked Prediction Markets [{:?}] ({}):",
-            pm.status, pm.linked_count
-        );
-        for row in &tbl.rows {
-            println!(
-                "  - [{}] {} ({}) | YES={}% | d7={}pp",
-                tbl.cell(row, "venue")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-"),
-                tbl.cell(row, "title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-"),
-                tbl.cell(row, "relation")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-"),
-                tbl.cell(row, "yes_prob_pct")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-".into()),
-                tbl.cell(row, "delta_7d_pp")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-".into()),
-            );
-        }
-    } else if let Some(cand_tbl) = &pm.candidate_markets {
-        println!(
-            "Prediction Markets [{:?}] — {} auto-discovered unlinked candidate(s):",
-            pm.status,
-            cand_tbl.rows.len()
-        );
-        for row in &cand_tbl.rows {
-            println!(
-                "  - [{}] {} | YES={}% | vol=${} | via={}",
-                cand_tbl
-                    .cell(row, "venue")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-"),
-                cand_tbl
-                    .cell(row, "title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-"),
-                cand_tbl
-                    .cell(row, "yes_prob_pct")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-".into()),
-                cand_tbl
-                    .cell(row, "volume_usd")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-".into()),
-                cand_tbl
-                    .cell(row, "matched_query")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-"),
-            );
-        }
-    } else {
-        println!(
-            "Prediction Markets [{:?}]: {}",
-            pm.status,
-            pm.reason.as_deref().unwrap_or("none")
-        );
-    }
-    if let Some(tbl) = &d.market_context.recent_filings.items {
-        println!("Recent SEC Filings:");
-        for row in tbl.rows.iter().take(5) {
-            println!(
-                "  - {} {}",
-                tbl.cell(row, "date")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-"),
-                tbl.cell(row, "summary")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-")
-            );
-        }
-    }
-    if !d.untrusted_text.headlines.rows.is_empty() {
-        println!(
-            "Headlines ({} kept, {} deduped):",
-            d.narrative.headlines_count, d.narrative.headlines_deduped
-        );
-        for row in d.untrusted_text.headlines.rows.iter().take(6) {
-            println!(
-                "  - [{}] {} [{}] {}",
-                d.untrusted_text
-                    .headlines
-                    .cell(row, "id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-"),
-                d.untrusted_text
-                    .headlines
-                    .cell(row, "date")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-"),
-                d.untrusted_text
-                    .headlines
-                    .cell(row, "source")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-"),
-                d.untrusted_text
-                    .headlines
-                    .cell(row, "text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-")
-            );
-        }
-    }
-    if !d.source_errors.is_empty() {
-        println!("Source Warnings:");
-        for err in &d.source_errors {
-            println!("  ! {}: {}", err.source, err.message);
-        }
-    }
-}
-
-fn fmt_opt_f64(v: Option<f64>, decimals: usize) -> String {
-    match v {
-        Some(n) => format!("{n:.decimals$}"),
-        None => "-".to_string(),
-    }
-}
-
-fn fmt_opt_i64(v: Option<i64>) -> String {
-    match v {
-        Some(n) => n.to_string(),
-        None => "-".to_string(),
-    }
-}
-
-fn fmt_opt_usize(v: Option<usize>) -> String {
-    match v {
-        Some(n) => n.to_string(),
-        None => "-".to_string(),
-    }
-}
-
-fn fmt_opt_pctl(v: Option<f64>) -> String {
-    match v {
-        Some(n) => format!("{n:.1}th"),
-        None => "-".to_string(),
     }
 }
 
@@ -751,7 +466,7 @@ mod tests {
             "--json",
         ])
         .unwrap();
-
+        cli.validate().unwrap();
         match cli.command {
             Commands::Scan {
                 sort_by,
@@ -767,19 +482,71 @@ mod tests {
     }
 
     #[test]
-    fn parses_nested_watch_command_and_rejects_missing_symbol() {
-        let cli =
-            Cli::try_parse_from(["cvc", "watch", "add", "NVDA", "--wiki-slug", "Nvidia"]).unwrap();
+    fn parses_nested_watch_commands_and_new_output_flags() {
+        let cli = Cli::try_parse_from([
+            "cvc",
+            "watch",
+            "add",
+            "NVDA",
+            "--wiki-slug",
+            "Nvidia",
+            "--json",
+        ])
+        .unwrap();
         match cli.command {
             Commands::Watch {
-                action: WatchAction::Add { symbol, wiki_slug },
+                action:
+                    WatchAction::Add {
+                        symbol,
+                        wiki_slug,
+                        json,
+                    },
             } => {
                 assert_eq!(symbol, "NVDA");
                 assert_eq!(wiki_slug.as_deref(), Some("Nvidia"));
+                assert!(json);
             }
             _ => panic!("expected watch add command"),
         }
-
+        let cli =
+            Cli::try_parse_from(["cvc", "watch", "remove", "NVDA", "--yes", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Watch {
+                action: WatchAction::Remove {
+                    yes: true,
+                    json: true,
+                    ..
+                }
+            }
+        ));
         assert!(Cli::try_parse_from(["cvc", "analyze"]).is_err());
+    }
+
+    #[test]
+    fn validates_values_before_service_work() {
+        for args in [
+            vec!["cvc", "scan", "--sort-by", "bogus"],
+            vec!["cvc", "scan", "--limit", "0"],
+            vec!["cvc", "search-markets", "Fed", "--venue", "bogus"],
+            vec!["cvc", "search-markets", "Fed", "--limit", "31"],
+            vec!["cvc", "link", "NVDA", "bogus", "id", "title"],
+            vec![
+                "cvc",
+                "link",
+                "NVDA",
+                "kalshi",
+                "id",
+                "title",
+                "--relation",
+                "bogus",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(cli.validate().is_err());
+        }
+        let alias = Cli::try_parse_from(["cvc", "scan", "--sort-by", "flag-count"]).unwrap();
+        alias.validate().unwrap();
+        assert_eq!(normalize_sort("flag-count"), "flag_count");
     }
 }
