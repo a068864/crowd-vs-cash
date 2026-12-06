@@ -215,21 +215,6 @@ impl CvcService {
         None
     }
 
-    pub(super) async fn discover_ticker_prediction_markets(
-        &self,
-        symbol: &str,
-        company_name: &str,
-        opts: MarketDiscoveryOpts<'_>,
-    ) -> (Vec<PredictionMarketCandidate>, Vec<SourceErrorRecord>) {
-        self.discover_ticker_prediction_markets_with_options(
-            symbol,
-            company_name,
-            opts,
-            &MarketSearchOptions::default(),
-        )
-        .await
-    }
-
     async fn discover_ticker_prediction_markets_with_options(
         &self,
         symbol: &str,

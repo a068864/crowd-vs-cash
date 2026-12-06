@@ -591,10 +591,14 @@ pub(crate) fn render_markets(
     }
     append_source_errors(&mut out, errors);
     if !markets.is_empty() {
-        writeln!(out, "\nLink a market (polymarket or kalshi):").unwrap();
         writeln!(
             out,
-            "  cvc link <SYMBOL> <VENUE> <CONTRACT_ID> \"<TITLE>\" --relation macro"
+            "\nLink a market (venue: polymarket or kalshi; relation: bullish, bearish, or macro):"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "  cvc link <SYMBOL> <VENUE> <CONTRACT_ID> \"<TITLE>\" --relation <RELATION>"
         )
         .unwrap();
     }
@@ -1692,8 +1696,9 @@ mod tests {
             .expect("link command hint");
         assert_eq!(
             command.trim(),
-            "cvc link <SYMBOL> <VENUE> <CONTRACT_ID> \"<TITLE>\" --relation macro"
+            "cvc link <SYMBOL> <VENUE> <CONTRACT_ID> \"<TITLE>\" --relation <RELATION>"
         );
+        assert!(output.contains("relation: bullish, bearish, or macro"));
         assert!(!command.contains('$'));
         assert!(!command.contains('`'));
         assert!(output.contains("Contract ID: contract-1$(touch BAD)`whoami`"));
