@@ -1,0 +1,635 @@
+use std::collections::BTreeMap;
+
+use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::db::repo::{CftcCotRecord, MacroSeriesObservationRecord};
+use crate::service::FredSeriesSummary;
+use crate::sources::fred::FredSeriesSpec;
+
+use super::{CftcCotStats, round2};
+
+pub const DERIVED_NET_LIQUIDITY_SPEC: FredSeriesSpec = FredSeriesSpec {
+    id: "DERIVED_NET_LIQUIDITY",
+    label: "US Net Liquidity (WALCL-TGA-RRP)",
+    category: "Liquidity",
+    unit: "USD bn",
+    scale_divisor: 1.0,
+};
+
+pub const DERIVED_HY_IG_SPREAD_SPEC: FredSeriesSpec = FredSeriesSpec {
+    id: "DERIVED_HY_IG_SPREAD",
+    label: "HY-IG Credit Spread",
+    category: "Rates & Credit",
+    unit: "%",
+    scale_divisor: 1.0,
+};
+
+pub const DERIVED_SOFR_IORB_SPEC: FredSeriesSpec = FredSeriesSpec {
+    id: "DERIVED_SOFR_IORB_BPS",
+    label: "SOFR-IORB Funding Spread",
+    category: "Rates & Credit",
+    unit: "bps",
+    scale_divisor: 1.0,
+};
+
+/// Computes US Net Liquidity (`WALCL - WTREGEN - RRPONTSYD`) in USD bn aligned to weekly `WALCL`
+/// observation dates using the latest `WTREGEN` and `RRPONTSYD` values on or before each date
+/// within a 7-day staleness guard.
+pub fn compute_net_liquidity_series(
+    walcl: &[MacroSeriesObservationRecord],
+    wtregen: &[MacroSeriesObservationRecord],
+    rrpontsyd: &[MacroSeriesObservationRecord],
+) -> Vec<MacroSeriesObservationRecord> {
+    let walcl_pts = parse_sorted_observations(walcl);
+    let tga_pts = parse_sorted_observations(wtregen);
+    let rrp_pts = parse_sorted_observations(rrpontsyd);
+    if walcl_pts.is_empty() || tga_pts.is_empty() || rrp_pts.is_empty() {
+        return Vec::new();
+    }
+    let fetched_at = walcl
+        .iter()
+        .chain(wtregen)
+        .chain(rrpontsyd)
+        .map(|r| r.fetched_at)
+        .max()
+        .unwrap_or(0);
+
+    let mut out = Vec::new();
+    for (date, walcl_val) in walcl_pts {
+        let Some(tga_val) = latest_on_or_before(&tga_pts, date, 7) else {
+            continue;
+        };
+        let Some(rrp_val) = latest_on_or_before(&rrp_pts, date, 7) else {
+            continue;
+        };
+        let net_liq = walcl_val - tga_val - rrp_val;
+        if !net_liq.is_finite() {
+            continue;
+        }
+        out.push(MacroSeriesObservationRecord {
+            series_id: DERIVED_NET_LIQUIDITY_SPEC.id.to_string(),
+            observation_date: date.format("%Y-%m-%d").to_string(),
+            value: round2(net_liq),
+            fetched_at,
+        });
+    }
+    out
+}
+
+/// Computes the HY-IG corporate credit spread (`BAMLH0A0HYM2 - BAMLC0A0CM`) in percentage points.
+pub fn compute_hy_ig_spread_series(
+    hy_oas: &[MacroSeriesObservationRecord],
+    ig_oas: &[MacroSeriesObservationRecord],
+) -> Vec<MacroSeriesObservationRecord> {
+    align_pair_observations(
+        DERIVED_HY_IG_SPREAD_SPEC.id,
+        hy_oas,
+        ig_oas,
+        3,
+        |hy, ig| round2(hy - ig),
+    )
+}
+
+/// Computes the SOFR-IORB overnight funding stress spread `(SOFR - IORB) * 100` in basis points.
+pub fn compute_sofr_iorb_spread_series(
+    sofr: &[MacroSeriesObservationRecord],
+    iorb: &[MacroSeriesObservationRecord],
+) -> Vec<MacroSeriesObservationRecord> {
+    align_pair_observations(
+        DERIVED_SOFR_IORB_SPEC.id,
+        sofr,
+        iorb,
+        3,
+        |s, i| round2((s - i) * 100.0),
+    )
+}
+
+fn align_pair_observations<F>(
+    series_id: &str,
+    primary: &[MacroSeriesObservationRecord],
+    secondary: &[MacroSeriesObservationRecord],
+    max_lag_days: i64,
+    combine: F,
+) -> Vec<MacroSeriesObservationRecord>
+where
+    F: Fn(f64, f64) -> f64,
+{
+    let p_pts = parse_sorted_observations(primary);
+    let s_pts = parse_sorted_observations(secondary);
+    if p_pts.is_empty() || s_pts.is_empty() {
+        return Vec::new();
+    }
+    let fetched_at = primary
+        .iter()
+        .chain(secondary)
+        .map(|r| r.fetched_at)
+        .max()
+        .unwrap_or(0);
+
+    let mut out = Vec::new();
+    for (date, p_val) in p_pts {
+        let Some(s_val) = latest_on_or_before(&s_pts, date, max_lag_days) else {
+            continue;
+        };
+        let value = combine(p_val, s_val);
+        if !value.is_finite() {
+            continue;
+        }
+        out.push(MacroSeriesObservationRecord {
+            series_id: series_id.to_string(),
+            observation_date: date.format("%Y-%m-%d").to_string(),
+            value,
+            fetched_at,
+        });
+    }
+    out
+}
+
+fn parse_sorted_observations(rows: &[MacroSeriesObservationRecord]) -> Vec<(NaiveDate, f64)> {
+    let mut pts: Vec<(NaiveDate, f64)> = rows
+        .iter()
+        .filter(|r| r.value.is_finite())
+        .filter_map(|r| {
+            NaiveDate::parse_from_str(&r.observation_date, "%Y-%m-%d")
+                .ok()
+                .map(|d| (d, r.value))
+        })
+        .collect();
+    pts.sort_by_key(|(d, _)| *d);
+    pts.dedup_by_key(|(d, _)| *d);
+    pts
+}
+
+fn latest_on_or_before(pts: &[(NaiveDate, f64)], target: NaiveDate, max_lag_days: i64) -> Option<f64> {
+    let floor = target - Duration::days(max_lag_days);
+    pts.iter()
+        .rev()
+        .find(|(d, _)| *d <= target && *d >= floor)
+        .map(|(_, v)| *v)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Yield curve slope classification over the trailing 4 weeks (bull/bear steepening or flattening)."
+)]
+pub struct YieldCurveState {
+    #[schemars(description = "Curve spread identifier ('2s10s' or '3m10s').")]
+    pub curve: String,
+    #[schemars(description = "Source FRED series ID ('T10Y2Y' or 'T10Y3M').")]
+    pub series_id: String,
+    #[schemars(description = "Latest yield curve spread in percentage points.")]
+    pub latest_spread_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "4-week change in spread (percentage points).")]
+    pub change_4w_pp: Option<f64>,
+    #[schemars(description = "True when the spread is below zero (inverted).")]
+    pub inverted: bool,
+    #[schemars(
+        description = "4-week regime: bull_steepening, bear_steepening, bull_flattening, bear_flattening, steepening, flattening, or unchanged."
+    )]
+    pub regime: String,
+    #[schemars(description = "Human-readable regime label (e.g., 'Bull steepening').")]
+    pub regime_label: String,
+}
+
+/// Classifies 2s10s (`T10Y2Y`) and 3m10s (`T10Y3M`) yield curve states over the trailing 4 weeks.
+/// Uses the 4-week move in implied 10Y yield (`DFII10 + T5YIFR`, or `DFII10` / `SOFR` fallback)
+/// to distinguish bull (rates falling) from bear (rates rising) moves.
+pub fn compute_yield_curve_states(fred: &[FredSeriesSummary]) -> Vec<YieldCurveState> {
+    let find = |id: &str| fred.iter().find(|s| s.series_id == id);
+
+    // Determine trailing 4w rate direction (negative => bull / rates falling, positive => bear / rates rising).
+    let rate_delta_4w = match (
+        find("DFII10").and_then(|s| s.change_4w),
+        find("T5YIFR").and_then(|s| s.change_4w),
+    ) {
+        (Some(real_d), Some(infl_d)) => Some(real_d + infl_d),
+        (Some(real_d), None) => Some(real_d),
+        _ => find("SOFR").and_then(|s| s.change_4w),
+    };
+
+    let mut out = Vec::new();
+    for (curve, id) in [("2s10s", "T10Y2Y"), ("3m10s", "T10Y3M")] {
+        let Some(series) = find(id) else {
+            continue;
+        };
+        let change = series.change_4w;
+        let (regime, regime_label) = match change {
+            Some(d) if d > 0.02 => match rate_delta_4w {
+                Some(r) if r < -0.02 => ("bull_steepening", "Bull steepening"),
+                Some(r) if r > 0.02 => ("bear_steepening", "Bear steepening"),
+                _ => ("steepening", "Steepening"),
+            },
+            Some(d) if d < -0.02 => match rate_delta_4w {
+                Some(r) if r < -0.02 => ("bull_flattening", "Bull flattening"),
+                Some(r) if r > 0.02 => ("bear_flattening", "Bear flattening"),
+                _ => ("flattening", "Flattening"),
+            },
+            _ => ("unchanged", "Flat / unchanged"),
+        };
+
+        out.push(YieldCurveState {
+            curve: curve.to_string(),
+            series_id: id.to_string(),
+            latest_spread_pct: round2(series.latest_value),
+            change_4w_pp: change.map(round2),
+            inverted: series.latest_value < 0.0,
+            regime: regime.to_string(),
+            regime_label: regime_label.to_string(),
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Copper/Gold growth-versus-fear cross-asset signal derived from CFTC positioning and optional spot/futures price ratio."
+)]
+pub struct CopperGoldMetric {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "CFTC Copper non-commercial net positioning (% of open interest).")]
+    pub copper_net_pct_oi: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "CFTC Gold non-commercial net positioning (% of open interest).")]
+    pub gold_net_pct_oi: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Copper minus Gold net % OI positioning spread (percentage points).")]
+    pub positioning_spread_pp: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "CFTC Copper 52-week positioning percentile (0..100).")]
+    pub copper_percentile_52w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "CFTC Gold 52-week positioning percentile (0..100).")]
+    pub gold_percentile_52w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Optional Copper/Gold spot price ratio when price series are available.")]
+    pub price_ratio: Option<f64>,
+    #[schemars(description = "Objective stance: growth_favored, fear_favored, or balanced.")]
+    pub stance: String,
+    #[schemars(description = "Factual one-line summary of the Copper vs. Gold growth/fear signal.")]
+    pub summary: String,
+}
+
+/// Computes the Copper/Gold growth-vs-fear cross-asset metric from CFTC positioning (and optional
+/// copper/gold prices when provided).
+pub fn compute_copper_gold_metric(
+    cot: &[CftcCotStats],
+    copper_price: Option<f64>,
+    gold_price: Option<f64>,
+) -> Option<CopperGoldMetric> {
+    let copper = cot.iter().find(|c| c.contract_code == "085692");
+    let gold = cot.iter().find(|c| c.contract_code == "088691");
+    let price_ratio = match (copper_price, gold_price) {
+        (Some(c), Some(g)) if c.is_finite() && g.is_finite() && g > 0.0 => Some(round2(c / g * 1000.0) / 1000.0),
+        _ => None,
+    };
+
+    let copper_pct = copper.and_then(|c| c.noncomm_net_pct_oi);
+    let gold_pct = gold.and_then(|g| g.noncomm_net_pct_oi);
+    if copper_pct.is_none() && gold_pct.is_none() && price_ratio.is_none() {
+        return None;
+    }
+
+    let spread = match (copper_pct, gold_pct) {
+        (Some(c), Some(g)) => Some(round2(c - g)),
+        _ => None,
+    };
+    let c_pctl = copper.and_then(|c| c.percentile_52w);
+    let g_pctl = gold.and_then(|g| g.percentile_52w);
+
+    let stance = if spread.is_some_and(|s| s >= 10.0)
+        || (c_pctl.is_some_and(|c| c >= 70.0) && g_pctl.is_some_and(|g| g <= 30.0))
+    {
+        "growth_favored"
+    } else if spread.is_some_and(|s| s <= -10.0)
+        || (c_pctl.is_some_and(|c| c <= 30.0) && g_pctl.is_some_and(|g| g >= 70.0))
+    {
+        "fear_favored"
+    } else {
+        "balanced"
+    };
+
+    let summary = match (copper_pct, gold_pct, spread) {
+        (Some(c), Some(g), Some(s)) => format!(
+            "Copper {c:+.1}% OI vs. Gold {g:+.1}% OI (spread {s:+.1} pp; {})",
+            stance.replace('_', " ")
+        ),
+        _ => format!("Copper/Gold stance: {}", stance.replace('_', " ")),
+    };
+
+    Some(CopperGoldMetric {
+        copper_net_pct_oi: copper_pct,
+        gold_net_pct_oi: gold_pct,
+        positioning_spread_pp: spread,
+        copper_percentile_52w: c_pctl,
+        gold_percentile_52w: g_pctl,
+        price_ratio,
+        stance: stance.to_string(),
+        summary,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MacroDiffWindow {
+    Days7,
+    Days30,
+}
+
+impl MacroDiffWindow {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "7d" => Some(Self::Days7),
+            "30d" => Some(Self::Days30),
+            _ => None,
+        }
+    }
+
+    pub fn days(self) -> i64 {
+        match self {
+            Self::Days7 => 7,
+            Self::Days30 => 30,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Days7 => "7d",
+            Self::Days30 => "30d",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MacroSeriesDiff {
+    pub series_id: String,
+    pub label: String,
+    pub unit: String,
+    pub latest_date: String,
+    pub latest_value: f64,
+    pub prior_date: String,
+    pub prior_value: f64,
+    pub delta: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MacroCotDiff {
+    pub contract_code: String,
+    pub market_name: String,
+    pub latest_date: String,
+    pub prior_date: String,
+    pub net_contracts_delta: f64,
+    pub net_pct_oi_delta_pp: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Historical snapshot comparison showing what moved in FRED/Treasury indicators and CFTC COT positioning over a 7d or 30d lookback."
+)]
+pub struct MacroHistoricalDiff {
+    pub window: String,
+    pub target_date: String,
+    pub fred_changes: Vec<MacroSeriesDiff>,
+    pub cot_changes: Vec<MacroCotDiff>,
+}
+
+/// Computes historical diffs across FRED/derived/Treasury observation histories and CFTC COT history.
+pub fn compute_macro_historical_diff(
+    window: MacroDiffWindow,
+    as_of_date: NaiveDate,
+    series_histories: &[(FredSeriesSpec, Vec<MacroSeriesObservationRecord>)],
+    cot_histories: &[(&str, &str, Vec<CftcCotRecord>)],
+) -> MacroHistoricalDiff {
+    let target_date = as_of_date - Duration::days(window.days());
+    let tolerance_days = match window {
+        MacroDiffWindow::Days7 => 7,
+        MacroDiffWindow::Days30 => 10,
+    };
+
+    let mut fred_changes = Vec::new();
+    for (spec, rows) in series_histories {
+        let pts = parse_sorted_observations(rows);
+        let Some((latest_d, latest_v)) = pts.last().copied() else {
+            continue;
+        };
+        let series_target = latest_d - Duration::days(window.days());
+        let floor = series_target - Duration::days(tolerance_days);
+        let prior = pts
+            .iter()
+            .rev()
+            .skip(1)
+            .find(|(d, _)| *d <= series_target && *d >= floor)
+            .copied();
+        if let Some((prior_d, prior_v)) = prior {
+            let delta = round2(latest_v - prior_v);
+            if delta.abs() >= 1e-4 {
+                fred_changes.push(MacroSeriesDiff {
+                    series_id: spec.id.to_string(),
+                    label: spec.label.to_string(),
+                    unit: spec.unit.to_string(),
+                    latest_date: latest_d.format("%Y-%m-%d").to_string(),
+                    latest_value: round2(latest_v),
+                    prior_date: prior_d.format("%Y-%m-%d").to_string(),
+                    prior_value: round2(prior_v),
+                    delta,
+                });
+            }
+        }
+    }
+
+    let mut cot_changes = Vec::new();
+    for (code, name, rows) in cot_histories {
+        let Some(latest) = rows.last() else {
+            continue;
+        };
+        if latest.open_interest <= 0.0 {
+            continue;
+        }
+        let Ok(latest_d) = NaiveDate::parse_from_str(&latest.report_date, "%Y-%m-%d") else {
+            continue;
+        };
+        let series_target = latest_d - Duration::days(window.days());
+        let prior = rows
+            .iter()
+            .take(rows.len().saturating_sub(1))
+            .filter(|r| r.open_interest > 0.0)
+            .filter_map(|r| {
+                let d = NaiveDate::parse_from_str(&r.report_date, "%Y-%m-%d").ok()?;
+                let diff = (d - series_target).num_days().abs();
+                (diff <= tolerance_days).then_some((diff, r))
+            })
+            .min_by_key(|(diff, _)| *diff)
+            .map(|(_, r)| r);
+
+        if let Some(prev) = prior {
+            let latest_pct = (latest.noncomm_net / latest.open_interest) * 100.0;
+            let prev_pct = (prev.noncomm_net / prev.open_interest) * 100.0;
+            let net_delta = round2(latest.noncomm_net - prev.noncomm_net);
+            let pct_delta = round2(latest_pct - prev_pct);
+            if net_delta.abs() >= 1.0 || pct_delta.abs() >= 0.05 {
+                cot_changes.push(MacroCotDiff {
+                    contract_code: (*code).to_string(),
+                    market_name: (*name).to_string(),
+                    latest_date: latest.report_date.clone(),
+                    prior_date: prev.report_date.clone(),
+                    net_contracts_delta: net_delta,
+                    net_pct_oi_delta_pp: pct_delta,
+                });
+            }
+        }
+    }
+
+    cot_changes.sort_by(|a, b| {
+        b.net_pct_oi_delta_pp
+            .abs()
+            .total_cmp(&a.net_pct_oi_delta_pp.abs())
+    });
+
+    MacroHistoricalDiff {
+        window: window.label().to_string(),
+        target_date: target_date.format("%Y-%m-%d").to_string(),
+        fred_changes,
+        cot_changes,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Next scheduled US macro economic catalyst date (FOMC, CPI, NFP, or PCE).")]
+pub struct MacroCatalystDate {
+    pub event: String,
+    pub description: String,
+    pub date: String,
+    pub days_away: i64,
+    #[schemars(description = "Origin of schedule date: 'fred' or 'estimated_schedule'.")]
+    pub source: String,
+}
+
+/// Builds the upcoming FOMC, CPI, NFP, and PCE catalyst calendar, preferring official FRED
+/// release dates when available and falling back to deterministic calendar estimates.
+pub fn build_upcoming_macro_catalysts(
+    today: NaiveDate,
+    fred_dates: &BTreeMap<String, NaiveDate>,
+) -> Vec<MacroCatalystDate> {
+    let specs: &[(&str, &str, fn(NaiveDate) -> NaiveDate)] = &[
+        ("FOMC", "FOMC Rate Decision", next_estimated_fomc_date),
+        ("CPI", "Consumer Price Index", next_estimated_cpi_date),
+        ("NFP", "Employment Situation (NFP)", next_estimated_nfp_date),
+        ("PCE", "Personal Income & Outlays (PCE)", next_estimated_pce_date),
+    ];
+
+    let mut out = Vec::with_capacity(specs.len());
+    for (event, desc, fallback_fn) in specs {
+        let (date, source) = match fred_dates.get(*event).copied().filter(|d| *d >= today) {
+            Some(d) => (d, "fred"),
+            None => (fallback_fn(today), "estimated_schedule"),
+        };
+        out.push(MacroCatalystDate {
+            event: (*event).to_string(),
+            description: (*desc).to_string(),
+            date: date.format("%Y-%m-%d").to_string(),
+            days_away: (date - today).num_days(),
+            source: source.to_string(),
+        });
+    }
+    out.sort_by_key(|c| (c.days_away, c.event.clone()));
+    out
+}
+
+fn next_estimated_fomc_date(today: NaiveDate) -> NaiveDate {
+    const SCHEDULED_FOMC: &[(i32, u32, u32)] = &[
+        (2025, 1, 29),
+        (2025, 3, 19),
+        (2025, 5, 7),
+        (2025, 6, 18),
+        (2025, 7, 30),
+        (2025, 9, 17),
+        (2025, 10, 29),
+        (2025, 12, 10),
+        (2026, 1, 28),
+        (2026, 3, 18),
+        (2026, 4, 29),
+        (2026, 6, 17),
+        (2026, 7, 29),
+        (2026, 9, 16),
+        (2026, 10, 28),
+        (2026, 12, 9),
+        (2027, 1, 27),
+        (2027, 3, 17),
+        (2027, 4, 28),
+        (2027, 6, 16),
+        (2027, 7, 28),
+        (2027, 9, 22),
+        (2027, 11, 3),
+        (2027, 12, 15),
+    ];
+    for &(y, m, d) in SCHEDULED_FOMC {
+        if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d)
+            && dt >= today
+        {
+            return dt;
+        }
+    }
+    // Generic 6-week Wednesday cadence fallback beyond 2027
+    let mut candidate = NaiveDate::from_ymd_opt(2027, 12, 15).unwrap();
+    while candidate < today {
+        candidate += Duration::weeks(6);
+    }
+    candidate
+}
+
+fn next_estimated_nfp_date(today: NaiveDate) -> NaiveDate {
+    let first_fri_this = nth_weekday_of_month(today.year(), today.month(), Weekday::Fri, 1);
+    if first_fri_this >= today {
+        first_fri_this
+    } else {
+        let (ny, nm) = next_month(today.year(), today.month());
+        nth_weekday_of_month(ny, nm, Weekday::Fri, 1)
+    }
+}
+
+fn next_estimated_cpi_date(today: NaiveDate) -> NaiveDate {
+    let second_wed_this = nth_weekday_of_month(today.year(), today.month(), Weekday::Wed, 2);
+    if second_wed_this >= today {
+        second_wed_this
+    } else {
+        let (ny, nm) = next_month(today.year(), today.month());
+        nth_weekday_of_month(ny, nm, Weekday::Wed, 2)
+    }
+}
+
+fn next_estimated_pce_date(today: NaiveDate) -> NaiveDate {
+    let last_fri_this = last_weekday_of_month(today.year(), today.month(), Weekday::Fri);
+    if last_fri_this >= today {
+        last_fri_this
+    } else {
+        let (ny, nm) = next_month(today.year(), today.month());
+        last_weekday_of_month(ny, nm, Weekday::Fri)
+    }
+}
+
+fn next_month(year: i32, month: u32) -> (i32, u32) {
+    if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    }
+}
+
+fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, nth: u32) -> NaiveDate {
+    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+    let offset = (weekday.num_days_from_monday() as i64
+        - first.weekday().num_days_from_monday() as i64)
+        .rem_euclid(7);
+    first + Duration::days(offset + ((nth.saturating_sub(1)) as i64) * 7)
+}
+
+fn last_weekday_of_month(year: i32, month: u32, weekday: Weekday) -> NaiveDate {
+    let (ny, nm) = next_month(year, month);
+    let last = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap() - Duration::days(1);
+    let back = (last.weekday().num_days_from_monday() as i64
+        - weekday.num_days_from_monday() as i64)
+        .rem_euclid(7);
+    last - Duration::days(back)
+}

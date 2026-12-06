@@ -2021,7 +2021,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 5);
+    assert_eq!(user_ver, 6);
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[
@@ -2602,6 +2602,7 @@ fn cftc_analyst_and_earnings_date_and_empty_surprise_guards() {
             comm_long: None,
             comm_short: None,
             updated_at: 1_796_300_000,
+            ..Default::default()
         })
         .collect();
     // Nearest prior row around -28d is w=22 (-21d is within 28+/-7), so remove w=22 & w=20 too
@@ -2898,4 +2899,391 @@ fn valuation_mcap_fallback_eps_neg_zero_word_boundaries_and_insider_meta() {
     assert_eq!(ins.confidence_flag.as_deref(), Some("post_ipo_window"));
     assert_eq!(ins.truncated_by_fetch_cap, Some(true));
     assert!(ins.reason.as_deref().unwrap_or("").contains("fetch cap"));
+}
+
+#[test]
+fn net_liquidity_hy_ig_and_sofr_iorb_derived_series_and_percentiles() {
+    use crowd_vs_cash::db::repo::MacroSeriesObservationRecord;
+    use crowd_vs_cash::service::summarize_fred_series;
+    use crowd_vs_cash::stats::{
+        DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC, DERIVED_SOFR_IORB_SPEC,
+        compute_hy_ig_spread_series, compute_net_liquidity_series, compute_sofr_iorb_spread_series,
+    };
+
+    let start = NaiveDate::from_ymd_opt(2025, 12, 3).unwrap();
+    let mut walcl = Vec::new();
+    let mut tga = Vec::new();
+    let mut rrp = Vec::new();
+    for w in 0..30 {
+        let d = (start + Duration::weeks(w)).format("%Y-%m-%d").to_string();
+        walcl.push(MacroSeriesObservationRecord {
+            series_id: "WALCL".into(),
+            observation_date: d.clone(),
+            value: 7000.0 + w as f64 * 10.0,
+            fetched_at: 1,
+        });
+        tga.push(MacroSeriesObservationRecord {
+            series_id: "WTREGEN".into(),
+            observation_date: d.clone(),
+            value: 800.0 - w as f64 * 2.0,
+            fetched_at: 1,
+        });
+        rrp.push(MacroSeriesObservationRecord {
+            series_id: "RRPONTSYD".into(),
+            observation_date: d,
+            value: 200.0,
+            fetched_at: 1,
+        });
+    }
+
+    let net_liq = compute_net_liquidity_series(&walcl, &tga, &rrp);
+    assert_eq!(net_liq.len(), 30);
+    // w=29: 7290 - 742 - 200 = 6348
+    assert!((net_liq.last().unwrap().value - 6348.0).abs() < 1e-6);
+
+    let summary = summarize_fred_series(&DERIVED_NET_LIQUIDITY_SPEC, &net_liq).unwrap();
+    assert!((summary.latest_value - 6348.0).abs() < 1e-6);
+    // +12 USD bn per week => 4w = +48, 13w = +156
+    assert!((summary.change_4w.unwrap() - 48.0).abs() < 1e-6);
+    assert!((summary.change_13w.unwrap() - 156.0).abs() < 1e-6);
+    assert!(summary.percentile_52w.unwrap() >= 95.0);
+
+    let hy = vec![MacroSeriesObservationRecord {
+        series_id: "BAMLH0A0HYM2".into(),
+        observation_date: "2026-12-04".into(),
+        value: 3.45,
+        fetched_at: 1,
+    }];
+    let ig = vec![MacroSeriesObservationRecord {
+        series_id: "BAMLC0A0CM".into(),
+        observation_date: "2026-12-04".into(),
+        value: 0.95,
+        fetched_at: 1,
+    }];
+    let hy_ig = compute_hy_ig_spread_series(&hy, &ig);
+    assert_eq!(hy_ig.len(), 1);
+    assert!((hy_ig[0].value - 2.50).abs() < 1e-6);
+    let hy_ig_sum = summarize_fred_series(&DERIVED_HY_IG_SPREAD_SPEC, &hy_ig).unwrap();
+    assert_eq!(hy_ig_sum.unit, "%");
+
+    let sofr = vec![MacroSeriesObservationRecord {
+        series_id: "SOFR".into(),
+        observation_date: "2026-12-04".into(),
+        value: 4.48,
+        fetched_at: 1,
+    }];
+    let iorb = vec![MacroSeriesObservationRecord {
+        series_id: "IORB".into(),
+        observation_date: "2026-12-04".into(),
+        value: 4.40,
+        fetched_at: 1,
+    }];
+    let sofr_iorb = compute_sofr_iorb_spread_series(&sofr, &iorb);
+    assert_eq!(sofr_iorb.len(), 1);
+    assert!((sofr_iorb[0].value - 8.0).abs() < 1e-6);
+    let sofr_sum = summarize_fred_series(&DERIVED_SOFR_IORB_SPEC, &sofr_iorb).unwrap();
+    assert_eq!(sofr_sum.unit, "bps");
+}
+
+#[test]
+fn implied_fed_path_normalizes_cut_hold_hike_and_merges_cross_venue_spreads() {
+    use crowd_vs_cash::sources::polymarket::{MarketSignals, PredictionMarketCandidate};
+    use crowd_vs_cash::stats::{compute_implied_fed_path, merge_cross_venue_macro_markets};
+
+    let mk = |venue: &str, id: &str, title: &str, prob: f64, vol: f64, cat: &str| {
+        PredictionMarketCandidate {
+            venue: venue.into(),
+            external_id: id.into(),
+            title: title.into(),
+            yes_prob: Some(prob),
+            volume_usd: Some(vol),
+            end_date: Some("2026-06-17T18:00:00Z".into()),
+            url: Some(format!("https://{venue}.example/{id}")),
+            matched_query: Some(cat.into()),
+            signals: MarketSignals::default(),
+            sibling_count: 0,
+        }
+    };
+
+    let rate_contracts = vec![
+        mk("polymarket", "c25", "Fed cuts rates by 25 bps in June 2026?", 0.55, 400_000.0, "Rates"),
+        mk("polymarket", "c50", "Fed cuts rates by 50 bps in June 2026?", 0.15, 200_000.0, "Rates"),
+        mk("polymarket", "hold", "Fed no change in interest rates in June 2026?", 0.25, 350_000.0, "Rates"),
+        mk("polymarket", "hike", "Fed rate hike in June 2026?", 0.05, 100_000.0, "Rates"),
+    ];
+    let path = compute_implied_fed_path(&rate_contracts);
+    assert_eq!(path.len(), 1);
+    assert_eq!(path[0].meeting, "Jun 2026");
+    assert!((path[0].cut_prob_pct - 70.0).abs() < 1e-6);
+    assert!((path[0].hold_prob_pct - 25.0).abs() < 1e-6);
+    assert!((path[0].hike_prob_pct - 5.0).abs() < 1e-6);
+    assert!(
+        ((path[0].cut_prob_pct + path[0].hold_prob_pct + path[0].hike_prob_pct) - 100.0).abs()
+            < 1e-6
+    );
+
+    let poly = vec![mk(
+        "polymarket",
+        "rec-poly",
+        "US Recession in 2026?",
+        0.34,
+        1_000_000.0,
+        "Recession",
+    )];
+    let kalshi = vec![mk(
+        "kalshi",
+        "KXRECESSION-26",
+        "Will the US enter a recession in 2026?",
+        0.28,
+        500_000.0,
+        "Recession",
+    )];
+    let merged = merge_cross_venue_macro_markets(&poly, &kalshi);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].spread_pp, Some(6.0));
+    assert!((merged[0].consensus_prob_pct - 32.0).abs() < 1e-6);
+    assert_eq!(merged[0].venues, vec!["polymarket", "kalshi"]);
+}
+
+#[test]
+fn macro_news_velocity_detects_narrative_surges_with_baseline_guard() {
+    use crowd_vs_cash::stats::compute_macro_news_velocity;
+
+    let now_ts = 1_796_600_000_i64;
+    let mut rows = Vec::new();
+    // 25 days of quiet baseline (1 inflation headline 20d ago)
+    rows.push(TextEvidenceRecord {
+        id: "base1".into(),
+        symbol: "__MACRO__".into(),
+        source: "google_news".into(),
+        published_at: now_ts - 22 * 86_400,
+        title_or_text: "Inflation cools modestly in core PCE reading - Reuters".into(),
+        url: None,
+    });
+    // Recent 3d surge: 4 distinct Rate Hike stories + 1 duplicate
+    for (i, title) in [
+        "Fed officials warn a rate hike remains on the table - Reuters",
+        "Markets price in hawkish tightening risk after hot CPI - Bloomberg",
+        "Treasury yields jump as traders debate another rate hike - CNBC",
+        "Fed officials warn a rate hike remains on the table - Local Daily",
+        "Higher for longer policy could force Fed to raise rates - WSJ",
+    ]
+    .iter()
+    .enumerate()
+    {
+        rows.push(TextEvidenceRecord {
+            id: format!("rec{i}"),
+            symbol: "__MACRO__".into(),
+            source: "google_news".into(),
+            published_at: now_ts - (i as i64) * 3_600,
+            title_or_text: (*title).into(),
+            url: None,
+        });
+    }
+
+    let vel = compute_macro_news_velocity(&rows, now_ts);
+    assert_eq!(vel.status, MetricStatus::Ok);
+    assert_eq!(vel.total_clusters_3d, 4);
+    let hike_surge = vel
+        .theme_surges
+        .iter()
+        .find(|s| s.theme == "Rate Hike")
+        .expect("Rate Hike surge should fire");
+    assert_eq!(hike_surge.clusters_3d, 4);
+    assert!(hike_surge.ratio_to_30d_avg.unwrap() >= 3.0);
+}
+
+#[test]
+fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
+    use crowd_vs_cash::service::{EvidenceItem, FredSeriesSummary};
+    use crowd_vs_cash::stats::{
+        CftcCotStats, CrossVenueMacroMarket, compute_copper_gold_metric,
+        compute_yield_curve_states, evaluate_macro_regime_synthesis,
+    };
+
+    let fred = vec![
+        FredSeriesSummary {
+            series_id: "T10Y2Y".into(),
+            label: "10Y-2Y Treasury Spread".into(),
+            category: "Rates & Credit".into(),
+            unit: "%".into(),
+            observation_date: "2026-12-04".into(),
+            latest_value: 0.35,
+            change_4w: Some(0.18),
+            change_13w: None,
+            percentile_52w: Some(92.0),
+        },
+        FredSeriesSummary {
+            series_id: "DFII10".into(),
+            label: "10Y TIPS Real Yield".into(),
+            category: "Rates & Credit".into(),
+            unit: "%".into(),
+            observation_date: "2026-12-04".into(),
+            latest_value: 1.95,
+            change_4w: Some(-0.15),
+            change_13w: None,
+            percentile_52w: Some(40.0),
+        },
+        FredSeriesSummary {
+            series_id: "ICSA".into(),
+            label: "Initial Jobless Claims".into(),
+            category: "Labor".into(),
+            unit: "persons".into(),
+            observation_date: "2026-12-04".into(),
+            latest_value: 210_000.0,
+            change_4w: Some(-10_000.0),
+            change_13w: None,
+            percentile_52w: Some(15.0),
+        },
+        FredSeriesSummary {
+            series_id: "SAHMREALTIME".into(),
+            label: "Sahm Rule Recession Indicator".into(),
+            category: "Recession".into(),
+            unit: "pp".into(),
+            observation_date: "2026-12-04".into(),
+            latest_value: 0.20,
+            change_4w: Some(0.0),
+            change_13w: None,
+            percentile_52w: Some(25.0),
+        },
+        FredSeriesSummary {
+            series_id: "VIXCLS".into(),
+            label: "Spot VIX".into(),
+            category: "Volatility".into(),
+            unit: "index".into(),
+            observation_date: "2026-12-04".into(),
+            latest_value: 26.5,
+            change_4w: Some(6.0),
+            change_13w: None,
+            percentile_52w: Some(88.0),
+        },
+    ];
+
+    let curves = compute_yield_curve_states(&fred);
+    assert_eq!(curves.len(), 1);
+    assert_eq!(curves[0].regime, "bull_steepening");
+
+    let mk_cot = |code: &str, name: &str, pct_oi: f64, pctl: f64| CftcCotStats {
+        status: MetricStatus::Ok,
+        reason: None,
+        as_of: Some("2026-12-01".into()),
+        contract_code: code.into(),
+        market_name: name.into(),
+        open_interest_contracts: Some(500_000.0),
+        noncomm_long_contracts: Some(200_000.0),
+        noncomm_short_contracts: Some(100_000.0),
+        noncomm_net_contracts: Some(100_000.0),
+        noncomm_net_pct_oi: Some(pct_oi),
+        noncomm_net_4w_change_contracts: Some(15_000.0),
+        percentile_52w: Some(pctl),
+        sample_weeks: 52,
+        report_type: None,
+        fast_money_label: None,
+        slow_money_label: None,
+        fast_money_net_contracts: None,
+        fast_money_net_pct_oi: None,
+        fast_money_percentile_52w: None,
+        slow_money_net_contracts: None,
+        slow_money_net_pct_oi: None,
+        slow_money_percentile_52w: None,
+        fast_vs_slow_divergence_pp: None,
+    };
+
+    let cot = vec![
+        mk_cot("13874A", "E-MINI S&P 500", 14.0, 94.0),
+        mk_cot("085692", "COPPER", -12.0, 6.0),
+        mk_cot("088691", "GOLD", 24.0, 82.0),
+        mk_cot("1170E1", "VIX FUTURES", -18.0, 12.0),
+    ];
+
+    let cg = compute_copper_gold_metric(&cot, None, None).unwrap();
+    assert_eq!(cg.stance, "fear_favored");
+    assert_eq!(cg.positioning_spread_pp, Some(-36.0));
+
+    let markets = vec![CrossVenueMacroMarket {
+        category: "Recession".into(),
+        title: "US Recession in 2026?".into(),
+        consensus_prob_pct: 36.0,
+        spread_pp: Some(4.0),
+        polymarket_prob_pct: Some(38.0),
+        kalshi_prob_pct: Some(34.0),
+        total_volume_usd: Some(500_000.0),
+        end_date: None,
+        venues: vec!["polymarket".into(), "kalshi".into()],
+        urls: vec![],
+    }];
+    let headlines = vec![
+        EvidenceItem {
+            date: "2026-12-05".into(),
+            source: "google_news".into(),
+            text: "Economists warn recession risk rises on hawkish Fed".into(),
+        },
+        EvidenceItem {
+            date: "2026-12-05".into(),
+            source: "google_news".into(),
+            text: "Stagflation fears grow as growth slows".into(),
+        },
+    ];
+
+    let synth = evaluate_macro_regime_synthesis(
+        &fred,
+        &cot,
+        &markets,
+        None,
+        &headlines,
+        &curves,
+        Some(&cg),
+    );
+    assert!(synth.extreme_flags.iter().any(|f| f.contains("10Y-2Y")));
+    assert!(synth.extreme_flags.iter().any(|f| f.contains("COPPER")));
+    assert!(synth.divergence_flags.iter().any(|f| f.contains("Narrative vs. labor")));
+    assert!(synth.divergence_flags.iter().any(|f| f.contains("Equities vs. commodities")));
+    assert!(synth.divergence_flags.iter().any(|f| f.contains("Volatility divergence")));
+    assert!((3..=5).contains(&synth.banner_lines.len()));
+}
+
+#[test]
+fn macro_historical_diff_and_upcoming_catalyst_calendar() {
+    use std::collections::BTreeMap;
+
+    use crowd_vs_cash::db::repo::MacroSeriesObservationRecord;
+    use crowd_vs_cash::sources::fred;
+    use crowd_vs_cash::stats::{
+        MacroDiffWindow, build_upcoming_macro_catalysts, compute_macro_historical_diff,
+    };
+
+    let spec = *fred::MACRO_FRED_SERIES
+        .iter()
+        .find(|s| s.id == "T10Y2Y")
+        .unwrap();
+    let obs = vec![
+        MacroSeriesObservationRecord {
+            series_id: "T10Y2Y".into(),
+            observation_date: "2026-11-27".into(),
+            value: 0.20,
+            fetched_at: 1,
+        },
+        MacroSeriesObservationRecord {
+            series_id: "T10Y2Y".into(),
+            observation_date: "2026-12-04".into(),
+            value: 0.35,
+            fetched_at: 1,
+        },
+    ];
+    let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+    let diff = compute_macro_historical_diff(MacroDiffWindow::Days7, today, &[(spec, obs)], &[]);
+    assert_eq!(diff.window, "7d");
+    assert_eq!(diff.fred_changes.len(), 1);
+    assert!((diff.fred_changes[0].delta - 0.15).abs() < 1e-6);
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert("CPI".to_string(), NaiveDate::from_ymd_opt(2026, 12, 10).unwrap());
+    let catalysts = build_upcoming_macro_catalysts(today, &overrides);
+    assert_eq!(catalysts.len(), 4);
+    let cpi = catalysts.iter().find(|c| c.event == "CPI").unwrap();
+    assert_eq!(cpi.date, "2026-12-10");
+    assert_eq!(cpi.source, "fred");
+    let fomc = catalysts.iter().find(|c| c.event == "FOMC").unwrap();
+    assert_eq!(fomc.date, "2026-12-09");
+    assert_eq!(fomc.source, "estimated_schedule");
 }

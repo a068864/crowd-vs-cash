@@ -18,6 +18,16 @@ pub struct FredSeriesSpec {
     pub label: &'static str,
     pub category: &'static str,
     pub unit: &'static str,
+    pub scale_divisor: f64,
+}
+
+/// Returns the unit normalization divisor for raw FRED observations.
+/// `WTREGEN` and `WALCL` are reported by FRED in millions of USD and normalized to USD billions.
+pub fn fred_scale_divisor(series_id: &str) -> f64 {
+    match series_id {
+        "WTREGEN" | "WALCL" => 1_000.0,
+        _ => 1.0,
+    }
 }
 
 pub const MACRO_FRED_SERIES: &[FredSeriesSpec] = &[
@@ -26,56 +36,125 @@ pub const MACRO_FRED_SERIES: &[FredSeriesSpec] = &[
         label: "US High Yield OAS",
         category: "Rates & Credit",
         unit: "%",
+        scale_divisor: 1.0,
+    },
+    FredSeriesSpec {
+        id: "BAMLC0A0CM",
+        label: "US IG Corporate OAS",
+        category: "Rates & Credit",
+        unit: "%",
+        scale_divisor: 1.0,
     },
     FredSeriesSpec {
         id: "T10Y2Y",
         label: "10Y-2Y Treasury Spread",
         category: "Rates & Credit",
         unit: "%",
+        scale_divisor: 1.0,
     },
     FredSeriesSpec {
         id: "T10Y3M",
         label: "10Y-3M Treasury Spread",
         category: "Rates & Credit",
         unit: "%",
+        scale_divisor: 1.0,
     },
     FredSeriesSpec {
         id: "DFII10",
         label: "10Y TIPS Real Yield",
         category: "Rates & Credit",
         unit: "%",
+        scale_divisor: 1.0,
+    },
+    FredSeriesSpec {
+        id: "SOFR",
+        label: "Secured Overnight Financing Rate",
+        category: "Rates & Credit",
+        unit: "%",
+        scale_divisor: 1.0,
+    },
+    FredSeriesSpec {
+        id: "IORB",
+        label: "Interest on Reserve Balances",
+        category: "Rates & Credit",
+        unit: "%",
+        scale_divisor: 1.0,
     },
     FredSeriesSpec {
         id: "T5YIFR",
         label: "5Y5Y Inflation Expectations",
         category: "Inflation",
         unit: "%",
+        scale_divisor: 1.0,
     },
     FredSeriesSpec {
         id: "NFCI",
         label: "Chicago Fed NFCI",
         category: "Financial Conditions",
         unit: "index",
+        scale_divisor: 1.0,
+    },
+    FredSeriesSpec {
+        id: "VIXCLS",
+        label: "Spot VIX",
+        category: "Volatility",
+        unit: "index",
+        scale_divisor: 1.0,
     },
     FredSeriesSpec {
         id: "ICSA",
         label: "Initial Jobless Claims",
         category: "Labor",
         unit: "persons",
+        scale_divisor: 1.0,
+    },
+    FredSeriesSpec {
+        id: "SAHMREALTIME",
+        label: "Sahm Rule Recession Indicator",
+        category: "Recession",
+        unit: "pp",
+        scale_divisor: 1.0,
+    },
+    FredSeriesSpec {
+        id: "WALCL",
+        label: "Fed Total Assets",
+        category: "Liquidity",
+        unit: "USD bn",
+        scale_divisor: 1_000.0,
     },
     FredSeriesSpec {
         id: "RRPONTSYD",
         label: "Overnight Reverse Repo",
         category: "Liquidity",
         unit: "USD bn",
+        scale_divisor: 1.0,
     },
     FredSeriesSpec {
         id: "WTREGEN",
         label: "Treasury General Account",
         category: "Liquidity",
         unit: "USD bn",
+        scale_divisor: 1_000.0,
     },
 ];
+
+/// FRED release IDs for major US macro catalyst releases.
+pub const FRED_MACRO_RELEASES: &[(u32, &str, &str)] = &[
+    (101, "FOMC", "FOMC Rate Decision"),
+    (10, "CPI", "Consumer Price Index"),
+    (50, "NFP", "Employment Situation (NFP)"),
+    (54, "PCE", "Personal Income & Outlays (PCE)"),
+];
+
+#[derive(Debug, Deserialize)]
+struct FredReleaseDatesResponse {
+    release_dates: Option<Vec<FredReleaseDateRow>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FredReleaseDateRow {
+    date: String,
+}
 
 #[derive(Debug, Deserialize)]
 struct FredObservationsResponse {
@@ -146,17 +225,19 @@ pub fn parse_fred_observations_json(
     let observations = response.observations.ok_or_else(|| {
         CvcError::source("fred", "FRED observations JSON missing observations array")
     })?;
+    let divisor = fred_scale_divisor(series_id);
     let mut by_date = BTreeMap::new();
     for observation in observations {
         let Ok(date) = NaiveDate::parse_from_str(&observation.date, "%Y-%m-%d") else {
             continue;
         };
-        let Ok(value) = observation.value.parse::<f64>() else {
+        let Ok(raw_value) = observation.value.parse::<f64>() else {
             continue;
         };
-        if !value.is_finite() {
+        if !raw_value.is_finite() {
             continue;
         }
+        let value = raw_value / divisor;
         by_date.insert(
             date.format("%Y-%m-%d").to_string(),
             MacroSeriesObservationRecord {
@@ -168,4 +249,71 @@ pub fn parse_fred_observations_json(
         );
     }
     Ok(by_date.into_values().collect())
+}
+
+/// Fetches the next scheduled release date (>= `today`) for a FRED release ID.
+/// Returns `Ok(None)` when no API key is configured or no upcoming date is listed.
+pub async fn fetch_fred_next_release_date(
+    clients: &SourceClients,
+    db: &Db,
+    release_id: u32,
+    api_key: Option<&str>,
+    today: NaiveDate,
+    force_refresh: bool,
+) -> Result<Option<NaiveDate>> {
+    let Some(api_key) = api_key.filter(|key| !key.trim().is_empty()) else {
+        return Ok(None);
+    };
+    fetch_fred_next_release_date_with_base(
+        clients,
+        db,
+        FRED_BASE,
+        release_id,
+        api_key,
+        today,
+        force_refresh,
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn fetch_fred_next_release_date_with_base(
+    clients: &SourceClients,
+    db: &Db,
+    base_url: &str,
+    release_id: u32,
+    api_key: &str,
+    today: NaiveDate,
+    force_refresh: bool,
+) -> Result<Option<NaiveDate>> {
+    let start_str = today.format("%Y-%m-%d").to_string();
+    let url = format!(
+        "{}/release/dates?release_id={release_id}&api_key={}&file_type=json&include_release_dates_with_no_data=true&realtime_start={start_str}&sort_order=asc&limit=50",
+        base_url.trim_end_matches('/'),
+        urlencoding::encode(api_key),
+    );
+    let cache_key = format!("fred:release_dates:{release_id}:{start_str}:v1");
+    let (dates, _) = clients
+        .cached_get(
+            db,
+            &clients.default_http,
+            Some(&clients.fred_limiter),
+            FetchSpec::new("fred", &cache_key, &url, 24 * 3_600, force_refresh),
+            parse_fred_release_dates_json,
+        )
+        .await?;
+    Ok(dates.into_iter().find(|d| *d >= today))
+}
+
+pub fn parse_fred_release_dates_json(body: &str) -> Result<Vec<NaiveDate>> {
+    let response: FredReleaseDatesResponse =
+        parse_source_json("fred", "FRED release dates JSON", body)?;
+    let rows = response.release_dates.unwrap_or_default();
+    let mut dates: Vec<NaiveDate> = rows
+        .into_iter()
+        .filter_map(|r| NaiveDate::parse_from_str(&r.date, "%Y-%m-%d").ok())
+        .collect();
+    dates.sort();
+    dates.dedup();
+    Ok(dates)
 }

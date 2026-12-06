@@ -667,6 +667,17 @@ fn validate_external_id(raw: &str) -> Result<&str> {
     Ok(value)
 }
 
+/// Filters out low-volume or overly distant novelty contracts for the macro dashboard.
+pub fn filter_macro_market_candidates(
+    items: Vec<PredictionMarketCandidate>,
+    now_ts: i64,
+) -> Vec<PredictionMarketCandidate> {
+    items
+        .into_iter()
+        .filter(|item| polymarket::is_high_signal_macro_market(item, now_ts))
+        .collect()
+}
+
 /// Ranks candidates by lifetime volume, keeping at most one contract per event.
 pub fn rank_and_dedupe_candidates(
     items: Vec<(u8, PredictionMarketCandidate)>,

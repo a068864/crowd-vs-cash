@@ -8,6 +8,7 @@ pub mod kalshi;
 pub mod polymarket;
 pub mod social;
 mod text;
+pub mod treasury;
 pub mod wikipedia;
 
 use std::num::NonZeroU32;
@@ -32,8 +33,10 @@ use crate::db::Db;
 use crate::error::{CvcError, Result};
 
 pub use text::{
-    candidate_matches_query, clean_snippet, decode_html_entities, extract_news_catalyst_queries,
-    is_duplicate_headline, normalize_headline_tokens, strip_html_tags, token_overlap,
+    MACRO_HEADLINE_JACCARD_THRESHOLD, candidate_matches_query, clean_snippet,
+    decode_html_entities, deduplicate_headlines, deduplicate_macro_headlines,
+    extract_news_catalyst_queries, is_duplicate_headline, normalize_headline_tokens,
+    strip_html_tags, token_overlap,
 };
 
 pub type DirectLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
@@ -385,11 +388,15 @@ where
     let mut out = Vec::new();
     let mut any_ok = false;
     let mut last_error = None;
+    let now_ts = chrono::Utc::now().timestamp();
     for (category, result) in results {
         match result {
             Ok(mut items) => {
                 any_ok = true;
-                items.retain(|item| polymarket::macro_category_matches(item, category));
+                items.retain(|item| {
+                    polymarket::macro_category_matches(item, category)
+                        && polymarket::is_high_signal_macro_market(item, now_ts)
+                });
                 for item in &mut items {
                     item.matched_query = Some(category.to_string());
                 }
@@ -400,7 +407,12 @@ where
                         .unwrap_or(std::cmp::Ordering::Equal)
                         .then_with(|| a.external_id.cmp(&b.external_id))
                 });
-                items.truncate(polymarket::MACRO_MARKETS_PER_CATEGORY);
+                let cap = if category == "Rates" {
+                    polymarket::MACRO_MARKETS_PER_CATEGORY * 4
+                } else {
+                    polymarket::MACRO_MARKETS_PER_CATEGORY * 2
+                };
+                items.truncate(cap);
                 out.extend(items);
             }
             Err(e) => {

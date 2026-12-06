@@ -755,3 +755,243 @@ pub fn poisson_upper_tail(k: usize, lambda: f64) -> f64 {
     }
     (1.0 - cdf).clamp(0.0, 1.0)
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Macro narrative velocity surge for a specific macro theme (e.g., Rate Hike, Inflation, Recession)."
+)]
+pub struct MacroNarrativeSurge {
+    pub theme: String,
+    pub clusters_3d: usize,
+    pub avg_3d_over_30d: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ratio_to_30d_avg: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Deduplicated macro headline narrative velocity comparing trailing 3-day story clusters against a 30-day rolling baseline."
+)]
+pub struct MacroNewsVelocityStats {
+    pub status: MetricStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub sample_days: usize,
+    pub total_clusters_3d: usize,
+    pub theme_surges: Vec<MacroNarrativeSurge>,
+}
+
+const MACRO_NARRATIVE_THEMES: &[(&str, &[&str])] = &[
+    (
+        "Rate Hike",
+        &[
+            "rate hike",
+            "hike rates",
+            "raise rates",
+            "higher for longer",
+            "hawkish",
+            "tightening",
+        ],
+    ),
+    (
+        "Rate Cut",
+        &[
+            "rate cut",
+            "cut rates",
+            "lower rates",
+            "dovish",
+            "easing cycle",
+            "fed pivot",
+        ],
+    ),
+    (
+        "Inflation",
+        &[
+            "inflation",
+            "cpi",
+            "pce",
+            "consumer prices",
+            "stagflation",
+            "price pressures",
+        ],
+    ),
+    (
+        "Recession",
+        &[
+            "recession",
+            "downturn",
+            "hard landing",
+            "economic contraction",
+            "sahm rule",
+        ],
+    ),
+    (
+        "Labor / Jobs",
+        &[
+            "jobless",
+            "unemployment",
+            "payrolls",
+            "nonfarm",
+            "layoffs",
+            "labor market",
+        ],
+    ),
+    (
+        "Tariffs / Trade",
+        &["tariff", "tariffs", "trade war", "duties", "import tax"],
+    ),
+    (
+        "Liquidity / Debt",
+        &[
+            "treasury general account",
+            "debt ceiling",
+            "quantitative tightening",
+            "reverse repo",
+            "funding stress",
+            "sofr",
+            "treasury auction",
+        ],
+    ),
+    (
+        "Credit / Volatility",
+        &[
+            "credit spread",
+            "high yield",
+            "default",
+            "vix",
+            "market turmoil",
+            "selloff",
+        ],
+    ),
+];
+
+/// Applies deduplicated story-cluster velocity to macro headlines over a 30-day window
+/// (excluding the trailing 3d window from its own baseline) to detect macro narrative surges.
+pub fn compute_macro_news_velocity(
+    rows: &[TextEvidenceRecord],
+    now_ts: i64,
+) -> MacroNewsVelocityStats {
+    if rows.is_empty() {
+        return MacroNewsVelocityStats {
+            status: MetricStatus::Missing,
+            reason: Some("no macro headlines cached for velocity baseline".to_string()),
+            sample_days: 0,
+            total_clusters_3d: 0,
+            theme_surges: Vec::new(),
+        };
+    }
+
+    let cutoff_33d = now_ts - 33 * 86_400;
+    let mut filtered: Vec<&TextEvidenceRecord> = rows
+        .iter()
+        .filter(|r| r.published_at >= cutoff_33d && r.published_at <= now_ts + 86_400)
+        .collect();
+    if filtered.is_empty() {
+        filtered = rows.iter().collect();
+    }
+    filtered.sort_by_key(|r| r.published_at);
+
+    // Deduplicate into story clusters within ±48h.
+    let mut clusters: Vec<(i64, String, BTreeSet<String>, String)> = Vec::new();
+    for r in &filtered {
+        let (norm, tokens) =
+            crate::sources::normalize_headline_tokens(&r.title_or_text, None, None, true);
+        if norm.is_empty() {
+            continue;
+        }
+        let is_dup = clusters.iter().rev().any(|(ts, c_norm, c_tokens, _)| {
+            (r.published_at - *ts).abs() <= 48 * 3_600
+                && crate::sources::is_duplicate_headline(
+                    c_norm,
+                    c_tokens,
+                    &norm,
+                    &tokens,
+                    0.75,
+                    3,
+                    Some(0.85),
+                )
+        });
+        if !is_dup {
+            clusters.push((r.published_at, norm, tokens, r.title_or_text.to_lowercase()));
+        }
+    }
+
+    let earliest_ts = clusters.first().map(|c| c.0).unwrap_or(now_ts);
+    let sample_days = (((now_ts - earliest_ts).max(0)) / 86_400 + 1) as usize;
+    let recent_cutoff = now_ts - 3 * 86_400;
+    let baseline_start = recent_cutoff - 30 * 86_400;
+    let baseline_days = (((recent_cutoff - earliest_ts.max(baseline_start)).max(0)) as f64 / 86_400.0)
+        .clamp(0.0, 30.0);
+
+    let total_clusters_3d = clusters
+        .iter()
+        .filter(|(ts, _, _, _)| *ts >= recent_cutoff)
+        .count();
+
+    let meets_guard = sample_days >= 7 && baseline_days >= 4.0;
+    let mut surges = Vec::new();
+
+    for (theme, keywords) in MACRO_NARRATIVE_THEMES {
+        let mut recent_cnt = 0_usize;
+        let mut baseline_cnt = 0_usize;
+        for (ts, _, _, low_text) in &clusters {
+            if !keywords.iter().any(|kw| low_text.contains(kw)) {
+                continue;
+            }
+            if *ts >= recent_cutoff {
+                recent_cnt += 1;
+            } else if *ts >= baseline_start {
+                baseline_cnt += 1;
+            }
+        }
+        if recent_cnt == 0 {
+            continue;
+        }
+        let avg_3d = if baseline_days > 0.0 {
+            (baseline_cnt as f64 / baseline_days) * 3.0
+        } else {
+            0.0
+        };
+        let ratio = if meets_guard {
+            // Smooth zero baseline slightly (0.35 clusters / 3d floor) to avoid infinite ratios.
+            let denom = avg_3d.max(0.35);
+            Some(round2(recent_cnt as f64 / denom))
+        } else {
+            None
+        };
+        if recent_cnt >= 2 && ratio.is_none_or(|r| r >= 1.5) {
+            surges.push(MacroNarrativeSurge {
+                theme: (*theme).to_string(),
+                clusters_3d: recent_cnt,
+                avg_3d_over_30d: round2(avg_3d),
+                ratio_to_30d_avg: ratio,
+            });
+        }
+    }
+
+    surges.sort_by(|a, b| {
+        b.ratio_to_30d_avg
+            .unwrap_or(0.0)
+            .total_cmp(&a.ratio_to_30d_avg.unwrap_or(0.0))
+            .then_with(|| b.clusters_3d.cmp(&a.clusters_3d))
+    });
+
+    let (status, reason) = if meets_guard {
+        (MetricStatus::Ok, None)
+    } else {
+        (
+            MetricStatus::Thin,
+            Some(format!(
+                "macro headline history ({sample_days}d) below 7-day baseline guard"
+            )),
+        )
+    };
+
+    MacroNewsVelocityStats {
+        status,
+        reason,
+        sample_days,
+        total_clusters_3d,
+        theme_surges: surges,
+    }
+}

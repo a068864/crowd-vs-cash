@@ -129,16 +129,23 @@ impl Db {
                 let mut stmt = tx.prepare(
                     r#"
                     INSERT INTO cftc_cot_reports
-                        (contract_code, report_date, market_name, open_interest, noncomm_long, noncomm_short, noncomm_net, comm_long, comm_short, updated_at)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                        (contract_code, report_date, market_name, open_interest, noncomm_long, noncomm_short, noncomm_net, comm_long, comm_short, report_type, fast_money_long, fast_money_short, fast_money_net, slow_money_long, slow_money_short, slow_money_net, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                     ON CONFLICT(contract_code, report_date) DO UPDATE SET
                         market_name = excluded.market_name,
                         open_interest = excluded.open_interest,
                         noncomm_long = excluded.noncomm_long,
                         noncomm_short = excluded.noncomm_short,
                         noncomm_net = excluded.noncomm_net,
-                        comm_long = excluded.comm_long,
-                        comm_short = excluded.comm_short,
+                        comm_long = COALESCE(excluded.comm_long, cftc_cot_reports.comm_long),
+                        comm_short = COALESCE(excluded.comm_short, cftc_cot_reports.comm_short),
+                        report_type = COALESCE(excluded.report_type, cftc_cot_reports.report_type),
+                        fast_money_long = COALESCE(excluded.fast_money_long, cftc_cot_reports.fast_money_long),
+                        fast_money_short = COALESCE(excluded.fast_money_short, cftc_cot_reports.fast_money_short),
+                        fast_money_net = COALESCE(excluded.fast_money_net, cftc_cot_reports.fast_money_net),
+                        slow_money_long = COALESCE(excluded.slow_money_long, cftc_cot_reports.slow_money_long),
+                        slow_money_short = COALESCE(excluded.slow_money_short, cftc_cot_reports.slow_money_short),
+                        slow_money_net = COALESCE(excluded.slow_money_net, cftc_cot_reports.slow_money_net),
                         updated_at = excluded.updated_at
                     "#,
                 )?;
@@ -153,6 +160,13 @@ impl Db {
                         row.noncomm_net,
                         row.comm_long,
                         row.comm_short,
+                        row.report_type,
+                        row.fast_money_long,
+                        row.fast_money_short,
+                        row.fast_money_net,
+                        row.slow_money_long,
+                        row.slow_money_short,
+                        row.slow_money_net,
                         row.updated_at,
                     ])?;
                 }
@@ -240,10 +254,14 @@ impl Db {
             let mut stmt = conn.prepare(
                 r#"
                 SELECT contract_code, report_date, market_name, open_interest, noncomm_long,
-                       noncomm_short, noncomm_net, comm_long, comm_short, updated_at
+                       noncomm_short, noncomm_net, comm_long, comm_short, report_type,
+                       fast_money_long, fast_money_short, fast_money_net,
+                       slow_money_long, slow_money_short, slow_money_net, updated_at
                 FROM (
                     SELECT contract_code, report_date, market_name, open_interest, noncomm_long,
-                           noncomm_short, noncomm_net, comm_long, comm_short, updated_at
+                           noncomm_short, noncomm_net, comm_long, comm_short, report_type,
+                           fast_money_long, fast_money_short, fast_money_net,
+                           slow_money_long, slow_money_short, slow_money_net, updated_at
                     FROM cftc_cot_reports
                     WHERE contract_code = ?1
                     ORDER BY report_date DESC
@@ -264,7 +282,14 @@ impl Db {
                         noncomm_net: r.get(6)?,
                         comm_long: r.get(7)?,
                         comm_short: r.get(8)?,
-                        updated_at: r.get(9)?,
+                        report_type: r.get(9)?,
+                        fast_money_long: r.get(10)?,
+                        fast_money_short: r.get(11)?,
+                        fast_money_net: r.get(12)?,
+                        slow_money_long: r.get(13)?,
+                        slow_money_short: r.get(14)?,
+                        slow_money_net: r.get(15)?,
+                        updated_at: r.get(16)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

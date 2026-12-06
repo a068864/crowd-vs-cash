@@ -7,10 +7,12 @@ use crate::error::SourceErrorRecord;
 use crate::sources::fred::FredSeriesSpec;
 use crate::sources::polymarket::PredictionMarketCandidate;
 use crate::stats::{
-    AnalystRatingStats, CftcCotStats, CompactTable, EarningsStats, EpsRevisionStats,
-    FinraShortStats, InsiderStats, MarketQuoteStats, MetricStatus, NewsVelocityStats,
+    AnalystRatingStats, CftcCotStats, CompactTable, CopperGoldMetric, CrossVenueMacroMarket,
+    EarningsStats, EpsRevisionStats, FinraShortStats, ImpliedFedMeetingPath, InsiderStats,
+    MacroCatalystDate, MacroDiffWindow, MacroHistoricalDiff, MacroNewsVelocityStats,
+    MacroRegimeSynthesis, MarketQuoteStats, MetricStatus, NewsVelocityStats,
     PredictionMarketsStats, RecentFilingsStats, RetailChatterStats, ScanChanges,
-    SecFundamentalsStats, ValuationStats, WikiStats, empirical_percentile,
+    SecFundamentalsStats, ValuationStats, WikiStats, YieldCurveState, empirical_percentile,
 };
 
 pub const TICKER_DOSSIER_SCHEMA: &str = "cvc.ticker_dossier";
@@ -247,6 +249,37 @@ pub struct WatchlistScanRow {
     pub max_odds_delta_7d_pp: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MacroSection {
+    Odds,
+    Cot,
+    Fred,
+    News,
+    Flags,
+}
+
+impl MacroSection {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "odds" => Some(Self::Odds),
+            "cot" => Some(Self::Cot),
+            "fred" => Some(Self::Fred),
+            "news" => Some(Self::News),
+            "flags" => Some(Self::Flags),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MacroRegimeOptions {
+    pub force_refresh: bool,
+    pub diff: Option<MacroDiffWindow>,
+    pub section: Option<MacroSection>,
+    pub compact: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FredSeriesSummary {
     pub series_id: String,
@@ -256,6 +289,8 @@ pub struct FredSeriesSummary {
     pub observation_date: String,
     pub latest_value: f64,
     pub change_4w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_13w: Option<f64>,
     pub percentile_52w: Option<f64>,
 }
 
@@ -276,12 +311,20 @@ pub fn summarize_fred_series(
     dated.dedup_by_key(|(date, _)| *date);
     let (latest_date, latest_value) = dated.last().copied()?;
 
-    let target_date = latest_date - Duration::days(28);
-    let baseline_floor = target_date - Duration::days(7);
+    let target_4w = latest_date - Duration::days(28);
+    let floor_4w = target_4w - Duration::days(7);
     let change_4w = dated
         .iter()
         .rev()
-        .find(|(date, _)| *date <= target_date && *date >= baseline_floor)
+        .find(|(date, _)| *date <= target_4w && *date >= floor_4w)
+        .map(|(_, value)| latest_value - value);
+
+    let target_13w = latest_date - Duration::days(91);
+    let floor_13w = target_13w - Duration::days(10);
+    let change_13w = dated
+        .iter()
+        .rev()
+        .find(|(date, _)| *date <= target_13w && *date >= floor_13w)
         .map(|(_, value)| latest_value - value);
 
     let cutoff = latest_date - Duration::days(364);
@@ -304,6 +347,7 @@ pub fn summarize_fred_series(
         observation_date: latest_date.format("%Y-%m-%d").to_string(),
         latest_value,
         change_4w,
+        change_13w,
         percentile_52w,
     })
 }
@@ -311,14 +355,77 @@ pub fn summarize_fred_series(
 #[derive(Debug, Clone, Serialize)]
 pub struct MacroRegimeReport {
     pub as_of_utc: String,
+    pub synthesis: MacroRegimeSynthesis,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub implied_fed_path: Vec<ImpliedFedMeetingPath>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_venue_markets: Vec<CrossVenueMacroMarket>,
     pub polymarket_macro: Vec<PredictionMarketCandidate>,
     pub kalshi_macro: Vec<PredictionMarketCandidate>,
     pub cftc_macro_cot: Vec<CftcCotStats>,
     pub fred_macro: Vec<FredSeriesSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub treasury_daily: Vec<FredSeriesSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub yield_curve_states: Vec<YieldCurveState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copper_gold: Option<CopperGoldMetric>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macro_news_velocity: Option<MacroNewsVelocityStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub historical_diff: Option<MacroHistoricalDiff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upcoming_catalysts: Vec<MacroCatalystDate>,
     pub trust_boundary: String,
     pub macro_headlines: Vec<EvidenceItem>,
     pub source_errors: Vec<SourceErrorRecord>,
     pub optional_enhancers_inactive: Vec<&'static str>,
+}
+
+impl MacroRegimeReport {
+    /// Applies MCP/JSON section or compact filtering without dropping `as_of_utc`,
+    /// `source_errors`, or `trust_boundary`.
+    pub fn apply_view_filter(&mut self, section: Option<MacroSection>, compact: bool) {
+        if compact {
+            self.implied_fed_path.clear();
+            self.cross_venue_markets.clear();
+            self.polymarket_macro.clear();
+            self.kalshi_macro.clear();
+            self.cftc_macro_cot.clear();
+            self.fred_macro.clear();
+            self.treasury_daily.clear();
+            self.yield_curve_states.clear();
+            self.copper_gold = None;
+            self.macro_news_velocity = None;
+            self.macro_headlines.clear();
+            return;
+        }
+        let Some(sec) = section else {
+            return;
+        };
+        if sec != MacroSection::Odds {
+            self.implied_fed_path.clear();
+            self.cross_venue_markets.clear();
+            self.polymarket_macro.clear();
+            self.kalshi_macro.clear();
+        }
+        if sec != MacroSection::Cot {
+            self.cftc_macro_cot.clear();
+            self.copper_gold = None;
+        }
+        if sec != MacroSection::Fred {
+            self.fred_macro.clear();
+            self.treasury_daily.clear();
+            self.yield_curve_states.clear();
+        }
+        if sec != MacroSection::News {
+            self.macro_headlines.clear();
+            self.macro_news_velocity = None;
+        }
+        if sec == MacroSection::Flags {
+            self.upcoming_catalysts.clear();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

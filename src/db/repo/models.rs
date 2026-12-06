@@ -87,7 +87,7 @@ pub struct EarningsRecord {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CftcCotRecord {
     pub contract_code: String,
     pub report_date: String,
@@ -98,6 +98,20 @@ pub struct CftcCotRecord {
     pub noncomm_net: f64,
     pub comm_long: Option<f64>,
     pub comm_short: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_money_long: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_money_short: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_money_net: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_money_long: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_money_short: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_money_net: Option<f64>,
     pub updated_at: i64,
 }
 

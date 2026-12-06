@@ -270,7 +270,7 @@ async fn version_one_database_migrates_without_losing_text_evidence() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let has_eps_table: i64 = db
         .with_conn(|conn| {
             conn.query_row(
@@ -326,7 +326,7 @@ async fn version_three_event_links_gain_nullable_urls_without_data_loss() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
 
     let linked = db
         .upsert_event_link(
@@ -700,6 +700,55 @@ async fn concurrent_db_open_runs_migrations_without_errors() {
     let d3 = r3.unwrap();
     let d4 = r4.unwrap();
     drop((d1, d2, d3, d4));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[tokio::test]
+async fn version_five_database_migrates_to_six_normalizing_wtregen_and_adding_detailed_cot() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "cvc-v5-to-v6-migration-{}-{unique}.db",
+        std::process::id()
+    ));
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!(
+            "../migrations/0002_text_evidence_symbol_key.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(include_str!("../migrations/0003_performance_indexes.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../migrations/0004_event_link_urls.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!(
+            "../migrations/0005_macro_series_observations.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO macro_series_observations (series_id, observation_date, value, fetched_at)
+             VALUES ('WTREGEN', '2026-11-25', 962700.0, 100),
+                    ('WTREGEN', '2026-12-02', 945.2, 100);",
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&path).await.unwrap();
+    let rows = db
+        .get_macro_series_observations("WTREGEN", "2026-01-01")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!((rows[0].value - 962.7).abs() < 1e-6);
+    assert!((rows[1].value - 945.2).abs() < 1e-6);
+
+    drop(db);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));

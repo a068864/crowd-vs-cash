@@ -19,6 +19,10 @@ pub const MACRO_MARKET_CATEGORIES: &[(&str, &str)] = &[
     ("Labor & Growth", "unemployment payrolls GDP growth"),
 ];
 pub const MACRO_MARKETS_PER_CATEGORY: usize = 3;
+/// Minimum total volume (USD) required for a prediction market to appear on the default macro view.
+pub const MACRO_MIN_VOLUME_USD: f64 = 10_000.0;
+/// Maximum contract expiry horizon (~18 months) for default macro prediction-market signals.
+pub const MACRO_MAX_EXPIRY_DAYS: u32 = 548;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MarketSignals {
@@ -204,12 +208,39 @@ pub async fn search_macro_markets(
             clients,
             db,
             query,
-            MACRO_MARKETS_PER_CATEGORY * 3,
+            MACRO_MARKETS_PER_CATEGORY * 5,
             TTL_SEARCH_SECS,
             force_refresh,
         )
     })
     .await
+}
+
+/// Filters out low-volume or overly distant novelty contracts for the default macro dashboard.
+pub fn is_high_signal_macro_market(item: &PredictionMarketCandidate, now_ts: i64) -> bool {
+    let Some(volume) = item.volume_usd.filter(|v| v.is_finite()) else {
+        return false;
+    };
+    if volume < MACRO_MIN_VOLUME_USD {
+        return false;
+    }
+    if let Some(days) = item.signals.days_to_close {
+        if days > MACRO_MAX_EXPIRY_DAYS {
+            return false;
+        }
+    } else if let Some(end_date) = item.end_date.as_deref()
+        && let Ok(dt) = DateTime::parse_from_rfc3339(end_date)
+    {
+        let diff_secs = dt.timestamp() - now_ts;
+        if diff_secs < 0 {
+            return false;
+        }
+        let days = (diff_secs / 86_400) as u32;
+        if days > MACRO_MAX_EXPIRY_DAYS {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn macro_category_matches(item: &PredictionMarketCandidate, category: &str) -> bool {

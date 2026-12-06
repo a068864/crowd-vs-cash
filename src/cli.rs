@@ -4,7 +4,8 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::cli_output as output;
 use crate::error::CvcError;
-use crate::service::{CvcService, MarketSearchOptions};
+use crate::service::{CvcService, MacroRegimeOptions, MacroSection, MarketSearchOptions};
+use crate::stats::MacroDiffWindow;
 
 const SORT_FIELDS: &[&str] = &[
     "flag_count",
@@ -119,6 +120,22 @@ impl Cli {
                 ) {
                     return Err(CvcError::InvalidArg(format!(
                         "Unsupported relation '{relation}'. Choose bullish, bearish, or macro."
+                    )));
+                }
+            }
+            Commands::Macro { diff, section, .. } => {
+                if let Some(raw_diff) = diff.as_deref()
+                    && MacroDiffWindow::parse(raw_diff).is_none()
+                {
+                    return Err(CvcError::InvalidArg(format!(
+                        "Unsupported --diff window '{raw_diff}'. Choose 7d or 30d."
+                    )));
+                }
+                if let Some(raw_section) = section.as_deref()
+                    && MacroSection::parse(raw_section).is_none()
+                {
+                    return Err(CvcError::InvalidArg(format!(
+                        "Unsupported --section '{raw_section}'. Choose odds, cot, fred, news, or flags."
                     )));
                 }
             }
@@ -276,11 +293,20 @@ pub enum Commands {
         action: WatchAction,
     },
 
-    /// Display macro prediction markets, CFTC positioning, and headlines
+    /// Display macro prediction markets, CFTC positioning, FRED indicators, and regime synthesis
     Macro {
         /// Bypass cached data and refresh upstream sources
         #[arg(long)]
         refresh: bool,
+        /// Compare against a prior local snapshot: 7d or 30d
+        #[arg(long, value_name = "WINDOW")]
+        diff: Option<String>,
+        /// Filter output to a single section: odds, cot, fred, news, or flags
+        #[arg(long, value_name = "SECTION")]
+        section: Option<String>,
+        /// Render only the Regime/Divergence Banner and extreme flags
+        #[arg(long)]
+        compact: bool,
         #[command(flatten)]
         url_output: UrlOutputArgs,
         /// Print the unchanged structured macro report
@@ -492,14 +518,31 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
         },
         Commands::Macro {
             refresh,
+            diff,
+            section,
+            compact,
             url_output,
             json,
         } => {
-            let r = service.macro_regime(refresh).await?;
+            let diff_window = diff.as_deref().and_then(MacroDiffWindow::parse);
+            let parsed_section = section.as_deref().and_then(MacroSection::parse);
+            let r = service
+                .macro_regime_with_options(MacroRegimeOptions {
+                    force_refresh: refresh,
+                    diff: diff_window,
+                    section: parsed_section,
+                    compact,
+                })
+                .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
-                print_human(&output::render_macro(&r, url_output.show_urls()));
+                print_human(&output::render_macro_with_options(
+                    &r,
+                    url_output.show_urls(),
+                    parsed_section,
+                    compact,
+                ));
             }
             Ok(())
         }
@@ -752,6 +795,38 @@ mod tests {
                 _ => panic!("unexpected command for {args:?}"),
             };
             assert_eq!(actual, *expected, "args={args:?}");
+        }
+    }
+
+    #[test]
+    fn parses_and_validates_macro_diff_section_and_compact_flags() {
+        let ok = Cli::try_parse_from([
+            "cvc",
+            "macro",
+            "--diff",
+            "7d",
+            "--section",
+            "fred",
+            "--compact",
+        ])
+        .unwrap();
+        ok.validate().unwrap();
+        assert!(matches!(
+            ok.command,
+            Commands::Macro {
+                diff: Some(ref d),
+                section: Some(ref s),
+                compact: true,
+                ..
+            } if d == "7d" && s == "fred"
+        ));
+
+        for bad in [
+            vec!["cvc", "macro", "--diff", "14d"],
+            vec!["cvc", "macro", "--section", "bogus"],
+        ] {
+            let cli = Cli::try_parse_from(bad).unwrap();
+            assert!(cli.validate().is_err());
         }
     }
 }

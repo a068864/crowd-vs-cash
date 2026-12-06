@@ -1,26 +1,52 @@
-use chrono::{DateTime, Duration, Utc};
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use futures::future::join_all;
 
 use crate::config::{DEFAULT_DB_FILENAME, MACRO_REGIME_SYMBOL};
 use crate::db::repo::{
-    MacroSeriesObservationRecord, RetailChatterRecord, TextEvidenceRecord, TickerRecord,
+    CftcCotRecord, MacroSeriesObservationRecord, RetailChatterRecord, TextEvidenceRecord,
+    TickerRecord,
 };
 use crate::error::{Result, SourceErrorRecord};
 use crate::sources::{
-    apewisdom, cftc, clean_snippet, edgar, finnhub, finra, fred, kalshi, polymarket, social,
-    wikipedia,
+    apewisdom, cftc, clean_snippet, deduplicate_macro_headlines, edgar, finnhub, finra, fred,
+    kalshi, polymarket, social, treasury, wikipedia,
 };
-use crate::stats::{MetricStatus, compute_cftc_cot_stats, compute_wiki_stats};
+use crate::stats::{
+    DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC, DERIVED_SOFR_IORB_SPEC, MetricStatus,
+    build_upcoming_macro_catalysts, compute_cftc_cot_stats, compute_copper_gold_metric,
+    compute_hy_ig_spread_series, compute_implied_fed_path, compute_macro_historical_diff,
+    compute_macro_news_velocity, compute_net_liquidity_series, compute_sofr_iorb_spread_series,
+    compute_wiki_stats, compute_yield_curve_states, evaluate_macro_regime_synthesis,
+    merge_cross_venue_macro_markets,
+};
 
 use super::{
-    CvcService, EvidenceItem, FredSeriesSummary, MacroRegimeReport, SyncStatusReport,
-    UNTRUSTED_TEXT_BOUNDARY, normalize_symbol, rank_and_dedupe_candidates, summarize_fred_series,
+    CvcService, EvidenceItem, FredSeriesSummary, MacroRegimeOptions, MacroRegimeReport,
+    SyncStatusReport, UNTRUSTED_TEXT_BOUNDARY, filter_macro_market_candidates, normalize_symbol,
+    rank_and_dedupe_candidates, summarize_fred_series,
 };
 
 impl CvcService {
     pub async fn macro_regime(&self, force_refresh: bool) -> Result<MacroRegimeReport> {
+        self.macro_regime_with_options(MacroRegimeOptions {
+            force_refresh,
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn macro_regime_with_options(
+        &self,
+        options: MacroRegimeOptions,
+    ) -> Result<MacroRegimeReport> {
+        let force_refresh = options.force_refresh;
         let mut errors = Vec::new();
         let macro_symbol = MACRO_REGIME_SYMBOL;
+        let now = Utc::now();
+        let now_ts = now.timestamp();
+        let today = now.date_naive();
 
         if self.db.get_ticker(macro_symbol).await?.is_none() {
             let rec = TickerRecord {
@@ -28,12 +54,21 @@ impl CvcService {
                 name: "US Macro Regime".to_string(),
                 cik: None,
                 wiki_slug: Some("Recession".to_string()),
-                added_at: Utc::now().timestamp(),
+                added_at: now_ts,
             };
             self.db.upsert_ticker(&rec).await?;
         }
 
-        let (poly_res, kalshi_res, gnews_res, cot_results, fred_results) = tokio::join!(
+        let (
+            poly_res,
+            kalshi_res,
+            gnews_res,
+            cot_results,
+            fred_results,
+            tga_res,
+            debt_res,
+            release_results,
+        ) = tokio::join!(
             polymarket::search_macro_markets(&self.clients, &self.db, force_refresh),
             kalshi::search_macro_markets(&self.clients, &self.db, force_refresh),
             social::fetch_google_news_rss(
@@ -48,10 +83,16 @@ impl CvcService {
                     cftc::MACRO_COT_CONTRACTS
                         .iter()
                         .map(|(code, name)| async move {
-                            let result =
-                                cftc::fetch_cftc_cot(&self.clients, &self.db, code, force_refresh)
-                                    .await;
-                            (*code, *name, result)
+                            let (legacy, detailed) = tokio::join!(
+                                cftc::fetch_cftc_cot(&self.clients, &self.db, code, force_refresh),
+                                cftc::fetch_cftc_detailed_cot(
+                                    &self.clients,
+                                    &self.db,
+                                    code,
+                                    force_refresh
+                                ),
+                            );
+                            (*code, *name, legacy, detailed)
                         }),
                 )
                 .await
@@ -69,18 +110,39 @@ impl CvcService {
                     (spec, result)
                 }))
                 .await
+            },
+            treasury::fetch_daily_tga(&self.clients, &self.db, force_refresh),
+            treasury::fetch_daily_public_debt(&self.clients, &self.db, force_refresh),
+            async {
+                join_all(
+                    fred::FRED_MACRO_RELEASES
+                        .iter()
+                        .map(|(release_id, event, _)| async move {
+                            let res = fred::fetch_fred_next_release_date(
+                                &self.clients,
+                                &self.db,
+                                *release_id,
+                                self.config.fred_api_key.as_deref(),
+                                today,
+                                force_refresh,
+                            )
+                            .await;
+                            (*event, res)
+                        }),
+                )
+                .await
             }
         );
 
         let mut polymarket_macro = match poly_res {
-            Ok(list) => list,
+            Ok(list) => filter_macro_market_candidates(list, now_ts),
             Err(e) => {
                 errors.push(SourceErrorRecord::new("polymarket", e.to_string()));
                 Vec::new()
             }
         };
         let mut kalshi_macro = match kalshi_res {
-            Ok(list) => list,
+            Ok(list) => filter_macro_market_candidates(list, now_ts),
             Err(e) => {
                 errors.push(SourceErrorRecord::new("kalshi", e.to_string()));
                 Vec::new()
@@ -90,6 +152,11 @@ impl CvcService {
             .drain(..)
             .chain(kalshi_macro.drain(..))
             .collect::<Vec<_>>();
+
+        // Compute normalized Implied Fed Path across all filtered rate-decision contracts before
+        // deduplicating per event for the display table.
+        let implied_fed_path = compute_implied_fed_path(&combined);
+
         for (category, _) in polymarket::MACRO_MARKET_CATEGORIES {
             let candidates = combined
                 .iter()
@@ -107,41 +174,176 @@ impl CvcService {
                 }
             }
         }
+        let cross_venue_markets =
+            merge_cross_venue_macro_markets(&polymarket_macro, &kalshi_macro);
+
         self.persist_text_items("google_news", gnews_res, &mut errors)
             .await;
 
         let mut cftc_macro_cot = Vec::new();
-        for (code, name, res) in cot_results {
-            match res {
-                Ok(rows) => {
-                    if let Err(e) = self.db.upsert_cftc_cot_reports(&rows).await {
-                        errors.push(SourceErrorRecord::new(
-                            format!("cftc_cot:{code}"),
-                            format!("{name}: {e}"),
-                        ));
-                    }
-                }
+        let mut cot_histories: Vec<(&str, &str, Vec<CftcCotRecord>)> = Vec::new();
+        for (code, name, legacy_res, detailed_res) in cot_results {
+            let legacy_rows = match legacy_res {
+                Ok(rows) => rows,
                 Err(e) => {
                     errors.push(SourceErrorRecord::new(
                         format!("cftc_cot:{code}"),
                         format!("{name}: {e}"),
                     ));
+                    Vec::new()
                 }
+            };
+            let detailed_rows = match detailed_res {
+                Ok(rows) => rows,
+                Err(e) => {
+                    tracing::warn!(contract = code, error = %e, "detailed CFTC COT fetch failed");
+                    Vec::new()
+                }
+            };
+            let merged = cftc::merge_legacy_and_detailed_cot(legacy_rows, detailed_rows);
+            if !merged.is_empty()
+                && let Err(e) = self.db.upsert_cftc_cot_reports(&merged).await
+            {
+                errors.push(SourceErrorRecord::new(
+                    format!("cftc_cot:{code}"),
+                    format!("{name}: {e}"),
+                ));
             }
             if let Ok(rows) = self.db.get_cftc_cot_reports(code, 52).await
                 && !rows.is_empty()
             {
                 cftc_macro_cot.push(compute_cftc_cot_stats(&rows, code, name));
+                if options.diff.is_some() {
+                    cot_histories.push((code, name, rows));
+                }
             }
         }
 
-        let (fred_macro, fred_errors) = self.aggregate_fred_results(fred_results).await;
+        let (mut fred_macro, fred_errors) = self.aggregate_fred_results(fred_results).await;
         errors.extend(fred_errors);
+
+        let since = (today - Duration::days(400)).format("%Y-%m-%d").to_string();
+
+        // Compute and persist derived FRED indicators (Net Liquidity, HY-IG Spread, SOFR-IORB bps),
+        // keeping indicators grouped cleanly by category order.
+        let derived_specs = self.compute_and_summarize_derived_fred(&since, &mut errors).await;
+        fred_macro.extend(derived_specs);
+        const CATEGORY_ORDER: &[&str] = &[
+            "Rates & Credit",
+            "Inflation",
+            "Financial Conditions",
+            "Volatility",
+            "Labor",
+            "Recession",
+            "Liquidity",
+        ];
+        fred_macro.sort_by_key(|s| {
+            CATEGORY_ORDER
+                .iter()
+                .position(|c| *c == s.category)
+                .unwrap_or(CATEGORY_ORDER.len())
+        });
+
+        // Persist and summarize daily U.S. Treasury Fiscal Data liquidity indicators.
+        let mut treasury_daily = Vec::new();
+        for (spec, res, source_tag) in [
+            (treasury::TREASURY_DAILY_TGA_SPEC, tga_res, "treasury:tga"),
+            (
+                treasury::TREASURY_PUBLIC_DEBT_SPEC,
+                debt_res,
+                "treasury:debt",
+            ),
+        ] {
+            match res {
+                Ok(rows) => {
+                    if let Err(e) = self.db.upsert_macro_series_observations(&rows).await {
+                        errors.push(SourceErrorRecord::new(
+                            source_tag,
+                            format!("failed persisting observations: {e}"),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    errors.push(SourceErrorRecord::new(source_tag, e.to_string()));
+                }
+            }
+            if let Ok(rows) = self.db.get_macro_series_observations(spec.id, &since).await
+                && let Some(summary) = summarize_fred_series(&spec, &rows)
+            {
+                treasury_daily.push(summary);
+            }
+        }
+
+        // Macro headlines: deduplicate syndicated wire stories + compute 30d narrative velocity.
+        let velocity_since = now_ts - 35 * 86_400;
+        let velocity_rows = self
+            .db
+            .get_text_evidence_since(macro_symbol, &["google_news"], velocity_since, 300)
+            .await?;
+        let macro_news_velocity = Some(compute_macro_news_velocity(&velocity_rows, now_ts));
 
         let raw_headlines = self
             .db
-            .get_recent_text_evidence(macro_symbol, &["google_news"], 8)
+            .get_recent_text_evidence(macro_symbol, &["google_news"], 40)
             .await?;
+        let mut deduped_headlines = deduplicate_macro_headlines(raw_headlines);
+        deduped_headlines.truncate(8);
+        let macro_headlines = to_evidence_items(deduped_headlines);
+
+        // Cross-asset & yield curve state metrics.
+        let yield_curve_states = compute_yield_curve_states(&fred_macro);
+        let copper_gold = compute_copper_gold_metric(&cftc_macro_cot, None, None);
+
+        // Auto-generated factual synthesis banner & divergence flags.
+        let synthesis = evaluate_macro_regime_synthesis(
+            &fred_macro,
+            &cftc_macro_cot,
+            &cross_venue_markets,
+            macro_news_velocity.as_ref(),
+            &macro_headlines,
+            &yield_curve_states,
+            copper_gold.as_ref(),
+        );
+
+        // Optional historical diff (--diff 7d | 30d).
+        let historical_diff = if let Some(window) = options.diff {
+            let mut series_histories = Vec::new();
+            let all_specs: Vec<fred::FredSeriesSpec> = fred::MACRO_FRED_SERIES
+                .iter()
+                .copied()
+                .chain([
+                    DERIVED_NET_LIQUIDITY_SPEC,
+                    DERIVED_HY_IG_SPREAD_SPEC,
+                    DERIVED_SOFR_IORB_SPEC,
+                    treasury::TREASURY_DAILY_TGA_SPEC,
+                    treasury::TREASURY_PUBLIC_DEBT_SPEC,
+                ])
+                .collect();
+            for spec in all_specs {
+                if let Ok(rows) = self.db.get_macro_series_observations(spec.id, &since).await
+                    && !rows.is_empty()
+                {
+                    series_histories.push((spec, rows));
+                }
+            }
+            Some(compute_macro_historical_diff(
+                window,
+                today,
+                &series_histories,
+                &cot_histories,
+            ))
+        } else {
+            None
+        };
+
+        // Upcoming macro catalyst calendar (FRED official dates when configured, else schedule fallback).
+        let mut fred_release_dates: BTreeMap<String, NaiveDate> = BTreeMap::new();
+        for (event, res) in release_results {
+            if let Ok(Some(dt)) = res {
+                fred_release_dates.insert(event.to_string(), dt);
+            }
+        }
+        let upcoming_catalysts = build_upcoming_macro_catalysts(today, &fred_release_dates);
 
         let mut inactive = Vec::new();
         if self.config.finnhub_api_key.is_none() {
@@ -151,17 +353,103 @@ impl CvcService {
             inactive.push("fred (set FRED_API_KEY for rates, credit, inflation, labor, financial conditions, and liquidity indicators)");
         }
 
-        Ok(MacroRegimeReport {
-            as_of_utc: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        let mut report = MacroRegimeReport {
+            as_of_utc: now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            synthesis,
+            implied_fed_path,
+            cross_venue_markets,
             polymarket_macro,
             kalshi_macro,
             cftc_macro_cot,
             fred_macro,
+            treasury_daily,
+            yield_curve_states,
+            copper_gold,
+            macro_news_velocity,
+            historical_diff,
+            upcoming_catalysts,
             trust_boundary: UNTRUSTED_TEXT_BOUNDARY.to_string(),
-            macro_headlines: to_evidence_items(raw_headlines),
+            macro_headlines,
             source_errors: errors,
             optional_enhancers_inactive: inactive,
-        })
+        };
+        report.apply_view_filter(options.section, options.compact);
+        Ok(report)
+    }
+
+    async fn compute_and_summarize_derived_fred(
+        &self,
+        since: &str,
+        errors: &mut Vec<SourceErrorRecord>,
+    ) -> Vec<FredSeriesSummary> {
+        let mut derived_summaries = Vec::new();
+
+        let walcl = self
+            .db
+            .get_macro_series_observations("WALCL", since)
+            .await
+            .unwrap_or_default();
+        let wtregen = self
+            .db
+            .get_macro_series_observations("WTREGEN", since)
+            .await
+            .unwrap_or_default();
+        let rrp = self
+            .db
+            .get_macro_series_observations("RRPONTSYD", since)
+            .await
+            .unwrap_or_default();
+        let hy = self
+            .db
+            .get_macro_series_observations("BAMLH0A0HYM2", since)
+            .await
+            .unwrap_or_default();
+        let ig = self
+            .db
+            .get_macro_series_observations("BAMLC0A0CM", since)
+            .await
+            .unwrap_or_default();
+        let sofr = self
+            .db
+            .get_macro_series_observations("SOFR", since)
+            .await
+            .unwrap_or_default();
+        let iorb = self
+            .db
+            .get_macro_series_observations("IORB", since)
+            .await
+            .unwrap_or_default();
+
+        let derived_sets = [
+            (
+                DERIVED_NET_LIQUIDITY_SPEC,
+                compute_net_liquidity_series(&walcl, &wtregen, &rrp),
+            ),
+            (
+                DERIVED_HY_IG_SPREAD_SPEC,
+                compute_hy_ig_spread_series(&hy, &ig),
+            ),
+            (
+                DERIVED_SOFR_IORB_SPEC,
+                compute_sofr_iorb_spread_series(&sofr, &iorb),
+            ),
+        ];
+
+        for (spec, rows) in derived_sets {
+            if rows.is_empty() {
+                continue;
+            }
+            if let Err(e) = self.db.upsert_macro_series_observations(&rows).await {
+                errors.push(SourceErrorRecord::new(
+                    format!("fred:{}", spec.id),
+                    format!("failed persisting derived observations: {e}"),
+                ));
+            }
+            if let Some(summary) = summarize_fred_series(&spec, &rows) {
+                derived_summaries.push(summary);
+            }
+        }
+        derived_summaries
     }
 
     #[doc(hidden)]

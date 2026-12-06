@@ -149,6 +149,113 @@ pub fn is_duplicate_headline(
         || containment_threshold.is_some_and(|threshold| containment >= threshold)
 }
 
+/// Default token-set Jaccard similarity threshold for collapsing syndicated wire headlines.
+pub const MACRO_HEADLINE_JACCARD_THRESHOLD: f64 = 0.85;
+
+/// Ranks headline outlet priority so primary wire services are preferred over local syndicates.
+fn wire_source_priority(headline: &str) -> u8 {
+    let low = headline.to_ascii_lowercase();
+    let suffix = [" - ", " | ", " — ", " – "]
+        .iter()
+        .filter_map(|sep| low.rfind(sep).map(|idx| &low[idx + sep.len()..]))
+        .next()
+        .unwrap_or(low.as_str());
+    const PRIMARY_WIRES: &[&str] = &[
+        "reuters",
+        "associated press",
+        "ap news",
+        "bloomberg",
+        "wall street journal",
+        "wsj",
+        "financial times",
+        "cnbc",
+        "federal reserve",
+        "bureau of labor statistics",
+        "bea",
+    ];
+    if PRIMARY_WIRES.iter().any(|wire| suffix.contains(wire)) {
+        0
+    } else {
+        1
+    }
+}
+
+/// Collapses syndicated/duplicate headlines using normalized title equality or token-set
+/// Jaccard similarity >= `jaccard_threshold`, keeping the primary/earliest source for each
+/// story cluster and returning retained items sorted newest-first.
+pub fn deduplicate_headlines<T, FTitle, FTs>(
+    items: Vec<T>,
+    get_title: FTitle,
+    get_ts: FTs,
+    jaccard_threshold: f64,
+) -> Vec<T>
+where
+    FTitle: Fn(&T) -> &str,
+    FTs: Fn(&T) -> i64,
+{
+    struct Cluster<T> {
+        norm: String,
+        tokens: BTreeSet<String>,
+        best: T,
+        best_priority: u8,
+        best_ts: i64,
+        latest_ts: i64,
+    }
+
+    let mut clusters: Vec<Cluster<T>> = Vec::new();
+    for item in items {
+        let title = get_title(&item);
+        let ts = get_ts(&item);
+        let prio = wire_source_priority(title);
+        let (norm, tokens) = normalize_headline_tokens(title, None, None, true);
+        if norm.is_empty() {
+            continue;
+        }
+        let matched = clusters.iter_mut().find(|c| {
+            is_duplicate_headline(&c.norm, &c.tokens, &norm, &tokens, jaccard_threshold, 3, None)
+        });
+        if let Some(cluster) = matched {
+            if ts > cluster.latest_ts {
+                cluster.latest_ts = ts;
+            }
+            // Keep primary wire source first; tie-break by earliest publication timestamp.
+            if (prio, ts) < (cluster.best_priority, cluster.best_ts) {
+                cluster.best = item;
+                cluster.best_priority = prio;
+                cluster.best_ts = ts;
+            }
+        } else {
+            clusters.push(Cluster {
+                norm,
+                tokens,
+                best: item,
+                best_priority: prio,
+                best_ts: ts,
+                latest_ts: ts,
+            });
+        }
+    }
+
+    clusters.sort_by(|a, b| {
+        b.latest_ts
+            .cmp(&a.latest_ts)
+            .then_with(|| a.best_ts.cmp(&b.best_ts))
+    });
+    clusters.into_iter().map(|c| c.best).collect()
+}
+
+/// Convenience wrapper for deduplicating `TextEvidenceRecord` macro headlines.
+pub fn deduplicate_macro_headlines(
+    items: Vec<crate::db::repo::TextEvidenceRecord>,
+) -> Vec<crate::db::repo::TextEvidenceRecord> {
+    deduplicate_headlines(
+        items,
+        |r| r.title_or_text.as_str(),
+        |r| r.published_at,
+        MACRO_HEADLINE_JACCARD_THRESHOLD,
+    )
+}
+
 /// Deterministically extracts up to `max_queries` recurring catalyst phrases or named entities
 /// from recent headlines for a ticker (requiring ≥2 distinct headlines per phrase) to expand
 /// Polymarket/Kalshi prediction-market searches beyond bare ticker/company matches.

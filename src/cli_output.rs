@@ -7,7 +7,8 @@ use serde_json::Value;
 use crate::db::repo::{EventLinkRecord, TickerRecord};
 use crate::error::{SourceErrorRecord, format_source_warning};
 use crate::service::{
-    FredSeriesSummary, MacroRegimeReport, SyncStatusReport, TickerDossier, WatchlistScanRow,
+    FredSeriesSummary, MacroRegimeReport, MacroSection, SyncStatusReport, TickerDossier,
+    WatchlistScanRow,
 };
 use crate::sources::polymarket::{MACRO_MARKET_CATEGORIES, PredictionMarketCandidate};
 use crate::stats::{
@@ -721,127 +722,368 @@ pub(crate) fn render_watchlist(list: &[TickerRecord]) -> String {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn render_macro(r: &MacroRegimeReport, show_urls: bool) -> String {
+    render_macro_with_options(r, show_urls, None, false)
+}
+
+pub(crate) fn render_macro_with_options(
+    r: &MacroRegimeReport,
+    show_urls: bool,
+    section: Option<MacroSection>,
+    compact: bool,
+) -> String {
     let mut out = String::new();
     writeln!(out, "US MACRO DASHBOARD").unwrap();
     writeln!(out, "As of {}", fmt_timestamp(&r.as_of_utc)).unwrap();
     append_data_status(&mut out, &r.source_errors);
 
-    writeln!(out, "\nPREDICTION MARKETS").unwrap();
-    if r.polymarket_macro.is_empty() && r.kalshi_macro.is_empty() {
-        writeln!(out, "  Not available — no macro markets returned.").unwrap();
-    }
-    for (category, _) in MACRO_MARKET_CATEGORIES {
-        let mut markets: Vec<_> = r
-            .polymarket_macro
-            .iter()
-            .chain(&r.kalshi_macro)
-            .filter(|m| m.matched_query.as_deref() == Some(*category))
-            .collect();
-        markets.sort_by(|a, b| {
-            b.volume_usd
-                .unwrap_or(0.0)
-                .total_cmp(&a.volume_usd.unwrap_or(0.0))
-        });
-        if markets.is_empty() {
-            continue;
+    // Regime & Divergence Synthesis Banner (always shown right below Data status)
+    if !r.synthesis.banner_lines.is_empty()
+        || !r.synthesis.extreme_flags.is_empty()
+        || !r.synthesis.divergence_flags.is_empty()
+    {
+        writeln!(out, "\nREGIME & DIVERGENCE BANNER").unwrap();
+        for line in &r.synthesis.banner_lines {
+            writeln!(out, "  • {line}").unwrap();
         }
-        writeln!(out, "  {category}").unwrap();
-        for m in markets {
-            writeln!(out, "    {}", m.title).unwrap();
-            writeln!(
-                out,
-                "      {} · YES {} · volume {}",
-                m.venue,
-                fmt_opt_probability(m.yes_prob),
-                fmt_opt_compact_usd(m.volume_usd)
-            )
-            .unwrap();
-            append_url_line(&mut out, "      ", m.url.as_deref(), show_urls);
+        if compact || section == Some(MacroSection::Flags) {
+            if !r.synthesis.extreme_flags.is_empty() {
+                writeln!(out, "\nEXTREME FLAGS (<=10th / >=90th 52w pctl)").unwrap();
+                for flag in &r.synthesis.extreme_flags {
+                    writeln!(out, "  - {flag}").unwrap();
+                }
+            }
+            if !r.synthesis.divergence_flags.is_empty() {
+                writeln!(out, "\nCROSS-SOURCE DIVERGENCES").unwrap();
+                for flag in &r.synthesis.divergence_flags {
+                    writeln!(out, "  - {flag}").unwrap();
+                }
+            }
         }
     }
 
-    writeln!(
-        out,
-        "\nFUTURES POSITIONING · non-commercial (large speculators)"
-    )
-    .unwrap();
-    if r.cftc_macro_cot.is_empty() {
-        writeln!(out, "  Not available — no cached CFTC reports.").unwrap();
-    } else {
+    // Historical Diff block when --diff 7d|30d was requested
+    if let Some(diff) = &r.historical_diff {
         writeln!(
             out,
-            "{:<8} {:<24} {:>18} {:>16} {:>14} {:>12}",
-            "Code", "Market", "Net position", "% open interest", "4w change", "52w range"
+            "\nHISTORICAL DIFF · trailing {} (vs. ~{})",
+            diff.window, diff.target_date
         )
         .unwrap();
-        for c in &r.cftc_macro_cot {
+        if diff.fred_changes.is_empty() && diff.cot_changes.is_empty() {
             writeln!(
                 out,
-                "{:<8} {:<24} {:>18} {:>16} {:>14} {:>12}",
-                c.contract_code,
-                truncate(&c.market_name, 24),
-                fmt_opt_contracts(c.noncomm_net_contracts),
-                fmt_opt_signed_pct(c.noncomm_net_pct_oi),
-                fmt_opt_contracts(c.noncomm_net_4w_change_contracts),
-                fmt_opt_pctl_short(c.percentile_52w)
+                "  No prior observations within lookback window to compare."
             )
             .unwrap();
-            if let Some(date) = &c.as_of {
+        } else {
+            for fc in &diff.fred_changes {
+                let delta_str = match fc.unit.as_str() {
+                    "%" | "pp" => format!("{} pp", fmt_signed_f64_commas(fc.delta, 2)),
+                    "persons" => fmt_signed_i64(fc.delta.round() as i64),
+                    "USD bn" => format!("{} bn", fmt_signed_f64_commas(fc.delta, 1)),
+                    "USD tn" => format!("{} tn", fmt_signed_f64_commas(fc.delta, 2)),
+                    "bps" => format!("{} bps", fmt_signed_f64_commas(fc.delta, 1)),
+                    _ => fmt_signed_f64_commas(fc.delta, 2),
+                };
                 writeln!(
                     out,
-                    "  Report date: {} · {}",
-                    fmt_timestamp(date),
-                    metric_status(c.status)
+                    "  [FRED] {:<32} {:>12}  ({} -> {})",
+                    truncate(&fc.label, 32),
+                    delta_str,
+                    fc.prior_date,
+                    fc.latest_date
                 )
                 .unwrap();
             }
-            append_reason(&mut out, c.reason.as_deref());
+            for cc in &diff.cot_changes {
+                writeln!(
+                    out,
+                    "  [COT]  {:<32} {:>18} ({:+.1} pp OI; {} -> {})",
+                    truncate(&cc.market_name, 32),
+                    fmt_opt_signed_contracts(Some(cc.net_contracts_delta)),
+                    cc.net_pct_oi_delta_pp,
+                    cc.prior_date,
+                    cc.latest_date
+                )
+                .unwrap();
+            }
         }
     }
 
-    writeln!(out, "\nMACRO INDICATORS (FRED)").unwrap();
-    if r.fred_macro.is_empty() {
-        writeln!(out, "  Not available — no FRED observations.").unwrap();
-    } else {
+    if compact {
+        append_catalysts_footer(&mut out, &r.upcoming_catalysts);
+        append_source_errors(&mut out, &r.source_errors);
+        return out;
+    }
+
+    let show_odds = section.is_none() || section == Some(MacroSection::Odds);
+    let show_cot = section.is_none() || section == Some(MacroSection::Cot);
+    let show_fred = section.is_none() || section == Some(MacroSection::Fred);
+    let show_news = section.is_none() || section == Some(MacroSection::News);
+
+    if show_odds {
+        writeln!(out, "\nPREDICTION MARKETS").unwrap();
+        if !r.implied_fed_path.is_empty() {
+            writeln!(out, "  Implied Fed Path (normalized)").unwrap();
+            for m in &r.implied_fed_path {
+                writeln!(
+                    out,
+                    "    {}: Cut: {:.1}% | Hold: {:.1}% | Hike: {:.1}%  ({} contracts)",
+                    m.meeting, m.cut_prob_pct, m.hold_prob_pct, m.hike_prob_pct, m.contract_count
+                )
+                .unwrap();
+            }
+        }
+        if !r.cross_venue_markets.is_empty() {
+            for (category, _) in MACRO_MARKET_CATEGORIES {
+                let markets: Vec<_> = r
+                    .cross_venue_markets
+                    .iter()
+                    .filter(|m| m.category == *category)
+                    .collect();
+                if markets.is_empty() {
+                    continue;
+                }
+                writeln!(out, "  {category}").unwrap();
+                for m in markets {
+                    writeln!(out, "    {}", m.title).unwrap();
+                    if let Some(spread) = m.spread_pp {
+                        writeln!(
+                            out,
+                            "      consensus YES {:.1}% (Δ {:.1} pp · poly {:.1}% / kalshi {:.1}%) · volume {}",
+                            m.consensus_prob_pct,
+                            spread,
+                            m.polymarket_prob_pct.unwrap_or(0.0),
+                            m.kalshi_prob_pct.unwrap_or(0.0),
+                            fmt_opt_compact_usd(m.total_volume_usd)
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            out,
+                            "      {} · YES {:.1}% · volume {}",
+                            m.venues.join("/"),
+                            m.consensus_prob_pct,
+                            fmt_opt_compact_usd(m.total_volume_usd)
+                        )
+                        .unwrap();
+                    }
+                    for url in &m.urls {
+                        append_url_line(&mut out, "      ", Some(url.as_str()), show_urls);
+                    }
+                }
+            }
+        } else if r.polymarket_macro.is_empty() && r.kalshi_macro.is_empty() {
+            writeln!(out, "  Not available — no macro markets returned.").unwrap();
+        } else {
+            for (category, _) in MACRO_MARKET_CATEGORIES {
+                let mut markets: Vec<_> = r
+                    .polymarket_macro
+                    .iter()
+                    .chain(&r.kalshi_macro)
+                    .filter(|m| m.matched_query.as_deref() == Some(*category))
+                    .collect();
+                markets.sort_by(|a, b| {
+                    b.volume_usd
+                        .unwrap_or(0.0)
+                        .total_cmp(&a.volume_usd.unwrap_or(0.0))
+                });
+                if markets.is_empty() {
+                    continue;
+                }
+                writeln!(out, "  {category}").unwrap();
+                for m in markets {
+                    writeln!(out, "    {}", m.title).unwrap();
+                    writeln!(
+                        out,
+                        "      {} · YES {} · volume {}",
+                        m.venue,
+                        fmt_opt_probability(m.yes_prob),
+                        fmt_opt_compact_usd(m.volume_usd)
+                    )
+                    .unwrap();
+                    append_url_line(&mut out, "      ", m.url.as_deref(), show_urls);
+                }
+            }
+        }
+    }
+
+    if show_cot {
         writeln!(
             out,
-            "  {:<34} {:>12} {:>12} {:>14} {:>20}",
-            "Indicator", "Latest", "As of", "4w change", "52w percentile"
+            "\nFUTURES POSITIONING · CFTC COT (Legacy + TFF / Disaggregated)"
         )
         .unwrap();
-        let mut category = "";
-        for series in &r.fred_macro {
-            if series.category != category {
-                category = &series.category;
-                writeln!(out, "  {category}").unwrap();
-            }
+        if r.cftc_macro_cot.is_empty() {
+            writeln!(out, "  Not available — no cached CFTC reports.").unwrap();
+        } else {
             writeln!(
                 out,
-                "  {:<34} {:>12} {:>12} {:>14} {:>20}",
-                truncate(&format!("{} ({})", series.label, series.unit), 34),
-                format_fred_latest(series),
-                series.observation_date,
-                format_fred_change(series),
-                fmt_opt_pctl_short(series.percentile_52w)
+                "{:<8} {:<22} {:>18} {:>10} {:>18} {:>18}",
+                "Code", "Market", "Net position", "% OI", "4w change", "52w percentile"
+            )
+            .unwrap();
+            for c in &r.cftc_macro_cot {
+                writeln!(
+                    out,
+                    "{:<8} {:<22} {:>18} {:>10} {:>18} {:>18}",
+                    c.contract_code,
+                    truncate(&c.market_name, 22),
+                    fmt_opt_contracts(c.noncomm_net_contracts),
+                    fmt_opt_signed_pct(c.noncomm_net_pct_oi),
+                    fmt_opt_signed_contracts(c.noncomm_net_4w_change_contracts),
+                    fmt_pctl_bar(c.percentile_52w)
+                )
+                .unwrap();
+                if let (Some(fast_lbl), Some(slow_lbl), Some(fast_pct), Some(slow_pct)) = (
+                    c.fast_money_label.as_deref(),
+                    c.slow_money_label.as_deref(),
+                    c.fast_money_net_pct_oi,
+                    c.slow_money_net_pct_oi,
+                ) {
+                    let div_note = c
+                        .fast_vs_slow_divergence_pp
+                        .map(|d| format!(" · Δ {d:+.1} pp"))
+                        .unwrap_or_default();
+                    writeln!(
+                        out,
+                        "  Split: {fast_lbl} {fast_pct:+.1}% OI vs. {slow_lbl} {slow_pct:+.1}% OI{div_note}"
+                    )
+                    .unwrap();
+                }
+                if let Some(date) = &c.as_of {
+                    writeln!(
+                        out,
+                        "  Report date: {} · {}",
+                        fmt_timestamp(date),
+                        metric_status(c.status)
+                    )
+                    .unwrap();
+                }
+                append_reason(&mut out, c.reason.as_deref());
+            }
+            if let Some(cg) = &r.copper_gold {
+                writeln!(out, "  Copper/Gold (Growth vs. Fear): {}", cg.summary).unwrap();
+            }
+        }
+    }
+
+    if show_fred {
+        writeln!(out, "\nMACRO INDICATORS (FRED + DERIVED)").unwrap();
+        if r.fred_macro.is_empty() {
+            writeln!(out, "  Not available — no FRED observations.").unwrap();
+        } else {
+            writeln!(
+                out,
+                "  {:<42} {:>11} {:>11} {:>14} {:>18}",
+                "Indicator", "Latest", "As of", "4w change", "52w percentile"
+            )
+            .unwrap();
+            let mut category = "";
+            for series in &r.fred_macro {
+                if series.category != category {
+                    category = &series.category;
+                    writeln!(out, "  {category}").unwrap();
+                }
+                writeln!(
+                    out,
+                    "  {:<42} {:>11} {:>11} {:>14} {:>18}",
+                    truncate(&format!("{} ({})", series.label, series.unit), 42),
+                    format_fred_latest(series),
+                    series.observation_date,
+                    format_fred_change(series),
+                    fmt_pctl_bar(series.percentile_52w)
+                )
+                .unwrap();
+                if series.series_id == "DERIVED_NET_LIQUIDITY"
+                    && let Some(c13) = series.change_13w
+                {
+                    writeln!(
+                        out,
+                        "    13w Net Liquidity change: {} USD bn",
+                        fmt_signed_f64_commas(c13, 1)
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        if !r.yield_curve_states.is_empty() {
+            writeln!(out, "  Yield Curve State (4w):").unwrap();
+            for yc in &r.yield_curve_states {
+                let chg = yc
+                    .change_4w_pp
+                    .map(|v| format!(" ({:+.2} pp 4w)", v))
+                    .unwrap_or_default();
+                let inv = if yc.inverted { " [INVERTED]" } else { "" };
+                writeln!(
+                    out,
+                    "    {:<6} {:+.2}%{chg} · {}{inv}",
+                    yc.curve, yc.latest_spread_pct, yc.regime_label
+                )
+                .unwrap();
+            }
+        }
+        if !r.treasury_daily.is_empty() {
+            writeln!(out, "\nDAILY TREASURY LIQUIDITY (FISCAL DATA)").unwrap();
+            writeln!(
+                out,
+                "  {:<42} {:>11} {:>11} {:>14} {:>18}",
+                "Indicator", "Latest", "As of", "4w change", "52w percentile"
+            )
+            .unwrap();
+            for series in &r.treasury_daily {
+                writeln!(
+                    out,
+                    "  {:<42} {:>11} {:>11} {:>14} {:>18}",
+                    truncate(&format!("{} ({})", series.label, series.unit), 42),
+                    format_fred_latest(series),
+                    series.observation_date,
+                    format_fred_change(series),
+                    fmt_pctl_bar(series.percentile_52w)
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    if show_news {
+        writeln!(out, "\nMACRO HEADLINES").unwrap();
+        if let Some(nv) = &r.macro_news_velocity {
+            if !nv.theme_surges.is_empty() {
+                let tags = nv
+                    .theme_surges
+                    .iter()
+                    .take(4)
+                    .map(|s| match s.ratio_to_30d_avg {
+                        Some(ratio) => format!("{}: {ratio:.1}x 30d avg", s.theme),
+                        None => format!("{}: {} stories (3d)", s.theme, s.clusters_3d),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                writeln!(out, "  Narrative surges: {tags}").unwrap();
+            } else if let Some(reason) = &nv.reason {
+                writeln!(out, "  Velocity note: {reason}").unwrap();
+            }
+        }
+        if r.macro_headlines.is_empty() {
+            writeln!(out, "  Not reported.").unwrap();
+        }
+        for h in &r.macro_headlines {
+            writeln!(
+                out,
+                "  - {} [{}] {}",
+                fmt_timestamp(&h.date),
+                h.source,
+                h.text
             )
             .unwrap();
         }
     }
 
-    writeln!(out, "\nMACRO HEADLINES").unwrap();
-    if r.macro_headlines.is_empty() {
-        writeln!(out, "  Not reported.").unwrap();
-    }
-    for h in &r.macro_headlines {
-        writeln!(
-            out,
-            "  - {} [{}] {}",
-            fmt_timestamp(&h.date),
-            h.source,
-            h.text
-        )
-        .unwrap();
+    if section != Some(MacroSection::Flags) {
+        append_catalysts_footer(&mut out, &r.upcoming_catalysts);
     }
     append_source_errors(&mut out, &r.source_errors);
     if !r.optional_enhancers_inactive.is_empty() {
@@ -851,6 +1093,28 @@ pub(crate) fn render_macro(r: &MacroRegimeReport, show_urls: bool) -> String {
         }
     }
     out
+}
+
+fn append_catalysts_footer(
+    out: &mut String,
+    catalysts: &[crate::stats::MacroCatalystDate],
+) {
+    if catalysts.is_empty() {
+        return;
+    }
+    writeln!(out, "\nUPCOMING MACRO CATALYSTS").unwrap();
+    let items: Vec<String> = catalysts
+        .iter()
+        .map(|c| {
+            let est = if c.source == "estimated_schedule" {
+                " est."
+            } else {
+                ""
+            };
+            format!("{} {} ({}d{est})", c.event, c.date, c.days_away)
+        })
+        .collect();
+    writeln!(out, "  {}", items.join("  |  ")).unwrap();
 }
 
 pub(crate) fn render_sync(r: &SyncStatusReport) -> String {
@@ -1347,10 +1611,59 @@ fn fmt_opt_pp(value: Option<f64>) -> String {
         .unwrap_or_else(|| MISSING.to_string())
 }
 
+fn fmt_signed_i64(value: i64) -> String {
+    if value > 0 {
+        format!("+{}", fmt_i64(value))
+    } else {
+        fmt_i64(value)
+    }
+}
+
+fn fmt_f64_commas(value: f64, decimals: usize) -> String {
+    if !value.is_finite() {
+        return "Not available".to_string();
+    }
+    let negative = value < 0.0;
+    let formatted = format!("{:.decimals$}", value.abs());
+    let (int_part, frac_part) = formatted
+        .split_once('.')
+        .map_or((formatted.as_str(), None), |(i, f)| (i, Some(f)));
+    let mut with_commas = String::with_capacity(int_part.len() + int_part.len() / 3);
+    for (idx, ch) in int_part.chars().enumerate() {
+        if idx > 0 && (int_part.len() - idx).is_multiple_of(3) {
+            with_commas.push(',');
+        }
+        with_commas.push(ch);
+    }
+    let sign = if negative && value != 0.0 { "-" } else { "" };
+    match frac_part {
+        Some(frac) => format!("{sign}{with_commas}.{frac}"),
+        None => format!("{sign}{with_commas}"),
+    }
+}
+
+fn fmt_signed_f64_commas(value: f64, decimals: usize) -> String {
+    if !value.is_finite() {
+        return "Not available".to_string();
+    }
+    let rounded_zero = format!("{:.decimals$}", value.abs()).chars().all(|c| c == '0' || c == '.');
+    if rounded_zero {
+        return fmt_f64_commas(0.0, decimals);
+    }
+    let base = fmt_f64_commas(value.abs(), decimals);
+    if value > 0.0 {
+        format!("+{base}")
+    } else {
+        format!("-{base}")
+    }
+}
+
 fn format_fred_latest(series: &FredSeriesSummary) -> String {
     match series.unit.as_str() {
         "persons" => fmt_i64(series.latest_value.round() as i64),
-        "USD bn" => format!("{:.1}", series.latest_value),
+        "USD bn" => fmt_f64_commas(series.latest_value, 1),
+        "USD tn" => fmt_f64_commas(series.latest_value, 2),
+        "bps" => format!("{:.1}", series.latest_value),
         _ => format!("{:.2}", series.latest_value),
     }
 }
@@ -1360,10 +1673,12 @@ fn format_fred_change(series: &FredSeriesSummary) -> String {
         return MISSING.to_string();
     };
     match series.unit.as_str() {
-        "%" => format!("{value:+.2} pp"),
-        "persons" => format!("{:+}", value.round() as i64),
-        "USD bn" => format!("{value:+.1}"),
-        _ => format!("{value:+.2}"),
+        "%" | "pp" => format!("{} pp", fmt_signed_f64_commas(value, 2)),
+        "persons" => fmt_signed_i64(value.round() as i64),
+        "USD bn" => fmt_signed_f64_commas(value, 1),
+        "USD tn" => fmt_signed_f64_commas(value, 2),
+        "bps" => format!("{} bps", fmt_signed_f64_commas(value, 1)),
+        _ => fmt_signed_f64_commas(value, 2),
     }
 }
 
@@ -1380,6 +1695,21 @@ fn fmt_opt_pctl(value: Option<f64>) -> String {
 
 fn fmt_opt_pctl_short(value: Option<f64>) -> String {
     value.map(fmt_pctl).unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_pctl_bar(value: Option<f64>) -> String {
+    let Some(p) = value.filter(|v| v.is_finite()) else {
+        return MISSING.to_string();
+    };
+    let clamped = p.clamp(0.0, 100.0);
+    let filled = ((clamped / 10.0).round() as usize).min(10);
+    let empty = 10 - filled;
+    format!(
+        "[{}{}] {:>3.0}%",
+        "█".repeat(filled),
+        "░".repeat(empty),
+        clamped
+    )
 }
 
 fn fmt_wiki_pctl(value: Option<f64>, status: MetricStatus) -> String {
@@ -1477,6 +1807,13 @@ fn fmt_opt_contracts(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
         .map(|v| format!("{} contracts", fmt_i64(v.round() as i64)))
+        .unwrap_or_else(|| MISSING.to_string())
+}
+
+fn fmt_opt_signed_contracts(value: Option<f64>) -> String {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{} contracts", fmt_signed_i64(v.round() as i64)))
         .unwrap_or_else(|| MISSING.to_string())
 }
 
@@ -1843,6 +2180,9 @@ mod tests {
     fn macro_dashboard_toggles_prediction_market_urls() {
         let report = MacroRegimeReport {
             as_of_utc: "2026-12-06T12:00:00Z".into(),
+            synthesis: Default::default(),
+            implied_fed_path: vec![],
+            cross_venue_markets: vec![],
             polymarket_macro: vec![PredictionMarketCandidate {
                 venue: "polymarket".into(),
                 external_id: "fed-1".into(),
@@ -1858,6 +2198,12 @@ mod tests {
             kalshi_macro: vec![],
             cftc_macro_cot: vec![],
             fred_macro: vec![],
+            treasury_daily: vec![],
+            yield_curve_states: vec![],
+            copper_gold: None,
+            macro_news_velocity: None,
+            historical_diff: None,
+            upcoming_catalysts: vec![],
             trust_boundary: String::new(),
             macro_headlines: vec![],
             source_errors: vec![],
@@ -1910,5 +2256,129 @@ mod tests {
         assert!(rendered.contains("Cash / insiders   Suspect — post-IPO lockup window"));
         assert!(!rendered.contains("Wikipedia 7d / 90d median: 4.20x"));
         assert!(!rendered.contains("discretionary buyers"));
+    }
+
+    #[test]
+    fn macro_dashboard_formats_bars_signed_deltas_compact_and_diff() {
+        use crate::stats::{
+            CftcCotStats, CrossVenueMacroMarket, ImpliedFedMeetingPath, MacroCatalystDate,
+            MacroHistoricalDiff, MacroRegimeSynthesis, MacroSeriesDiff,
+        };
+
+        let report = MacroRegimeReport {
+            as_of_utc: "2026-12-06T12:00:00Z".into(),
+            synthesis: MacroRegimeSynthesis {
+                extreme_flags: vec!["COT E-MINI S&P 500: crowded long (96th 52w pctl)".into()],
+                divergence_flags: vec!["Narrative vs. labor: recession fear vs benign claims".into()],
+                banner_lines: vec![
+                    "Extremes: COT E-MINI S&P 500 crowded long (96th pctl)".into(),
+                    "Divergence: Narrative vs. labor".into(),
+                ],
+            },
+            implied_fed_path: vec![ImpliedFedMeetingPath {
+                meeting: "Jun 2026".into(),
+                cut_prob_pct: 65.0,
+                hold_prob_pct: 30.0,
+                hike_prob_pct: 5.0,
+                contract_count: 3,
+                venues: vec!["polymarket".into()],
+            }],
+            cross_venue_markets: vec![CrossVenueMacroMarket {
+                category: "Recession".into(),
+                title: "US Recession in 2026?".into(),
+                consensus_prob_pct: 32.0,
+                spread_pp: Some(4.5),
+                polymarket_prob_pct: Some(34.0),
+                kalshi_prob_pct: Some(29.5),
+                total_volume_usd: Some(500_000.0),
+                end_date: None,
+                venues: vec!["polymarket".into(), "kalshi".into()],
+                urls: vec![],
+            }],
+            polymarket_macro: vec![],
+            kalshi_macro: vec![],
+            cftc_macro_cot: vec![CftcCotStats {
+                status: MetricStatus::Ok,
+                reason: None,
+                as_of: Some("2026-12-01".into()),
+                contract_code: "13874A".into(),
+                market_name: "E-MINI S&P 500".into(),
+                open_interest_contracts: Some(2_000_000.0),
+                noncomm_long_contracts: Some(300_000.0),
+                noncomm_short_contracts: Some(200_000.0),
+                noncomm_net_contracts: Some(100_000.0),
+                noncomm_net_pct_oi: Some(5.0),
+                noncomm_net_4w_change_contracts: Some(61_257.0),
+                percentile_52w: Some(96.0),
+                sample_weeks: 52,
+                report_type: Some("tff".into()),
+                fast_money_label: Some("Leveraged Money".into()),
+                slow_money_label: Some("Asset Managers".into()),
+                fast_money_net_contracts: Some(200_000.0),
+                fast_money_net_pct_oi: Some(10.0),
+                fast_money_percentile_52w: Some(90.0),
+                slow_money_net_contracts: Some(-100_000.0),
+                slow_money_net_pct_oi: Some(-5.0),
+                slow_money_percentile_52w: Some(15.0),
+                fast_vs_slow_divergence_pp: Some(15.0),
+            }],
+            fred_macro: vec![FredSeriesSummary {
+                series_id: "ICSA".into(),
+                label: "Initial Jobless Claims".into(),
+                category: "Labor".into(),
+                unit: "persons".into(),
+                observation_date: "2026-11-28".into(),
+                latest_value: 210_000.0,
+                change_4w: Some(-10_000.0),
+                change_13w: None,
+                percentile_52w: Some(12.0),
+            }],
+            treasury_daily: vec![],
+            yield_curve_states: vec![],
+            copper_gold: None,
+            macro_news_velocity: None,
+            historical_diff: Some(MacroHistoricalDiff {
+                window: "7d".into(),
+                target_date: "2026-11-29".into(),
+                fred_changes: vec![MacroSeriesDiff {
+                    series_id: "ICSA".into(),
+                    label: "Initial Jobless Claims".into(),
+                    unit: "persons".into(),
+                    latest_date: "2026-11-28".into(),
+                    latest_value: 210_000.0,
+                    prior_date: "2026-11-21".into(),
+                    prior_value: 220_000.0,
+                    delta: -10_000.0,
+                }],
+                cot_changes: vec![],
+            }),
+            upcoming_catalysts: vec![MacroCatalystDate {
+                event: "FOMC".into(),
+                description: "FOMC Rate Decision".into(),
+                date: "2026-12-09".into(),
+                days_away: 3,
+                source: "estimated_schedule".into(),
+            }],
+            trust_boundary: String::new(),
+            macro_headlines: vec![],
+            source_errors: vec![],
+            optional_enhancers_inactive: vec![],
+        };
+
+        let full = render_macro_with_options(&report, false, None, false);
+        assert!(full.contains("REGIME & DIVERGENCE BANNER"));
+        assert!(full.contains("HISTORICAL DIFF · trailing 7d"));
+        assert!(full.contains("Jun 2026: Cut: 65.0% | Hold: 30.0% | Hike: 5.0%"));
+        assert!(full.contains("Δ 4.5 pp"));
+        assert!(full.contains("+61,257 contracts"));
+        assert!(full.contains("-10,000"));
+        assert!(full.contains("[██████████]  96%"));
+        assert!(full.contains("UPCOMING MACRO CATALYSTS"));
+        assert!(full.contains("FOMC 2026-12-09"));
+
+        let compact = render_macro_with_options(&report, false, None, true);
+        assert!(compact.contains("REGIME & DIVERGENCE BANNER"));
+        assert!(compact.contains("EXTREME FLAGS"));
+        assert!(!compact.contains("FUTURES POSITIONING"));
     }
 }

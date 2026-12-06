@@ -2,6 +2,7 @@ mod attention;
 mod eps_revisions;
 mod flags;
 mod fundamentals;
+mod macro_metrics;
 mod markets;
 mod math;
 mod news_velocity;
@@ -19,20 +20,31 @@ pub use attention::{
 };
 pub use eps_revisions::{EpsRevisionStats, compute_eps_revision_stats};
 pub use flags::{
-    DossierSnapshot, EmpiricalFlagInputs, ScanChanges, compute_scan_changes, diff_snapshots,
-    evaluate_empirical_flags,
+    DossierSnapshot, EmpiricalFlagInputs, MacroRegimeSynthesis, ScanChanges, compute_scan_changes,
+    diff_snapshots, evaluate_empirical_flags, evaluate_macro_regime_synthesis,
 };
 pub use fundamentals::{
     AnalystRatingStats, EarningsStats, MarketQuoteStats, RecentFilingsStats, SecFundamentalsStats,
     UpcomingEarningsSummary, compute_analyst_rating_stats, compute_earnings_stats,
     compute_quote_stats, compute_sec_fundamentals_stats, find_prior_year_period,
 };
-pub use markets::{LinkedMarketStats, PredictionMarketsStats, compute_prediction_markets_stats};
+pub use macro_metrics::{
+    CopperGoldMetric, DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC,
+    DERIVED_SOFR_IORB_SPEC, MacroCatalystDate, MacroCotDiff, MacroDiffWindow, MacroHistoricalDiff,
+    MacroSeriesDiff, YieldCurveState, build_upcoming_macro_catalysts, compute_copper_gold_metric,
+    compute_hy_ig_spread_series, compute_macro_historical_diff, compute_net_liquidity_series,
+    compute_sofr_iorb_spread_series, compute_yield_curve_states,
+};
+pub use markets::{
+    CrossVenueMacroMarket, ImpliedFedMeetingPath, LinkedMarketStats, PredictionMarketsStats,
+    compute_implied_fed_path, compute_prediction_markets_stats, merge_cross_venue_macro_markets,
+};
 pub use math::{
     empirical_percentile, mean, median, rolling_dated_means, round2, round4,
 };
 pub use news_velocity::{
-    EventBreakdown3d, NewsVelocityStats, classify_headline_event_type, compute_news_velocity_stats,
+    EventBreakdown3d, MacroNarrativeSurge, MacroNewsVelocityStats, NewsVelocityStats,
+    classify_headline_event_type, compute_macro_news_velocity, compute_news_velocity_stats,
     poisson_upper_tail,
 };
 pub use positioning::{

@@ -8,7 +8,8 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::service::CvcService;
+use crate::service::{CvcService, MacroRegimeOptions, MacroSection};
+use crate::stats::MacroDiffWindow;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct AnalyzeTickerArgs {
@@ -71,6 +72,15 @@ pub(crate) struct MacroRegimeArgs {
     /// Force bypass of SQLite TTL cache (default: false)
     #[serde(default)]
     pub refresh: bool,
+    /// Optional historical diff window comparing against local SQLite snapshots: "7d" or "30d"
+    #[serde(default)]
+    pub diff: Option<String>,
+    /// Optional section filter: "odds", "cot", "fred", "news", or "flags"
+    #[serde(default)]
+    pub section: Option<String>,
+    /// When true, return only the synthesis banner, extreme/divergence flags, optional diff, and catalysts
+    #[serde(default)]
+    pub compact: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -248,15 +258,33 @@ impl CvcMcpServer {
 
     #[tool(
         name = "macro_regime",
-        description = "Fetch the US macro dashboard: high-volume Polymarket and Kalshi contracts for rates, recession, inflation, labor, and GDP/growth; non-commercial CFTC positioning across equity indices, Treasuries, USD, JPY, volatility, metals, and energy with 4-week changes and 52-week percentiles; FRED rates, credit, inflation, labor, financial-conditions, and liquidity indicators (when FRED_API_KEY is configured); and recent headlines."
+        description = "Fetch the upgraded US macro divergence & regime dashboard: auto-generated factual synthesis banner & extreme/divergence flags; normalized implied Fed rate path (Cut/Hold/Hike) and cross-venue Kalshi/Polymarket spreads; CFTC COT positioning (Legacy + TFF Leveraged/Asset Mgr + Disaggregated Managed Money/Prod-Merc) with Copper/Gold growth-vs-fear metric; FRED + derived liquidity/credit/recession indicators (US Net Liquidity, HY-IG spread, SOFR-IORB bps, Sahm Rule, Spot VIX, Yield Curve state) plus daily Treasury Fiscal Data TGA & public debt; deduplicated macro headlines with 30d narrative velocity; optional 7d/30d historical diff, section/compact filtering, and upcoming FOMC/CPI/NFP/PCE catalyst calendar."
     )]
     async fn macro_regime(
         &self,
         Parameters(args): Parameters<MacroRegimeArgs>,
     ) -> Result<String, String> {
+        let diff = match args.diff.as_deref() {
+            Some(raw) => Some(
+                MacroDiffWindow::parse(raw)
+                    .ok_or_else(|| format!("unsupported diff '{raw}'; expected '7d' or '30d'"))?,
+            ),
+            None => None,
+        };
+        let section = match args.section.as_deref() {
+            Some(raw) => Some(MacroSection::parse(raw).ok_or_else(|| {
+                format!("unsupported section '{raw}'; expected odds, cot, fred, news, or flags")
+            })?),
+            None => None,
+        };
         let report = self
             .service
-            .macro_regime(args.refresh)
+            .macro_regime_with_options(MacroRegimeOptions {
+                force_refresh: args.refresh,
+                diff,
+                section,
+                compact: args.compact,
+            })
             .await
             .map_err(|e| e.to_string())?;
         serde_json::to_string(&report).map_err(|e| e.to_string())
@@ -451,5 +479,28 @@ mod tests {
         let status_val: serde_json::Value = serde_json::from_str(&status_json).unwrap();
         assert_eq!(status_val["tracked_tickers"], 0);
         assert_eq!(status_val["synced_symbols"], serde_json::json!([]));
+
+        // macro_regime validation rejects invalid diff and section before network work
+        let bad_diff = server
+            .macro_regime(Parameters(MacroRegimeArgs {
+                refresh: false,
+                diff: Some("14d".into()),
+                section: None,
+                compact: false,
+            }))
+            .await
+            .unwrap_err();
+        assert!(bad_diff.contains("unsupported diff"));
+
+        let bad_section = server
+            .macro_regime(Parameters(MacroRegimeArgs {
+                refresh: false,
+                diff: None,
+                section: Some("invalid".into()),
+                compact: false,
+            }))
+            .await
+            .unwrap_err();
+        assert!(bad_section.contains("unsupported section"));
     }
 }

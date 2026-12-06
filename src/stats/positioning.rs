@@ -213,6 +213,46 @@ pub struct CftcCotStats {
     pub percentile_52w: Option<f64>,
     #[schemars(description = "Number of weekly CFTC COT reports in the lookback window.")]
     pub sample_weeks: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Detailed CFTC report classification when available ('tff' for financial futures or 'disaggregated' for commodities)."
+    )]
+    pub report_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Fast-money cohort label ('Leveraged Money' or 'Managed Money').")]
+    pub fast_money_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Slow-money cohort label ('Asset Managers' or 'Producer/Merchant')."
+    )]
+    pub slow_money_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Fast-money (Leveraged/Managed) net positioning (contracts).")]
+    pub fast_money_net_contracts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Fast-money net position as a percentage of total open interest.")]
+    pub fast_money_net_pct_oi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Empirical 52-week percentile of fast_money_net_pct_oi; null when sample < 26 weeks."
+    )]
+    pub fast_money_percentile_52w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Slow-money (Asset Manager/Producer-Merchant) net positioning (contracts).")]
+    pub slow_money_net_contracts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Slow-money net position as a percentage of total open interest.")]
+    pub slow_money_net_pct_oi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Empirical 52-week percentile of slow_money_net_pct_oi; null when sample < 26 weeks."
+    )]
+    pub slow_money_percentile_52w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Spread in percentage points of open interest between fast-money net % OI and slow-money net % OI."
+    )]
+    pub fast_vs_slow_divergence_pp: Option<f64>,
 }
 
 pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
@@ -701,6 +741,16 @@ pub fn compute_cftc_cot_stats(
             noncomm_net_4w_change_contracts: None,
             percentile_52w: None,
             sample_weeks: 0,
+            report_type: None,
+            fast_money_label: None,
+            slow_money_label: None,
+            fast_money_net_contracts: None,
+            fast_money_net_pct_oi: None,
+            fast_money_percentile_52w: None,
+            slow_money_net_contracts: None,
+            slow_money_net_pct_oi: None,
+            slow_money_percentile_52w: None,
+            fast_vs_slow_divergence_pp: None,
         };
     };
 
@@ -719,6 +769,16 @@ pub fn compute_cftc_cot_stats(
             noncomm_net_4w_change_contracts: None,
             percentile_52w: None,
             sample_weeks: 0,
+            report_type: last.report_type.clone(),
+            fast_money_label: None,
+            slow_money_label: None,
+            fast_money_net_contracts: last.fast_money_net.map(round2),
+            fast_money_net_pct_oi: None,
+            fast_money_percentile_52w: None,
+            slow_money_net_contracts: last.slow_money_net.map(round2),
+            slow_money_net_pct_oi: None,
+            slow_money_percentile_52w: None,
+            fast_vs_slow_divergence_pp: None,
         };
     }
 
@@ -764,6 +824,56 @@ pub fn compute_cftc_cot_stats(
                     .map(|(_, prev_net)| round2(last.noncomm_net - prev_net))
             });
 
+    let report_type = last.report_type.clone();
+    let (fast_money_label, slow_money_label) = match report_type.as_deref() {
+        Some("tff") => (
+            Some("Leveraged Money".to_string()),
+            Some("Asset Managers".to_string()),
+        ),
+        Some("disaggregated") => (
+            Some("Managed Money".to_string()),
+            Some("Producer/Merchant".to_string()),
+        ),
+        _ => (None, None),
+    };
+
+    let fast_pct_series: Vec<f64> = rows
+        .iter()
+        .filter(|r| r.open_interest > 0.0)
+        .filter_map(|r| r.fast_money_net.map(|net| (net / r.open_interest) * 100.0))
+        .collect();
+    let slow_pct_series: Vec<f64> = rows
+        .iter()
+        .filter(|r| r.open_interest > 0.0)
+        .filter_map(|r| r.slow_money_net.map(|net| (net / r.open_interest) * 100.0))
+        .collect();
+
+    let fast_money_net_pct_oi = last
+        .fast_money_net
+        .map(|net| (net / last.open_interest) * 100.0);
+    let slow_money_net_pct_oi = last
+        .slow_money_net
+        .map(|net| (net / last.open_interest) * 100.0);
+
+    let fast_money_percentile_52w = fast_money_net_pct_oi.and_then(|latest_fast| {
+        if fast_pct_series.len() >= CFTC_MIN_SAMPLE_WEEKS {
+            empirical_percentile(&fast_pct_series, latest_fast)
+        } else {
+            None
+        }
+    });
+    let slow_money_percentile_52w = slow_money_net_pct_oi.and_then(|latest_slow| {
+        if slow_pct_series.len() >= CFTC_MIN_SAMPLE_WEEKS {
+            empirical_percentile(&slow_pct_series, latest_slow)
+        } else {
+            None
+        }
+    });
+    let fast_vs_slow_divergence_pp = match (fast_money_net_pct_oi, slow_money_net_pct_oi) {
+        (Some(f), Some(s)) => Some(round2(f - s)),
+        _ => None,
+    };
+
     CftcCotStats {
         status,
         reason,
@@ -778,5 +888,15 @@ pub fn compute_cftc_cot_stats(
         noncomm_net_4w_change_contracts,
         percentile_52w,
         sample_weeks,
+        report_type,
+        fast_money_label,
+        slow_money_label,
+        fast_money_net_contracts: last.fast_money_net.map(round2),
+        fast_money_net_pct_oi: fast_money_net_pct_oi.map(round2),
+        fast_money_percentile_52w,
+        slow_money_net_contracts: last.slow_money_net.map(round2),
+        slow_money_net_pct_oi: slow_money_net_pct_oi.map(round2),
+        slow_money_percentile_52w,
+        fast_vs_slow_divergence_pp,
     }
 }

@@ -389,6 +389,7 @@ fn parses_cftc_cot_and_computes_52w_percentile() {
             comm_long: None,
             comm_short: None,
             updated_at: 0,
+            ..Default::default()
         })
         .collect();
     let st = compute_cftc_cot_stats(&series, "088691", "GOLD");
@@ -499,6 +500,7 @@ async fn extended_sources_tables_roundtrip() {
         comm_long: None,
         comm_short: None,
         updated_at: 0,
+        ..Default::default()
     }])
     .await
     .unwrap();
@@ -1404,4 +1406,211 @@ fn rss_parser_ignores_namespaced_and_nested_tags_inside_item() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].title_or_text, "Acme posts Q4 results");
     assert_eq!(items[0].url.as_deref(), Some("https://news.example/acme-q4"));
+}
+
+#[test]
+fn wtregen_and_walcl_normalize_from_millions_to_billions() {
+    let tga_json = r#"{"observations":[
+        {"date":"2026-10-28","value":"910500.0"},
+        {"date":"2026-11-25","value":"962700.0"}
+    ]}"#;
+    let tga_rows = fred::parse_fred_observations_json(tga_json, "WTREGEN", 100).unwrap();
+    assert_eq!(tga_rows.len(), 2);
+    assert!((tga_rows[0].value - 910.5).abs() < 1e-6);
+    assert!((tga_rows[1].value - 962.7).abs() < 1e-6);
+
+    let spec = fred::MACRO_FRED_SERIES
+        .iter()
+        .find(|s| s.id == "WTREGEN")
+        .unwrap();
+    let summary = crowd_vs_cash::service::summarize_fred_series(spec, &tga_rows).unwrap();
+    assert!((summary.latest_value - 962.7).abs() < 1e-6);
+    assert!((summary.change_4w.unwrap() - 52.2).abs() < 1e-6);
+
+    let walcl_json = r#"{"observations":[{"date":"2026-11-25","value":"6812400.0"}]}"#;
+    let walcl_rows = fred::parse_fred_observations_json(walcl_json, "WALCL", 100).unwrap();
+    assert!((walcl_rows[0].value - 6812.4).abs() < 1e-6);
+
+    // RRPONTSYD is already reported in billions and must stay unscaled.
+    let rrp_json = r#"{"observations":[{"date":"2026-11-25","value":"180.5"}]}"#;
+    let rrp_rows = fred::parse_fred_observations_json(rrp_json, "RRPONTSYD", 100).unwrap();
+    assert!((rrp_rows[0].value - 180.5).abs() < 1e-6);
+}
+
+#[test]
+fn deduplicate_macro_headlines_collapses_syndicated_wires_and_keeps_primary_earliest() {
+    use crowd_vs_cash::db::repo::TextEvidenceRecord;
+    use crowd_vs_cash::sources::deduplicate_macro_headlines;
+
+    let make = |id: &str, ts: i64, title: &str| TextEvidenceRecord {
+        id: id.into(),
+        symbol: "__MACRO__".into(),
+        source: "google_news".into(),
+        published_at: ts,
+        title_or_text: title.into(),
+        url: None,
+    };
+
+    let deduped = deduplicate_macro_headlines(vec![
+        make(
+            "local1",
+            1_700_000_200,
+            "Federal Reserve holds benchmark interest rates steady amid sticky inflation - Local News 7",
+        ),
+        make(
+            "wire1",
+            1_700_000_050,
+            "Federal Reserve holds benchmark interest rates steady amid sticky inflation - Reuters",
+        ),
+        make(
+            "local2",
+            1_700_000_300,
+            "UPDATE 1-Federal Reserve holds benchmark interest rates steady amid sticky inflation - Daily Herald",
+        ),
+        make(
+            "distinct",
+            1_700_000_400,
+            "US initial jobless claims drop unexpectedly to six-month low - Bloomberg",
+        ),
+    ]);
+
+    assert_eq!(deduped.len(), 2);
+    assert_eq!(deduped[0].id, "distinct");
+    assert_eq!(deduped[1].id, "wire1", "must retain primary wire source");
+}
+
+#[test]
+fn macro_market_filter_drops_low_volume_and_distant_expiry_contracts() {
+    use crowd_vs_cash::sources::polymarket::{
+        MarketSignals, PredictionMarketCandidate, is_high_signal_macro_market,
+    };
+
+    let now_ts = chrono::DateTime::parse_from_rfc3339("2026-12-06T00:00:00Z")
+        .unwrap()
+        .timestamp();
+    let base = PredictionMarketCandidate {
+        venue: "polymarket".into(),
+        external_id: "m1".into(),
+        title: "US recession in 2027?".into(),
+        yes_prob: Some(0.28),
+        volume_usd: Some(50_000.0),
+        end_date: Some("2027-12-31T00:00:00Z".into()),
+        url: None,
+        matched_query: Some("Recession".into()),
+        signals: MarketSignals::default(),
+        sibling_count: 0,
+    };
+    assert!(is_high_signal_macro_market(&base, now_ts));
+
+    let low_vol = PredictionMarketCandidate {
+        volume_usd: Some(2_500.0),
+        ..base.clone()
+    };
+    assert!(!is_high_signal_macro_market(&low_vol, now_ts));
+
+    let far_expiry = PredictionMarketCandidate {
+        end_date: Some("2029-12-31T00:00:00Z".into()),
+        ..base.clone()
+    };
+    assert!(!is_high_signal_macro_market(&far_expiry, now_ts));
+
+    let expired = PredictionMarketCandidate {
+        end_date: Some("2026-11-01T00:00:00Z".into()),
+        ..base
+    };
+    assert!(!is_high_signal_macro_market(&expired, now_ts));
+}
+
+#[test]
+fn parses_cftc_tff_and_disaggregated_and_merges_with_legacy() {
+    let tff_json = r#"[
+      {
+        "cftc_contract_market_code":"13874A",
+        "contract_market_name":"E-MINI S&P 500",
+        "report_date_as_yyyy_mm_dd":"2026-11-24T00:00:00.000",
+        "open_interest_all":"2000000",
+        "lev_money_positions_long":"500000",
+        "lev_money_positions_short":"200000",
+        "asset_mgr_positions_long":"400000",
+        "asset_mgr_positions_short":"600000"
+      }
+    ]"#;
+    let tff = cftc::parse_cftc_tff_json(tff_json).unwrap();
+    assert_eq!(tff.len(), 1);
+    assert_eq!(tff[0].report_type.as_deref(), Some("tff"));
+    assert_eq!(tff[0].fast_money_net, Some(300_000.0));
+    assert_eq!(tff[0].slow_money_net, Some(-200_000.0));
+
+    let disagg_json = r#"[
+      {
+        "cftc_contract_market_code":"085692",
+        "contract_market_name":"COPPER",
+        "report_date_as_yyyy_mm_dd":"2026-11-24T00:00:00.000",
+        "open_interest_all":"250000",
+        "m_money_positions_long_all":"40000",
+        "m_money_positions_short_all":"80000",
+        "prod_merc_positions_long":"90000",
+        "prod_merc_positions_short":"45000"
+      }
+    ]"#;
+    let disagg = cftc::parse_cftc_disaggregated_json(disagg_json).unwrap();
+    assert_eq!(disagg.len(), 1);
+    assert_eq!(disagg[0].report_type.as_deref(), Some("disaggregated"));
+    assert_eq!(disagg[0].fast_money_net, Some(-40_000.0));
+    assert_eq!(disagg[0].slow_money_net, Some(45_000.0));
+
+    let legacy_json = r#"[
+      {
+        "cftc_contract_market_code":"13874A",
+        "contract_market_name":"E-MINI S&P 500",
+        "report_date_as_yyyy_mm_dd":"2026-11-24T00:00:00.000",
+        "open_interest_all":"2000000",
+        "noncomm_positions_long_all":"600000",
+        "noncomm_positions_short_all":"450000"
+      }
+    ]"#;
+    let legacy = cftc::parse_cftc_cot_json(legacy_json).unwrap();
+    let merged = cftc::merge_legacy_and_detailed_cot(legacy, tff);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].noncomm_net, 150_000.0);
+    assert_eq!(merged[0].fast_money_net, Some(300_000.0));
+    assert_eq!(merged[0].slow_money_net, Some(-200_000.0));
+
+    let st = compute_cftc_cot_stats(&merged, "13874A", "E-MINI S&P 500");
+    assert_eq!(st.fast_money_label.as_deref(), Some("Leveraged Money"));
+    assert_eq!(st.slow_money_label.as_deref(), Some("Asset Managers"));
+    assert_eq!(st.fast_money_net_pct_oi, Some(15.0));
+    assert_eq!(st.slow_money_net_pct_oi, Some(-10.0));
+    assert_eq!(st.fast_vs_slow_divergence_pp, Some(25.0));
+}
+
+#[test]
+fn parses_treasury_fiscal_data_tga_debt_and_fred_release_dates() {
+    use crowd_vs_cash::sources::treasury;
+
+    let tga_body = r#"{"data":[
+        {"record_date":"2026-12-04","account_type":"Treasury General Account (TGA) Opening Balance","open_today_bal":"840000","close_today_bal":"null"},
+        {"record_date":"2026-12-04","account_type":"Treasury General Account (TGA) Closing Balance","open_today_bal":"852300","close_today_bal":"null"},
+        {"record_date":"2026-12-03","account_type":"Treasury General Account (TGA) Closing Balance","open_today_bal":"839100","close_today_bal":"null"}
+    ]}"#;
+    let tga = treasury::parse_treasury_tga_json(tga_body, 1).unwrap();
+    assert_eq!(tga.len(), 2);
+    assert_eq!(tga[1].observation_date, "2026-12-04");
+    assert!((tga[1].value - 852.3).abs() < 1e-6);
+
+    let debt_body = r#"{"data":[
+        {"record_date":"2026-12-04","tot_pub_debt_out_amt":"36250000000000.00"}
+    ]}"#;
+    let debt = treasury::parse_treasury_debt_json(debt_body, 1).unwrap();
+    assert_eq!(debt.len(), 1);
+    assert!((debt[0].value - 36.25).abs() < 1e-6);
+
+    let release_body = r#"{"release_dates":[
+        {"release_id":10,"date":"2026-12-10"},
+        {"release_id":10,"date":"2026-11-13"}
+    ]}"#;
+    let dates = fred::parse_fred_release_dates_json(release_body).unwrap();
+    assert_eq!(dates.len(), 2);
+    assert_eq!(dates[0].to_string(), "2026-11-13");
+    assert_eq!(dates[1].to_string(), "2026-12-10");
 }

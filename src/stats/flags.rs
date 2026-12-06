@@ -382,3 +382,301 @@ fn record_delta(
         _ => *baseline_changed = true,
     }
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Factual auto-generated macro regime & divergence synthesis banner (no composite scores)."
+)]
+pub struct MacroRegimeSynthesis {
+    #[schemars(
+        description = "Indicators and CFTC contracts sitting at <=10th or >=90th 52-week percentile (or Sahm Rule >=0.50)."
+    )]
+    pub extreme_flags: Vec<String>,
+    #[schemars(
+        description = "Cross-source factual divergences between crowd narratives/odds, hard macro data, and futures positioning."
+    )]
+    pub divergence_flags: Vec<String>,
+    #[schemars(description = "Concise 3-5 line synthesis banner for top-of-dashboard display.")]
+    pub banner_lines: Vec<String>,
+}
+
+fn fmt_ordinal(value: f64) -> String {
+    let rounded = value.round() as i64;
+    let abs = rounded.abs();
+    let suffix = if (11..=13).contains(&(abs % 100)) {
+        "th"
+    } else {
+        match abs % 10 {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        }
+    };
+    format!("{rounded}{suffix}")
+}
+
+fn fmt_flag_value(value: f64, unit: &str) -> String {
+    if unit == "persons" {
+        let n = value.round() as i64;
+        let digits = n.unsigned_abs().to_string();
+        let mut out = String::new();
+        for (i, ch) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(ch);
+        }
+        if n < 0 {
+            format!("-{out} {unit}")
+        } else {
+            format!("{out} {unit}")
+        }
+    } else if unit == "USD bn" || unit == "bps" {
+        format!("{value:.1} {unit}")
+    } else {
+        format!("{value:.2} {unit}")
+    }
+}
+
+/// Evaluates purely factual macro extremes and cross-source Crowd-vs-Cash divergences.
+pub fn evaluate_macro_regime_synthesis(
+    fred: &[crate::service::FredSeriesSummary],
+    cot: &[super::CftcCotStats],
+    markets: &[super::CrossVenueMacroMarket],
+    news_velocity: Option<&super::MacroNewsVelocityStats>,
+    headlines: &[crate::service::EvidenceItem],
+    curve_states: &[super::YieldCurveState],
+    copper_gold: Option<&super::CopperGoldMetric>,
+) -> MacroRegimeSynthesis {
+    let mut extreme_flags = Vec::new();
+    let mut divergence_flags = Vec::new();
+
+    // 1. FRED & Derived extremes (<= 10th or >= 90th 52w percentile, plus Sahm Rule >= 0.50).
+    for s in fred {
+        if s.series_id == "SAHMREALTIME" && s.latest_value >= 0.50 {
+            extreme_flags.push(format!(
+                "Sahm Rule recession trigger active ({:.2} pp >= 0.50 threshold)",
+                s.latest_value
+            ));
+        }
+        if let Some(pctl) = s.percentile_52w {
+            if pctl >= 90.0 || pctl <= 10.0 {
+                extreme_flags.push(format!(
+                    "{}: {} 52w pctl (latest {})",
+                    s.label,
+                    fmt_ordinal(pctl),
+                    fmt_flag_value(s.latest_value, &s.unit)
+                ));
+            }
+        }
+    }
+
+    // 2. CFTC COT extremes (Legacy non-commercial & Fast/Slow money split).
+    for c in cot {
+        if c.status == MetricStatus::Ok
+            && let Some(pctl) = c.percentile_52w
+        {
+            if pctl >= 90.0 {
+                extreme_flags.push(format!(
+                    "COT {}: crowded long ({} 52w pctl, {:+.1}% OI)",
+                    c.market_name,
+                    fmt_ordinal(pctl),
+                    c.noncomm_net_pct_oi.unwrap_or(0.0)
+                ));
+            } else if pctl <= 10.0 {
+                extreme_flags.push(format!(
+                    "COT {}: washed-out / crowded short ({} 52w pctl, {:+.1}% OI)",
+                    c.market_name,
+                    fmt_ordinal(pctl),
+                    c.noncomm_net_pct_oi.unwrap_or(0.0)
+                ));
+            }
+        }
+
+        // Fast money vs. Slow money internal CFTC divergence.
+        if let (Some(fast_pct), Some(slow_pct), Some(div_pp)) = (
+            c.fast_money_net_pct_oi,
+            c.slow_money_net_pct_oi,
+            c.fast_vs_slow_divergence_pp,
+        ) {
+            let opposite_sign = (fast_pct > 5.0 && slow_pct < -5.0)
+                || (fast_pct < -5.0 && slow_pct > 5.0);
+            let opposite_extreme = match (c.fast_money_percentile_52w, c.slow_money_percentile_52w)
+            {
+                (Some(fp), Some(sp)) => (fp >= 80.0 && sp <= 20.0) || (fp <= 20.0 && sp >= 80.0),
+                _ => false,
+            };
+            if (opposite_sign && div_pp.abs() >= 15.0) || opposite_extreme {
+                let fast_lbl = c.fast_money_label.as_deref().unwrap_or("Fast money");
+                let slow_lbl = c.slow_money_label.as_deref().unwrap_or("Slow money");
+                divergence_flags.push(format!(
+                    "COT {} split: {fast_lbl} {:+.1}% OI vs. {slow_lbl} {:+.1}% OI (Δ {:+.1} pp)",
+                    c.market_name, fast_pct, slow_pct, div_pp
+                ));
+            }
+        }
+    }
+
+    // 3. Cross-source divergence: hawkish/recessionary headlines or recession odds vs. calm labor data.
+    let recession_headline_count = headlines
+        .iter()
+        .filter(|h| {
+            let low = h.text.to_ascii_lowercase();
+            low.contains("recession")
+                || low.contains("stagflation")
+                || low.contains("rate hike")
+                || low.contains("hawkish")
+                || low.contains("downturn")
+        })
+        .count();
+    let recession_surge = news_velocity.is_some_and(|nv| {
+        nv.theme_surges
+            .iter()
+            .any(|s| matches!(s.theme.as_str(), "Recession" | "Rate Hike"))
+    });
+    let recession_odds_high = markets.iter().any(|m| {
+        m.category == "Recession" && m.consensus_prob_pct >= 30.0
+    });
+    let low_claims = fred
+        .iter()
+        .find(|s| s.series_id == "ICSA")
+        .is_some_and(|s| s.percentile_52w.is_some_and(|p| p <= 35.0));
+    let calm_sahm = fred
+        .iter()
+        .find(|s| s.series_id == "SAHMREALTIME")
+        .is_some_and(|s| s.latest_value < 0.35);
+
+    if (recession_headline_count >= 2 || recession_surge || recession_odds_high)
+        && (low_claims || calm_sahm)
+    {
+        divergence_flags.push(
+            "Narrative vs. labor: recession/hawkish fear elevated while jobless claims / Sahm Rule remain benign"
+                .to_string(),
+        );
+    }
+
+    // 4. Cross-source divergence: washed-out commodities (Copper/WTI) vs. crowded equities (S&P 500/Russell).
+    let find_cot = |code: &str| cot.iter().find(|c| c.contract_code == code);
+    let spx_pctl = find_cot("13874A").and_then(|c| c.percentile_52w);
+    let rty_pctl = find_cot("239742").and_then(|c| c.percentile_52w);
+    let copper_pctl = find_cot("085692").and_then(|c| c.percentile_52w);
+    let wti_pctl = find_cot("067651").and_then(|c| c.percentile_52w);
+
+    let equity_crowded = spx_pctl.is_some_and(|p| p >= 80.0) || rty_pctl.is_some_and(|p| p >= 80.0);
+    let commodity_washed =
+        copper_pctl.is_some_and(|p| p <= 20.0) || wti_pctl.is_some_and(|p| p <= 20.0);
+    if equity_crowded && commodity_washed {
+        divergence_flags.push(format!(
+            "Equities vs. commodities: crowded equity longs (SPX {} pctl) vs. washed-out cyclicals (Copper {} / WTI {})",
+            fmt_ordinal(spx_pctl.unwrap_or(0.0)),
+            copper_pctl.map(fmt_ordinal).unwrap_or_else(|| "n/a".into()),
+            wti_pctl.map(fmt_ordinal).unwrap_or_else(|| "n/a".into()),
+        ));
+    }
+
+    // 5. Cross-source divergence: Spot VIX vs. CFTC VIX futures positioning.
+    let vix_spot = fred.iter().find(|s| s.series_id == "VIXCLS");
+    let vix_cot = find_cot("1170E1");
+    if let (Some(spot), Some(fut)) = (vix_spot, vix_cot) {
+        match (spot.percentile_52w, fut.percentile_52w) {
+            (Some(sp), Some(fp)) if sp >= 75.0 && fp <= 25.0 => {
+                divergence_flags.push(format!(
+                    "Volatility divergence: elevated Spot VIX ({:.1}, {} pctl) while VIX futures speculators remain heavily short ({} pctl)",
+                    spot.latest_value, fmt_ordinal(sp), fmt_ordinal(fp)
+                ));
+            }
+            (Some(sp), Some(fp)) if sp <= 25.0 && fp >= 75.0 => {
+                divergence_flags.push(format!(
+                    "Volatility divergence: calm Spot VIX ({:.1}, {} pctl) while VIX futures positioning is defensively long ({} pctl)",
+                    spot.latest_value, fmt_ordinal(sp), fmt_ordinal(fp)
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // 6. Credit complacency vs. overnight funding stress.
+    let hy_oas = fred.iter().find(|s| s.series_id == "BAMLH0A0HYM2");
+    let sofr_iorb = fred.iter().find(|s| s.series_id == "DERIVED_SOFR_IORB_BPS");
+    if let (Some(hy), Some(fund)) = (hy_oas, sofr_iorb)
+        && hy.percentile_52w.is_some_and(|p| p <= 20.0)
+        && (fund.latest_value >= 10.0 || fund.percentile_52w.is_some_and(|p| p >= 85.0))
+    {
+        divergence_flags.push(format!(
+            "Credit vs. funding: tight HY OAS ({:.2}%, {} pctl) despite elevated SOFR-IORB spread ({:+.1} bps)",
+            hy.latest_value,
+            fmt_ordinal(hy.percentile_52w.unwrap_or(0.0)),
+            fund.latest_value
+        ));
+    }
+
+    // Build concise 3-5 line banner.
+    let mut banner_lines = Vec::new();
+    if !extreme_flags.is_empty() {
+        let preview = extreme_flags
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        let extra = extreme_flags.len().saturating_sub(3);
+        let suffix = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
+        banner_lines.push(format!("Extremes: {preview}{suffix}"));
+    } else {
+        banner_lines.push("Extremes: No FRED indicators or CFTC contracts at <=10th or >=90th 52w percentile.".to_string());
+    }
+
+    if !divergence_flags.is_empty() {
+        for div in divergence_flags.iter().take(2) {
+            banner_lines.push(format!("Divergence: {div}"));
+        }
+    } else {
+        banner_lines.push("Divergences: No major cross-source Crowd-vs-Cash divergences triggered.".to_string());
+    }
+
+    if !curve_states.is_empty() {
+        let curve_summary = curve_states
+            .iter()
+            .map(|c| {
+                let inv = if c.inverted { " [inverted]" } else { "" };
+                format!("{} {:+.2}% ({}){inv}", c.curve, c.latest_spread_pct, c.regime_label)
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        banner_lines.push(format!("Yield Curve (4w): {curve_summary}"));
+    }
+
+    if let Some(cg) = copper_gold {
+        banner_lines.push(format!("Growth vs. Fear: {}", cg.summary));
+    }
+
+    if let Some(nv) = news_velocity
+        && !nv.theme_surges.is_empty()
+        && banner_lines.len() < 5
+    {
+        let tags = nv
+            .theme_surges
+            .iter()
+            .take(3)
+            .map(|s| match s.ratio_to_30d_avg {
+                Some(r) => format!("{}: {r:.1}x 30d avg", s.theme),
+                None => format!("{}: {} stories (3d)", s.theme, s.clusters_3d),
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        banner_lines.push(format!("Narrative Velocity: {tags}"));
+    }
+
+    banner_lines.truncate(5);
+
+    MacroRegimeSynthesis {
+        extreme_flags,
+        divergence_flags,
+        banner_lines,
+    }
+}

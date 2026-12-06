@@ -223,7 +223,7 @@ pub async fn search_macro_markets(
             clients,
             db,
             query,
-            MACRO_MARKETS_PER_CATEGORY * 3,
+            MACRO_MARKETS_PER_CATEGORY * 5,
             TTL_SEARCH_SECS,
             force_refresh,
         )
