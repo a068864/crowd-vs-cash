@@ -564,8 +564,8 @@ pub(crate) fn render_markets(
         writeln!(out, "\nLink a market:").unwrap();
         writeln!(
             out,
-            "  cvc link <SYMBOL> {} {} \"<TITLE>\" --relation macro",
-            m.venue, m.external_id
+            "  cvc link <SYMBOL> {} <CONTRACT_ID> \"<TITLE>\" --relation macro",
+            m.venue
         )
         .unwrap();
     }
@@ -1523,10 +1523,10 @@ mod tests {
     }
 
     #[test]
-    fn command_hints_do_not_interpolate_shell_active_market_titles() {
+    fn command_hints_do_not_interpolate_shell_active_provider_fields() {
         let markets = [PredictionMarketCandidate {
             venue: "polymarket".to_string(),
-            external_id: "contract-1".to_string(),
+            external_id: "contract-1$(touch BAD)`whoami`".to_string(),
             title: "Will BTC reach $100,000? $(touch BAD) `whoami`".to_string(),
             yes_prob: Some(0.5),
             volume_usd: Some(1_000.0),
@@ -1541,10 +1541,11 @@ mod tests {
             .expect("link command hint");
         assert_eq!(
             command.trim(),
-            "cvc link <SYMBOL> polymarket contract-1 \"<TITLE>\" --relation macro"
+            "cvc link <SYMBOL> polymarket <CONTRACT_ID> \"<TITLE>\" --relation macro"
         );
         assert!(!command.contains('$'));
         assert!(!command.contains('`'));
+        assert!(output.contains("Contract ID: contract-1$(touch BAD)`whoami`"));
         assert!(output.contains("Will BTC reach $100,000? $(touch BAD) `whoami`"));
     }
 
