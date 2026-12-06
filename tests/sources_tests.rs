@@ -255,6 +255,7 @@ fn kalshi_recent_candle_cannot_become_its_own_24h_baseline() {
 #[test]
 fn errors_on_malformed_json_in_parsers() {
     assert!(polymarket::parse_gamma_search_json("not-json").is_err());
+    assert!(polymarket::parse_gamma_search_json("{\"events\":null}").is_err());
     assert!(kalshi::parse_kalshi_events_filtered("{broken", "fed").is_err());
 }
 
@@ -1003,14 +1004,14 @@ async fn cached_get_retries_5xx_and_429_then_serves_cached_body() {
         )
     };
     let (body, cached) = clients
-        .cached_get(&db, &client, None, fetch(true), |_| Ok(()))
+        .cached_get(&db, &client, None, fetch(true), |body| Ok(body.to_string()))
         .await
         .unwrap();
     assert_eq!(body, "[]");
     assert!(!cached);
 
     let (body, cached) = clients
-        .cached_get(&db, &client, None, fetch(false), |_| Ok(()))
+        .cached_get(&db, &client, None, fetch(false), |body| Ok(body.to_string()))
         .await
         .unwrap();
     assert_eq!(body, "[]");
@@ -1048,7 +1049,7 @@ async fn cached_get_rejects_malformed_json_without_persisting_it() {
             &client,
             None,
             crowd_vs_cash::sources::FetchSpec::new("finnhub", "json:broken", &url, 3600, true),
-            |_| Ok(()),
+            |body| Ok(body.to_string()),
         )
         .await;
     assert!(result.is_err());
@@ -1159,7 +1160,7 @@ async fn cached_get_rejects_declared_response_over_size_limit() {
             &client,
             None,
             crowd_vs_cash::sources::FetchSpec::new("size_test", "size:large", &url, 3600, true),
-            |_| Ok(()),
+            |body| Ok(body.to_string()),
         )
         .await
         .unwrap_err();
@@ -1218,6 +1219,18 @@ fn parses_apewisdom_wiki_audit_and_text_helpers_without_sqlite() {
     assert_eq!(
         clean_snippet("<b>Hello &amp; world</b> https://example.com/a", 64),
         "Hello & world"
+    );
+    assert_eq!(
+        clean_snippet("Will CPI be < 3% in Q4?", 64),
+        "Will CPI be < 3% in Q4?"
+    );
+    assert_eq!(
+        clean_snippet("Will CPI be < 2% or > 4%?", 64),
+        "Will CPI be < 2% or > 4%?"
+    );
+    assert_eq!(
+        clean_snippet("<b>CPI &lt; 3%</b> <!-- note --> &lt;3%", 64),
+        "CPI < 3% <3%"
     );
     let (norm, tokens) = normalize_headline_tokens(
         "[Reuters] Nvidia shares jump - Reuters",
@@ -1370,4 +1383,25 @@ fn form4_amendment_supersedes_share_count_correction_without_dropping_other_tran
     ]);
     assert_eq!(deduped_both.len(), 1);
     assert!(deduped_both[0].is_amendment);
+}
+
+#[test]
+fn rss_parser_ignores_namespaced_and_nested_tags_inside_item() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <item>
+      <title>Acme posts Q4 results</title>
+      <link>https://news.example/acme-q4</link>
+      <pubDate>Fri, 04 Dec 2026 12:00:00 GMT</pubDate>
+      <media:title>Ignored media caption</media:title>
+      <atom:link>https://ignored.example/atom</atom:link>
+      <media:content><title>Ignored nested title</title></media:content>
+    </item>
+  </channel>
+</rss>"#;
+    let items = crowd_vs_cash::sources::social::parse_rss_feed(xml, "ACME", "yahoo", "yahoo", 10);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].title_or_text, "Acme posts Q4 results");
+    assert_eq!(items[0].url.as_deref(), Some("https://news.example/acme-q4"));
 }

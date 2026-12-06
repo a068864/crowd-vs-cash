@@ -25,9 +25,6 @@ pub struct EvidenceItem {
     pub source: String,
     #[schemars(description = "Sanitized headline or text snippet.")]
     pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Optional source URL.")]
-    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

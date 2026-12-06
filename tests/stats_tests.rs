@@ -20,7 +20,7 @@ use crowd_vs_cash::stats::{
     compute_finra_short_stats, compute_insider_stats, compute_news_velocity_stats,
     compute_prediction_markets_stats, compute_retail_chatter_stats, compute_scan_changes,
     compute_valuation_stats, compute_wiki_stats, empirical_percentile, evaluate_empirical_flags,
-    median, poisson_upper_tail, rolling_dated_means, rolling_means, round2, round4,
+    median, poisson_upper_tail, rolling_dated_means, round2, round4,
 };
 
 fn synthetic_daily_rows(days: usize) -> Vec<DailyMetricRow> {
@@ -1125,7 +1125,7 @@ fn news_velocity_dedups_syndication_fires_spike_and_classifies_catalysts() {
         });
     }
 
-    let vel = compute_news_velocity_stats(&rows, "finnhub", "ACME", "Acme", &[], now_ts);
+    let vel = compute_news_velocity_stats(&rows, "finnhub", "ACME", "Acme", &[], now_ts, None);
     assert_eq!(vel.status, MetricStatus::Ok);
     assert_eq!(
         vel.unique_clusters_3d,
@@ -1243,6 +1243,16 @@ fn wikipedia_obituary_spike_is_suppressed_without_financial_co_movement() {
         ..EmpiricalFlagInputs::default()
     });
     assert!(flags_fin.contains(&"wiki_attention_spike".to_string()));
+
+    // Mismatched audit slug from an older Wikipedia page must be ignored.
+    let mut wiki_new_slug =
+        compute_wiki_stats(&rows, Some("Obit_Industries".into()), "OBIT", "Obit Corp");
+    apply_wiki_spike_filter(&mut wiki_new_slug, Some(&audit), true);
+    assert_eq!(wiki_new_slug.status, MetricStatus::Ok);
+    assert_eq!(
+        wiki_new_slug.spike_context,
+        Some(WikiSpikeContext::ConfirmedFinancial)
+    );
 }
 
 #[test]
@@ -1728,7 +1738,7 @@ fn obituary_headlines_share_class_mismatch_and_mixed_valuation_quintiles_are_cau
 
     // 3. Mixed valuation quintiles (cheap P/E <= 20th pctl AND rich P/B >= 80th pctl) emit both flags
     let vel =
-        compute_news_velocity_stats(&[], "rss_local", "BRK-B", "Berkshire", &[], 1_796_300_000);
+        compute_news_velocity_stats(&[], "rss_local", "BRK-B", "Berkshire", &[], 1_796_300_000, None);
     let chatter = compute_retail_chatter_stats(&[], &[], true);
     let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
         news_velocity: Some(&vel),
@@ -1779,6 +1789,45 @@ async fn dossier_omits_none_fields_roundtrips_and_skips_unchanged_snapshot_inser
         snap_count, 1,
         "unchanged repeat scan must not append duplicate snapshot rows"
     );
+
+    // Appearing quote after missing baseline must persist a new snapshot so future moves diff.
+    db.upsert_market_quote(&crowd_vs_cash::db::repo::MarketQuoteRecord {
+        symbol: "ACME".into(),
+        source: "finnhub".into(),
+        price: 100.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(1_796_000_100),
+        updated_at: 1_796_000_100,
+    })
+    .await
+    .unwrap();
+    let d3 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+    assert!(d3.changes_since_last_scan.as_ref().unwrap().unchanged);
+
+    db.upsert_market_quote(&crowd_vs_cash::db::repo::MarketQuoteRecord {
+        symbol: "ACME".into(),
+        source: "finnhub".into(),
+        price: 105.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(1_796_000_200),
+        updated_at: 1_796_000_200,
+    })
+    .await
+    .unwrap();
+    let d4 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+    let diff4 = d4.changes_since_last_scan.as_ref().unwrap();
+    assert!(!diff4.unchanged);
+    assert_eq!(diff4.metric_deltas.get("quote_price_usd"), Some(&5.0));
 }
 
 #[test]
@@ -1888,7 +1937,7 @@ fn retail_chatter_zero_day_fill_unbiases_percentile_and_clears_stale_spikes() {
     assert!(st_spike.percentile_90d.unwrap() >= 95.0);
     assert!(st_spike.reason.is_none());
 
-    let vel = compute_news_velocity_stats(&[], "rss_local", "ORCL", "Oracle", &[], 1_796_400_000);
+    let vel = compute_news_velocity_stats(&[], "rss_local", "ORCL", "Oracle", &[], 1_796_400_000, None);
     let flags_spike = evaluate_empirical_flags(&EmpiricalFlagInputs {
         news_velocity: Some(&vel),
         retail_chatter: Some(&st_spike),
@@ -2297,7 +2346,7 @@ fn syndicated_story_cluster_stays_anchored_to_first_article() {
         })
         .collect();
 
-    let stats = compute_news_velocity_stats(&rows, "finnhub", "ACME", "Acme", &[], now_ts);
+    let stats = compute_news_velocity_stats(&rows, "finnhub", "ACME", "Acme", &[], now_ts, None);
     assert_eq!(stats.as_of.as_deref(), Some("2026-12-01"));
     assert_eq!(stats.unique_clusters_3d, Some(0));
     assert_eq!(stats.raw_articles_3d, Some(0));
@@ -2331,7 +2380,7 @@ fn current_news_spike_is_excluded_from_its_own_baseline() {
         });
     }
 
-    let stats = compute_news_velocity_stats(&rows, "finnhub", "ACME", "Acme", &[], now_ts);
+    let stats = compute_news_velocity_stats(&rows, "finnhub", "ACME", "Acme", &[], now_ts, None);
     assert_eq!(stats.status, MetricStatus::Ok);
     assert_eq!(stats.unique_clusters_3d, Some(4));
     assert_eq!(stats.poisson_tail_p, Some(0.0));
@@ -2348,7 +2397,6 @@ fn current_news_spike_is_excluded_from_its_own_baseline() {
 #[test]
 fn math_helpers_handle_tie_tolerance_nan_and_neg_zero() {
     assert_eq!(empirical_percentile(&[0.3, 0.4, 0.5], 0.1 + 0.2), Some(16.67));
-    assert_eq!(rolling_means(&[1.0, f64::NAN, 3.0, 5.0], 2), vec![4.0]);
     assert_eq!(
         rolling_dated_means(
             &[
@@ -2400,12 +2448,68 @@ fn news_velocity_30d_guard_catalyst_ties_and_large_lambda_poisson() {
         url: None,
     });
 
-    let stats = compute_news_velocity_stats(&rows, "rss_local", "ACME", "Acme", &[], now_ts);
+    let stats = compute_news_velocity_stats(&rows, "rss_local", "ACME", "Acme", &[], now_ts, None);
     assert_eq!(stats.status, MetricStatus::Ok);
     assert_eq!(stats.sample_days, 30);
     assert!(stats.median_90d_3d_clusters.is_some());
     assert!(stats.poisson_tail_p.is_some());
     assert_eq!(stats.dominant_event_type.as_deref(), Some("earnings_guidance"));
+
+    // Day-1 rss_local fetch containing a 60d-old RSS article must stay Thin.
+    let first_day_rows = vec![
+        TextEvidenceRecord {
+            id: "old_rss".into(),
+            symbol: "QUIET".into(),
+            source: "google_news".into(),
+            published_at: now_ts - 60 * 86_400,
+            title_or_text: "[Reuters] Quiet Corp routine note".into(),
+            url: None,
+        },
+        TextEvidenceRecord {
+            id: "today_1".into(),
+            symbol: "QUIET".into(),
+            source: "google_news".into(),
+            published_at: now_ts - 3600,
+            title_or_text: "[Reuters] Quiet Corp Alpha1".into(),
+            url: None,
+        },
+        TextEvidenceRecord {
+            id: "today_2".into(),
+            symbol: "QUIET".into(),
+            source: "google_news".into(),
+            published_at: now_ts - 1800,
+            title_or_text: "[Bloomberg] Quiet Corp Beta2".into(),
+            url: None,
+        },
+        TextEvidenceRecord {
+            id: "today_3".into(),
+            symbol: "QUIET".into(),
+            source: "google_news".into(),
+            published_at: now_ts - 900,
+            title_or_text: "[CNBC] Quiet Corp Gamma3".into(),
+            url: None,
+        },
+        TextEvidenceRecord {
+            id: "today_4".into(),
+            symbol: "QUIET".into(),
+            source: "google_news".into(),
+            published_at: now_ts - 300,
+            title_or_text: "[WSJ] Quiet Corp Delta4".into(),
+            url: None,
+        },
+    ];
+    let first_day = compute_news_velocity_stats(
+        &first_day_rows,
+        "rss_local",
+        "QUIET",
+        "Quiet Corp",
+        &[],
+        now_ts,
+        Some(now_ts),
+    );
+    assert_eq!(first_day.status, MetricStatus::Thin);
+    assert_eq!(first_day.sample_days, 1);
+    assert!(first_day.percentile_90d.is_none());
 
     let p_large = poisson_upper_tail(800, 750.0);
     assert!(

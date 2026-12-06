@@ -181,7 +181,10 @@ fn source_http_status(message: &str) -> Option<u16> {
 }
 
 fn is_missing_configuration(source: &str, message: &str) -> bool {
-    source_uses_api_key(source) && message.eq_ignore_ascii_case("FINNHUB_API_KEY not configured")
+    let lower = message.to_ascii_lowercase();
+    source_uses_api_key(source)
+        && (lower.starts_with("finnhub_api_key not configured")
+            || lower.starts_with("fred_api_key not configured"))
 }
 
 fn source_uses_contract_id(source: &str) -> bool {
@@ -190,13 +193,16 @@ fn source_uses_contract_id(source: &str) -> bool {
 }
 
 fn source_uses_api_key(source: &str) -> bool {
-    source.to_ascii_lowercase().starts_with("finnhub")
+    let lower = source.to_ascii_lowercase();
+    lower.starts_with("finnhub") || lower.starts_with("fred")
 }
 
 fn source_label(source: &str) -> String {
     let lower = source.to_lowercase();
     let label = if lower.starts_with("finnhub") {
         "Finnhub"
+    } else if lower.starts_with("fred") {
+        "FRED"
     } else if lower.starts_with("wikipedia") {
         "Wikipedia"
     } else if lower.starts_with("cftc") {
@@ -384,5 +390,24 @@ mod tests {
         assert!(output.contains("Finnhub is not configured"));
         assert!(output.contains("~/.crowd-vs-cash/.env"));
         assert!(output.contains("cvc status"));
+
+        let fred_missing = format_source_warning(
+            "fred",
+            "FRED_API_KEY not configured; FRED indicators skipped",
+        );
+        assert_eq!(
+            fred_missing,
+            "FRED: Not configured. Add the provider credentials to ~/.crowd-vs-cash/.env."
+        );
+        let fred_401 = format_source_warning("fred:T10Y2Y", "HTTP 401");
+        assert_eq!(
+            fred_401,
+            "FRED: Credentials rejected. Check the provider API key, then retry."
+        );
+        let fred_429 = format_source_warning("fred:T10Y2Y", "HTTP 429");
+        assert_eq!(
+            fred_429,
+            "FRED: Rate limit reached. Wait about a minute and retry; cached data is unchanged."
+        );
     }
 }

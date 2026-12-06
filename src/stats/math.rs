@@ -43,18 +43,6 @@ pub fn mean(values: &[f64]) -> Option<f64> {
     Some(clean.iter().sum::<f64>() / clean.len() as f64)
 }
 
-/// Rolling `window`-day arithmetic means over an ordered series.
-pub fn rolling_means(values: &[f64], window: usize) -> Vec<f64> {
-    if window == 0 || values.len() < window {
-        return Vec::new();
-    }
-    values
-        .windows(window)
-        .filter(|w| w.iter().all(|v| v.is_finite()))
-        .map(|w| w.iter().sum::<f64>() / window as f64)
-        .collect()
-}
-
 /// Rolling means over dated observations, rejecting duplicate, invalid, or overly distant dates.
 pub fn rolling_dated_means(values: &[(&str, f64)], window: usize, max_gap_days: i64) -> Vec<f64> {
     if window == 0 || values.len() < window {

@@ -14,9 +14,8 @@ use crate::stats::{
     apply_wiki_spike_filter, compute_analyst_rating_stats, compute_earnings_stats,
     compute_eps_revision_stats, compute_finra_short_stats, compute_insider_stats,
     compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
-    compute_retail_chatter_stats, compute_scan_changes, compute_sec_fundamentals_stats,
-    compute_valuation_stats, compute_wiki_stats, detect_financial_co_movement,
-    evaluate_empirical_flags,
+    compute_retail_chatter_stats, compute_sec_fundamentals_stats, compute_valuation_stats,
+    compute_wiki_stats, detect_financial_co_movement, diff_snapshots, evaluate_empirical_flags,
 };
 
 use super::{
@@ -98,20 +97,17 @@ impl CvcService {
         }
 
         match sort_by.trim().to_lowercase().as_str() {
-            "wiki_pct_desc" => sort_rows_by_f64(&mut rows, |r| r.wiki_90d_pctl, -1.0, true),
-            "short_pct_desc" => sort_rows_by_f64(&mut rows, |r| r.finra_short_90d_pctl, -1.0, true),
-            "insider_buys_desc" => sort_rows_by_f64(
-                &mut rows,
-                |r| r.insider_discretionary_buys_usd_90d,
-                -1.0,
-                true,
-            ),
-            "odds_move_desc" => sort_rows_by_f64(&mut rows, |r| r.max_odds_delta_7d_pp, -1.0, true),
-            "analyst_buy_desc" => sort_rows_by_f64(&mut rows, |r| r.analyst_buy_pct, -1.0, true),
-            "analyst_buy_asc" => sort_rows_by_f64(&mut rows, |r| r.analyst_buy_pct, 101.0, false),
-            "news_vel_desc" => sort_rows_by_f64(&mut rows, |r| r.news_vel_90d_pctl, -1.0, true),
-            "pe_asc" => sort_rows_by_f64(&mut rows, |r| r.pe_ttm, f64::INFINITY, false),
-            "fcf_yield_desc" => sort_rows_by_f64(&mut rows, |r| r.fcf_yield_pct, -999.0, true),
+            "wiki_pct_desc" => sort_rows_by_f64(&mut rows, |r| r.wiki_90d_pctl, true),
+            "short_pct_desc" => sort_rows_by_f64(&mut rows, |r| r.finra_short_90d_pctl, true),
+            "insider_buys_desc" => {
+                sort_rows_by_f64(&mut rows, |r| r.insider_discretionary_buys_usd_90d, true)
+            }
+            "odds_move_desc" => sort_rows_by_f64(&mut rows, |r| r.max_odds_delta_7d_pp, true),
+            "analyst_buy_desc" => sort_rows_by_f64(&mut rows, |r| r.analyst_buy_pct, true),
+            "analyst_buy_asc" => sort_rows_by_f64(&mut rows, |r| r.analyst_buy_pct, false),
+            "news_vel_desc" => sort_rows_by_f64(&mut rows, |r| r.news_vel_90d_pctl, true),
+            "pe_asc" => sort_rows_by_f64(&mut rows, |r| r.pe_ttm, false),
+            "fcf_yield_desc" => sort_rows_by_f64(&mut rows, |r| r.fcf_yield_pct, true),
             "flag_count" => rows.sort_by(|a, b| {
                 b.flag_count
                     .cmp(&a.flag_count)
@@ -275,6 +271,7 @@ impl CvcService {
             &ticker.name,
             &filing_dates_items,
             now_ts,
+            Some(ticker.added_at),
         );
 
         let chatter_rows = self
@@ -427,18 +424,21 @@ impl CvcService {
             linked_market_yes_prob_pct: linked_prob_map,
         };
 
-        let changes_since_last_scan =
+        let (changes_since_last_scan, should_persist) =
             match self.db.get_latest_dossier_snapshot(&ticker.symbol).await? {
-                Some(prev_rec) => serde_json::from_str::<DossierSnapshot>(&prev_rec.snapshot_json)
-                    .ok()
-                    .map(|prev_snap| compute_scan_changes(&prev_snap, &curr_snapshot)),
-                None => None,
+                Some(prev_rec) => {
+                    match serde_json::from_str::<DossierSnapshot>(&prev_rec.snapshot_json).ok() {
+                        Some(prev_snap) => {
+                            let (diff, baseline_changed) =
+                                diff_snapshots(&prev_snap, &curr_snapshot);
+                            let persist = !diff.unchanged || baseline_changed;
+                            (Some(diff), persist)
+                        }
+                        None => (None, true),
+                    }
+                }
+                None => (None, true),
             };
-
-        let should_persist = changes_since_last_scan
-            .as_ref()
-            .map(|diff| !diff.unchanged)
-            .unwrap_or(true);
         if should_persist
             && let Ok(snap_json) = serde_json::to_string(&curr_snapshot)
             && let Err(e) = self
@@ -629,13 +629,15 @@ struct ComputedTickerState {
 fn sort_rows_by_f64(
     rows: &mut [WatchlistScanRow],
     key: impl Fn(&WatchlistScanRow) -> Option<f64>,
-    missing_sentinel: f64,
     descending: bool,
 ) {
-    rows.sort_by(|a, b| {
-        let av = key(a).unwrap_or(missing_sentinel);
-        let bv = key(b).unwrap_or(missing_sentinel);
-        let ord = av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal);
-        if descending { ord.reverse() } else { ord }
+    rows.sort_by(|a, b| match (key(a), key(b)) {
+        (Some(av), Some(bv)) => {
+            let ord = av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal);
+            if descending { ord.reverse() } else { ord }
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
     });
 }

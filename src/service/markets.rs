@@ -5,7 +5,7 @@ use futures::future::join_all;
 
 use crate::db::repo::{EventLinkRecord, PredictionSnapshotRecord};
 use crate::error::{CvcError, Result, SourceErrorRecord};
-use crate::sources::polymarket::PredictionMarketCandidate;
+use crate::sources::polymarket::{MarketQuote, PredictionMarketCandidate};
 use crate::sources::{
     candidate_matches_query, clean_snippet, edgar, extract_news_catalyst_queries, kalshi,
     polymarket, social,
@@ -302,7 +302,9 @@ impl CvcService {
                     social::fetch_google_news_rss(&self.clients, &self.db, symbol, &gnews_q, false)
                         .await
                 {
-                    if let Err(e) = self.db.upsert_text_evidence(&items).await {
+                    if self.db.get_ticker(symbol).await.ok().flatten().is_some()
+                        && let Err(e) = self.db.upsert_text_evidence(&items).await
+                    {
                         tracing::warn!(symbol, error = %e, "failed persisting Google News RSS items");
                     }
                     raw_headlines = items;
@@ -499,10 +501,65 @@ impl CvcService {
             )
             .await?;
 
-        let mut errors = Vec::new();
-        let stats = self.refresh_single_link(&link, false, &mut errors).await;
+        let stats = Some(self.persist_quote_snapshot(&link, initial_quote).await);
 
-        Ok((link, stats, errors))
+        Ok((link, stats, Vec::new()))
+    }
+
+    async fn persist_quote_snapshot(
+        &self,
+        link: &EventLinkRecord,
+        q: MarketQuote,
+    ) -> LinkedMarketStats {
+        let now = Utc::now().timestamp();
+        let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        if q.url.is_some()
+            && q.url != link.url
+            && let Err(e) = self
+                .db
+                .upsert_event_link(
+                    &link.symbol,
+                    &link.venue,
+                    &link.external_id,
+                    &link.title,
+                    &link.relation,
+                    q.url.as_deref(),
+                )
+                .await
+        {
+            tracing::warn!(
+                venue = %link.venue,
+                external_id = %link.external_id,
+                error = %e,
+                "failed persisting prediction market source URL"
+            );
+        }
+        if let Err(e) = self
+            .db
+            .insert_prediction_snapshot(link.id, now, q.yes_prob, q.volume_usd, q.spread)
+            .await
+        {
+            tracing::warn!(
+                venue = %link.venue,
+                external_id = %link.external_id,
+                error = %e,
+                "failed persisting prediction market snapshot"
+            );
+        }
+        LinkedMarketStats {
+            venue: link.venue.clone(),
+            external_id: link.external_id.clone(),
+            title: link.title.clone(),
+            relation: link.relation.clone(),
+            yes_prob_pct: Some(round2(q.yes_prob * 100.0)),
+            delta_24h_pp: q.delta_24h.map(|d| round2(d * 100.0)),
+            delta_7d_pp: q.delta_7d.map(|d| round2(d * 100.0)),
+            delta_14d_pp: q.delta_14d.map(|d| round2(d * 100.0)),
+            volume_usd: q.volume_usd.map(round2),
+            spread_pp: q.spread.map(|s| round2(s * 100.0)),
+            as_of_utc: Some(as_of_utc),
+            url: q.url.or_else(|| link.url.clone()),
+        }
     }
 
     pub(super) async fn refresh_single_link(
@@ -537,57 +594,7 @@ impl CvcService {
         };
 
         match quote_res {
-            Ok(q) => {
-                let now = Utc::now().timestamp();
-                let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                if q.url.is_some()
-                    && q.url != link.url
-                    && let Err(e) = self
-                        .db
-                        .upsert_event_link(
-                            &link.symbol,
-                            &link.venue,
-                            &link.external_id,
-                            &link.title,
-                            &link.relation,
-                            q.url.as_deref(),
-                        )
-                        .await
-                {
-                    tracing::warn!(
-                        venue = %link.venue,
-                        external_id = %link.external_id,
-                        error = %e,
-                        "failed persisting prediction market source URL"
-                    );
-                }
-                if let Err(e) = self
-                    .db
-                    .insert_prediction_snapshot(link.id, now, q.yes_prob, q.volume_usd, q.spread)
-                    .await
-                {
-                    tracing::warn!(
-                        venue = %link.venue,
-                        external_id = %link.external_id,
-                        error = %e,
-                        "failed persisting prediction market snapshot"
-                    );
-                }
-                Some(LinkedMarketStats {
-                    venue: link.venue.clone(),
-                    external_id: link.external_id.clone(),
-                    title: link.title.clone(),
-                    relation: link.relation.clone(),
-                    yes_prob_pct: Some(round2(q.yes_prob * 100.0)),
-                    delta_24h_pp: q.delta_24h.map(|d| round2(d * 100.0)),
-                    delta_7d_pp: q.delta_7d.map(|d| round2(d * 100.0)),
-                    delta_14d_pp: q.delta_14d.map(|d| round2(d * 100.0)),
-                    volume_usd: q.volume_usd.map(round2),
-                    spread_pp: q.spread.map(|s| round2(s * 100.0)),
-                    as_of_utc: Some(as_of_utc),
-                    url: q.url.or_else(|| link.url.clone()),
-                })
-            }
+            Ok(q) => Some(self.persist_quote_snapshot(link, q).await),
             Err(e) => {
                 errors.push(SourceErrorRecord::new(
                     format!("{}:{}", link.venue, link.external_id),

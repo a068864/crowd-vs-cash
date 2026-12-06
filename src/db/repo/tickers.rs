@@ -304,6 +304,22 @@ impl Db {
         .await
     }
 
+    pub async fn clear_wiki_history(&self, symbol: &str) -> Result<()> {
+        let symbol = symbol.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE daily_metrics SET wiki_views = NULL WHERE symbol = ?1",
+                params![symbol],
+            )?;
+            conn.execute(
+                "DELETE FROM wiki_spike_audits WHERE symbol = ?1",
+                params![symbol],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn get_wiki_spike_audit(&self, symbol: &str) -> Result<Option<WikiSpikeAuditRecord>> {
         let symbol = symbol.to_string();
         self.with_conn(move |conn| {

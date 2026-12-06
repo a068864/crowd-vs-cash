@@ -144,25 +144,22 @@ impl SourceClients {
         db.cache_put(key, body_text, ttl_secs).await
     }
 
-    pub async fn cached_get<F>(
+    pub async fn cached_get<T, F>(
         &self,
         db: &Db,
         client: &Client,
         limiter: Option<&DirectLimiter>,
         spec: FetchSpec<'_>,
-        validator: F,
-    ) -> Result<(String, bool)>
+        parser: F,
+    ) -> Result<(T, bool)>
     where
-        F: Fn(&str) -> Result<()> + Copy,
+        F: Fn(&str) -> Result<T> + Copy,
     {
         if !spec.force_refresh
             && let Some(hit) = db.cache_get(spec.cache_key, false).await?
         {
-            match validate_cache_body(spec.source, &hit.body_text)
-                .and_then(|cacheable| validator(&hit.body_text).map(|()| cacheable))
-            {
-                Ok(true) => return Ok((hit.body_text, true)),
-                Ok(false) => {}
+            match parser(&hit.body_text) {
+                Ok(parsed) => return Ok((parsed, true)),
                 Err(e) => {
                     tracing::warn!(cache_key = spec.cache_key, error = %e, "refetching invalid cached response");
                 }
@@ -188,11 +185,11 @@ impl SourceClients {
         }
         let body =
             response?.ok_or_else(|| CvcError::source(spec.source, "unexpected empty response"))?;
-        validator(&body)?;
+        let parsed = parser(&body)?;
         if validate_cache_body(spec.source, &body)? {
             db.cache_put(spec.cache_key, &body, spec.ttl_secs).await?;
         }
-        Ok((body, false))
+        Ok((parsed, false))
     }
 
     pub(crate) async fn fetch_text_once(
@@ -365,6 +362,60 @@ fn validate_cache_body(source: &str, body: &str) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+pub(crate) async fn collect_macro_category_markets<F, Fut>(
+    source_name: &str,
+    fetch: F,
+) -> Result<Vec<polymarket::PredictionMarketCandidate>>
+where
+    F: Fn(&'static str) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<polymarket::PredictionMarketCandidate>>>,
+{
+    let results = futures::future::join_all(
+        polymarket::MACRO_MARKET_CATEGORIES
+            .iter()
+            .map(|(category, query)| async {
+                let res = fetch(query).await;
+                (*category, res)
+            }),
+    )
+    .await;
+
+    let mut out = Vec::new();
+    let mut any_ok = false;
+    let mut last_error = None;
+    for (category, result) in results {
+        match result {
+            Ok(mut items) => {
+                any_ok = true;
+                items.retain(|item| polymarket::macro_category_matches(item, category));
+                for item in &mut items {
+                    item.matched_query = Some(category.to_string());
+                }
+                items.sort_by(|a, b| {
+                    b.volume_usd
+                        .unwrap_or(0.0)
+                        .partial_cmp(&a.volume_usd.unwrap_or(0.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.external_id.cmp(&b.external_id))
+                });
+                items.truncate(polymarket::MACRO_MARKETS_PER_CATEGORY);
+                out.extend(items);
+            }
+            Err(e) => {
+                tracing::warn!(source = source_name, error = %e, "macro category search failed");
+                last_error = Some(e);
+            }
+        }
+    }
+    if any_ok {
+        Ok(out)
+    } else {
+        Err(last_error.unwrap_or_else(|| {
+            CvcError::source(source_name, "all macro category searches failed")
+        }))
+    }
 }
 
 fn build_http_client(

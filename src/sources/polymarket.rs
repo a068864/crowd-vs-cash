@@ -1,10 +1,11 @@
 use chrono::{DateTime, Utc};
-use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
 use crate::error::{CvcError, Result};
-use crate::sources::{FetchSpec, SourceClients, parse_json_f64, parse_source_json};
+use crate::sources::{
+    FetchSpec, SourceClients, collect_macro_category_markets, parse_json_f64, parse_source_json,
+};
 
 const GAMMA_BASE: &str = "https://gamma-api.polymarket.com";
 const CLOB_BASE: &str = "https://clob.polymarket.com";
@@ -157,29 +158,11 @@ pub async fn search_markets_with_cache(
                 ttl_secs,
                 force_refresh,
             ),
-            |body| {
-                let value: serde_json::Value =
-                    parse_source_json("polymarket", "Gamma search JSON", body)?;
-                let has_results = ["events", "markets"].iter().any(|key| {
-                    value
-                        .get(*key)
-                        .and_then(serde_json::Value::as_array)
-                        .is_some()
-                });
-                if has_results {
-                    Ok(())
-                } else {
-                    Err(CvcError::source(
-                        "polymarket",
-                        "Gamma search response has no events or markets array",
-                    ))
-                }
-            },
+            parse_gamma_search_json,
         )
         .await;
 
-    if let Ok((body, _)) = search_res
-        && let Ok(mut parsed) = parse_gamma_search_json(&body)
+    if let Ok((mut parsed, _)) = search_res
         && !parsed.is_empty()
     {
         parsed.truncate(limit);
@@ -191,7 +174,7 @@ pub async fn search_markets_with_cache(
         "{GAMMA_BASE}/events?active=true&closed=false&order=volume24hr&ascending=false&limit=100"
     );
     let fallback_key = format!("poly:top_active_events:{ttl_secs}");
-    let (body, _) = clients
+    let (mut matches, _) = clients
         .cached_get(
             db,
             &clients.default_http,
@@ -203,11 +186,10 @@ pub async fn search_markets_with_cache(
                 ttl_secs,
                 force_refresh,
             ),
-            |body| parse_gamma_events_filtered(body, q_trim).map(|_| ()),
+            |body| parse_gamma_events_filtered(body, q_trim),
         )
         .await?;
 
-    let mut matches = parse_gamma_events_filtered(&body, q_trim)?;
     matches.truncate(limit);
     Ok(matches)
 }
@@ -215,51 +197,19 @@ pub async fn search_markets_with_cache(
 pub async fn search_macro_markets(
     clients: &SourceClients,
     db: &Db,
+    force_refresh: bool,
 ) -> Result<Vec<PredictionMarketCandidate>> {
-    let results = join_all(
-        MACRO_MARKET_CATEGORIES
-            .iter()
-            .map(|(category, query)| async move {
-                search_markets(clients, db, query, MACRO_MARKETS_PER_CATEGORY * 3)
-                    .await
-                    .map(|items| (*category, items))
-            }),
-    )
-    .await;
-
-    let mut out = Vec::new();
-    let mut any_ok = false;
-    let mut last_error = None;
-    for result in results {
-        match result {
-            Ok((category, mut items)) => {
-                any_ok = true;
-                items.retain(|item| macro_category_matches(item, category));
-                for item in &mut items {
-                    item.matched_query = Some(category.to_string());
-                }
-                items.sort_by(|a, b| {
-                    b.volume_usd
-                        .unwrap_or(0.0)
-                        .partial_cmp(&a.volume_usd.unwrap_or(0.0))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                items.truncate(MACRO_MARKETS_PER_CATEGORY);
-                out.extend(items);
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "Polymarket macro category search failed");
-                last_error = Some(e);
-            }
-        }
-    }
-    if any_ok {
-        Ok(out)
-    } else {
-        Err(last_error.unwrap_or_else(|| {
-            CvcError::source("polymarket", "all macro category searches failed")
-        }))
-    }
+    collect_macro_category_markets("polymarket", |query| {
+        search_markets_with_cache(
+            clients,
+            db,
+            query,
+            MACRO_MARKETS_PER_CATEGORY * 3,
+            TTL_SEARCH_SECS,
+            force_refresh,
+        )
+    })
+    .await
 }
 
 pub fn macro_category_matches(item: &PredictionMarketCandidate, category: &str) -> bool {
@@ -338,7 +288,7 @@ pub async fn fetch_market_quote(
             urlencoding::encode(&token_id)
         );
         let cache_key = format!("poly:clob_price:{token_id}");
-        if let Ok((body, _)) = clients
+        if let Ok((p, _)) = clients
             .cached_get(
                 db,
                 &clients.default_http,
@@ -356,15 +306,12 @@ pub async fn fetch_market_quote(
                     resp.price
                         .and_then(|price| price.parse::<f64>().ok())
                         .filter(|price| price.is_finite())
-                        .map(|_| ())
                         .ok_or_else(|| {
                             CvcError::source("polymarket", "CLOB price is missing or invalid")
                         })
                 },
             )
             .await
-            && let Ok(resp) = serde_json::from_str::<ClobPriceResp>(&body)
-            && let Some(p) = resp.price.and_then(|s| s.parse::<f64>().ok())
         {
             yes_prob = Some(p.clamp(0.0, 1.0));
         }
@@ -375,7 +322,7 @@ pub async fn fetch_market_quote(
                 urlencoding::encode(&token_id)
             );
             let spread_key = format!("poly:clob_spread:{token_id}");
-            if let Ok((body, _)) = clients
+            if let Ok((parsed_spread, _)) = clients
                 .cached_get(
                     db,
                     &clients.default_http,
@@ -388,14 +335,14 @@ pub async fn fetch_market_quote(
                         force_refresh,
                     ),
                     |body| {
-                        parse_clob_spread_json(body).map(|_| ()).ok_or_else(|| {
+                        parse_clob_spread_json(body).ok_or_else(|| {
                             CvcError::source("polymarket", "CLOB spread is missing or invalid")
                         })
                     },
                 )
                 .await
             {
-                spread = parse_clob_spread_json(&body);
+                spread = Some(parsed_spread);
             }
         }
     }
@@ -454,27 +401,28 @@ async fn resolve_gamma_market_by_url(
     label: &str,
     force_refresh: bool,
 ) -> Result<(GammaMarketQuoteFields, Option<String>)> {
-    let (body, _) = clients
+    let (meta, _) = clients
         .cached_get(
             db,
             &clients.default_http,
             Some(&clients.poly_limiter),
             FetchSpec::new("polymarket", cache_key, url, TTL_QUOTE_SECS, force_refresh),
             |body| {
-                let (token_id, prob, _, _) = parse_gamma_market_quote_json(body, label)?;
+                let parsed = parse_gamma_market_metadata(body, label)?;
+                let (token_id, prob, _, _) = &parsed.0;
                 if token_id.is_empty() && prob.is_none() {
                     Err(CvcError::source(
                         "polymarket",
                         format!("no market found for {label}"),
                     ))
                 } else {
-                    Ok(())
+                    Ok(parsed)
                 }
             },
         )
         .await?;
 
-    parse_gamma_market_metadata(&body, label)
+    Ok(meta)
 }
 
 /// Pure parser for Gamma single-market (or 1-element array) metadata JSON.
@@ -527,7 +475,7 @@ async fn fetch_clob_deltas(
         urlencoding::encode(token_id)
     );
     let cache_key = format!("poly:hist:{token_id}");
-    let (body, _) = match clients
+    let (parsed, _) = match clients
         .cached_get(
             db,
             &clients.default_http,
@@ -543,7 +491,7 @@ async fn fetch_clob_deltas(
                 let resp: ClobHistoryResp =
                     parse_source_json("polymarket", "CLOB history JSON", body)?;
                 if resp.history.is_some() {
-                    Ok(())
+                    Ok(resp)
                 } else {
                     Err(CvcError::source(
                         "polymarket",
@@ -561,13 +509,6 @@ async fn fetch_clob_deltas(
         }
     };
 
-    let parsed = match serde_json::from_str::<ClobHistoryResp>(&body) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(token_id, error = %e, "Polymarket CLOB price history parse failed");
-            return (None, None, None);
-        }
-    };
     let pts = parsed.history.unwrap_or_default();
     if pts.is_empty() {
         return (None, None, None);
@@ -615,9 +556,17 @@ fn nearest_prob_before(
 
 pub fn parse_gamma_search_json(body: &str) -> Result<Vec<PredictionMarketCandidate>> {
     let val: serde_json::Value = parse_source_json("polymarket", "Gamma search JSON", body)?;
+    let events = val.get("events").and_then(|e| e.as_array());
+    let markets = val.get("markets").and_then(|m| m.as_array());
+    if events.is_none() && markets.is_none() {
+        return Err(CvcError::source(
+            "polymarket",
+            "Gamma search response has no events or markets array",
+        ));
+    }
 
     let mut out = Vec::new();
-    if let Some(events) = val.get("events").and_then(|e| e.as_array()) {
+    if let Some(events) = events {
         for ev_val in events {
             if let Ok(ev) = serde_json::from_value::<GammaEvent>(ev_val.clone()) {
                 collect_event_candidates(ev, &mut out);
@@ -625,7 +574,7 @@ pub fn parse_gamma_search_json(body: &str) -> Result<Vec<PredictionMarketCandida
         }
     }
     if out.is_empty()
-        && let Some(markets) = val.get("markets").and_then(|m| m.as_array())
+        && let Some(markets) = markets
     {
         for m_val in markets {
             if let Ok(m) = serde_json::from_value::<GammaMarket>(m_val.clone())

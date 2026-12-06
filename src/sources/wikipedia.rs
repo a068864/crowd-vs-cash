@@ -66,7 +66,7 @@ pub async fn resolve_wiki_slug(
     let cache_key = format!("wiki:opensearch:{}", query.trim().to_lowercase());
 
     let _permit = clients.wiki_sem.acquire().await.ok();
-    let (body, _) = clients
+    let (val, _) = clients
         .cached_get(
             db,
             &clients.wiki_http,
@@ -76,7 +76,7 @@ pub async fn resolve_wiki_slug(
                 let value: serde_json::Value =
                     parse_source_json("wikipedia", "opensearch JSON", body)?;
                 if value.is_array() {
-                    Ok(())
+                    Ok(value)
                 } else {
                     Err(crate::error::CvcError::source(
                         "wikipedia",
@@ -86,8 +86,6 @@ pub async fn resolve_wiki_slug(
             },
         )
         .await?;
-
-    let val: serde_json::Value = parse_source_json("wikipedia", "opensearch JSON", &body)?;
 
     if let Some(urls) = val.get(3).and_then(|v| v.as_array())
         && let Some(first_url) = urls.first().and_then(|u| u.as_str())
@@ -134,17 +132,17 @@ pub async fn fetch_wiki_pageviews(
     let cache_key = format!("wiki:pv:{canonical_slug}:{start}:{end}");
 
     let _permit = clients.wiki_sem.acquire().await.ok();
-    let (body, _) = clients
+    let (points, _) = clients
         .cached_get(
             db,
             &clients.wiki_http,
             Some(&clients.wiki_limiter),
             FetchSpec::new("wikipedia", &cache_key, &url, TTL_WIKI_SECS, force_refresh),
-            |body| parse_wiki_pageviews_json(body).map(|_| ()),
+            parse_wiki_pageviews_json,
         )
         .await?;
 
-    parse_wiki_pageviews_json(&body)
+    Ok(points)
 }
 
 /// Conditional single-call MediaWiki audit (`prop=categories|revisions`) invoked when Wikipedia
@@ -166,7 +164,8 @@ pub async fn fetch_wiki_spike_audit(
     let cache_key = format!("wiki:audit:{canonical_slug}");
 
     let _permit = clients.wiki_sem.acquire().await.ok();
-    let (body, _) = clients
+    let now_ts = Utc::now().timestamp();
+    let (audit, _) = clients
         .cached_get(
             db,
             &clients.wiki_http,
@@ -178,14 +177,11 @@ pub async fn fetch_wiki_spike_audit(
                 TTL_WIKI_AUDIT_SECS,
                 force_refresh,
             ),
-            |body| {
-                parse_wiki_spike_audit_json(body, symbol, &canonical_slug, Utc::now().timestamp())
-                    .map(|_| ())
-            },
+            |body| parse_wiki_spike_audit_json(body, symbol, &canonical_slug, now_ts),
         )
         .await?;
 
-    parse_wiki_spike_audit_json(&body, symbol, &canonical_slug, Utc::now().timestamp())
+    Ok(audit)
 }
 
 /// Pure parser for MediaWiki `prop=categories|revisions` (`formatversion=2`) JSON.

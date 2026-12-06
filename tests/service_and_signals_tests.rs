@@ -6,7 +6,7 @@ use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
     AnalystRecommendationRecord, CompanyValuationRecord, DailyMetricRow, EpsEstimateSnapshotRecord,
     InsiderTxRecord, MacroSeriesObservationRecord, MarketQuoteRecord, SecXbrlQuarterRecord,
-    TextEvidenceRecord, TickerRecord,
+    TextEvidenceRecord, TickerRecord, WikiSpikeAuditRecord,
 };
 use crowd_vs_cash::service::{CvcService, normalize_symbol, summarize_fred_series};
 use crowd_vs_cash::sources::{SourceClients, fred};
@@ -101,7 +101,8 @@ async fn fred_service_aggregation_uses_persisted_rows_after_fetch_failure() {
     assert_eq!(summaries[0].latest_value, 52.0);
     assert_eq!(summaries[0].change_4w, Some(4.0));
     assert_eq!(errors.len(), 1);
-    assert!(errors[0].message.contains("cached observations"));
+    assert_eq!(errors[0].source, "fred:T10Y2Y");
+    assert_eq!(errors[0].message, "mock outage");
 }
 
 #[tokio::test]
@@ -792,4 +793,129 @@ fn compute_eps_revision_stats_handles_missing_thin_and_sign_crossing() {
         crossed.confidence_flag.as_deref(),
         Some("near_zero_eps_denominator")
     );
+}
+
+#[tokio::test]
+async fn updating_wiki_slug_clears_old_wiki_views_and_spike_audit() {
+    let db = Db::open_in_memory().await.unwrap();
+    let config = test_service_config();
+    let svc = CvcService::from_parts(
+        config.clone(),
+        db.clone(),
+        SourceClients::new(&config).unwrap(),
+    );
+    db.upsert_ticker(&TickerRecord {
+        symbol: "SLUG".into(),
+        name: "Slug Corp".into(),
+        cik: Some("0000000001".into()),
+        wiki_slug: Some("Old_Slug".into()),
+        added_at: 1_700_000_000,
+    })
+    .await
+    .unwrap();
+    db.upsert_wiki_views("SLUG", &[("2026-12-01".into(), 999)])
+        .await
+        .unwrap();
+    db.upsert_wiki_spike_audit(&WikiSpikeAuditRecord {
+        symbol: "SLUG".into(),
+        slug: "Old_Slug".into(),
+        is_obituary_or_bio: false,
+        is_non_company_page: true,
+        has_cultural_edits: false,
+        has_financial_edits: false,
+        edits_7d: 0,
+        detail: None,
+        updated_at: 1_700_000_000,
+    })
+    .await
+    .unwrap();
+
+    // Re-applying the same slug keeps existing history.
+    svc.add_or_update_ticker("SLUG", Some("Old_Slug".into()))
+        .await
+        .unwrap();
+    assert!(db.get_wiki_spike_audit("SLUG").await.unwrap().is_some());
+
+    // Changing the slug clears old wiki_views and deletes stale audit.
+    svc.add_or_update_ticker("SLUG", Some("New_Slug".into()))
+        .await
+        .unwrap();
+    assert!(db.get_wiki_spike_audit("SLUG").await.unwrap().is_none());
+    let rows = db.get_daily_metrics("SLUG", "2026-01-01").await.unwrap();
+    assert!(rows.iter().all(|r| r.wiki_views.is_none()));
+}
+
+#[tokio::test]
+async fn scan_watchlist_sorts_extreme_negative_fcf_yield_before_missing() {
+    let db = Db::open_in_memory().await.unwrap();
+    let config = test_service_config();
+    let svc = CvcService::from_parts(
+        config.clone(),
+        db.clone(),
+        SourceClients::new(&config).unwrap(),
+    );
+    let now_ts = Utc::now().timestamp();
+    for (sym, name) in [("MISS", "Missing Co"), ("NEGF", "Negative FCF Co")] {
+        db.upsert_ticker(&TickerRecord {
+            symbol: sym.into(),
+            name: name.into(),
+            cik: None,
+            wiki_slug: Some(name.replace(' ', "_")),
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+    }
+    db.upsert_company_valuation(&CompanyValuationRecord {
+        symbol: "NEGF".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: None,
+        market_cap_usd: Some(1_000_000_000.0),
+        shares_outstanding: None,
+        pe_ttm: None,
+        forward_pe: None,
+        pb_annual: None,
+        ev_to_fcf_ttm: None,
+        ev_to_ebitda_ttm: None,
+        operating_margin_ttm_pct: None,
+        week_52_high: None,
+        week_52_low: None,
+        series_json: None,
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    let fy_end = (Utc::now().date_naive() - Duration::days(30))
+        .format("%Y-%m-%d")
+        .to_string();
+    db.upsert_sec_xbrl_quarters(&[SecXbrlQuarterRecord {
+        symbol: "NEGF".into(),
+        period_end: fy_end.clone(),
+        fiscal_period: "FY".into(),
+        form: "10-K".into(),
+        revenue_usd: Some(1_000_000_000.0),
+        eps_diluted: None,
+        operating_income_usd: None,
+        da_usd: None,
+        net_income_usd: None,
+        ocf_usd: Some(-15_000_000_000.0),
+        capex_usd: Some(0.0),
+        buybacks_usd: None,
+        cash_st_inv_usd: None,
+        total_debt_usd: None,
+        equity_usd: None,
+        diluted_shares: None,
+        currency: Some("USD".into()),
+        filed_date: Some(fy_end),
+        updated_at: now_ts,
+    }])
+    .await
+    .unwrap();
+
+    let rows = svc.scan_watchlist("fcf_yield_desc", 10).await.unwrap();
+    assert_eq!(rows[0].symbol, "NEGF");
+    assert!(rows[0].fcf_yield_pct.unwrap() < -999.0);
+    assert_eq!(rows[1].symbol, "MISS");
+    assert!(rows[1].fcf_yield_pct.is_none());
 }

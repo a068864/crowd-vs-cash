@@ -39,17 +39,17 @@ pub(super) async fn kalshi_get_raw(clients: &SourceClients, path: &str) -> Resul
     Err(last_err.unwrap_or_else(|| CvcError::source("kalshi", "kalshi request failed")))
 }
 
-pub(super) async fn kalshi_get<F>(
+pub(super) async fn kalshi_get<T, F>(
     clients: &SourceClients,
     db: &Db,
     cache_key: &str,
     path: &str,
     ttl_secs: i64,
     force_refresh: bool,
-    validator: F,
-) -> Result<String>
+    parser: F,
+) -> Result<T>
 where
-    F: Fn(&str) -> Result<()> + Copy,
+    F: Fn(&str) -> Result<T> + Copy,
 {
     kalshi_get_with_bases(
         clients,
@@ -60,13 +60,13 @@ where
         force_refresh,
         KALSHI_PRIMARY,
         KALSHI_ALT,
-        validator,
+        parser,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn kalshi_get_with_bases<F>(
+pub(super) async fn kalshi_get_with_bases<T, F>(
     clients: &SourceClients,
     db: &Db,
     cache_key: &str,
@@ -75,10 +75,10 @@ pub(super) async fn kalshi_get_with_bases<F>(
     force_refresh: bool,
     primary_base: &str,
     alt_base: &str,
-    validator: F,
-) -> Result<String>
+    parser: F,
+) -> Result<T>
 where
-    F: Fn(&str) -> Result<()> + Copy,
+    F: Fn(&str) -> Result<T> + Copy,
 {
     let primary_url = format!("{primary_base}{path}");
     match clients
@@ -87,23 +87,23 @@ where
             &clients.default_http,
             Some(&clients.kalshi_limiter),
             FetchSpec::new("kalshi", cache_key, &primary_url, ttl_secs, force_refresh),
-            validator,
+            parser,
         )
         .await
     {
-        Ok((body, _)) => Ok(body),
+        Ok((parsed, _)) => Ok(parsed),
         Err(_) => {
             let alt_url = format!("{alt_base}{path}");
-            let (body, _) = clients
+            let (parsed, _) = clients
                 .cached_get(
                     db,
                     &clients.default_http,
                     Some(&clients.kalshi_limiter),
                     FetchSpec::new("kalshi", cache_key, &alt_url, ttl_secs, force_refresh),
-                    validator,
+                    parser,
                 )
                 .await?;
-            Ok(body)
+            Ok(parsed)
         }
     }
 }
@@ -114,7 +114,7 @@ mod fallback_tests {
     use std::net::TcpListener;
 
     use super::kalshi_get_with_bases;
-    use super::markets::validate_kalshi_market_body;
+    use super::markets::parse_kalshi_single_market;
     use crate::config::AppConfig;
     use crate::db::Db;
     use crate::sources::SourceClients;
@@ -144,7 +144,7 @@ mod fallback_tests {
         let db = Db::open_in_memory().await.unwrap();
         let clients = SourceClients::new(&AppConfig::default()).unwrap();
 
-        let body = kalshi_get_with_bases(
+        let (market, _) = kalshi_get_with_bases(
             &clients,
             &db,
             "kalshi:test:fallback",
@@ -153,12 +153,12 @@ mod fallback_tests {
             true,
             &primary,
             &alternate,
-            |body| validate_kalshi_market_body(body, "KXTEST"),
+            |body| parse_kalshi_single_market(body, "KXTEST"),
         )
         .await
         .unwrap();
 
-        assert_eq!(body, valid);
+        assert_eq!(market.ticker, "KXTEST");
         assert_eq!(
             db.cache_get("kalshi:test:fallback", true)
                 .await

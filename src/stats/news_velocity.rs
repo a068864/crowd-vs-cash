@@ -148,6 +148,7 @@ pub fn compute_news_velocity_stats(
     company_name: &str,
     recent_8k_dates_items: &[(String, String)],
     now_ts: i64,
+    collection_started_at: Option<i64>,
 ) -> NewsVelocityStats {
     if rows.is_empty() {
         return NewsVelocityStats {
@@ -285,9 +286,16 @@ pub fn compute_news_velocity_stats(
         .unwrap_or(now_ts);
     let as_of = DateTime::from_timestamp(latest_ts, 0).map(|dt| dt.format("%Y-%m-%d").to_string());
 
-    // For full-archive Finnhub sync (90d queried), sample_days is full 90 if span >= 30d or finnhub covers >= 30d;
-    // for local RSS accumulation, sample_days is strictly the observed span in calendar days.
-    let observed_span_days = ((now_ts - earliest_ts).max(0) / 86_400) as usize + 1;
+    // For full-archive Finnhub sync (90d queried), sample_days uses the earliest cached item;
+    // for local RSS accumulation, clamp to when local collection started for this ticker.
+    let effective_earliest_ts = if baseline_source == "rss_local" {
+        collection_started_at
+            .map(|started| earliest_ts.max(started))
+            .unwrap_or(earliest_ts)
+    } else {
+        earliest_ts
+    };
+    let observed_span_days = ((now_ts - effective_earliest_ts).max(0) / 86_400) as usize + 1;
     let sample_days = observed_span_days.min(90);
 
     // Non-overlapping 72h blocks aligned to now; the current block is excluded from baseline.

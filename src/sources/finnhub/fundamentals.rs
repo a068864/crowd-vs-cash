@@ -65,18 +65,16 @@ pub async fn fetch_quote(
     let encoded = urlencoding::encode(&sym);
     let url = format!("{FINNHUB_BASE}/quote?symbol={encoded}");
     let cache_key = format!("finnhub:quote:{sym}");
-    let body = finnhub_get(
+    finnhub_get(
         clients,
         db,
         &cache_key,
         &url,
         TTL_QUOTE_SECS,
         force_refresh,
-        |body| parse_quote_json(body, &sym).map(|_| ()),
+        |body| parse_quote_json(body, &sym),
     )
-    .await?;
-
-    parse_quote_json(&body, &sym)
+    .await
 }
 
 pub async fn fetch_profile2(
@@ -89,18 +87,16 @@ pub async fn fetch_profile2(
     let encoded = urlencoding::encode(&sym);
     let url = format!("{FINNHUB_BASE}/stock/profile2?symbol={encoded}");
     let cache_key = format!("finnhub:profile2:{sym}");
-    let body = finnhub_get(
+    finnhub_get(
         clients,
         db,
         &cache_key,
         &url,
         TTL_VALUATION_SECS,
         force_refresh,
-        |body| parse_profile2_json(body, &sym).map(|_| ()),
+        |body| parse_profile2_json(body, &sym),
     )
-    .await?;
-
-    parse_profile2_json(&body, &sym)
+    .await
 }
 
 pub async fn fetch_basic_financials(
@@ -113,18 +109,16 @@ pub async fn fetch_basic_financials(
     let encoded = urlencoding::encode(&sym);
     let url = format!("{FINNHUB_BASE}/stock/metric?symbol={encoded}&metric=all");
     let cache_key = format!("finnhub:metric:{sym}");
-    let body = finnhub_get(
+    finnhub_get(
         clients,
         db,
         &cache_key,
         &url,
         TTL_VALUATION_SECS,
         force_refresh,
-        |body| parse_basic_financials_json(body, &sym).map(|_| ()),
+        |body| parse_basic_financials_json(body, &sym),
     )
-    .await?;
-
-    parse_basic_financials_json(&body, &sym)
+    .await
 }
 
 pub async fn fetch_recommendations(
@@ -137,18 +131,16 @@ pub async fn fetch_recommendations(
     let encoded = urlencoding::encode(&sym);
     let url = format!("{FINNHUB_BASE}/stock/recommendation?symbol={encoded}");
     let cache_key = format!("finnhub:rec:{sym}");
-    let body = finnhub_get(
+    finnhub_get(
         clients,
         db,
         &cache_key,
         &url,
         TTL_REC_SECS,
         force_refresh,
-        |body| parse_recommendations_json(body, &sym).map(|_| ()),
+        |body| parse_recommendations_json(body, &sym),
     )
-    .await?;
-
-    parse_recommendations_json(&body, &sym)
+    .await
 }
 
 pub fn parse_profile2_json(body: &str, symbol: &str) -> Result<Option<CompanyValuationRecord>> {

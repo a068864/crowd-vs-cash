@@ -123,16 +123,17 @@ pub async fn fetch_fred_series_with_base(
         observation_start,
     );
     let cache_key = format!("fred:observations:{series_id}:v1");
-    let (body, _) = clients
+    let now_ts = Utc::now().timestamp();
+    let (rows, _) = clients
         .cached_get(
             db,
             &clients.default_http,
             Some(&clients.fred_limiter),
             FetchSpec::new("fred", &cache_key, &url, TTL_FRED_SECS, force_refresh),
-            |body| parse_fred_observations_json(body, series_id, 0).map(|_| ()),
+            |body| parse_fred_observations_json(body, series_id, now_ts),
         )
         .await?;
-    parse_fred_observations_json(&body, series_id, Utc::now().timestamp())
+    Ok(rows)
 }
 
 pub fn parse_fred_observations_json(

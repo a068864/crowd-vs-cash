@@ -73,27 +73,54 @@ impl Db {
 fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> rusqlite::Result<()> {
     conn.busy_timeout(Duration::from_millis(5000))?;
     if enable_wal {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Switching a fresh DB to WAL concurrently can return SQLITE_BUSY immediately
+        // when two connections try to upgrade from SHARED to EXCLUSIVE at once.
+        for attempt in 0..25 {
+            match conn.pragma_update(None, "journal_mode", "WAL") {
+                Ok(()) => break,
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == rusqlite::ErrorCode::DatabaseBusy && attempt < 24 =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => return Err(err),
+            }
+        }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
     }
     conn.pragma_update(None, "foreign_keys", "ON")?;
 
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version < 1 {
-        conn.execute_batch(MIGRATION_0001)?;
-        conn.pragma_update(None, "user_version", 1_i64)?;
-    }
-    if version < 2 {
-        conn.execute_batch(MIGRATION_0002)?;
-    }
-    if version < 3 {
-        conn.execute_batch(MIGRATION_0003)?;
-    }
-    if version < 4 {
-        conn.execute_batch(MIGRATION_0004)?;
-    }
     if version < 5 {
-        conn.execute_batch(MIGRATION_0005)?;
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> rusqlite::Result<()> {
+            let version: i64 =
+                conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if version < 1 {
+                conn.execute_batch(MIGRATION_0001)?;
+                conn.pragma_update(None, "user_version", 1_i64)?;
+            }
+            if version < 2 {
+                conn.execute_batch(MIGRATION_0002)?;
+            }
+            if version < 3 {
+                conn.execute_batch(MIGRATION_0003)?;
+            }
+            if version < 4 {
+                conn.execute_batch(MIGRATION_0004)?;
+            }
+            if version < 5 {
+                conn.execute_batch(MIGRATION_0005)?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        }
     }
     Ok(())
 }

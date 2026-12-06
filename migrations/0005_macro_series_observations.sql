@@ -1,5 +1,3 @@
-BEGIN IMMEDIATE;
-
 CREATE TABLE macro_series_observations (
     series_id TEXT NOT NULL,
     observation_date TEXT NOT NULL,
@@ -9,4 +7,3 @@ CREATE TABLE macro_series_observations (
 ) STRICT;
 
 PRAGMA user_version = 5;
-COMMIT;

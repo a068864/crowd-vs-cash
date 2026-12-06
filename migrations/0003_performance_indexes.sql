@@ -1,5 +1,3 @@
-BEGIN IMMEDIATE;
-
 CREATE TABLE IF NOT EXISTS eps_estimate_snapshots (
     symbol          TEXT NOT NULL,
     target_period   TEXT NOT NULL,
@@ -17,4 +15,3 @@ CREATE INDEX IF NOT EXISTS idx_retail_chatter_source_date
     ON retail_chatter_daily(source, trade_date ASC);
 
 PRAGMA user_version = 3;
-COMMIT;

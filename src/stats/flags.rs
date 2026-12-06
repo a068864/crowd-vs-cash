@@ -210,6 +210,12 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
 
 /// Computes a deterministic diff between a previous `DossierSnapshot` and the current one.
 pub fn compute_scan_changes(prev: &DossierSnapshot, curr: &DossierSnapshot) -> ScanChanges {
+    diff_snapshots(prev, curr).0
+}
+
+/// Computes `ScanChanges` and whether any tracked field transitioned between missing and present
+/// or the set of linked prediction-market keys changed.
+pub fn diff_snapshots(prev: &DossierSnapshot, curr: &DossierSnapshot) -> (ScanChanges, bool) {
     let prev_flags: BTreeSet<&str> = prev.empirical_flags.iter().map(String::as_str).collect();
     let curr_flags: BTreeSet<&str> = curr.empirical_flags.iter().map(String::as_str).collect();
 
@@ -222,82 +228,102 @@ pub fn compute_scan_changes(prev: &DossierSnapshot, curr: &DossierSnapshot) -> S
         .map(|s| (*s).to_string())
         .collect();
 
+    let mut baseline_changed = false;
     let mut metric_deltas: BTreeMap<String, f64> = BTreeMap::new();
     record_delta(
         &mut metric_deltas,
+        &mut baseline_changed,
         "quote_price_usd",
         prev.quote_price_usd,
         curr.quote_price_usd,
     );
     record_delta(
         &mut metric_deltas,
+        &mut baseline_changed,
         "wiki_percentile_90d",
         prev.wiki_percentile_90d,
         curr.wiki_percentile_90d,
     );
     record_delta(
         &mut metric_deltas,
+        &mut baseline_changed,
         "wiki_ratio_7d_to_90d_median",
         prev.wiki_ratio_7d_to_90d_median,
         curr.wiki_ratio_7d_to_90d_median,
     );
     record_delta(
         &mut metric_deltas,
+        &mut baseline_changed,
         "finra_short_percentile_90d",
         prev.finra_short_percentile_90d,
         curr.finra_short_percentile_90d,
     );
     record_delta(
         &mut metric_deltas,
+        &mut baseline_changed,
         "finra_short_10d_avg_pct",
         prev.finra_short_10d_avg_pct,
         curr.finra_short_10d_avg_pct,
     );
     record_delta(
         &mut metric_deltas,
+        &mut baseline_changed,
         "insider_discretionary_buys_usd",
         prev.insider_discretionary_buys_usd,
         curr.insider_discretionary_buys_usd,
     );
     record_delta(
         &mut metric_deltas,
+        &mut baseline_changed,
         "insider_discretionary_buyers",
         prev.insider_discretionary_buyers.map(|v| v as f64),
         curr.insider_discretionary_buyers.map(|v| v as f64),
     );
     record_delta(
         &mut metric_deltas,
+        &mut baseline_changed,
         "insider_other_sells_usd",
         prev.insider_other_sells_usd,
         curr.insider_other_sells_usd,
     );
     record_delta(
         &mut metric_deltas,
+        &mut baseline_changed,
         "insider_plan_10b5_1_sells_usd",
         prev.insider_plan_10b5_1_sells_usd,
         curr.insider_plan_10b5_1_sells_usd,
     );
     record_delta(
         &mut metric_deltas,
+        &mut baseline_changed,
         "analyst_buy_pct",
         prev.analyst_buy_pct,
         curr.analyst_buy_pct,
     );
     record_delta(
         &mut metric_deltas,
+        &mut baseline_changed,
         "news_velocity_pctl_90d",
         prev.news_velocity_pctl_90d,
         curr.news_velocity_pctl_90d,
     );
-    record_delta(&mut metric_deltas, "pe_ttm", prev.pe_ttm, curr.pe_ttm);
     record_delta(
         &mut metric_deltas,
+        &mut baseline_changed,
+        "pe_ttm",
+        prev.pe_ttm,
+        curr.pe_ttm,
+    );
+    record_delta(
+        &mut metric_deltas,
+        &mut baseline_changed,
         "fcf_yield_pct",
         prev.fcf_yield_pct,
         curr.fcf_yield_pct,
     );
     record_delta(
         &mut metric_deltas,
+        &mut baseline_changed,
         "retail_chatter_rank",
         prev.retail_chatter_rank.map(|v| v as f64),
         curr.retail_chatter_rank.map(|v| v as f64),
@@ -312,27 +338,47 @@ pub fn compute_scan_changes(prev: &DossierSnapshot, curr: &DossierSnapshot) -> S
             }
         }
     }
+    if !prev
+        .linked_market_yes_prob_pct
+        .keys()
+        .eq(curr.linked_market_yes_prob_pct.keys())
+    {
+        baseline_changed = true;
+    }
 
     let unchanged = flags_added.is_empty()
         && flags_removed.is_empty()
         && metric_deltas.is_empty()
         && market_odds_deltas_pp.is_empty();
 
-    ScanChanges {
-        previous_scan_utc: prev.scanned_at_utc.clone(),
-        unchanged,
-        flags_added,
-        flags_removed,
-        metric_deltas,
-        market_odds_deltas_pp,
-    }
+    (
+        ScanChanges {
+            previous_scan_utc: prev.scanned_at_utc.clone(),
+            unchanged,
+            flags_added,
+            flags_removed,
+            metric_deltas,
+            market_odds_deltas_pp,
+        },
+        baseline_changed,
+    )
 }
 
-fn record_delta(map: &mut BTreeMap<String, f64>, key: &str, prev: Option<f64>, curr: Option<f64>) {
-    if let (Some(p), Some(c)) = (prev, curr) {
-        let d = round2(c - p);
-        if d.abs() >= 1e-4 {
-            map.insert(key.to_string(), d);
+fn record_delta(
+    map: &mut BTreeMap<String, f64>,
+    baseline_changed: &mut bool,
+    key: &str,
+    prev: Option<f64>,
+    curr: Option<f64>,
+) {
+    match (prev, curr) {
+        (Some(p), Some(c)) => {
+            let d = round2(c - p);
+            if d.abs() >= 1e-4 {
+                map.insert(key.to_string(), d);
+            }
         }
+        (None, None) => {}
+        _ => *baseline_changed = true,
     }
 }

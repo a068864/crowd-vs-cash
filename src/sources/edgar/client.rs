@@ -57,7 +57,7 @@ pub async fn resolve_cik_and_name(
     db: &Db,
     symbol: &str,
 ) -> Result<Option<(String, String)>> {
-    let (body, _) = clients
+    let (result, _) = clients
         .cached_get(
             db,
             &clients.sec_http,
@@ -70,44 +70,41 @@ pub async fn resolve_cik_and_name(
                 false,
             ),
             |body| {
+                let body_hash = blake3::hash(body.as_bytes());
+                let cache = SEC_TICKER_LOOKUP.get_or_init(|| Mutex::new(None));
+                if let Ok(guard) = cache.lock()
+                    && let Some(cached) = guard.as_ref()
+                    && cached.body_hash == body_hash
+                {
+                    return Ok(lookup_sec_ticker(&cached.entries, symbol));
+                }
+
                 let map: HashMap<String, SecTickerEntry> =
                     parse_source_json("edgar", "company_tickers.json", body)?;
                 if map.is_empty() {
-                    Err(crate::error::CvcError::source(
+                    return Err(crate::error::CvcError::source(
                         "edgar",
                         "company_tickers.json is empty",
-                    ))
-                } else {
-                    Ok(())
+                    ));
                 }
+                let entries: HashMap<String, (u64, String)> = map
+                    .into_values()
+                    .flat_map(|entry| {
+                        let ticker = entry.ticker.to_uppercase();
+                        let dashed = ticker.replace('.', "-");
+                        let value = (entry.cik_str, entry.title);
+                        [(ticker, value.clone()), (dashed, value)]
+                    })
+                    .collect();
+                let result = lookup_sec_ticker(&entries, symbol);
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some(SecTickerLookup { body_hash, entries });
+                }
+                Ok(result)
             },
         )
         .await?;
 
-    let body_hash = blake3::hash(body.as_bytes());
-    let cache = SEC_TICKER_LOOKUP.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some(cached) = guard.as_ref()
-        && cached.body_hash == body_hash
-    {
-        return Ok(lookup_sec_ticker(&cached.entries, symbol));
-    }
-
-    let map: HashMap<String, SecTickerEntry> =
-        parse_source_json("edgar", "company_tickers.json", &body)?;
-    let entries = map
-        .into_values()
-        .flat_map(|entry| {
-            let ticker = entry.ticker.to_uppercase();
-            let dashed = ticker.replace('.', "-");
-            let value = (entry.cik_str, entry.title);
-            [(ticker, value.clone()), (dashed, value)]
-        })
-        .collect();
-    let result = lookup_sec_ticker(&entries, symbol);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some(SecTickerLookup { body_hash, entries });
-    }
     Ok(result)
 }
 
@@ -131,7 +128,7 @@ pub async fn fetch_form4_transactions(
 ) -> Result<Form4SyncData> {
     let url = format!("https://data.sec.gov/submissions/CIK{cik_padded}.json");
     let cache_key = format!("sec:submissions:{cik_padded}");
-    let (body, _) = clients
+    let (subs, _) = clients
         .cached_get(
             db,
             &clients.sec_http,
@@ -143,13 +140,9 @@ pub async fn fetch_form4_transactions(
                 TTL_SUBMISSIONS_SECS,
                 force_refresh,
             ),
-            |body| {
-                parse_source_json::<SubmissionsResp>("edgar", "submissions JSON", body).map(|_| ())
-            },
+            |body| parse_source_json::<SubmissionsResp>("edgar", "submissions JSON", body),
         )
         .await?;
-
-    let subs: SubmissionsResp = parse_source_json("edgar", "submissions JSON", &body)?;
 
     let cutoff = (Utc::now() - Duration::days(95))
         .format("%Y-%m-%d")
@@ -180,7 +173,7 @@ pub async fn fetch_form4_transactions(
             let ov_url = format!("https://data.sec.gov/submissions/{file_name}");
             let ov_key = format!("sec:submissions:ov:{file_name}");
             overflow_fetched += 1;
-            if let Ok((ov_body, _)) = clients
+            if let Ok((ov_recent, _)) = clients
                 .cached_get(
                     db,
                     &clients.sec_http,
@@ -188,12 +181,10 @@ pub async fn fetch_form4_transactions(
                     FetchSpec::new("edgar", &ov_key, &ov_url, TTL_SUBMISSIONS_SECS, false),
                     |body| {
                         serde_json::from_str::<RecentFilings>(body)
-                            .map(|_| ())
                             .map_err(crate::error::CvcError::from)
                     },
                 )
                 .await
-                && let Ok(ov_recent) = serde_json::from_str::<RecentFilings>(&ov_body)
             {
                 entries.extend(flatten_recent_filings(&ov_recent));
             }
@@ -247,7 +238,7 @@ pub async fn fetch_form4_transactions(
                 &clients.sec_http,
                 Some(&clients.sec_limiter),
                 FetchSpec::new("edgar", &doc_cache_key, &doc_url, TTL_FORM4_XML_SECS, false),
-                |_| Ok(()),
+                |body| Ok(body.to_string()),
             )
             .await
         {
@@ -341,7 +332,7 @@ async fn enrich_recent_8k_summaries(
                 &clients.sec_http,
                 Some(&clients.sec_limiter),
                 FetchSpec::new("edgar_8k", &cache_key, &primary_url, TTL_8K_DOC_SECS, false),
-                |_| Ok(()),
+                |body| Ok(body.to_string()),
             )
             .await
         else {
@@ -379,7 +370,7 @@ async fn enrich_recent_8k_summaries(
                         &clients.sec_http,
                         Some(&clients.sec_limiter),
                         FetchSpec::new("edgar_8k", &ex_key, &ex_url, TTL_8K_DOC_SECS, false),
-                        |_| Ok(()),
+                        |body| Ok(body.to_string()),
                     )
                     .await
                 {
@@ -418,27 +409,26 @@ pub async fn fetch_xbrl_company_facts(
 ) -> Result<Vec<SecXbrlQuarterRecord>> {
     let url = format!("https://data.sec.gov/api/xbrl/companyfacts/CIK{cik_padded}.json");
     let cache_key = format!("sec:xbrl:{cik_padded}");
-    let (body, _) = clients
+    let (records, _) = clients
         .cached_get(
             db,
             &clients.sec_http,
             Some(&clients.sec_limiter),
             FetchSpec::new("edgar_xbrl", &cache_key, &url, TTL_XBRL_SECS, force_refresh),
             |body| {
-                let root: serde_json::Value =
-                    parse_source_json("edgar_xbrl", "XBRL companyfacts JSON", body)?;
-                if root.get("facts").is_none() {
+                let records = parse_xbrl_company_facts_json(body, symbol)?;
+                if records.is_empty() && !body.contains("\"facts\"") {
                     return Err(crate::error::CvcError::source(
                         "edgar_xbrl",
                         "companyfacts response has no facts object",
                     ));
                 }
-                parse_xbrl_company_facts_json(body, symbol).map(|_| ())
+                Ok(records)
             },
         )
         .await?;
 
-    parse_xbrl_company_facts_json(&body, symbol)
+    Ok(records)
 }
 
 #[cfg(test)]

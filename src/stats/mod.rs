@@ -19,7 +19,7 @@ pub use attention::{
 };
 pub use eps_revisions::{EpsRevisionStats, compute_eps_revision_stats};
 pub use flags::{
-    DossierSnapshot, EmpiricalFlagInputs, ScanChanges, compute_scan_changes,
+    DossierSnapshot, EmpiricalFlagInputs, ScanChanges, compute_scan_changes, diff_snapshots,
     evaluate_empirical_flags,
 };
 pub use fundamentals::{
@@ -29,7 +29,7 @@ pub use fundamentals::{
 };
 pub use markets::{LinkedMarketStats, PredictionMarketsStats, compute_prediction_markets_stats};
 pub use math::{
-    empirical_percentile, mean, median, rolling_dated_means, rolling_means, round2, round4,
+    empirical_percentile, mean, median, rolling_dated_means, round2, round4,
 };
 pub use news_velocity::{
     EventBreakdown3d, NewsVelocityStats, classify_headline_event_type, compute_news_velocity_stats,

@@ -1,4 +1,4 @@
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{Datelike, Duration, NaiveDate, Utc};
 use serde::Deserialize;
 
 use crate::db::Db;
@@ -12,9 +12,28 @@ const TTL_NEWS_RECENT_SECS: i64 = 6 * 3_600;
 const TTL_NEWS_HIST_SECS: i64 = 30 * 86_400;
 
 const FINNHUB_NEWS_LOOKBACK_DAYS: i64 = 90;
-const FINNHUB_NEWS_CHUNK_DAYS: i64 = 15;
 const FINNHUB_NEWS_TRUNCATION_CAP: usize = 200;
 const MAX_NEWS_CALLS_PER_SYNC: usize = 10;
+
+fn half_month_start(d: NaiveDate) -> NaiveDate {
+    let start_day = if d.day() <= 15 { 1 } else { 16 };
+    NaiveDate::from_ymd_opt(d.year(), d.month(), start_day).unwrap_or(d)
+}
+
+fn build_news_windows(today: NaiveDate) -> Vec<(NaiveDate, NaiveDate, bool)> {
+    let earliest = today - Duration::days(FINNHUB_NEWS_LOOKBACK_DAYS);
+    let mut windows = Vec::new();
+    let current_start = half_month_start(today);
+    windows.push((current_start, today, true));
+
+    let mut cursor = current_start - Duration::days(1);
+    while cursor >= earliest {
+        let start = half_month_start(cursor);
+        windows.push((start, cursor, false));
+        cursor = start - Duration::days(1);
+    }
+    windows
+}
 
 #[derive(Debug, Deserialize)]
 struct FinnhubNewsEntry {
@@ -36,20 +55,12 @@ pub async fn fetch_company_news_90d(
 ) -> Result<Vec<TextEvidenceRecord>> {
     let sym = symbol.trim().to_uppercase();
     let today = Utc::now().date_naive();
-    let mut windows: Vec<(NaiveDate, NaiveDate, bool)> = Vec::new();
-
-    let mut end = today;
-    let earliest = today - Duration::days(FINNHUB_NEWS_LOOKBACK_DAYS);
-    while end > earliest {
-        let start = (end - Duration::days(FINNHUB_NEWS_CHUNK_DAYS - 1)).max(earliest);
-        let is_current = end == today;
-        windows.push((start, end, is_current));
-        end = start - Duration::days(1);
-    }
+    let windows = build_news_windows(today);
 
     let mut all_items: Vec<TextEvidenceRecord> = Vec::new();
     let mut queue: Vec<(NaiveDate, NaiveDate, bool, u8)> = windows
         .into_iter()
+        .rev()
         .map(|(s, e, cur)| (s, e, cur, 0))
         .collect();
     let mut calls = 0usize;
@@ -72,12 +83,11 @@ pub async fn fetch_company_news_90d(
         let force = is_current && force_refresh;
 
         calls += 1;
-        let body = finnhub_get(clients, db, &cache_key, &url, ttl, force, |body| {
-            parse_company_news_with_raw_len(body, &sym, company_name, 500).map(|_| ())
-        })
-        .await?;
         let (raw_items, raw_api_count) =
-            parse_company_news_with_raw_len(&body, &sym, company_name, 500)?;
+            finnhub_get(clients, db, &cache_key, &url, ttl, force, |body| {
+                parse_company_news_with_raw_len(body, &sym, company_name, 500)
+            })
+            .await?;
 
         // Only bisect recent windows (within 30d) when both halves fit in the call budget
         let span_days = (end - start).num_days();
@@ -89,8 +99,8 @@ pub async fn fetch_company_news_90d(
             && depth < 1
         {
             let mid = start + Duration::days(span_days / 2);
-            queue.push((mid + Duration::days(1), end, is_current, depth + 1));
             queue.push((start, mid, false, depth + 1));
+            queue.push((mid + Duration::days(1), end, is_current, depth + 1));
         } else {
             all_items.extend(raw_items);
         }
@@ -195,4 +205,24 @@ fn headline_matches_ticker(headline: &str, sym_low: &str, name_tokens: &[String]
     name_tokens
         .iter()
         .any(|nt| tokens.iter().any(|t| t.eq_ignore_ascii_case(nt)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn news_windows_align_to_half_months_and_stay_stable_across_days() {
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let w1 = build_news_windows(d1);
+        let w2 = build_news_windows(d2);
+
+        // First window is the current partial half-month and starts newest-first.
+        assert_eq!(w1[0], (NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), d1, true));
+        assert_eq!(w2[0], (NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), d2, true));
+        // Closed historical buckets remain identical across consecutive days.
+        assert_eq!(&w1[1..], &w2[1..]);
+        assert!(!w1[1].2);
+    }
 }

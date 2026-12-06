@@ -678,3 +678,29 @@ async fn repo_crud_roundtrips_for_tickers_metrics_links_evidence_and_metadata() 
     assert!(audit.has_financial_edits);
     assert_eq!(audit.edits_7d, 14);
 }
+
+#[tokio::test]
+async fn concurrent_db_open_runs_migrations_without_errors() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "cvc-concurrent-open-{}-{unique}.db",
+        std::process::id()
+    ));
+    let (r1, r2, r3, r4) = tokio::join!(
+        Db::open(&path),
+        Db::open(&path),
+        Db::open(&path),
+        Db::open(&path),
+    );
+    let d1 = r1.unwrap();
+    let d2 = r2.unwrap();
+    let d3 = r3.unwrap();
+    let d4 = r4.unwrap();
+    drop((d1, d2, d3, d4));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}

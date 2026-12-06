@@ -34,8 +34,8 @@ impl CvcService {
         }
 
         let (poly_res, kalshi_res, gnews_res, cot_results, fred_results) = tokio::join!(
-            polymarket::search_macro_markets(&self.clients, &self.db),
-            kalshi::search_macro_markets(&self.clients, &self.db),
+            polymarket::search_macro_markets(&self.clients, &self.db, force_refresh),
+            kalshi::search_macro_markets(&self.clients, &self.db, force_refresh),
             social::fetch_google_news_rss(
                 &self.clients,
                 &self.db,
@@ -196,7 +196,7 @@ impl CvcService {
                 Ok(None) => continue,
                 Err(e) => errors.push(SourceErrorRecord::new(
                     format!("fred:{}", spec.id),
-                    format!("fetch failed; using cached observations when available: {e}"),
+                    e.to_string(),
                 )),
             }
             match self.db.get_macro_series_observations(spec.id, &since).await {
@@ -221,12 +221,6 @@ impl CvcService {
     ) -> Result<SyncStatusReport> {
         let mut errors = Vec::new();
         let mut synced = Vec::new();
-
-        let all_tickers = self.db.list_tickers().await?;
-        let user_tickers: Vec<TickerRecord> = all_tickers
-            .into_iter()
-            .filter(|t| !t.symbol.starts_with("__"))
-            .collect();
 
         if !dry_run {
             // Always refresh market-wide daily snapshots (ApeWisdom top-200 + Finnhub earnings calendar)
@@ -272,7 +266,7 @@ impl CvcService {
                     }
                     out
                 }
-                _ => user_tickers.clone(),
+                _ => self.list_watchlist().await?,
             };
 
             if !targets.is_empty() {
@@ -292,6 +286,7 @@ impl CvcService {
             }
         }
 
+        let tracked_tickers = self.list_watchlist().await?.len();
         let (cache_total, cache_active) = self.db.cache_stats().await?;
         let quota_ledger = self.db.quota_list().await?;
 
@@ -302,7 +297,7 @@ impl CvcService {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| DEFAULT_DB_FILENAME.to_string()),
-            tracked_tickers: user_tickers.len(),
+            tracked_tickers,
             synced_symbols: synced,
             cache_entries_total: cache_total,
             cache_entries_active: cache_active,
@@ -658,7 +653,6 @@ fn to_evidence_items(rows: Vec<TextEvidenceRecord>) -> Vec<EvidenceItem> {
                 date,
                 source: r.source,
                 text: clean_snippet(&r.title_or_text, 220),
-                url: None,
             }
         })
         .collect()

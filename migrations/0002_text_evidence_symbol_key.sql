@@ -1,5 +1,3 @@
-BEGIN IMMEDIATE;
-
 CREATE TABLE text_evidence_v2 (
     id              TEXT NOT NULL,
     symbol          TEXT NOT NULL REFERENCES tickers(symbol) ON DELETE CASCADE,
@@ -18,4 +16,3 @@ ALTER TABLE text_evidence_v2 RENAME TO text_evidence;
 CREATE INDEX idx_evidence_symbol_time ON text_evidence(symbol, published_at DESC);
 
 PRAGMA user_version = 2;
-COMMIT;

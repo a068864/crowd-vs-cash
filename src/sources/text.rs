@@ -24,18 +24,23 @@ pub fn decode_html_entities(raw: &str) -> String {
 
 pub fn strip_html_tags(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(64_000));
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                out.push(' ');
-            }
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut rest = raw;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let after_lt = &rest[start + 1..];
+        let looks_like_tag = after_lt
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'));
+        if looks_like_tag && let Some(end) = after_lt.find('>') {
+            out.push(' ');
+            rest = &after_lt[end + 1..];
+        } else {
+            out.push('<');
+            rest = after_lt;
         }
     }
+    out.push_str(rest);
     out
 }
 

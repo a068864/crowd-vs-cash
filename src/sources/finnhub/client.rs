@@ -4,32 +4,32 @@ use crate::sources::{FetchSpec, SourceClients};
 
 pub(super) const FINNHUB_BASE: &str = "https://finnhub.io/api/v1";
 
-pub(super) async fn finnhub_get<F>(
+pub(super) async fn finnhub_get<T, F>(
     clients: &SourceClients,
     db: &Db,
     cache_key: &str,
     url: &str,
     ttl_secs: i64,
     force_refresh: bool,
-    validator: F,
-) -> Result<String>
+    parser: F,
+) -> Result<T>
 where
-    F: Fn(&str) -> Result<()> + Copy,
+    F: Fn(&str) -> Result<T> + Copy,
 {
     let client = clients
         .finnhub_http
         .as_ref()
         .ok_or_else(|| CvcError::source("finnhub", "FINNHUB_API_KEY not configured"))?;
 
-    let (body, _) = clients
+    let (parsed, _) = clients
         .cached_get(
             db,
             client,
             Some(&clients.finnhub_limiter),
             FetchSpec::new("finnhub", cache_key, url, ttl_secs, force_refresh),
-            validator,
+            parser,
         )
         .await?;
 
-    Ok(body)
+    Ok(parsed)
 }

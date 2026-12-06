@@ -398,6 +398,8 @@ pub fn apply_wiki_spike_filter(
         return;
     }
 
+    let audit = audit.filter(|a| wiki.slug.as_deref() == Some(a.slug.as_str()));
+
     if let Some(a) = audit {
         if a.is_non_company_page {
             wiki.slug_verified = false;

@@ -52,17 +52,17 @@ pub async fn fetch_cftc_cot(
     );
     let cache_key = format!("cftc:cot:{code}");
 
-    let (body, _) = clients
+    let (rows, _) = clients
         .cached_get(
             db,
             &clients.default_http,
             Some(&clients.cftc_limiter),
             FetchSpec::new("cftc_cot", &cache_key, &url, TTL_CFTC_SECS, force_refresh),
-            |body| parse_cftc_cot_json(body).map(|_| ()),
+            parse_cftc_cot_json,
         )
         .await?;
 
-    parse_cftc_cot_json(&body)
+    Ok(rows)
 }
 
 /// Pure JSON parser for CFTC Legacy Combined Socrata rows.

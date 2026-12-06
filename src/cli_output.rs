@@ -910,6 +910,7 @@ pub(crate) fn render_sync(r: &SyncStatusReport) -> String {
 pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path) -> String {
     let mut out = String::new();
     let finnhub = r.active_optional_sources.contains(&"finnhub");
+    let fred = r.active_optional_sources.contains(&"fred");
     let seeking_alpha = r.active_optional_sources.contains(&"seeking_alpha");
     writeln!(out, "LOCAL DATA").unwrap();
     writeln!(out, "  Database       {}", db_path.display()).unwrap();
@@ -931,6 +932,16 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path) -> String {
         out,
         "  Finnhub               {}",
         if finnhub {
+            "Configured"
+        } else {
+            "Not configured"
+        }
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  FRED                  {}",
+        if fred {
             "Configured"
         } else {
             "Not configured"
@@ -967,15 +978,29 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path) -> String {
         }
     )
     .unwrap();
-    if !finnhub {
+    if !finnhub || !fred {
         writeln!(out, "\nLIMITED DATA").unwrap();
-        writeln!(out, "  Finnhub: Quotes, valuation, analyst, earnings, and company-news sections are limited.").unwrap();
+        if !finnhub {
+            writeln!(out, "  Finnhub: Quotes, valuation, analyst, earnings, and company-news sections are limited.").unwrap();
+        }
+        if !fred {
+            writeln!(out, "  FRED: Macro rates, credit, inflation, labor, and liquidity series are unavailable.").unwrap();
+        }
         writeln!(out, "\nHow to fix:").unwrap();
-        writeln!(
-            out,
-            "  Add FINNHUB_API_KEY to ~/.crowd-vs-cash/.env, then run cvc sync."
-        )
-        .unwrap();
+        if !finnhub {
+            writeln!(
+                out,
+                "  Add FINNHUB_API_KEY to ~/.crowd-vs-cash/.env, then run cvc sync."
+            )
+            .unwrap();
+        }
+        if !fred {
+            writeln!(
+                out,
+                "  Add FRED_API_KEY to ~/.crowd-vs-cash/.env, then run cvc macro."
+            )
+            .unwrap();
+        }
     }
     append_source_errors(&mut out, &r.source_errors);
     writeln!(out, "\nNext: cvc sync").unwrap();
@@ -1085,6 +1110,9 @@ fn human_filing_summary(summary: &str) -> String {
 
 fn attention_signal(d: &TickerDossier) -> String {
     let w = &d.attention.wikipedia;
+    if w.status == MetricStatus::Suspect {
+        return format!("Suspect — {}", unavailable(w.reason.as_deref()));
+    }
     match (w.percentile_90d, w.ratio_7d_to_90d_median) {
         (Some(p), _) => format!("Wikipedia views: {} of 90-day history", fmt_pctl(p)),
         (None, Some(r)) => format!("Wikipedia 7d / 90d median: {}", fmt_ratio(r)),
@@ -1094,6 +1122,9 @@ fn attention_signal(d: &TickerDossier) -> String {
 
 fn positioning_signal(d: &TickerDossier) -> String {
     let f = &d.short_volume;
+    if f.status == MetricStatus::Suspect {
+        return format!("Suspect — {}", unavailable(f.reason.as_deref()));
+    }
     match (f.percentile_90d, f.avg_10d_short_pct) {
         (Some(p), _) => format!(
             "FINRA short-volume share: {} of 90-day history",
@@ -1106,7 +1137,9 @@ fn positioning_signal(d: &TickerDossier) -> String {
 
 fn insider_signal(d: &TickerDossier) -> String {
     let i = &d.insiders;
-    if i.status == MetricStatus::Missing {
+    if i.status == MetricStatus::Suspect {
+        format!("Suspect — {}", unavailable(i.reason.as_deref()))
+    } else if i.status == MetricStatus::Missing {
         unavailable(i.reason.as_deref())
     } else {
         format!(
@@ -1118,6 +1151,9 @@ fn insider_signal(d: &TickerDossier) -> String {
 
 fn valuation_signal(d: &TickerDossier) -> String {
     let v = &d.market_context.valuation;
+    if v.status == MetricStatus::Suspect {
+        return format!("Suspect — {}", unavailable(v.reason.as_deref()));
+    }
     match (v.pe_ttm_5y_pctl, v.pe_ttm) {
         (Some(p), _) => format!("P/E: {} of 5-year history", fmt_pctl(p)),
         (None, Some(pe)) => format!("P/E: {}", fmt_f64(pe, 1)),
@@ -1543,8 +1579,10 @@ mod tests {
         let status = render_status(&report, Path::new("test.db"));
         assert!(status.contains("offline status; no source checks performed"));
         assert!(status.contains("Finnhub               Not configured"));
+        assert!(status.contains("FRED                  Not configured"));
         assert!(status.contains("How to fix:"));
         assert!(status.contains("FINNHUB_API_KEY"));
+        assert!(status.contains("FRED_API_KEY"));
         assert!(status.contains("cvc status --json"));
     }
 
@@ -1794,5 +1832,33 @@ mod tests {
         ] {
             assert!(!human_flag(flag).contains('_'));
         }
+    }
+
+    #[tokio::test]
+    async fn key_signals_flag_suspect_wikipedia_and_insiders() {
+        let db = crate::db::Db::open_in_memory().await.unwrap();
+        let rec = TickerRecord {
+            symbol: "SUSP".into(),
+            name: "Suspect Corp".into(),
+            cik: Some("0000000001".into()),
+            wiki_slug: Some("Suspect_Corp".into()),
+            added_at: 1_796_000_000,
+        };
+        db.upsert_ticker(&rec).await.unwrap();
+        let cfg = crate::config::AppConfig::default();
+        let clients = crate::sources::SourceClients::new(&cfg).unwrap();
+        let svc = crate::service::CvcService::from_parts(cfg, db, clients);
+        let mut dossier = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+        dossier.attention.wikipedia.status = MetricStatus::Suspect;
+        dossier.attention.wikipedia.ratio_7d_to_90d_median = Some(4.2);
+        dossier.attention.wikipedia.reason = Some("wrong wikipedia slug".into());
+        dossier.insiders.status = MetricStatus::Suspect;
+        dossier.insiders.reason = Some("post-IPO lockup window".into());
+
+        let rendered = render_dossier(&dossier);
+        assert!(rendered.contains("Crowd attention   Suspect — wrong wikipedia slug"));
+        assert!(rendered.contains("Cash / insiders   Suspect — post-IPO lockup window"));
+        assert!(!rendered.contains("Wikipedia 7d / 90d median: 4.20x"));
+        assert!(!rendered.contains("discretionary buyers"));
     }
 }

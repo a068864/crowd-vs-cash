@@ -66,18 +66,16 @@ pub async fn fetch_earnings_surprises(
     let encoded = urlencoding::encode(&sym);
     let url = format!("{FINNHUB_BASE}/stock/earnings?symbol={encoded}");
     let cache_key = format!("finnhub:earnings:{sym}");
-    let body = finnhub_get(
+    finnhub_get(
         clients,
         db,
         &cache_key,
         &url,
         TTL_EARNINGS_SECS,
         force_refresh,
-        |body| parse_earnings_surprises_json(body, &sym).map(|_| ()),
+        |body| parse_earnings_surprises_json(body, &sym),
     )
-    .await?;
-
-    parse_earnings_surprises_json(&body, &sym)
+    .await
 }
 
 pub async fn fetch_earnings_calendar(
@@ -95,18 +93,16 @@ pub async fn fetch_earnings_calendar(
     let url =
         format!("{FINNHUB_BASE}/calendar/earnings?symbol={encoded}&from={today}&to={to_date}");
     let cache_key = format!("finnhub:cal:{sym}:{today}");
-    let body = finnhub_get(
+    let upcoming_records = finnhub_get(
         clients,
         db,
         &cache_key,
         &url,
         TTL_CALENDAR_SECS,
         force_refresh,
-        |body| parse_earnings_calendar_json(body, &sym, &today).map(|_| ()),
+        |body| parse_earnings_calendar_json(body, &sym, &today),
     )
     .await?;
-
-    let upcoming_records = parse_earnings_calendar_json(&body, &sym, &today)?;
     let eps_snapshots = extract_eps_snapshots_from_earnings(&sym, &today, &upcoming_records);
 
     Ok(EarningsCalendarData {
@@ -173,14 +169,11 @@ pub async fn fetch_market_earnings_calendar_snapshots(
             &url,
             TTL_CALENDAR_SECS,
             force_refresh,
-            |body| parse_market_earnings_calendar_snapshots(body, &today).map(|_| ()),
+            |body| parse_market_earnings_calendar_snapshots(body, &today),
         )
         .await
         {
-            Ok(body) => match parse_market_earnings_calendar_snapshots(&body, &today) {
-                Ok(snaps) => all_snaps.extend(snaps),
-                Err(e) => last_err = Some(e),
-            },
+            Ok(snaps) => all_snaps.extend(snaps),
             Err(e) => last_err = Some(e),
         }
     }

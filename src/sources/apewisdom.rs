@@ -52,14 +52,11 @@ pub async fn fetch_apewisdom_retail_chatter(
                     TTL_APEWISDOM_SECS,
                     force_refresh,
                 ),
-                |body| parse_apewisdom_json(body, &today, now).map(|_| ()),
+                |body| parse_apewisdom_json(body, &today, now),
             )
             .await
         {
-            Ok((body, _)) => match parse_apewisdom_json(&body, &today, now) {
-                Ok(rows) => all_rows.extend(rows),
-                Err(e) => last_err = Some(e),
-            },
+            Ok((rows, _)) => all_rows.extend(rows),
             Err(e) => last_err = Some(e),
         }
     }

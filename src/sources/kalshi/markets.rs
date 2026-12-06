@@ -7,10 +7,9 @@ use serde::Deserialize;
 use crate::db::Db;
 use crate::error::{CvcError, Result};
 use crate::sources::polymarket::{
-    MACRO_MARKET_CATEGORIES, MACRO_MARKETS_PER_CATEGORY, MarketQuote, MarketSignals,
-    PredictionMarketCandidate, days_to_close, macro_category_matches,
+    MACRO_MARKETS_PER_CATEGORY, MarketQuote, MarketSignals, PredictionMarketCandidate, days_to_close,
 };
-use crate::sources::{SourceClients, parse_source_json};
+use crate::sources::{SourceClients, collect_macro_category_markets, parse_source_json};
 
 use super::catalog::{MAX_SERIES_TO_FETCH, load_series_catalog, match_series_entries};
 use super::kalshi_get;
@@ -42,8 +41,8 @@ struct KalshiSingleMarketResp {
 }
 
 #[derive(Debug, Deserialize)]
-struct KalshiMarket {
-    ticker: String,
+pub(super) struct KalshiMarket {
+    pub(super) ticker: String,
     event_ticker: Option<String>,
     title: Option<String>,
     subtitle: Option<String>,
@@ -108,17 +107,16 @@ pub async fn search_markets_with_cache(
             "/markets?series_ticker={}&status=open&limit=50",
             urlencoding::encode(&q_upper)
         );
-        if let Ok(body) = kalshi_get(
+        if let Ok(mut list) = kalshi_get(
             clients,
             db,
             &format!("kalshi:series:{q_upper}:{ttl_secs}"),
             &path,
             ttl_secs,
             force_refresh,
-            |body| parse_kalshi_markets_json(body, "").map(|_| ()),
+            |body| parse_kalshi_markets_json(body, ""),
         )
         .await
-            && let Ok(mut list) = parse_kalshi_markets_json(&body, "")
             && !list.is_empty()
         {
             list.sort_by(|a, b| {
@@ -144,20 +142,17 @@ pub async fn search_markets_with_cache(
                         "/markets?series_ticker={}&status=open&limit=50",
                         urlencoding::encode(&ticker)
                     );
-                    let Ok(body) = kalshi_get(
+                    let Ok(mut mkts) = kalshi_get(
                         clients,
                         db,
                         &format!("kalshi:series:{ticker}:{ttl_secs}"),
                         &path,
                         ttl_secs,
                         force_refresh,
-                        |body| parse_kalshi_markets_json(body, "").map(|_| ()),
+                        |body| parse_kalshi_markets_json(body, ""),
                     )
                     .await
                     else {
-                        return Vec::new();
-                    };
-                    let Ok(mut mkts) = parse_kalshi_markets_json(&body, "") else {
                         return Vec::new();
                     };
                     sort_candidates_by_volume_desc(&mut mkts);
@@ -180,32 +175,30 @@ pub async fn search_markets_with_cache(
     // Fallback: fetch first page of open events/markets and filter locally
     // (covers categories outside the investment series catalog, e.g. politics/sports).
     let path = "/events?status=open&with_nested_markets=true&limit=100";
-    let body = kalshi_get(
+    let mut results = kalshi_get(
         clients,
         db,
         &format!("kalshi:open_events:{ttl_secs}"),
         path,
         ttl_secs,
         force_refresh,
-        |body| parse_kalshi_events_filtered(body, q_trim).map(|_| ()),
+        |body| parse_kalshi_events_filtered(body, q_trim),
     )
     .await?;
-    let mut results = parse_kalshi_events_filtered(&body, q_trim)?;
 
     // Also probe open markets endpoint if event search had few hits
     if results.len() < limit {
         let mkt_path = "/markets?status=open&limit=200";
-        if let Ok(m_body) = kalshi_get(
+        if let Ok(extra) = kalshi_get(
             clients,
             db,
             &format!("kalshi:open_markets:{ttl_secs}"),
             mkt_path,
             ttl_secs,
             force_refresh,
-            |body| parse_kalshi_markets_json(body, q_trim).map(|_| ()),
+            |body| parse_kalshi_markets_json(body, q_trim),
         )
         .await
-            && let Ok(extra) = parse_kalshi_markets_json(&m_body, q_trim)
         {
             for item in extra {
                 if !results.iter().any(|r| r.external_id == item.external_id) {
@@ -223,45 +216,19 @@ pub async fn search_markets_with_cache(
 pub async fn search_macro_markets(
     clients: &SourceClients,
     db: &Db,
+    force_refresh: bool,
 ) -> Result<Vec<PredictionMarketCandidate>> {
-    let results = join_all(
-        MACRO_MARKET_CATEGORIES
-            .iter()
-            .map(|(category, query)| async move {
-                search_markets(clients, db, query, MACRO_MARKETS_PER_CATEGORY * 3)
-                    .await
-                    .map(|items| (*category, items))
-            }),
-    )
-    .await;
-
-    let mut out = Vec::new();
-    let mut any_ok = false;
-    let mut last_error = None;
-    for result in results {
-        match result {
-            Ok((category, mut items)) => {
-                any_ok = true;
-                items.retain(|item| macro_category_matches(item, category));
-                for item in &mut items {
-                    item.matched_query = Some(category.to_string());
-                }
-                sort_candidates_by_volume_desc(&mut items);
-                items.truncate(MACRO_MARKETS_PER_CATEGORY);
-                out.extend(items);
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "Kalshi macro category search failed");
-                last_error = Some(e);
-            }
-        }
-    }
-    if any_ok {
-        Ok(out)
-    } else {
-        Err(last_error
-            .unwrap_or_else(|| CvcError::source("kalshi", "all macro category searches failed")))
-    }
+    collect_macro_category_markets("kalshi", |query| {
+        search_markets_with_cache(
+            clients,
+            db,
+            query,
+            MACRO_MARKETS_PER_CATEGORY * 3,
+            TTL_SEARCH_SECS,
+            force_refresh,
+        )
+    })
+    .await
 }
 
 /// Fetches live quote and 24h/7d/14d probability shifts for a Kalshi market ticker.
@@ -274,27 +241,16 @@ pub async fn fetch_market_quote(
 ) -> Result<MarketQuote> {
     let encoded = urlencoding::encode(market_ticker.trim());
     let path = format!("/markets/{encoded}");
-    let body = kalshi_get(
+    let (mkt, yes_prob) = kalshi_get(
         clients,
         db,
         &format!("kalshi:mkt:{market_ticker}"),
         &path,
         TTL_QUOTE_SECS,
         force_refresh,
-        |body| validate_kalshi_market_body(body, market_ticker),
+        |body| parse_kalshi_single_market(body, market_ticker),
     )
     .await?;
-
-    let resp: KalshiSingleMarketResp = parse_source_json("kalshi", "market JSON", &body)?;
-    let mkt = resp.market.ok_or_else(|| {
-        CvcError::source(
-            "kalshi",
-            format!("market {market_ticker} missing in payload"),
-        )
-    })?;
-
-    let yes_prob = extract_kalshi_prob(&mkt)
-        .ok_or_else(|| CvcError::source("kalshi", format!("no price fields on {market_ticker}")))?;
 
     let spread = match (extract_bid(&mkt), extract_ask(&mkt)) {
         (Some(b), Some(a)) if a > 0.0 && a >= b => Some(a - b),
@@ -317,6 +273,7 @@ pub async fn fetch_market_quote(
         urlencoding::encode(series_ticker)
     );
 
+    let delta_ref = extract_kalshi_last_prob(&mkt).unwrap_or(yes_prob);
     let (delta_24h, delta_7d, delta_14d) = match kalshi_get(
         clients,
         db,
@@ -327,22 +284,18 @@ pub async fn fetch_market_quote(
         |body| {
             let resp: KalshiCandlesticksResp =
                 parse_source_json("kalshi", "candlesticks JSON", body)?;
-            if resp.candlesticks.is_some() {
-                Ok(())
-            } else {
-                Err(CvcError::source(
+            let candlesticks = resp.candlesticks.ok_or_else(|| {
+                CvcError::source(
                     "kalshi",
                     "candlesticks response is missing its candlesticks array",
-                ))
-            }
+                )
+            })?;
+            Ok(compute_kalshi_candle_deltas(&candlesticks, delta_ref, now_sec))
         },
     )
     .await
     {
-        Ok(c_body) => {
-            let delta_ref = extract_kalshi_last_prob(&mkt).unwrap_or(yes_prob);
-            parse_kalshi_candle_deltas(&c_body, delta_ref, now_sec)
-        }
+        Ok(deltas) => deltas,
         Err(e) => {
             tracing::warn!(market_ticker, error = %e, "Kalshi candlestick fetch failed");
             (None, None, None)
@@ -360,7 +313,10 @@ pub async fn fetch_market_quote(
     })
 }
 
-pub(super) fn validate_kalshi_market_body(body: &str, market_ticker: &str) -> Result<()> {
+pub(super) fn parse_kalshi_single_market(
+    body: &str,
+    market_ticker: &str,
+) -> Result<(KalshiMarket, f64)> {
     let resp: KalshiSingleMarketResp = parse_source_json("kalshi", "market JSON", body)?;
     let market = resp.market.ok_or_else(|| {
         CvcError::source(
@@ -368,9 +324,9 @@ pub(super) fn validate_kalshi_market_body(body: &str, market_ticker: &str) -> Re
             format!("market {market_ticker} missing in payload"),
         )
     })?;
-    extract_kalshi_prob(&market)
-        .map(|_| ())
-        .ok_or_else(|| CvcError::source("kalshi", format!("no price fields on {market_ticker}")))
+    let yes_prob = extract_kalshi_prob(&market)
+        .ok_or_else(|| CvcError::source("kalshi", format!("no price fields on {market_ticker}")))?;
+    Ok((market, yes_prob))
 }
 
 fn sort_candidates_by_volume_desc(list: &mut [PredictionMarketCandidate]) {
@@ -662,9 +618,17 @@ pub fn parse_kalshi_candle_deltas(
             return (None, None, None);
         }
     };
+    compute_kalshi_candle_deltas(parsed.candlesticks.as_deref().unwrap_or(&[]), current_prob, now_sec)
+}
+
+fn compute_kalshi_candle_deltas(
+    candlesticks: &[KalshiCandlestick],
+    current_prob: f64,
+    now_sec: i64,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
     let mut pts: Vec<(i64, f64)> = Vec::new();
-    for c in parsed.candlesticks.unwrap_or_default() {
-        if let Some(pr) = c.price {
+    for c in candlesticks {
+        if let Some(pr) = c.price.as_ref() {
             let val = pr
                 .close_dollars
                 .as_deref()

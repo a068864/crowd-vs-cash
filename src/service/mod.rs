@@ -77,6 +77,9 @@ impl CvcService {
             },
         };
 
+        let wiki_slug_changed = existing
+            .as_ref()
+            .is_some_and(|t| t.wiki_slug != wiki_slug);
         let record = TickerRecord {
             symbol,
             name,
@@ -88,6 +91,9 @@ impl CvcService {
         };
 
         self.db.upsert_ticker(&record).await?;
+        if wiki_slug_changed {
+            self.db.clear_wiki_history(&record.symbol).await?;
+        }
         Ok(record)
     }
 
