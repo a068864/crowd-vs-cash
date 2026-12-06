@@ -24,7 +24,7 @@ const SORT_FIELDS: &[&str] = &[
     name = "cvc",
     version,
     about = "Compare market attention with real-money positioning for US stocks",
-    after_help = "Get started:\n  cvc watch add NVDA\n  cvc sync NVDA\n  cvc analyze NVDA\n\nEveryday commands:\n  watch add/list/remove   Manage your local watchlist\n  sync                    Update cached watchlist data\n  scan                    Compare cached watchlist signals\n  analyze                 Inspect one company\n  search-markets          Find prediction markets\n  macro                   Review US macro positioning\n\nUse --json on research commands for machine-readable output.\nRun cvc <COMMAND> --help for arguments and examples."
+    after_help = "Get started:\n  cvc watch add <SYMBOL>\n  cvc sync <SYMBOL>\n  cvc analyze <SYMBOL>\n\nEveryday commands:\n  watch add/list/remove   Manage your local watchlist\n  sync                    Update cached watchlist data\n  scan                    Compare cached watchlist signals\n  analyze                 Inspect one company\n  search-markets          Find prediction markets\n  macro                   Review US macro positioning\n\nUse --json on research commands for machine-readable output.\nRun cvc <COMMAND> --help for arguments and examples."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -155,7 +155,7 @@ pub enum Commands {
 
     /// Fetch and display a factual contrarian dossier for a US stock
     #[command(
-        after_help = "Example:\n  cvc analyze NVDA\n  cvc analyze NVDA --refresh\n  cvc analyze NVDA --json"
+        after_help = "Example:\n  cvc analyze <SYMBOL>\n  cvc analyze <SYMBOL> --refresh\n  cvc analyze <SYMBOL> --json"
     )]
     Analyze {
         /// US ticker symbol, such as NVDA, TSLA, or AAPL
@@ -170,7 +170,7 @@ pub enum Commands {
 
     /// Rank cached watchlist companies by an empirical metric
     #[command(
-        after_help = "Sort fields:\n  flag_count (default; alias: flag-count)\n  wiki_pct_desc, news_vel_desc, short_pct_desc\n  insider_buys_desc, odds_move_desc\n  analyst_buy_desc, analyst_buy_asc, pe_asc, fcf_yield_desc\n\nExample:\n  cvc scan --sort-by insider_buys_desc --limit 10"
+        after_help = "Sort fields:\n  flag_count (default; alias: flag-count)\n  wiki_pct_desc, news_vel_desc, short_pct_desc\n  insider_buys_desc, odds_move_desc\n  analyst_buy_desc, analyst_buy_asc, pe_asc, fcf_yield_desc\n\nExample:\n  cvc scan --sort-by <FIELD> --limit <N>"
     )]
     Scan {
         /// Sort field; see the list below
@@ -186,7 +186,7 @@ pub enum Commands {
 
     /// Search live Polymarket and Kalshi markets
     #[command(
-        after_help = "Examples:\n  cvc search-markets \"Fed rate cut\"\n  cvc search-markets NVDA --venue polymarket --limit 5\n  cvc search-markets \"Fed rate cut\" --sort price-change-24h --min-volume-24h 5000 --max-spread 0.05"
+        after_help = "Examples:\n  cvc search-markets \"<QUERY>\"\n  cvc search-markets <SYMBOL> --venue <VENUE> --limit <N>\n  cvc search-markets \"<QUERY>\" --sort <FIELD> --min-volume-24h <AMOUNT> --max-spread <PROBABILITY>"
     )]
     SearchMarkets {
         /// Ticker, company, topic, or Kalshi series prefix
@@ -231,7 +231,7 @@ pub enum Commands {
 
     /// Link a Polymarket or Kalshi contract to a ticker
     #[command(
-        after_help = "Example:\n  cvc link NVDA polymarket CONTRACT_ID \"Market title\" --relation macro\n\nRedirected output remains JSON for compatibility; use --json to request it explicitly."
+        after_help = "Example:\n  cvc link <SYMBOL> <VENUE> <CONTRACT_ID> \"<TITLE>\" --relation <RELATION>\n\nRedirected output remains JSON for compatibility; use --json to request it explicitly."
     )]
     Link {
         /// US ticker symbol to associate with the market
@@ -268,7 +268,7 @@ pub enum Commands {
 
     /// Update watchlist caches using normal cache expiry; new symbols are added
     #[command(
-        after_help = "Examples:\n  cvc sync                 Update the existing watchlist\n  cvc sync NVDA AAPL       Add or update specific companies\n\nThis respects cache TTLs. Use analyze --refresh or macro --refresh to bypass them."
+        after_help = "Examples:\n  cvc sync                 Update the existing watchlist\n  cvc sync <SYMBOL>...     Add or update specific companies\n\nThis respects cache TTLs. Use analyze --refresh or macro --refresh to bypass them."
     )]
     Sync {
         /// Optional ticker symbols; defaults to the existing watchlist

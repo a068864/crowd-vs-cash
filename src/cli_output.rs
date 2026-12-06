@@ -476,7 +476,7 @@ fn fmt_metric_delta(metric: &str, delta: f64) -> String {
 
 pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str) -> String {
     if rows.is_empty() {
-        return "Your watchlist is empty or has no cached rows.\n\nGet started:\n  1. cvc watch add NVDA\n  2. cvc sync NVDA\n  3. cvc scan\n".to_string();
+        return "Your watchlist is empty or has no cached rows.\n\nGet started:\n  1. cvc watch add <SYMBOL>\n  2. cvc sync <SYMBOL>\n  3. cvc scan\n".to_string();
     }
     let mut out = String::new();
     writeln!(out, "WATCHLIST SCAN").unwrap();
@@ -704,7 +704,7 @@ pub(crate) fn render_watch_removed(symbol: &str, removed: bool) -> String {
 
 pub(crate) fn render_watchlist(list: &[TickerRecord]) -> String {
     if list.is_empty() {
-        return "Your watchlist is empty.\n\nGet started:\n  1. cvc watch add NVDA\n  2. cvc sync NVDA\n  3. cvc analyze NVDA\n".to_string();
+        return "Your watchlist is empty.\n\nGet started:\n  1. cvc watch add <SYMBOL>\n  2. cvc sync <SYMBOL>\n  3. cvc analyze <SYMBOL>\n".to_string();
     }
     let mut out = String::new();
     writeln!(out, "WATCHLIST — {} companies\n", list.len()).unwrap();
@@ -876,7 +876,7 @@ pub(crate) fn render_sync(r: &SyncStatusReport) -> String {
             append_source_errors(&mut out, &r.source_errors);
         }
         out.push_str(
-            "\nGet started:\n  1. cvc watch add NVDA\n  2. cvc sync NVDA\n  3. cvc scan\n",
+            "\nGet started:\n  1. cvc watch add <SYMBOL>\n  2. cvc sync <SYMBOL>\n  3. cvc scan\n",
         );
         return out;
     }
@@ -1537,7 +1537,7 @@ mod tests {
         report.synced_symbols.clear();
         let sync = render_sync(&report);
         assert!(sync.contains("watchlist is empty"));
-        assert!(sync.contains("cvc watch add NVDA"));
+        assert!(sync.contains("cvc watch add <SYMBOL>"));
         assert!(!sync.contains("COMPLETE"));
 
         let status = render_status(&report, Path::new("test.db"));
@@ -1631,7 +1631,7 @@ mod tests {
     fn empty_watchlist_has_next_steps() {
         let output = render_watchlist(&[]);
         assert!(output.contains("Your watchlist is empty"));
-        assert!(output.contains("cvc watch add NVDA"));
+        assert!(output.contains("cvc watch add <SYMBOL>"));
     }
 
     #[test]
