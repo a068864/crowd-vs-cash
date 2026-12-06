@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 
 use crate::cli_output as output;
 use crate::error::CvcError;
-use crate::service::CvcService;
+use crate::service::{CvcService, MarketSearchOptions};
 
 const SORT_FIELDS: &[&str] = &[
     "flag_count",
@@ -45,7 +45,18 @@ impl Cli {
                 }
                 validate_limit("scan", *limit, 100)?;
             }
-            Commands::SearchMarkets { venue, limit, .. } => {
+            Commands::SearchMarkets {
+                venue,
+                limit,
+                sort,
+                max_per_event,
+                extreme,
+                min_move_24h,
+                min_volume,
+                min_volume_24h,
+                max_spread,
+                ..
+            } => {
                 if !matches!(
                     venue.to_lowercase().as_str(),
                     "all" | "polymarket" | "kalshi"
@@ -55,6 +66,44 @@ impl Cli {
                     )));
                 }
                 validate_limit("search-markets", *limit, 30)?;
+                if !matches!(
+                    sort.to_lowercase().as_str(),
+                    "volume" | "volume-24h" | "price-change-24h" | "close-time"
+                ) {
+                    return Err(CvcError::InvalidArg(format!(
+                        "Unsupported market sort '{sort}'. Choose volume, volume-24h, price-change-24h, or close-time."
+                    )));
+                }
+                if *max_per_event == 0 {
+                    return Err(CvcError::InvalidArg(
+                        "--max-per-event must be at least 1".to_string(),
+                    ));
+                }
+                for (name, value) in [
+                    ("--extreme", *extreme),
+                    ("--min-move-24h", *min_move_24h),
+                    ("--min-volume", *min_volume),
+                    ("--min-volume-24h", *min_volume_24h),
+                    ("--max-spread", *max_spread),
+                ] {
+                    if let Some(value) = value
+                        && (!value.is_finite() || value < 0.0)
+                    {
+                        return Err(CvcError::InvalidArg(format!(
+                            "{name} must be a finite, nonnegative number"
+                        )));
+                    }
+                }
+                if extreme.is_some_and(|value| value > 0.5) {
+                    return Err(CvcError::InvalidArg(
+                        "--extreme must be between 0 and 0.5".to_string(),
+                    ));
+                }
+                if max_spread.is_some_and(|value| value > 1.0) {
+                    return Err(CvcError::InvalidArg(
+                        "--max-spread must be between 0 and 1".to_string(),
+                    ));
+                }
             }
             Commands::Link {
                 venue, relation, ..
@@ -137,7 +186,7 @@ pub enum Commands {
 
     /// Search live Polymarket and Kalshi markets
     #[command(
-        after_help = "Examples:\n  cvc search-markets \"Fed rate cut\"\n  cvc search-markets NVDA --venue polymarket --limit 5"
+        after_help = "Examples:\n  cvc search-markets \"Fed rate cut\"\n  cvc search-markets NVDA --venue polymarket --limit 5\n  cvc search-markets \"Fed rate cut\" --sort price-change-24h --min-volume-24h 5000 --max-spread 0.05"
     )]
     SearchMarkets {
         /// Ticker, company, topic, or Kalshi series prefix
@@ -148,6 +197,33 @@ pub enum Commands {
         /// Maximum matches to show (1-30)
         #[arg(long, default_value_t = 10, value_name = "N")]
         limit: usize,
+        /// Sort: volume, volume-24h, price-change-24h, or close-time
+        #[arg(long, default_value = "volume", value_name = "FIELD")]
+        sort: String,
+        /// Maximum contracts to show from each event
+        #[arg(long, default_value_t = 1, value_name = "N")]
+        max_per_event: usize,
+        /// Only probabilities within this distance of 0 or 1 (0-0.5)
+        #[arg(long, value_name = "PROBABILITY")]
+        extreme: Option<f64>,
+        /// Minimum absolute 24-hour probability move (for example 0.05)
+        #[arg(long, value_name = "PROBABILITY")]
+        min_move_24h: Option<f64>,
+        /// Maximum days until the contract closes
+        #[arg(long, value_name = "DAYS")]
+        max_days: Option<u32>,
+        /// Minimum lifetime volume
+        #[arg(long, value_name = "AMOUNT")]
+        min_volume: Option<f64>,
+        /// Minimum 24-hour volume
+        #[arg(long, value_name = "AMOUNT")]
+        min_volume_24h: Option<f64>,
+        /// Maximum YES bid/ask spread (for example 0.05)
+        #[arg(long, value_name = "PROBABILITY")]
+        max_spread: Option<f64>,
+        /// Bypass cached search responses
+        #[arg(long)]
+        no_cache: bool,
         /// Print structured markets and source_errors for scripts
         #[arg(long)]
         json: bool,
@@ -277,10 +353,30 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             query,
             venue,
             limit,
+            sort,
+            max_per_event,
+            extreme,
+            min_move_24h,
+            max_days,
+            min_volume,
+            min_volume_24h,
+            max_spread,
+            no_cache,
             json,
         } => {
+            let options = MarketSearchOptions {
+                sort: sort.to_lowercase(),
+                max_per_event,
+                extreme,
+                min_move_24h,
+                max_days,
+                min_volume,
+                min_volume_24h,
+                max_spread,
+                no_cache,
+            };
             let (markets, errors) = service
-                .search_prediction_markets(&query, &venue, limit)
+                .search_prediction_markets_with_options(&query, &venue, limit, options)
                 .await?;
             if json {
                 println!(
@@ -524,12 +620,58 @@ mod tests {
     }
 
     #[test]
+    fn parses_market_signal_options() {
+        let cli = Cli::try_parse_from([
+            "cvc",
+            "search-markets",
+            "Fed rates",
+            "--sort",
+            "price-change-24h",
+            "--max-per-event",
+            "3",
+            "--min-move-24h",
+            "0.02",
+            "--max-days",
+            "30",
+            "--min-volume",
+            "1000",
+            "--min-volume-24h",
+            "100",
+            "--max-spread",
+            "0.05",
+            "--extreme",
+            "0.1",
+            "--no-cache",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::SearchMarkets {
+                sort,
+                max_per_event: 3,
+                extreme: Some(0.1),
+                min_move_24h: Some(0.02),
+                max_days: Some(30),
+                min_volume: Some(1000.0),
+                min_volume_24h: Some(100.0),
+                max_spread: Some(0.05),
+                no_cache: true,
+                ..
+            } if sort == "price-change-24h"
+        ));
+    }
+
+    #[test]
     fn validates_values_before_service_work() {
         for args in [
             vec!["cvc", "scan", "--sort-by", "bogus"],
             vec!["cvc", "scan", "--limit", "0"],
             vec!["cvc", "search-markets", "Fed", "--venue", "bogus"],
             vec!["cvc", "search-markets", "Fed", "--limit", "31"],
+            vec!["cvc", "search-markets", "Fed", "--sort", "bogus"],
+            vec!["cvc", "search-markets", "Fed", "--max-per-event", "0"],
+            vec!["cvc", "search-markets", "Fed", "--min-volume-24h=-1"],
+            vec!["cvc", "search-markets", "Fed", "--max-spread", "2"],
             vec!["cvc", "link", "NVDA", "bogus", "id", "title"],
             vec![
                 "cvc",

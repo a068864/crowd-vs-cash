@@ -23,6 +23,7 @@ pub(crate) const POLYMARKET_RATE_LIMIT_RPS: u32 = 15;
 pub(crate) const KALSHI_RATE_LIMIT_RPS: u32 = 12;
 pub(crate) const SOCIAL_RATE_LIMIT_RPS: u32 = 5;
 pub(crate) const CFTC_RATE_LIMIT_RPS: u32 = 4;
+pub(crate) const FRED_RATE_LIMIT_RPS: u32 = 4;
 pub(crate) const FINRA_RATE_LIMIT_RPS: u32 = 6;
 // Finnhub free tier allows 60 calls/min; cap conservatively at 25/min.
 pub(crate) const FINNHUB_RATE_LIMIT_RPM: u32 = 25;
@@ -36,6 +37,7 @@ pub struct AppConfig {
     pub has_custom_sec_ua: bool,
     pub has_custom_wiki_ua: bool,
     pub finnhub_api_key: Option<String>,
+    pub fred_api_key: Option<String>,
     pub enable_seeking_alpha: bool,
 }
 
@@ -49,6 +51,7 @@ impl Default for AppConfig {
             has_custom_sec_ua: false,
             has_custom_wiki_ua: false,
             finnhub_api_key: None,
+            fred_api_key: None,
             enable_seeking_alpha: false,
         }
     }
@@ -92,6 +95,7 @@ impl AppConfig {
             has_custom_sec_ua,
             has_custom_wiki_ua,
             finnhub_api_key: non_empty_env("FINNHUB_API_KEY"),
+            fred_api_key: non_empty_env("FRED_API_KEY"),
             enable_seeking_alpha,
         }
     }
@@ -100,6 +104,9 @@ impl AppConfig {
         let mut v = Vec::new();
         if self.finnhub_api_key.is_some() {
             v.push("finnhub");
+        }
+        if self.fred_api_key.is_some() {
+            v.push("fred");
         }
         if self.enable_seeking_alpha {
             v.push("seeking_alpha");

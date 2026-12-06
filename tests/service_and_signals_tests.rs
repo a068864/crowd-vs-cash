@@ -5,10 +5,11 @@ use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
     AnalystRecommendationRecord, CompanyValuationRecord, DailyMetricRow, EpsEstimateSnapshotRecord,
-    InsiderTxRecord, MarketQuoteRecord, SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord,
+    InsiderTxRecord, MacroSeriesObservationRecord, MarketQuoteRecord, SecXbrlQuarterRecord,
+    TextEvidenceRecord, TickerRecord,
 };
-use crowd_vs_cash::service::{CvcService, normalize_symbol};
-use crowd_vs_cash::sources::SourceClients;
+use crowd_vs_cash::service::{CvcService, normalize_symbol, summarize_fred_series};
+use crowd_vs_cash::sources::{SourceClients, fred};
 use crowd_vs_cash::stats::{
     EmpiricalFlagInputs, EpsRevisionStats, MetricStatus, NewsVelocityStats, RetailChatterStats,
     ValuationStats, WikiSpikeContext, compute_eps_revision_stats, evaluate_empirical_flags,
@@ -30,6 +31,88 @@ fn normalize_symbol_trims_strips_dollar_and_validates_bounds() {
     assert!(normalize_symbol("   ").is_err());
     assert!(normalize_symbol("TOOLONGTICKER").is_err());
     assert!(normalize_symbol("NVDA/US").is_err());
+}
+
+#[test]
+fn fred_summary_uses_four_week_baseline_and_trailing_52_week_percentile() {
+    let start = NaiveDate::from_ymd_opt(2024, 1, 3).unwrap();
+    let rows: Vec<_> = (0..53)
+        .map(|index| MacroSeriesObservationRecord {
+            series_id: "T10Y2Y".into(),
+            observation_date: (start + Duration::days(index * 7))
+                .format("%Y-%m-%d")
+                .to_string(),
+            value: index as f64,
+            fetched_at: 1,
+        })
+        .collect();
+    let spec = fred::MACRO_FRED_SERIES
+        .iter()
+        .find(|spec| spec.id == "T10Y2Y")
+        .unwrap();
+    let summary = summarize_fred_series(spec, &rows).unwrap();
+    assert_eq!(summary.observation_date, "2025-01-01");
+    assert_eq!(summary.latest_value, 52.0);
+    assert_eq!(summary.change_4w, Some(4.0));
+    assert_eq!(summary.percentile_52w, Some(99.06));
+    assert_eq!(summary.category, "Rates & Credit");
+
+    let thin = summarize_fred_series(spec, &rows[..25]).unwrap();
+    assert_eq!(thin.percentile_52w, None);
+}
+
+#[tokio::test]
+async fn fred_service_aggregation_uses_persisted_rows_after_fetch_failure() {
+    let db = Db::open_in_memory().await.unwrap();
+    let mut config = test_service_config();
+    config.fred_api_key = Some("test-key".into());
+    let service = CvcService::from_parts(
+        config.clone(),
+        db.clone(),
+        SourceClients::new(&config).unwrap(),
+    );
+    let end = Utc::now().date_naive();
+    let rows: Vec<_> = (0..53)
+        .map(|index| MacroSeriesObservationRecord {
+            series_id: "T10Y2Y".into(),
+            observation_date: (end - Duration::days(364 - index * 7))
+                .format("%Y-%m-%d")
+                .to_string(),
+            value: index as f64,
+            fetched_at: 1,
+        })
+        .collect();
+    db.upsert_macro_series_observations(&rows).await.unwrap();
+    let spec = fred::MACRO_FRED_SERIES
+        .iter()
+        .find(|spec| spec.id == "T10Y2Y")
+        .unwrap();
+
+    let (summaries, errors) = service
+        .aggregate_fred_results(vec![(
+            spec,
+            Err(crowd_vs_cash::error::CvcError::Source {
+                source_name: "fred".into(),
+                message: "mock outage".into(),
+            }),
+        )])
+        .await;
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].latest_value, 52.0);
+    assert_eq!(summaries[0].change_4w, Some(4.0));
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].message.contains("cached observations"));
+}
+
+#[tokio::test]
+async fn fred_service_aggregation_reports_missing_key_as_non_fatal_warning() {
+    let db = Db::open_in_memory().await.unwrap();
+    let config = test_service_config();
+    let service = CvcService::from_parts(config.clone(), db, SourceClients::new(&config).unwrap());
+    let (summaries, errors) = service.aggregate_fred_results(Vec::new()).await;
+    assert!(summaries.is_empty());
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].message.contains("FRED_API_KEY"));
 }
 
 #[tokio::test]

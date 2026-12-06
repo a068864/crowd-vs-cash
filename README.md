@@ -38,7 +38,7 @@ For any US stock, `cvc` organizes the facts into five buckets:
 4. **Short-Selling Activity (FINRA):** Daily off-exchange short-sale volume compared against the stock's 90-day history.
 5. **Real-Money Prediction Markets:** Live odds and weekly shifts from **Polymarket** and **Kalshi** on events you link to a stock or macro theme.
 
-It also pulls **revenue and EPS** directly from official SEC filings alongside recent **material announcements** (`8-K`, activist `13D`). For the broader market, `cvc macro` combines Polymarket/Kalshi odds on the Fed, recession, and inflation with **CFTC COT** futures positioning (S&P 500, 10Y Treasury, Gold, Crude Oil).
+It also pulls **revenue and EPS** directly from official SEC filings alongside recent **material announcements** (`8-K`, activist `13D`). For the broader market, `cvc macro` combines Polymarket/Kalshi odds on rates, recession, inflation, labor, and growth with **CFTC COT** futures positioning and optional **FRED** rates, credit, inflation, labor, financial-conditions, and liquidity indicators.
 
 ### Built-In Data Safety Checks
 
@@ -82,6 +82,10 @@ WIKI_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
 # Optional (free tier at https://finnhub.io/register):
 # Adds live stock quotes, Wall Street analyst ratings, and earnings dates/surprises.
 # FINNHUB_API_KEY=""
+
+# Optional (free key at https://fred.stlouisfed.org/docs/api/api_key.html):
+# Adds rates, credit, inflation, labor, financial-conditions, and liquidity indicators to cvc macro.
+# FRED_API_KEY=""
 
 # Optional opt-in RSS feed:
 # CVC_ENABLE_SEEKING_ALPHA=1
@@ -127,7 +131,7 @@ For scripting compatibility, `link`, `watch add`, and `watch remove` emit JSON w
 |---|---|
 | `cvc analyze <SYMBOL>` | Fetch and display a full contrarian dossier for a US stock |
 | `cvc scan` | Rank all cached watchlist tickers by an objective metric |
-| `cvc macro` | View US macro prediction-market odds, CFTC COT positioning, and macro headlines |
+| `cvc macro` | View US macro prediction-market odds, CFTC COT positioning, FRED indicators, and macro headlines |
 | `cvc watch <add\|remove\|list>` | Manage tickers in your local SQLite watchlist |
 | `cvc search-markets <QUERY>` | Search live Polymarket and Kalshi prediction markets |
 | `cvc link <SYMBOL> ...` | Attach a Polymarket or Kalshi contract to a ticker |
@@ -177,7 +181,7 @@ cvc scan --sort-by flag-count --json
 ```
 
 #### `cvc macro`
-Displays current US macro probabilities from Polymarket and Kalshi alongside CFTC Commitment of Traders (COT) speculative positioning (net contracts, % of open interest, 4-week change, and 52-week percentile).
+Displays high-volume US macro probabilities from Polymarket and Kalshi alongside CFTC Commitment of Traders (COT) speculative positioning (net contracts, % of open interest, 4-week change, and 52-week percentile). With `FRED_API_KEY` configured, it also shows nine rates, credit, inflation, labor, financial-conditions, and liquidity series with recent changes and 52-week percentiles; without the key, FRED is skipped with a non-fatal warning.
 
 * `--refresh` — Force a fresh fetch instead of reading from cache.
 * `--json` — Output the full macro report as JSON.

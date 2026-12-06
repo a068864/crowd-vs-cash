@@ -1969,7 +1969,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 4);
+    assert_eq!(user_ver, 5);
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[

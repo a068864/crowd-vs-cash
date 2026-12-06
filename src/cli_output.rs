@@ -6,8 +6,10 @@ use serde_json::Value;
 
 use crate::db::repo::{EventLinkRecord, TickerRecord};
 use crate::error::{SourceErrorRecord, format_source_warning};
-use crate::service::{MacroRegimeReport, SyncStatusReport, TickerDossier, WatchlistScanRow};
-use crate::sources::polymarket::PredictionMarketCandidate;
+use crate::service::{
+    FredSeriesSummary, MacroRegimeReport, SyncStatusReport, TickerDossier, WatchlistScanRow,
+};
+use crate::sources::polymarket::{MACRO_MARKET_CATEGORIES, PredictionMarketCandidate};
 use crate::stats::{
     CompactTable, InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricStatus,
     PredictionMarketsStats, RecentFilingsStats, ScanChanges,
@@ -555,6 +557,27 @@ pub(crate) fn render_markets(
             fmt_opt_compact_usd(m.volume_usd)
         )
         .unwrap();
+        let mut signals = Vec::new();
+        if let Some(volume) = m.signals.volume_24h {
+            signals.push(format!("24h volume: {}", fmt_opt_compact_usd(Some(volume))));
+        }
+        if let Some(change) = m.signals.price_change_24h {
+            signals.push(format!("24h move: {:+.1}pp", change * 100.0));
+        }
+        if let Some(spread) = m.signals.bid_ask_spread
+            && spread > 0.10
+        {
+            signals.push(format!("wide spread: {:.1}pp", spread * 100.0));
+        }
+        if let Some(days) = m.signals.days_to_close {
+            signals.push(format!("closes in {days}d"));
+        }
+        if m.sibling_count > 0 {
+            signals.push(format!("+{} siblings", m.sibling_count));
+        }
+        if !signals.is_empty() {
+            writeln!(out, "   {}", signals.join(" · ")).unwrap();
+        }
         writeln!(out, "   Contract ID: {}", m.external_id).unwrap();
         if let Some(date) = &m.end_date {
             writeln!(out, "   End date: {}", fmt_timestamp(date)).unwrap();
@@ -714,16 +737,33 @@ pub(crate) fn render_macro(r: &MacroRegimeReport) -> String {
     if r.polymarket_macro.is_empty() && r.kalshi_macro.is_empty() {
         writeln!(out, "  Not available — no macro markets returned.").unwrap();
     }
-    for m in r.polymarket_macro.iter().chain(&r.kalshi_macro) {
-        writeln!(out, "  {}", m.title).unwrap();
-        writeln!(
-            out,
-            "    {} · YES {} · volume {}",
-            m.venue,
-            fmt_opt_probability(m.yes_prob),
-            fmt_opt_compact_usd(m.volume_usd)
-        )
-        .unwrap();
+    for (category, _) in MACRO_MARKET_CATEGORIES {
+        let mut markets: Vec<_> = r
+            .polymarket_macro
+            .iter()
+            .chain(&r.kalshi_macro)
+            .filter(|m| m.matched_query.as_deref() == Some(*category))
+            .collect();
+        markets.sort_by(|a, b| {
+            b.volume_usd
+                .unwrap_or(0.0)
+                .total_cmp(&a.volume_usd.unwrap_or(0.0))
+        });
+        if markets.is_empty() {
+            continue;
+        }
+        writeln!(out, "  {category}").unwrap();
+        for m in markets {
+            writeln!(out, "    {}", m.title).unwrap();
+            writeln!(
+                out,
+                "      {} · YES {} · volume {}",
+                m.venue,
+                fmt_opt_probability(m.yes_prob),
+                fmt_opt_compact_usd(m.volume_usd)
+            )
+            .unwrap();
+        }
     }
 
     writeln!(
@@ -762,6 +802,35 @@ pub(crate) fn render_macro(r: &MacroRegimeReport) -> String {
                 .unwrap();
             }
             append_reason(&mut out, c.reason.as_deref());
+        }
+    }
+
+    writeln!(out, "\nMACRO INDICATORS (FRED)").unwrap();
+    if r.fred_macro.is_empty() {
+        writeln!(out, "  Not available — no FRED observations.").unwrap();
+    } else {
+        writeln!(
+            out,
+            "  {:<34} {:>12} {:>12} {:>14} {:>20}",
+            "Indicator", "Latest", "As of", "4w change", "52w percentile"
+        )
+        .unwrap();
+        let mut category = "";
+        for series in &r.fred_macro {
+            if series.category != category {
+                category = &series.category;
+                writeln!(out, "  {category}").unwrap();
+            }
+            writeln!(
+                out,
+                "  {:<34} {:>12} {:>12} {:>14} {:>20}",
+                truncate(&format!("{} ({})", series.label, series.unit), 34),
+                format_fred_latest(series),
+                series.observation_date,
+                format_fred_change(series),
+                fmt_opt_pctl_short(series.percentile_52w)
+            )
+            .unwrap();
         }
     }
 
@@ -1236,6 +1305,26 @@ fn fmt_opt_pp(value: Option<f64>) -> String {
         .unwrap_or_else(|| MISSING.to_string())
 }
 
+fn format_fred_latest(series: &FredSeriesSummary) -> String {
+    match series.unit.as_str() {
+        "persons" => fmt_i64(series.latest_value.round() as i64),
+        "USD bn" => format!("{:.1}", series.latest_value),
+        _ => format!("{:.2}", series.latest_value),
+    }
+}
+
+fn format_fred_change(series: &FredSeriesSummary) -> String {
+    let Some(value) = series.change_4w.filter(|value| value.is_finite()) else {
+        return MISSING.to_string();
+    };
+    match series.unit.as_str() {
+        "%" => format!("{value:+.2} pp"),
+        "persons" => format!("{:+}", value.round() as i64),
+        "USD bn" => format!("{value:+.1}"),
+        _ => format!("{value:+.2}"),
+    }
+}
+
 fn fmt_opt_probability(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
@@ -1555,6 +1644,34 @@ mod tests {
     }
 
     #[test]
+    fn market_search_renders_objective_signals_and_omitted_siblings() {
+        let markets = [PredictionMarketCandidate {
+            venue: "polymarket".to_string(),
+            external_id: "contract-1".to_string(),
+            title: "Fed cut".to_string(),
+            yes_prob: Some(0.5),
+            volume_usd: Some(100_000.0),
+            end_date: None,
+            url: None,
+            matched_query: None,
+            signals: crate::sources::polymarket::MarketSignals {
+                implied_probability: Some(0.5),
+                bid_ask_spread: Some(0.20),
+                price_change_24h: Some(-0.003),
+                volume_24h: Some(24_000.0),
+                days_to_close: Some(25),
+            },
+            sibling_count: 2,
+        }];
+        let output = render_markets("Fed", &markets, &[]);
+        assert!(output.contains("24h volume: $24.00K"));
+        assert!(output.contains("24h move: -0.3pp"));
+        assert!(output.contains("wide spread: 20.0pp"));
+        assert!(output.contains("closes in 25d"));
+        assert!(output.contains("+2 siblings"));
+    }
+
+    #[test]
     fn command_hints_do_not_interpolate_shell_active_provider_fields() {
         let markets = [PredictionMarketCandidate {
             venue: "polymarket".to_string(),
@@ -1565,6 +1682,8 @@ mod tests {
             end_date: None,
             url: None,
             matched_query: None,
+            signals: Default::default(),
+            sibling_count: 0,
         }];
         let output = render_markets("bitcoin", &markets, &[]);
         let command = output

@@ -1,7 +1,8 @@
 use chrono::Utc;
 use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
-    EarningsRecord, InsiderSyncMetaRecord, TextEvidenceRecord, TickerRecord, WikiSpikeAuditRecord,
+    EarningsRecord, InsiderSyncMetaRecord, MacroSeriesObservationRecord, TextEvidenceRecord,
+    TickerRecord, WikiSpikeAuditRecord,
 };
 
 #[tokio::test]
@@ -37,6 +38,7 @@ async fn fresh_database_matches_squashed_initial_schema() {
             "eps_estimate_snapshots",
             "insider_sync_meta",
             "insider_transactions",
+            "macro_series_observations",
             "market_quotes",
             "prediction_snapshots",
             "raw_http_cache",
@@ -147,6 +149,43 @@ async fn fresh_database_matches_squashed_initial_schema() {
 }
 
 #[tokio::test]
+async fn macro_series_observations_round_trip_update_and_filter_by_date() {
+    let db = Db::open_in_memory().await.unwrap();
+    let row = |date: &str, value, fetched_at| MacroSeriesObservationRecord {
+        series_id: "T10Y2Y".into(),
+        observation_date: date.into(),
+        value,
+        fetched_at,
+    };
+    db.upsert_macro_series_observations(&[
+        row("2025-01-08", 0.25, 1),
+        row("2025-01-01", 0.10, 1),
+        row("2024-01-01", -0.20, 1),
+    ])
+    .await
+    .unwrap();
+    db.upsert_macro_series_observations(&[row("2025-01-08", 0.30, 2)])
+        .await
+        .unwrap();
+
+    let rows = db
+        .get_macro_series_observations("T10Y2Y", "2025-01-01")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].observation_date, "2025-01-01");
+    assert_eq!(rows[1].observation_date, "2025-01-08");
+    assert_eq!(rows[1].value, 0.30);
+    assert_eq!(rows[1].fetched_at, 2);
+    assert!(
+        db.get_macro_series_observations("NFCI", "2025-01-01")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn text_evidence_allows_the_same_article_for_multiple_tickers() {
     let db = Db::open_in_memory().await.unwrap();
     for symbol in ["NVDA", "AMD"] {
@@ -231,7 +270,7 @@ async fn version_one_database_migrates_without_losing_text_evidence() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     let has_eps_table: i64 = db
         .with_conn(|conn| {
             conn.query_row(
@@ -287,7 +326,7 @@ async fn version_three_event_links_gain_nullable_urls_without_data_loss() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 
     let linked = db
         .upsert_event_link(

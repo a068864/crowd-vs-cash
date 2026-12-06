@@ -6,7 +6,10 @@ use serde::Deserialize;
 
 use crate::db::Db;
 use crate::error::{CvcError, Result};
-use crate::sources::polymarket::{MarketQuote, PredictionMarketCandidate};
+use crate::sources::polymarket::{
+    MACRO_MARKET_CATEGORIES, MACRO_MARKETS_PER_CATEGORY, MarketQuote, MarketSignals,
+    PredictionMarketCandidate, days_to_close, macro_category_matches,
+};
 use crate::sources::{SourceClients, parse_source_json};
 
 use super::catalog::{MAX_SERIES_TO_FETCH, load_series_catalog, match_series_entries};
@@ -51,9 +54,14 @@ struct KalshiMarket {
     yes_bid_dollars: Option<String>,
     yes_ask_dollars: Option<String>,
     last_price_dollars: Option<String>,
+    previous_price: Option<f64>,
+    previous_price_dollars: Option<String>,
     volume: Option<f64>,
     volume_fp: Option<String>,
+    volume_24h: Option<f64>,
+    volume_24h_fp: Option<String>,
     close_time: Option<String>,
+    expiration_time: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +88,17 @@ pub async fn search_markets(
     query: &str,
     limit: usize,
 ) -> Result<Vec<PredictionMarketCandidate>> {
+    search_markets_with_cache(clients, db, query, limit, TTL_SEARCH_SECS, false).await
+}
+
+pub async fn search_markets_with_cache(
+    clients: &SourceClients,
+    db: &Db,
+    query: &str,
+    limit: usize,
+    ttl_secs: i64,
+    force_refresh: bool,
+) -> Result<Vec<PredictionMarketCandidate>> {
     let q_trim = query.trim();
     let q_upper = q_trim.to_uppercase();
 
@@ -92,10 +111,10 @@ pub async fn search_markets(
         if let Ok(body) = kalshi_get(
             clients,
             db,
-            &format!("kalshi:series:{q_upper}"),
+            &format!("kalshi:series:{q_upper}:{ttl_secs}"),
             &path,
-            TTL_SEARCH_SECS,
-            false,
+            ttl_secs,
+            force_refresh,
             |body| parse_kalshi_markets_json(body, "").map(|_| ()),
         )
         .await
@@ -128,10 +147,10 @@ pub async fn search_markets(
                     let Ok(body) = kalshi_get(
                         clients,
                         db,
-                        &format!("kalshi:series:{ticker}"),
+                        &format!("kalshi:series:{ticker}:{ttl_secs}"),
                         &path,
-                        TTL_SEARCH_SECS,
-                        false,
+                        ttl_secs,
+                        force_refresh,
                         |body| parse_kalshi_markets_json(body, "").map(|_| ()),
                     )
                     .await
@@ -164,10 +183,10 @@ pub async fn search_markets(
     let body = kalshi_get(
         clients,
         db,
-        "kalshi:open_events",
+        &format!("kalshi:open_events:{ttl_secs}"),
         path,
-        TTL_SEARCH_SECS,
-        false,
+        ttl_secs,
+        force_refresh,
         |body| parse_kalshi_events_filtered(body, q_trim).map(|_| ()),
     )
     .await?;
@@ -179,10 +198,10 @@ pub async fn search_markets(
         if let Ok(m_body) = kalshi_get(
             clients,
             db,
-            "kalshi:open_markets",
+            &format!("kalshi:open_markets:{ttl_secs}"),
             mkt_path,
-            TTL_SEARCH_SECS,
-            false,
+            ttl_secs,
+            force_refresh,
             |body| parse_kalshi_markets_json(body, q_trim).map(|_| ()),
         )
         .await
@@ -199,6 +218,50 @@ pub async fn search_markets(
     sort_candidates_by_volume_desc(&mut results);
     results.truncate(limit);
     Ok(results)
+}
+
+pub async fn search_macro_markets(
+    clients: &SourceClients,
+    db: &Db,
+) -> Result<Vec<PredictionMarketCandidate>> {
+    let results = join_all(
+        MACRO_MARKET_CATEGORIES
+            .iter()
+            .map(|(category, query)| async move {
+                search_markets(clients, db, query, MACRO_MARKETS_PER_CATEGORY * 3)
+                    .await
+                    .map(|items| (*category, items))
+            }),
+    )
+    .await;
+
+    let mut out = Vec::new();
+    let mut any_ok = false;
+    let mut last_error = None;
+    for result in results {
+        match result {
+            Ok((category, mut items)) => {
+                any_ok = true;
+                items.retain(|item| macro_category_matches(item, category));
+                for item in &mut items {
+                    item.matched_query = Some(category.to_string());
+                }
+                sort_candidates_by_volume_desc(&mut items);
+                items.truncate(MACRO_MARKETS_PER_CATEGORY);
+                out.extend(items);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Kalshi macro category search failed");
+                last_error = Some(e);
+            }
+        }
+    }
+    if any_ok {
+        Ok(out)
+    } else {
+        Err(last_error
+            .unwrap_or_else(|| CvcError::source("kalshi", "all macro category searches failed")))
+    }
 }
 
 /// Fetches live quote and 24h/7d/14d probability shifts for a Kalshi market ticker.
@@ -466,7 +529,30 @@ fn kalshi_market_to_candidate(m: KalshiMarket, fallback_title: &str) -> Predicti
             cleaned
         }
     };
-    let prob = extract_kalshi_prob(&m);
+    let bid = extract_bid(&m);
+    let ask = extract_ask(&m);
+    let spread = bid
+        .zip(ask)
+        .and_then(|(bid, ask)| Some(ask - bid).filter(|spread| *spread >= 0.0));
+    let last_prob = extract_kalshi_last_prob(&m);
+    let prob = match (bid, ask, spread) {
+        (Some(bid), Some(ask), Some(spread)) if spread <= 0.10 => {
+            Some(((bid + ask) / 2.0).clamp(0.0, 1.0))
+        }
+        _ => last_prob,
+    }
+    .map(crate::stats::round4);
+    let previous_prob = extract_kalshi_previous_prob(&m);
+    let end_date = m.close_time.clone().or_else(|| m.expiration_time.clone());
+    let signals = MarketSignals {
+        implied_probability: prob,
+        bid_ask_spread: spread,
+        price_change_24h: last_prob
+            .zip(previous_prob)
+            .map(|(last, previous)| last - previous),
+        volume_24h: extract_kalshi_volume_24h(&m),
+        days_to_close: days_to_close(end_date.as_deref()),
+    };
     let volume_usd = extract_kalshi_volume(&m).map(crate::stats::round2);
     let url = kalshi_market_url(
         m.event_ticker
@@ -477,11 +563,13 @@ fn kalshi_market_to_candidate(m: KalshiMarket, fallback_title: &str) -> Predicti
         venue: "kalshi".to_string(),
         external_id: m.ticker,
         title,
-        yes_prob: prob.map(crate::stats::round4),
+        yes_prob: prob,
         volume_usd,
-        end_date: m.close_time,
+        end_date,
         url,
         matched_query: None,
+        signals,
+        sibling_count: 0,
     }
 }
 
@@ -498,11 +586,22 @@ fn extract_kalshi_volume(m: &KalshiMarket) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
+fn extract_kalshi_volume_24h(m: &KalshiMarket) -> Option<f64> {
+    m.volume_24h
+        .or_else(|| {
+            m.volume_24h_fp
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+        })
+        .filter(|v| v.is_finite())
+}
+
 fn extract_bid(m: &KalshiMarket) -> Option<f64> {
     m.yes_bid_dollars
         .as_deref()
         .and_then(|s| s.parse::<f64>().ok())
         .or_else(|| m.yes_bid.map(cents_or_prob))
+        .filter(|v| v.is_finite())
 }
 
 fn extract_ask(m: &KalshiMarket) -> Option<f64> {
@@ -510,6 +609,7 @@ fn extract_ask(m: &KalshiMarket) -> Option<f64> {
         .as_deref()
         .and_then(|s| s.parse::<f64>().ok())
         .or_else(|| m.yes_ask.map(cents_or_prob))
+        .filter(|v| v.is_finite())
 }
 
 fn extract_kalshi_prob(m: &KalshiMarket) -> Option<f64> {
@@ -519,10 +619,24 @@ fn extract_kalshi_prob(m: &KalshiMarket) -> Option<f64> {
     {
         return Some(((b + a) / 2.0).clamp(0.0, 1.0));
     }
+    extract_kalshi_last_prob(m)
+}
+
+fn extract_kalshi_last_prob(m: &KalshiMarket) -> Option<f64> {
     m.last_price_dollars
         .as_deref()
         .and_then(|s| s.parse::<f64>().ok())
         .or_else(|| m.last_price.map(cents_or_prob))
+        .filter(|v| v.is_finite())
+        .map(|p| p.clamp(0.0, 1.0))
+}
+
+fn extract_kalshi_previous_prob(m: &KalshiMarket) -> Option<f64> {
+    m.previous_price_dollars
+        .as_deref()
+        .and_then(|s| s.parse::<f64>().ok())
+        .or_else(|| m.previous_price.map(cents_or_prob))
+        .filter(|v| v.is_finite())
         .map(|p| p.clamp(0.0, 1.0))
 }
 
@@ -575,6 +689,53 @@ pub fn parse_kalshi_candle_deltas(
 #[cfg(test)]
 mod source_url_tests {
     use super::parse_kalshi_markets_json;
+
+    #[test]
+    fn cent_only_wide_spread_uses_last_price_and_preserves_objective_signals() {
+        let markets = parse_kalshi_markets_json(
+            r#"{"markets":[{
+                "ticker":"KXFED-26DEC-T4.25",
+                "yes_bid":20,
+                "yes_ask":80,
+                "last_price":50,
+                "previous_price":40,
+                "volume_24h":1234,
+                "close_time":"2999-01-01T00:00:00Z"
+            }]}"#,
+            "",
+        )
+        .unwrap();
+        let market = &markets[0];
+        assert_eq!(market.yes_prob, Some(0.50));
+        assert_eq!(market.signals.implied_probability, Some(0.50));
+        assert!((market.signals.bid_ask_spread.unwrap() - 0.60).abs() < 1e-9);
+        assert!((market.signals.price_change_24h.unwrap() - 0.10).abs() < 1e-9);
+        assert_eq!(market.signals.volume_24h, Some(1_234.0));
+        assert!(market.signals.days_to_close.is_some());
+    }
+
+    #[test]
+    fn tight_dollar_spread_uses_midpoint_and_previous_dollar_price() {
+        let markets = parse_kalshi_markets_json(
+            r#"{"markets":[{
+                "ticker":"KXFED-26DEC-T4.25",
+                "yes_bid_dollars":"0.40",
+                "yes_ask_dollars":"0.44",
+                "last_price_dollars":"0.50",
+                "previous_price_dollars":"0.35",
+                "volume_24h_fp":"1234.50",
+                "expiration_time":"2999-01-01T00:00:00Z"
+            }]}"#,
+            "",
+        )
+        .unwrap();
+        let market = &markets[0];
+        assert_eq!(market.yes_prob, Some(0.42));
+        assert!((market.signals.bid_ask_spread.unwrap() - 0.04).abs() < 1e-9);
+        assert!((market.signals.price_change_24h.unwrap() - 0.15).abs() < 1e-9);
+        assert_eq!(market.signals.volume_24h, Some(1_234.5));
+        assert_eq!(market.end_date.as_deref(), Some("2999-01-01T00:00:00Z"));
+    }
 
     #[test]
     fn market_urls_use_event_or_series_ticker_and_allow_missing_metadata() {

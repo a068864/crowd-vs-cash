@@ -1,16 +1,20 @@
 use chrono::{DateTime, Duration, Utc};
+use futures::future::join_all;
 
 use crate::config::{DEFAULT_DB_FILENAME, MACRO_REGIME_SYMBOL};
-use crate::db::repo::{RetailChatterRecord, TextEvidenceRecord, TickerRecord};
+use crate::db::repo::{
+    MacroSeriesObservationRecord, RetailChatterRecord, TextEvidenceRecord, TickerRecord,
+};
 use crate::error::{Result, SourceErrorRecord};
 use crate::sources::{
-    apewisdom, cftc, clean_snippet, edgar, finnhub, finra, kalshi, polymarket, social, wikipedia,
+    apewisdom, cftc, clean_snippet, edgar, finnhub, finra, fred, kalshi, polymarket, social,
+    wikipedia,
 };
 use crate::stats::{MetricStatus, compute_cftc_cot_stats, compute_wiki_stats};
 
 use super::{
-    CvcService, EvidenceItem, MacroRegimeReport, SyncStatusReport, UNTRUSTED_TEXT_BOUNDARY,
-    normalize_symbol,
+    CvcService, EvidenceItem, FredSeriesSummary, MacroRegimeReport, SyncStatusReport,
+    UNTRUSTED_TEXT_BOUNDARY, normalize_symbol, rank_and_dedupe_candidates, summarize_fred_series,
 };
 
 impl CvcService {
@@ -29,9 +33,9 @@ impl CvcService {
             self.db.upsert_ticker(&rec).await?;
         }
 
-        let (poly_res, kalshi_res, gnews_res, cot_results) = tokio::join!(
-            polymarket::search_markets(&self.clients, &self.db, "Fed recession inflation", 8),
-            kalshi::search_markets(&self.clients, &self.db, "KXFED", 8),
+        let (poly_res, kalshi_res, gnews_res, cot_results, fred_results) = tokio::join!(
+            polymarket::search_macro_markets(&self.clients, &self.db),
+            kalshi::search_macro_markets(&self.clients, &self.db),
             social::fetch_google_news_rss(
                 &self.clients,
                 &self.db,
@@ -40,29 +44,69 @@ impl CvcService {
                 force_refresh,
             ),
             async {
-                let mut res = Vec::with_capacity(cftc::MACRO_COT_CONTRACTS.len());
-                for (code, name) in cftc::MACRO_COT_CONTRACTS {
-                    let r = cftc::fetch_cftc_cot(&self.clients, &self.db, code, force_refresh).await;
-                    res.push((*code, *name, r));
-                }
-                res
+                join_all(
+                    cftc::MACRO_COT_CONTRACTS
+                        .iter()
+                        .map(|(code, name)| async move {
+                            let result =
+                                cftc::fetch_cftc_cot(&self.clients, &self.db, code, force_refresh)
+                                    .await;
+                            (*code, *name, result)
+                        }),
+                )
+                .await
+            },
+            async {
+                join_all(fred::MACRO_FRED_SERIES.iter().map(|spec| async move {
+                    let result = fred::fetch_fred_series(
+                        &self.clients,
+                        &self.db,
+                        spec.id,
+                        self.config.fred_api_key.as_deref(),
+                        force_refresh,
+                    )
+                    .await;
+                    (spec, result)
+                }))
+                .await
             }
         );
 
-        let polymarket_macro = match poly_res {
+        let mut polymarket_macro = match poly_res {
             Ok(list) => list,
             Err(e) => {
                 errors.push(SourceErrorRecord::new("polymarket", e.to_string()));
                 Vec::new()
             }
         };
-        let kalshi_macro = match kalshi_res {
+        let mut kalshi_macro = match kalshi_res {
             Ok(list) => list,
             Err(e) => {
                 errors.push(SourceErrorRecord::new("kalshi", e.to_string()));
                 Vec::new()
             }
         };
+        let combined = polymarket_macro
+            .drain(..)
+            .chain(kalshi_macro.drain(..))
+            .collect::<Vec<_>>();
+        for (category, _) in polymarket::MACRO_MARKET_CATEGORIES {
+            let candidates = combined
+                .iter()
+                .filter(|item| item.matched_query.as_deref() == Some(*category))
+                .cloned()
+                .map(|item| (0, item))
+                .collect();
+            for item in
+                rank_and_dedupe_candidates(candidates, polymarket::MACRO_MARKETS_PER_CATEGORY)
+            {
+                if item.venue == "polymarket" {
+                    polymarket_macro.push(item);
+                } else {
+                    kalshi_macro.push(item);
+                }
+            }
+        }
         self.persist_text_items("google_news", gnews_res, &mut errors)
             .await;
 
@@ -91,6 +135,9 @@ impl CvcService {
             }
         }
 
+        let (fred_macro, fred_errors) = self.aggregate_fred_results(fred_results).await;
+        errors.extend(fred_errors);
+
         let raw_headlines = self
             .db
             .get_recent_text_evidence(macro_symbol, &["google_news"], 8)
@@ -100,17 +147,71 @@ impl CvcService {
         if self.config.finnhub_api_key.is_none() {
             inactive.push("finnhub (set FINNHUB_API_KEY for analyst ratings, earnings forecasts/surprises, quotes, valuation ratios/5y multiples, and company news)");
         }
+        if self.config.fred_api_key.is_none() {
+            inactive.push("fred (set FRED_API_KEY for rates, credit, inflation, labor, financial conditions, and liquidity indicators)");
+        }
 
         Ok(MacroRegimeReport {
             as_of_utc: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             polymarket_macro,
             kalshi_macro,
             cftc_macro_cot,
+            fred_macro,
             trust_boundary: UNTRUSTED_TEXT_BOUNDARY.to_string(),
             macro_headlines: to_evidence_items(raw_headlines),
             source_errors: errors,
             optional_enhancers_inactive: inactive,
         })
+    }
+
+    #[doc(hidden)]
+    pub async fn aggregate_fred_results(
+        &self,
+        results: Vec<(
+            &fred::FredSeriesSpec,
+            Result<Option<Vec<MacroSeriesObservationRecord>>>,
+        )>,
+    ) -> (Vec<FredSeriesSummary>, Vec<SourceErrorRecord>) {
+        let mut summaries = Vec::new();
+        let mut errors = Vec::new();
+        if self.config.fred_api_key.is_none() {
+            errors.push(SourceErrorRecord::new(
+                "fred",
+                "FRED_API_KEY not configured; FRED indicators skipped",
+            ));
+        }
+        let since = (Utc::now().date_naive() - Duration::days(400))
+            .format("%Y-%m-%d")
+            .to_string();
+        for (spec, result) in results {
+            match result {
+                Ok(Some(rows)) => {
+                    if let Err(e) = self.db.upsert_macro_series_observations(&rows).await {
+                        errors.push(SourceErrorRecord::new(
+                            format!("fred:{}", spec.id),
+                            format!("failed persisting observations: {e}"),
+                        ));
+                    }
+                }
+                Ok(None) => continue,
+                Err(e) => errors.push(SourceErrorRecord::new(
+                    format!("fred:{}", spec.id),
+                    format!("fetch failed; using cached observations when available: {e}"),
+                )),
+            }
+            match self.db.get_macro_series_observations(spec.id, &since).await {
+                Ok(rows) => {
+                    if let Some(summary) = summarize_fred_series(spec, &rows) {
+                        summaries.push(summary);
+                    }
+                }
+                Err(e) => errors.push(SourceErrorRecord::new(
+                    format!("fred:{}", spec.id),
+                    format!("failed reading cached observations: {e}"),
+                )),
+            }
+        }
+        (summaries, errors)
     }
 
     pub async fn sync_and_status(
@@ -143,8 +244,10 @@ impl CvcService {
                         .await
                     {
                         errors.push(SourceErrorRecord::new("finnhub_calendar", e.to_string()));
-                    } else if let Err(e) =
-                        self.db.prune_old_eps_snapshots(&cal_data.prune_before).await
+                    } else if let Err(e) = self
+                        .db
+                        .prune_old_eps_snapshots(&cal_data.prune_before)
+                        .await
                     {
                         tracing::warn!(error = %e, "failed pruning old EPS estimate snapshots");
                     }
@@ -228,9 +331,8 @@ impl CvcService {
     }
 
     async fn sync_and_persist_finra(&self, symbols: &[String], force_refresh: bool) -> Result<()> {
-        let rows =
-            finra::fetch_finra_short_volume(&self.clients, &self.db, symbols, force_refresh)
-                .await?;
+        let rows = finra::fetch_finra_short_volume(&self.clients, &self.db, symbols, force_refresh)
+            .await?;
         if !rows.is_empty() {
             let batch: Vec<(String, String, f64, f64, f64)> = rows
                 .into_iter()
@@ -276,13 +378,9 @@ impl CvcService {
                 let Some(slug) = &ticker.wiki_slug else {
                     return None;
                 };
-                let pv_res = wikipedia::fetch_wiki_pageviews(
-                    &self.clients,
-                    &self.db,
-                    slug,
-                    force_refresh,
-                )
-                .await;
+                let pv_res =
+                    wikipedia::fetch_wiki_pageviews(&self.clients, &self.db, slug, force_refresh)
+                        .await;
                 if let Ok(ref points) = pv_res {
                     if let Err(e) = self.db.upsert_wiki_views(&ticker.symbol, points).await {
                         return Some(Err(e));
@@ -370,12 +468,7 @@ impl CvcService {
                 &gnews_query,
                 force_refresh,
             ),
-            social::fetch_yahoo_finance_rss(
-                &self.clients,
-                &self.db,
-                &ticker.symbol,
-                force_refresh,
-            ),
+            social::fetch_yahoo_finance_rss(&self.clients, &self.db, &ticker.symbol, force_refresh,),
             async {
                 if enable_sa {
                     Some(
@@ -592,7 +685,8 @@ mod tests {
     async fn persist_helpers_and_cached_sync_write_domain_tables() {
         let db = Db::open_in_memory().await.unwrap();
         let cfg = AppConfig::default();
-        let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
+        let svc =
+            CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
         let now = Utc::now().timestamp();
         let today = Utc::now().format("%Y-%m-%d").to_string();
 
@@ -833,7 +927,9 @@ mod tests {
             let ymd_compact = day.format("%Y%m%d").to_string();
             let cache_key = format!("finra:cnms:{ymd_compact}");
             let body = if offset == 0 {
-                format!("Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market\n{ymd_compact}|ACME|400|0|1000|Q\n")
+                format!(
+                    "Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market\n{ymd_compact}|ACME|400|0|1000|Q\n"
+                )
             } else {
                 "__HOLIDAY__".to_string()
             };

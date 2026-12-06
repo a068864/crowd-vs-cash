@@ -50,7 +50,9 @@ pub(super) async fn load_series_catalog(
     clients: &SourceClients,
     db: &Db,
 ) -> Result<Vec<KalshiSeriesEntry>> {
-    if let Some(hit) = clients.cache_get(db, SERIES_CATALOG_CACHE_KEY, false).await?
+    if let Some(hit) = clients
+        .cache_get(db, SERIES_CATALOG_CACHE_KEY, false)
+        .await?
         && let Ok(entries) = serde_json::from_str::<Vec<KalshiSeriesEntry>>(&hit.body_text)
     {
         return Ok(entries);
@@ -62,7 +64,9 @@ pub(super) async fn load_series_catalog(
         .await;
 
     // Double-check cache after acquiring lock so concurrent queries share one refresh.
-    if let Some(hit) = clients.cache_get(db, SERIES_CATALOG_CACHE_KEY, false).await?
+    if let Some(hit) = clients
+        .cache_get(db, SERIES_CATALOG_CACHE_KEY, false)
+        .await?
         && let Ok(entries) = serde_json::from_str::<Vec<KalshiSeriesEntry>>(&hit.body_text)
     {
         return Ok(entries);
@@ -116,7 +120,9 @@ pub(super) async fn load_series_catalog(
     }
 
     if !any_ok {
-        if let Some(stale) = clients.cache_get(db, SERIES_CATALOG_CACHE_KEY, true).await?
+        if let Some(stale) = clients
+            .cache_get(db, SERIES_CATALOG_CACHE_KEY, true)
+            .await?
             && let Ok(entries) = serde_json::from_str::<Vec<KalshiSeriesEntry>>(&stale.body_text)
         {
             return Ok(entries);
@@ -229,4 +235,32 @@ pub fn match_series_entries(
     });
     matched.truncate(max_series);
     matched
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KalshiSeriesEntry, SERIES_CATALOG_CACHE_KEY, load_series_catalog};
+    use crate::config::AppConfig;
+    use crate::db::Db;
+    use crate::sources::SourceClients;
+
+    #[tokio::test]
+    async fn fresh_series_catalog_is_reused_without_a_refresh_flag() {
+        let db = Db::open_in_memory().await.unwrap();
+        let clients = SourceClients::new(&AppConfig::default()).unwrap();
+        let cached = serde_json::to_string(&[KalshiSeriesEntry {
+            ticker: "KXFED".to_string(),
+            title: "Fed rates".to_string(),
+            tags: Vec::new(),
+            volume: Some(100.0),
+        }])
+        .unwrap();
+        db.cache_put(SERIES_CATALOG_CACHE_KEY, &cached, 3_600)
+            .await
+            .unwrap();
+
+        let entries = load_series_catalog(&clients, &db).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].ticker, "KXFED");
+    }
 }

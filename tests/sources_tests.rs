@@ -4,7 +4,7 @@ use chrono::{Months, Utc};
 use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{AnalystRecommendationRecord, CftcCotRecord};
 use crowd_vs_cash::sources::{
-    apewisdom, cftc, clean_snippet, edgar, finnhub, finra, kalshi, normalize_headline_tokens,
+    apewisdom, cftc, clean_snippet, edgar, finnhub, finra, fred, kalshi, normalize_headline_tokens,
     polymarket, social, wikipedia,
 };
 use crowd_vs_cash::stats::{
@@ -138,6 +138,11 @@ fn parses_polymarket_kalshi_and_social_fixtures() {
           "outcomePrices": "[\"0.64\", \"0.36\"]",
           "clobTokenIds": "[\"111111111111111111111111\", \"222222222222222222222222\"]",
           "volumeNum": 1500000.0,
+          "bestBid": "0.62",
+          "bestAsk": "0.66",
+          "oneDayPriceChange": "-0.03",
+          "volume24hr": "24000",
+          "endDate": "2999-01-01T00:00:00Z",
           "active": true,
           "closed": false
         }]
@@ -147,6 +152,10 @@ fn parses_polymarket_kalshi_and_social_fixtures() {
     assert_eq!(p_hits.len(), 1);
     assert_eq!(p_hits[0].external_id, "111111111111111111111111");
     assert!((p_hits[0].yes_prob.unwrap() - 0.64).abs() < 1e-6);
+    assert!((p_hits[0].signals.bid_ask_spread.unwrap() - 0.04).abs() < 1e-6);
+    assert_eq!(p_hits[0].signals.price_change_24h, Some(-0.03));
+    assert_eq!(p_hits[0].signals.volume_24h, Some(24_000.0));
+    assert!(p_hits[0].signals.days_to_close.is_some());
 
     let kalshi_ev = r#"{
       "events": [{
@@ -594,6 +603,8 @@ fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
                     end_date: None,
                     url: Some("https://polymarket.com/event/nvda-price".into()),
                     matched_query: Some("NVDA".into()),
+                    signals: Default::default(),
+                    sibling_count: 0,
                 },
             ),
             (
@@ -607,6 +618,8 @@ fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
                     end_date: None,
                     url: Some("https://polymarket.com/event/china-tariffs".into()),
                     matched_query: Some("news: China tariffs".into()),
+                    signals: Default::default(),
+                    sibling_count: 0,
                 },
             ),
             (
@@ -620,6 +633,8 @@ fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
                     end_date: None,
                     url: Some("https://polymarket.com/event/china-tariffs".into()),
                     matched_query: Some("news: China tariffs".into()),
+                    signals: Default::default(),
+                    sibling_count: 0,
                 },
             ),
             (
@@ -633,6 +648,8 @@ fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
                     end_date: None,
                     url: Some("https://polymarket.com/event/nvda-board".into()),
                     matched_query: Some("Nvidia".into()),
+                    signals: Default::default(),
+                    sibling_count: 0,
                 },
             ),
         ],
@@ -841,6 +858,109 @@ fn finnhub_annual_series_is_limited_to_actual_five_year_window() {
     let series: finnhub::FinnhubMetricSeries =
         serde_json::from_str(cache.series_json.as_deref().unwrap()).unwrap();
     assert_eq!(series.pe.len(), 5);
+}
+
+#[test]
+fn macro_cftc_registry_contains_the_ten_verified_contracts() {
+    let codes: Vec<_> = cftc::MACRO_COT_CONTRACTS
+        .iter()
+        .map(|(code, _)| *code)
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            "13874A", "043602", "088691", "067651", "098662", "097741", "042601", "1170E1",
+            "085692", "239742",
+        ]
+    );
+}
+
+#[test]
+fn fred_parser_skips_missing_and_invalid_values_sorts_and_deduplicates() {
+    let body = r#"{"observations":[
+        {"date":"2025-02-01","value":"."},
+        {"date":"2025-01-08","value":"1.25"},
+        {"date":"not-a-date","value":"9"},
+        {"date":"2025-01-01","value":"1.0"},
+        {"date":"2025-01-08","value":"1.5"},
+        {"date":"2025-01-15","value":"NaN"}
+    ]}"#;
+    let rows = fred::parse_fred_observations_json(body, "T10Y2Y", 42).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].observation_date, "2025-01-01");
+    assert_eq!(rows[0].value, 1.0);
+    assert_eq!(rows[1].observation_date, "2025-01-08");
+    assert_eq!(rows[1].value, 1.5);
+    assert!(rows.iter().all(|row| row.series_id == "T10Y2Y"));
+    assert!(rows.iter().all(|row| row.fetched_at == 42));
+    assert!(fred::parse_fred_observations_json("{}", "T10Y2Y", 42).is_err());
+}
+
+#[tokio::test]
+async fn fred_missing_api_key_skips_without_an_error() {
+    let db = Db::open_in_memory().await.unwrap();
+    let cfg = crowd_vs_cash::config::AppConfig::default();
+    let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
+    let result = fred::fetch_fred_series(&clients, &db, "T10Y2Y", None, true)
+        .await
+        .unwrap();
+    assert!(result.is_none());
+}
+
+#[tokio::test]
+async fn fred_mocked_fetch_uses_json_api_and_serves_second_read_from_cache() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 4096];
+        let bytes_read = stream.read(&mut request).unwrap();
+        let request = String::from_utf8_lossy(&request[..bytes_read]).into_owned();
+        let body = r#"{"observations":[
+            {"realtime_start":"2025-01-10","realtime_end":"2025-01-10","date":"2025-01-01","value":"0.25"},
+            {"realtime_start":"2025-01-10","realtime_end":"2025-01-10","date":"2025-01-08","value":"0.50"},
+            {"realtime_start":"2025-01-10","realtime_end":"2025-01-10","date":"2025-01-09","value":"."}
+        ]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        request
+    });
+
+    let db = Db::open_in_memory().await.unwrap();
+    let cfg = crowd_vs_cash::config::AppConfig::default();
+    let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
+    let base = format!("http://{address}/fred");
+    let first = fred::fetch_fred_series_with_base(&clients, &db, &base, "T10Y2Y", "test-key", true)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[1].value, 0.50);
+
+    let second =
+        fred::fetch_fred_series_with_base(&clients, &db, &base, "T10Y2Y", "test-key", false)
+            .await
+            .unwrap();
+    assert_eq!(second.len(), 2);
+    assert!(
+        db.cache_get("fred:observations:T10Y2Y:v1", false)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let request = server.join().unwrap();
+    assert!(request.starts_with("GET /fred/series/observations?"));
+    assert!(request.contains("series_id=T10Y2Y"));
+    assert!(request.contains("api_key=test-key"));
+    assert!(request.contains("file_type=json"));
+    assert!(request.contains("observation_start="));
+    assert!(request.contains("sort_order=asc"));
 }
 
 #[tokio::test]

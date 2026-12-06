@@ -22,12 +22,67 @@ pub(super) struct MarketDiscoveryOpts<'a> {
     pub fetch_news_if_empty: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct MarketSearchOptions {
+    pub sort: String,
+    pub max_per_event: usize,
+    pub extreme: Option<f64>,
+    pub min_move_24h: Option<f64>,
+    pub max_days: Option<u32>,
+    pub min_volume: Option<f64>,
+    pub min_volume_24h: Option<f64>,
+    pub max_spread: Option<f64>,
+    pub no_cache: bool,
+}
+
+impl Default for MarketSearchOptions {
+    fn default() -> Self {
+        Self {
+            sort: "volume".to_string(),
+            max_per_event: 1,
+            extreme: None,
+            min_move_24h: None,
+            max_days: None,
+            min_volume: None,
+            min_volume_24h: None,
+            max_spread: None,
+            no_cache: false,
+        }
+    }
+}
+
+impl MarketSearchOptions {
+    fn cache_ttl_secs(&self) -> i64 {
+        if matches!(self.sort.as_str(), "volume-24h" | "price-change-24h") {
+            60
+        } else {
+            10 * 60
+        }
+    }
+}
+
 impl CvcService {
     pub async fn search_prediction_markets(
         &self,
         query: &str,
         venue: &str,
         limit: usize,
+    ) -> Result<(Vec<PredictionMarketCandidate>, Vec<SourceErrorRecord>)> {
+        self.search_prediction_markets_with_options(
+            query,
+            venue,
+            limit,
+            MarketSearchOptions::default(),
+        )
+        .await
+    }
+
+    pub async fn search_prediction_markets_with_options(
+        &self,
+        query: &str,
+        venue: &str,
+        limit: usize,
+        options: MarketSearchOptions,
     ) -> Result<(Vec<PredictionMarketCandidate>, Vec<SourceErrorRecord>)> {
         let venue_low = venue.trim().to_lowercase();
         if !matches!(venue_low.as_str(), "" | "all" | "polymarket" | "kalshi") {
@@ -36,10 +91,12 @@ impl CvcService {
             )));
         }
         let limit = limit.clamp(1, 30);
+        let fetch_limit = limit.saturating_mul(8).max(100);
+        let ttl_secs = options.cache_ttl_secs();
 
         if let Some((symbol, company_name)) = self.resolve_query_as_ticker(query).await {
             let (out, errors) = self
-                .discover_ticker_prediction_markets(
+                .discover_ticker_prediction_markets_with_options(
                     &symbol,
                     &company_name,
                     MarketDiscoveryOpts {
@@ -49,6 +106,7 @@ impl CvcService {
                         max_news_queries: 3,
                         fetch_news_if_empty: true,
                     },
+                    &options,
                 )
                 .await;
             return Ok((out, errors));
@@ -63,14 +121,34 @@ impl CvcService {
         let (poly_res, kalshi_res) = tokio::join!(
             async {
                 if want_poly {
-                    Some(polymarket::search_markets(&self.clients, &self.db, query, limit).await)
+                    Some(
+                        polymarket::search_markets_with_cache(
+                            &self.clients,
+                            &self.db,
+                            query,
+                            fetch_limit,
+                            ttl_secs,
+                            options.no_cache,
+                        )
+                        .await,
+                    )
                 } else {
                     None
                 }
             },
             async {
                 if want_kalshi {
-                    Some(kalshi::search_markets(&self.clients, &self.db, query, limit).await)
+                    Some(
+                        kalshi::search_markets_with_cache(
+                            &self.clients,
+                            &self.db,
+                            query,
+                            fetch_limit,
+                            ttl_secs,
+                            options.no_cache,
+                        )
+                        .await,
+                    )
                 } else {
                     None
                 }
@@ -90,14 +168,14 @@ impl CvcService {
             }
         }
 
-        out.sort_by(|a, b| {
-            b.volume_usd
-                .unwrap_or(0.0)
-                .partial_cmp(&a.volume_usd.unwrap_or(0.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        out.truncate(limit);
-        Ok((out, errors))
+        out.retain(|candidate| market_matches_filters(candidate, &options));
+        let markets = rank_and_dedupe_candidates_by(
+            out.into_iter().map(|candidate| (0, candidate)).collect(),
+            limit,
+            &options.sort,
+            options.max_per_event,
+        );
+        Ok((markets, errors))
     }
 
     async fn resolve_query_as_ticker(&self, query: &str) -> Option<(String, String)> {
@@ -142,6 +220,22 @@ impl CvcService {
         symbol: &str,
         company_name: &str,
         opts: MarketDiscoveryOpts<'_>,
+    ) -> (Vec<PredictionMarketCandidate>, Vec<SourceErrorRecord>) {
+        self.discover_ticker_prediction_markets_with_options(
+            symbol,
+            company_name,
+            opts,
+            &MarketSearchOptions::default(),
+        )
+        .await
+    }
+
+    async fn discover_ticker_prediction_markets_with_options(
+        &self,
+        symbol: &str,
+        company_name: &str,
+        opts: MarketDiscoveryOpts<'_>,
+        search: &MarketSearchOptions,
     ) -> (Vec<PredictionMarketCandidate>, Vec<SourceErrorRecord>) {
         let MarketDiscoveryOpts {
             venue,
@@ -252,7 +346,9 @@ impl CvcService {
             }
         }
 
-        let per_query_limit = limit.max(6);
+        let per_query_limit = limit.saturating_mul(8).max(100);
+        let ttl_secs = search.cache_ttl_secs();
+        let force_refresh = search.no_cache;
         let task_results = join_all(tasks.into_iter().map(|task| async move {
             let mut found: Vec<(u8, PredictionMarketCandidate)> = Vec::new();
             let mut errs: Vec<SourceErrorRecord> = Vec::new();
@@ -261,11 +357,13 @@ impl CvcService {
                 async {
                     if want_poly {
                         Some(
-                            polymarket::search_markets(
+                            polymarket::search_markets_with_cache(
                                 &self.clients,
                                 &self.db,
                                 &task.query,
                                 per_query_limit,
+                                ttl_secs,
+                                force_refresh,
                             )
                             .await,
                         )
@@ -276,11 +374,13 @@ impl CvcService {
                 async {
                     if want_kalshi {
                         Some(
-                            kalshi::search_markets(
+                            kalshi::search_markets_with_cache(
                                 &self.clients,
                                 &self.db,
                                 &task.query,
                                 per_query_limit,
+                                ttl_secs,
+                                force_refresh,
                             )
                             .await,
                         )
@@ -346,6 +446,9 @@ impl CvcService {
         let ranked: Vec<(u8, PredictionMarketCandidate)> = deduped
             .into_values()
             .filter(|(_, c)| {
+                if !market_matches_filters(c, search) {
+                    return false;
+                }
                 if min_volume_usd <= 0.0 {
                     return true;
                 }
@@ -353,7 +456,7 @@ impl CvcService {
             })
             .collect();
 
-        let out = rank_and_dedupe_candidates(ranked, limit);
+        let out = rank_and_dedupe_candidates_by(ranked, limit, &search.sort, search.max_per_event);
         (out, errors)
     }
 
@@ -572,45 +675,185 @@ fn validate_external_id(raw: &str) -> Result<&str> {
     Ok(value)
 }
 
-/// Ranks all merged prediction-market candidates purely by `volume_usd DESC`
-/// (tie-broken by lower tier, then `external_id`), keeping at most 1 contract per distinct event URL.
+/// Ranks candidates by lifetime volume, keeping at most one contract per event.
 pub fn rank_and_dedupe_candidates(
-    mut items: Vec<(u8, PredictionMarketCandidate)>,
+    items: Vec<(u8, PredictionMarketCandidate)>,
     limit: usize,
 ) -> Vec<PredictionMarketCandidate> {
-    items.sort_by(|(t1, a), (t2, b)| {
-        b.volume_usd
-            .unwrap_or(0.0)
-            .partial_cmp(&a.volume_usd.unwrap_or(0.0))
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| t1.cmp(t2))
+    rank_and_dedupe_candidates_by(items, limit, "volume", 1)
+}
+
+pub fn rank_and_dedupe_candidates_by(
+    mut items: Vec<(u8, PredictionMarketCandidate)>,
+    limit: usize,
+    sort: &str,
+    max_per_event: usize,
+) -> Vec<PredictionMarketCandidate> {
+    if limit == 0 || max_per_event == 0 {
+        return Vec::new();
+    }
+    items.sort_by(|(tier_a, a), (tier_b, b)| {
+        let ordering = match sort {
+            "volume-24h" => compare_desc(a.signals.volume_24h, b.signals.volume_24h),
+            "price-change-24h" => compare_desc(
+                a.signals.price_change_24h.map(f64::abs),
+                b.signals.price_change_24h.map(f64::abs),
+            ),
+            "close-time" => compare_asc(close_timestamp(a), close_timestamp(b)),
+            _ => compare_desc(a.volume_usd, b.volume_usd),
+        };
+        ordering
+            .then_with(|| tier_a.cmp(tier_b))
+            .then_with(|| a.venue.cmp(&b.venue))
             .then_with(|| a.external_id.cmp(&b.external_id))
     });
 
-    let mut seen_events: BTreeSet<String> = BTreeSet::new();
+    let mut totals: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, candidate) in &items {
+        *totals.entry(candidate_event_key(candidate)).or_default() += 1;
+    }
+    let mut selected: BTreeMap<String, usize> = BTreeMap::new();
     let mut out = Vec::new();
-    for (_, c) in items {
-        let event_key = c
-            .url
-            .as_deref()
-            .filter(|u| !u.trim().is_empty())
-            .map(|u| u.to_lowercase())
-            .unwrap_or_else(|| format!("{}:{}", c.venue, c.external_id));
-        if !seen_events.insert(event_key) {
+    for (_, candidate) in items {
+        let key = candidate_event_key(&candidate);
+        let count = selected.entry(key).or_default();
+        if *count >= max_per_event {
             continue;
         }
-        out.push(c);
+        *count += 1;
+        out.push(candidate);
         if out.len() >= limit {
             break;
         }
     }
+    for candidate in &mut out {
+        let key = candidate_event_key(candidate);
+        candidate.sibling_count = totals
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(selected.get(&key).copied().unwrap_or(0));
+    }
     out
+}
+
+fn candidate_event_key(candidate: &PredictionMarketCandidate) -> String {
+    candidate
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| url.trim_end_matches('/').to_lowercase())
+        .unwrap_or_else(|| format!("{}:{}", candidate.venue, candidate.external_id))
+}
+
+fn close_timestamp(candidate: &PredictionMarketCandidate) -> Option<i64> {
+    DateTime::parse_from_rfc3339(candidate.end_date.as_deref()?)
+        .ok()
+        .map(|date| date.timestamp())
+}
+
+fn compare_desc(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => b.total_cmp(&a),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn compare_asc(a: Option<i64>, b: Option<i64>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn market_matches_filters(
+    candidate: &PredictionMarketCandidate,
+    options: &MarketSearchOptions,
+) -> bool {
+    if let Some(threshold) = options.extreme
+        && !candidate
+            .signals
+            .implied_probability
+            .or(candidate.yes_prob)
+            .is_some_and(|probability| probability <= threshold || probability >= 1.0 - threshold)
+    {
+        return false;
+    }
+    if let Some(minimum) = options.min_move_24h
+        && !candidate
+            .signals
+            .price_change_24h
+            .is_some_and(|change| change.abs() >= minimum)
+    {
+        return false;
+    }
+    if let Some(maximum) = options.max_days
+        && !candidate
+            .signals
+            .days_to_close
+            .is_some_and(|days| days <= maximum)
+    {
+        return false;
+    }
+    if let Some(minimum) = options.min_volume
+        && !candidate.volume_usd.is_some_and(|volume| volume >= minimum)
+    {
+        return false;
+    }
+    if let Some(minimum) = options.min_volume_24h
+        && !candidate
+            .signals
+            .volume_24h
+            .is_some_and(|volume| volume >= minimum)
+    {
+        return false;
+    }
+    if let Some(maximum) = options.max_spread
+        && !candidate
+            .signals
+            .bid_ask_spread
+            .is_some_and(|spread| spread <= maximum)
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{find_snapshot_delta_pp, validate_external_id};
+    use super::{
+        MarketSearchOptions, find_snapshot_delta_pp, rank_and_dedupe_candidates_by,
+        validate_external_id,
+    };
     use crate::db::repo::PredictionSnapshotRecord;
+    use crate::sources::polymarket::{MarketSignals, PredictionMarketCandidate};
+
+    fn candidate(id: &str, event: &str) -> PredictionMarketCandidate {
+        PredictionMarketCandidate {
+            venue: "polymarket".into(),
+            external_id: id.into(),
+            title: id.into(),
+            yes_prob: None,
+            volume_usd: None,
+            end_date: None,
+            url: Some(format!("https://polymarket.com/event/{event}")),
+            matched_query: None,
+            signals: MarketSignals::default(),
+            sibling_count: 0,
+        }
+    }
+
+    fn ids(markets: &[PredictionMarketCandidate]) -> Vec<&str> {
+        markets
+            .iter()
+            .map(|market| market.external_id.as_str())
+            .collect()
+    }
 
     #[test]
     fn external_ids_reject_url_injection_and_accept_valid_contract_ids() {
@@ -637,6 +880,194 @@ mod tests {
             );
         }
         assert!(validate_external_id(&"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn every_objective_filter_excludes_missing_values_and_applies_its_threshold() {
+        let mut complete = candidate("complete", "complete");
+        complete.yes_prob = Some(0.05);
+        complete.volume_usd = Some(1_000.0);
+        complete.signals = MarketSignals {
+            implied_probability: Some(0.05),
+            bid_ask_spread: Some(0.04),
+            price_change_24h: Some(-0.08),
+            volume_24h: Some(500.0),
+            days_to_close: Some(5),
+        };
+        let missing = candidate("missing", "missing");
+        let filters = [
+            MarketSearchOptions {
+                extreme: Some(0.10),
+                ..Default::default()
+            },
+            MarketSearchOptions {
+                min_move_24h: Some(0.05),
+                ..Default::default()
+            },
+            MarketSearchOptions {
+                max_days: Some(10),
+                ..Default::default()
+            },
+            MarketSearchOptions {
+                min_volume: Some(500.0),
+                ..Default::default()
+            },
+            MarketSearchOptions {
+                min_volume_24h: Some(100.0),
+                ..Default::default()
+            },
+            MarketSearchOptions {
+                max_spread: Some(0.05),
+                ..Default::default()
+            },
+        ];
+        for options in filters {
+            assert!(super::market_matches_filters(&complete, &options));
+            assert!(!super::market_matches_filters(&missing, &options));
+        }
+
+        let mut middle = complete.clone();
+        middle.yes_prob = Some(0.50);
+        middle.signals.implied_probability = Some(0.50);
+        assert!(!super::market_matches_filters(
+            &middle,
+            &MarketSearchOptions {
+                extreme: Some(0.10),
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn objective_sorts_rank_by_the_selected_signal_and_put_none_last() {
+        let mut a = candidate("a", "a");
+        a.signals.price_change_24h = Some(0.01);
+        let mut b = candidate("b", "b");
+        b.volume_usd = Some(300.0);
+        b.end_date = Some("2027-03-01T00:00:00Z".into());
+        b.signals.volume_24h = Some(50.0);
+        b.signals.price_change_24h = Some(-0.08);
+        let mut c = candidate("c", "c");
+        c.volume_usd = Some(200.0);
+        c.end_date = Some("2027-01-01T00:00:00Z".into());
+        c.signals.volume_24h = Some(100.0);
+        let items = || vec![(0, a.clone()), (0, b.clone()), (0, c.clone())];
+
+        for (sort, expected) in [
+            ("volume", vec!["b", "c", "a"]),
+            ("volume-24h", vec!["c", "b", "a"]),
+            ("price-change-24h", vec!["b", "a", "c"]),
+            ("close-time", vec!["c", "b", "a"]),
+        ] {
+            assert_eq!(
+                ids(&rank_and_dedupe_candidates_by(items(), 10, sort, 1)),
+                expected,
+                "sort: {sort}"
+            );
+        }
+    }
+
+    #[test]
+    fn event_caps_use_active_sort_and_count_all_omitted_siblings() {
+        let mut a = candidate("a", "shared");
+        a.volume_usd = Some(300.0);
+        a.signals.volume_24h = Some(5.0);
+        let mut b = candidate("b", "shared");
+        b.volume_usd = Some(200.0);
+        b.signals.volume_24h = Some(50.0);
+        let mut c = candidate("c", "shared");
+        c.volume_usd = Some(100.0);
+        c.signals.volume_24h = Some(20.0);
+        let mut d = candidate("d", "other");
+        d.volume_usd = Some(50.0);
+        d.signals.volume_24h = Some(1.0);
+        let items = || {
+            vec![
+                (0, a.clone()),
+                (0, b.clone()),
+                (0, c.clone()),
+                (0, d.clone()),
+            ]
+        };
+
+        let capped = rank_and_dedupe_candidates_by(items(), 10, "volume", 2);
+        assert_eq!(ids(&capped), vec!["a", "b", "d"]);
+        assert_eq!(capped[0].sibling_count, 1);
+        assert_eq!(capped[1].sibling_count, 1);
+        assert_eq!(capped[2].sibling_count, 0);
+
+        let by_24h = rank_and_dedupe_candidates_by(items(), 10, "volume-24h", 1);
+        assert_eq!(ids(&by_24h), vec!["b", "d"]);
+        assert_eq!(by_24h[0].sibling_count, 2);
+
+        let limited = rank_and_dedupe_candidates_by(items(), 1, "volume", 3);
+        assert_eq!(ids(&limited), vec!["a"]);
+        assert_eq!(limited[0].sibling_count, 2);
+    }
+
+    #[tokio::test]
+    async fn small_limit_keeps_candidates_beyond_the_first_page_for_filters() {
+        use super::CvcService;
+        use crate::config::AppConfig;
+        use crate::db::Db;
+        use crate::sources::SourceClients;
+
+        let db = Db::open_in_memory().await.unwrap();
+        let config = AppConfig::default();
+        let clients = SourceClients::new(&config).unwrap();
+        let markets: Vec<_> = (1..=12)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i.to_string(),
+                    "slug": format!("fed-rates-{i}"),
+                    "question": format!("Fed rates contract {i}"),
+                    "volumeNum": if i == 9 { 1_000.0 } else { 100.0 + f64::from(i) },
+                    "volume24hr": if i <= 8 { 1.0 } else { 200.0 }
+                })
+            })
+            .collect();
+        db.cache_put(
+            "poly:search:fed rates:600",
+            &serde_json::json!({"markets": markets}).to_string(),
+            3_600,
+        )
+        .await
+        .unwrap();
+        let service = CvcService::from_parts(config, db, clients);
+
+        let (markets, errors) = service
+            .search_prediction_markets_with_options(
+                "fed rates",
+                "polymarket",
+                1,
+                MarketSearchOptions {
+                    min_volume_24h: Some(100.0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(ids(&markets), vec!["fed-rates-9"]);
+    }
+
+    #[test]
+    fn fast_signal_sorts_use_a_one_minute_cache() {
+        for (sort, ttl) in [
+            ("volume", 600),
+            ("close-time", 600),
+            ("volume-24h", 60),
+            ("price-change-24h", 60),
+        ] {
+            assert_eq!(
+                MarketSearchOptions {
+                    sort: sort.into(),
+                    ..Default::default()
+                }
+                .cache_ttl_secs(),
+                ttl
+            );
+        }
     }
 
     #[test]
