@@ -248,7 +248,7 @@ impl CvcMcpServer {
 
     #[tool(
         name = "macro_regime",
-        description = "Fetch current US macro prediction-market probabilities (Polymarket Fed/recession/inflation + Kalshi KXFED), CFTC Commitments of Traders speculative net positioning (S&P 500, 10Y Treasury, gold, crude oil) with 52-week percentiles, and recent headlines."
+        description = "Fetch the US macro dashboard: high-volume Polymarket and Kalshi contracts for rates, recession, inflation, labor, and GDP/growth; non-commercial CFTC positioning across equity indices, Treasuries, USD, JPY, volatility, metals, and energy with 4-week changes and 52-week percentiles; FRED rates, credit, inflation, labor, financial-conditions, and liquidity indicators (when FRED_API_KEY is configured); and recent headlines."
     )]
     async fn macro_regime(
         &self,

@@ -1,13 +1,16 @@
+use chrono::{Duration, NaiveDate};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::db::repo::MacroSeriesObservationRecord;
 use crate::error::SourceErrorRecord;
+use crate::sources::fred::FredSeriesSpec;
 use crate::sources::polymarket::PredictionMarketCandidate;
 use crate::stats::{
     AnalystRatingStats, CftcCotStats, CompactTable, EarningsStats, EpsRevisionStats,
     FinraShortStats, InsiderStats, MarketQuoteStats, MetricStatus, NewsVelocityStats,
     PredictionMarketsStats, RecentFilingsStats, RetailChatterStats, ScanChanges,
-    SecFundamentalsStats, ValuationStats, WikiStats,
+    SecFundamentalsStats, ValuationStats, WikiStats, empirical_percentile,
 };
 
 pub const TICKER_DOSSIER_SCHEMA: &str = "cvc.ticker_dossier";
@@ -248,11 +251,73 @@ pub struct WatchlistScanRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct FredSeriesSummary {
+    pub series_id: String,
+    pub label: String,
+    pub category: String,
+    pub unit: String,
+    pub observation_date: String,
+    pub latest_value: f64,
+    pub change_4w: Option<f64>,
+    pub percentile_52w: Option<f64>,
+}
+
+pub fn summarize_fred_series(
+    spec: &FredSeriesSpec,
+    rows: &[MacroSeriesObservationRecord],
+) -> Option<FredSeriesSummary> {
+    let mut dated: Vec<(NaiveDate, f64)> = rows
+        .iter()
+        .filter(|row| row.value.is_finite())
+        .filter_map(|row| {
+            NaiveDate::parse_from_str(&row.observation_date, "%Y-%m-%d")
+                .ok()
+                .map(|date| (date, row.value))
+        })
+        .collect();
+    dated.sort_by_key(|(date, _)| *date);
+    dated.dedup_by_key(|(date, _)| *date);
+    let (latest_date, latest_value) = dated.last().copied()?;
+
+    let target_date = latest_date - Duration::days(28);
+    let baseline_floor = target_date - Duration::days(7);
+    let change_4w = dated
+        .iter()
+        .rev()
+        .find(|(date, _)| *date <= target_date && *date >= baseline_floor)
+        .map(|(_, value)| latest_value - value);
+
+    let cutoff = latest_date - Duration::days(364);
+    let values: Vec<f64> = dated
+        .iter()
+        .filter(|(date, _)| *date >= cutoff)
+        .map(|(_, value)| *value)
+        .collect();
+    let percentile_52w = if values.len() >= 26 {
+        empirical_percentile(&values, latest_value)
+    } else {
+        None
+    };
+
+    Some(FredSeriesSummary {
+        series_id: spec.id.to_string(),
+        label: spec.label.to_string(),
+        category: spec.category.to_string(),
+        unit: spec.unit.to_string(),
+        observation_date: latest_date.format("%Y-%m-%d").to_string(),
+        latest_value,
+        change_4w,
+        percentile_52w,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct MacroRegimeReport {
     pub as_of_utc: String,
     pub polymarket_macro: Vec<PredictionMarketCandidate>,
     pub kalshi_macro: Vec<PredictionMarketCandidate>,
     pub cftc_macro_cot: Vec<CftcCotStats>,
+    pub fred_macro: Vec<FredSeriesSummary>,
     pub trust_boundary: String,
     pub macro_headlines: Vec<EvidenceItem>,
     pub source_errors: Vec<SourceErrorRecord>,

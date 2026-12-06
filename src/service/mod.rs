@@ -14,9 +14,9 @@ use crate::sources::{SourceClients, edgar, wikipedia};
 pub use dossier::build_untrusted_text_table;
 pub use markets::rank_and_dedupe_candidates;
 pub use models::{
-    AttentionDimension, EvidenceItem, MacroRegimeReport, MarketContext, NarrativeDimension,
-    SyncStatusReport, TICKER_DOSSIER_SCHEMA, TickerDossier, UNTRUSTED_TEXT_BOUNDARY,
-    UntrustedTextBlock, WatchlistScanRow,
+    AttentionDimension, EvidenceItem, FredSeriesSummary, MacroRegimeReport, MarketContext,
+    NarrativeDimension, SyncStatusReport, TICKER_DOSSIER_SCHEMA, TickerDossier,
+    UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistScanRow, summarize_fred_series,
 };
 
 #[derive(Clone)]

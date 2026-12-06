@@ -4,7 +4,9 @@ use rusqlite::params;
 use crate::db::Db;
 use crate::error::Result;
 
-use super::{CftcCotRecord, EventLinkRecord, PredictionSnapshotRecord};
+use super::{
+    CftcCotRecord, EventLinkRecord, MacroSeriesObservationRecord, PredictionSnapshotRecord,
+};
 
 impl Db {
     pub async fn upsert_event_link(
@@ -157,6 +159,73 @@ impl Db {
             }
             tx.commit()?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn upsert_macro_series_observations(
+        &self,
+        rows: &[MacroSeriesObservationRecord],
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let rows = rows.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO macro_series_observations
+                        (series_id, observation_date, value, fetched_at)
+                    VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(series_id, observation_date) DO UPDATE SET
+                        value = excluded.value,
+                        fetched_at = excluded.fetched_at
+                    "#,
+                )?;
+                for row in &rows {
+                    stmt.execute(params![
+                        row.series_id,
+                        row.observation_date,
+                        row.value,
+                        row.fetched_at,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_macro_series_observations(
+        &self,
+        series_id: &str,
+        since_date: &str,
+    ) -> Result<Vec<MacroSeriesObservationRecord>> {
+        let series_id = series_id.to_string();
+        let since_date = since_date.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT series_id, observation_date, value, fetched_at
+                FROM macro_series_observations
+                WHERE series_id = ?1 AND observation_date >= ?2
+                ORDER BY observation_date ASC
+                "#,
+            )?;
+            let rows = stmt
+                .query_map(params![series_id, since_date], |r| {
+                    Ok(MacroSeriesObservationRecord {
+                        series_id: r.get(0)?,
+                        observation_date: r.get(1)?,
+                        value: r.get(2)?,
+                        fetched_at: r.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
         })
         .await
     }

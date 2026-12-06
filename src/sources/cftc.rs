@@ -16,6 +16,12 @@ pub const MACRO_COT_CONTRACTS: &[(&str, &str)] = &[
     ("043602", "UST 10Y NOTE"),
     ("088691", "GOLD"),
     ("067651", "WTI CRUDE OIL"),
+    ("098662", "US DOLLAR INDEX"),
+    ("097741", "JAPANESE YEN"),
+    ("042601", "UST 2Y NOTE"),
+    ("1170E1", "VIX FUTURES"),
+    ("085692", "COPPER"),
+    ("239742", "E-MINI RUSSELL 2000"),
 ];
 
 #[derive(Debug, Deserialize)]

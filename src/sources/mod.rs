@@ -3,6 +3,7 @@ pub mod cftc;
 pub mod edgar;
 pub mod finnhub;
 pub mod finra;
+pub mod fred;
 pub mod kalshi;
 pub mod polymarket;
 pub mod social;
@@ -23,9 +24,9 @@ use tokio::sync::Semaphore;
 
 use crate::config::{
     AppConfig, CFTC_RATE_LIMIT_RPS, DEFAULT_HTTP_TIMEOUT_SECS, FINNHUB_RATE_LIMIT_RPM,
-    FINRA_RATE_LIMIT_RPS, KALSHI_RATE_LIMIT_RPS, MAX_FETCH_RETRIES, MAX_RETRY_AFTER_SECS,
-    POLYMARKET_RATE_LIMIT_RPS, SEC_HTTP_TIMEOUT_SECS, SEC_RATE_LIMIT_RPS, SOCIAL_RATE_LIMIT_RPS,
-    WIKI_MAX_CONCURRENT_REQUESTS, WIKI_RATE_LIMIT_RPS,
+    FINRA_RATE_LIMIT_RPS, FRED_RATE_LIMIT_RPS, KALSHI_RATE_LIMIT_RPS, MAX_FETCH_RETRIES,
+    MAX_RETRY_AFTER_SECS, POLYMARKET_RATE_LIMIT_RPS, SEC_HTTP_TIMEOUT_SECS, SEC_RATE_LIMIT_RPS,
+    SOCIAL_RATE_LIMIT_RPS, WIKI_MAX_CONCURRENT_REQUESTS, WIKI_RATE_LIMIT_RPS,
 };
 use crate::db::Db;
 use crate::error::{CvcError, Result};
@@ -78,6 +79,7 @@ pub struct SourceClients {
     pub(crate) kalshi_limiter: Arc<DirectLimiter>,
     pub(crate) social_limiter: Arc<DirectLimiter>,
     pub(crate) cftc_limiter: Arc<DirectLimiter>,
+    pub(crate) fred_limiter: Arc<DirectLimiter>,
     pub(crate) finra_limiter: Arc<DirectLimiter>,
     pub(crate) finnhub_limiter: Arc<DirectLimiter>,
 }
@@ -117,6 +119,7 @@ impl SourceClients {
             kalshi_limiter: rate_limiter(KALSHI_RATE_LIMIT_RPS, Quota::per_second)?,
             social_limiter: rate_limiter(SOCIAL_RATE_LIMIT_RPS, Quota::per_second)?,
             cftc_limiter: rate_limiter(CFTC_RATE_LIMIT_RPS, Quota::per_second)?,
+            fred_limiter: rate_limiter(FRED_RATE_LIMIT_RPS, Quota::per_second)?,
             finra_limiter: rate_limiter(FINRA_RATE_LIMIT_RPS, Quota::per_second)?,
             finnhub_limiter: rate_limiter(FINNHUB_RATE_LIMIT_RPM, Quota::per_minute)?,
         })

@@ -12,19 +12,16 @@ use crate::error::SourceErrorRecord;
 use crate::sources::SourceClients;
 
 pub use earnings::{
-    EarningsCalendarData, MarketEpsCalendarData, fetch_earnings_calendar,
-    fetch_earnings_surprises, fetch_market_earnings_calendar_snapshots,
-    parse_earnings_calendar_json, parse_earnings_surprises_json,
-    parse_market_earnings_calendar_snapshots,
+    EarningsCalendarData, MarketEpsCalendarData, fetch_earnings_calendar, fetch_earnings_surprises,
+    fetch_market_earnings_calendar_snapshots, parse_earnings_calendar_json,
+    parse_earnings_surprises_json, parse_market_earnings_calendar_snapshots,
 };
 pub use fundamentals::{
     FinnhubMetricSeries, fetch_basic_financials, fetch_profile2, fetch_quote,
     fetch_recommendations, parse_basic_financials_json, parse_profile2_json, parse_quote_json,
     parse_recommendations_json,
 };
-pub use news::{
-    fetch_company_news_90d, parse_company_news_json, parse_company_news_json_filtered,
-};
+pub use news::{fetch_company_news_90d, parse_company_news_json, parse_company_news_json_filtered};
 
 #[derive(Debug, Clone, Default)]
 pub struct FinnhubTickerData {

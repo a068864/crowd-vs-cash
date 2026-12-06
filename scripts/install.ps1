@@ -81,6 +81,8 @@ WIKI_USER_AGENT="CrowdVsCash/0.1 (https://github.com/you/crowd-vs-cash; your-ema
 # Optional free-tier enhancers (uncomment when desired)
 # Finnhub (https://finnhub.io/register): analyst ratings, earnings estimates/surprises, quotes, valuation ratios, company news
 # FINNHUB_API_KEY=""
+# FRED (https://fred.stlouisfed.org/docs/api/api_key.html): macro rates, credit, inflation, labor, financial conditions, liquidity
+# FRED_API_KEY=""
 # CVC_ENABLE_SEEKING_ALPHA=1
 "@
 [System.IO.File]::WriteAllText($EnvExample, $EnvExampleContent, [System.Text.UTF8Encoding]::new($false))

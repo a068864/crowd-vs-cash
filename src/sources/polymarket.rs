@@ -1,4 +1,5 @@
 use chrono::Utc;
+use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
@@ -9,6 +10,14 @@ const GAMMA_BASE: &str = "https://gamma-api.polymarket.com";
 const CLOB_BASE: &str = "https://clob.polymarket.com";
 const TTL_SEARCH_SECS: i64 = 10 * 60;
 const TTL_QUOTE_SECS: i64 = 15 * 60;
+
+pub const MACRO_MARKET_CATEGORIES: &[(&str, &str)] = &[
+    ("Rates", "Fed interest rates"),
+    ("Recession", "recession"),
+    ("Inflation", "inflation CPI PCE"),
+    ("Labor & Growth", "unemployment payrolls GDP growth"),
+];
+pub const MACRO_MARKETS_PER_CATEGORY: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PredictionMarketCandidate {
@@ -169,6 +178,93 @@ pub async fn search_markets(
     let mut matches = parse_gamma_events_filtered(&body, q_trim)?;
     matches.truncate(limit);
     Ok(matches)
+}
+
+pub async fn search_macro_markets(
+    clients: &SourceClients,
+    db: &Db,
+) -> Result<Vec<PredictionMarketCandidate>> {
+    let results = join_all(
+        MACRO_MARKET_CATEGORIES
+            .iter()
+            .map(|(category, query)| async move {
+                search_markets(clients, db, query, MACRO_MARKETS_PER_CATEGORY * 3)
+                    .await
+                    .map(|items| (*category, items))
+            }),
+    )
+    .await;
+
+    let mut out = Vec::new();
+    let mut any_ok = false;
+    let mut last_error = None;
+    for result in results {
+        match result {
+            Ok((category, mut items)) => {
+                any_ok = true;
+                items.retain(|item| macro_category_matches(item, category));
+                for item in &mut items {
+                    item.matched_query = Some(category.to_string());
+                }
+                items.sort_by(|a, b| {
+                    b.volume_usd
+                        .unwrap_or(0.0)
+                        .partial_cmp(&a.volume_usd.unwrap_or(0.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                items.truncate(MACRO_MARKETS_PER_CATEGORY);
+                out.extend(items);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Polymarket macro category search failed");
+                last_error = Some(e);
+            }
+        }
+    }
+    if any_ok {
+        Ok(out)
+    } else {
+        Err(last_error.unwrap_or_else(|| {
+            CvcError::source("polymarket", "all macro category searches failed")
+        }))
+    }
+}
+
+pub fn macro_category_matches(item: &PredictionMarketCandidate, category: &str) -> bool {
+    let haystack = format!("{} {}", item.title, item.external_id).to_lowercase();
+    let keywords: &[&str] = match category {
+        "Rates" => &[
+            "federal reserve",
+            "interest rate",
+            "fomc",
+            "fed rate",
+            "fed funds",
+            "federal funds",
+            "the fed",
+            "kxfed",
+        ],
+        "Recession" => &["recession", "nber", "kxrecession"],
+        "Inflation" => &[
+            "inflation",
+            "cpi",
+            "pce",
+            "consumer price",
+            "personal consumption",
+            "kxinflation",
+        ],
+        "Labor & Growth" => &[
+            "unemployment",
+            "jobless",
+            "payroll",
+            "nonfarm",
+            "employment",
+            "gdp",
+            "gross domestic product",
+            "economic growth",
+        ],
+        _ => return false,
+    };
+    keywords.iter().any(|keyword| haystack.contains(keyword))
 }
 
 /// Fetches live YES probability and historical shifts for a linked Polymarket `external_id`.

@@ -6,7 +6,10 @@ use serde::Deserialize;
 
 use crate::db::Db;
 use crate::error::{CvcError, Result};
-use crate::sources::polymarket::{MarketQuote, PredictionMarketCandidate};
+use crate::sources::polymarket::{
+    MACRO_MARKET_CATEGORIES, MACRO_MARKETS_PER_CATEGORY, MarketQuote, PredictionMarketCandidate,
+    macro_category_matches,
+};
 use crate::sources::{SourceClients, parse_source_json};
 
 use super::catalog::{MAX_SERIES_TO_FETCH, load_series_catalog, match_series_entries};
@@ -199,6 +202,50 @@ pub async fn search_markets(
     sort_candidates_by_volume_desc(&mut results);
     results.truncate(limit);
     Ok(results)
+}
+
+pub async fn search_macro_markets(
+    clients: &SourceClients,
+    db: &Db,
+) -> Result<Vec<PredictionMarketCandidate>> {
+    let results = join_all(
+        MACRO_MARKET_CATEGORIES
+            .iter()
+            .map(|(category, query)| async move {
+                search_markets(clients, db, query, MACRO_MARKETS_PER_CATEGORY * 3)
+                    .await
+                    .map(|items| (*category, items))
+            }),
+    )
+    .await;
+
+    let mut out = Vec::new();
+    let mut any_ok = false;
+    let mut last_error = None;
+    for result in results {
+        match result {
+            Ok((category, mut items)) => {
+                any_ok = true;
+                items.retain(|item| macro_category_matches(item, category));
+                for item in &mut items {
+                    item.matched_query = Some(category.to_string());
+                }
+                sort_candidates_by_volume_desc(&mut items);
+                items.truncate(MACRO_MARKETS_PER_CATEGORY);
+                out.extend(items);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Kalshi macro category search failed");
+                last_error = Some(e);
+            }
+        }
+    }
+    if any_ok {
+        Ok(out)
+    } else {
+        Err(last_error
+            .unwrap_or_else(|| CvcError::source("kalshi", "all macro category searches failed")))
+    }
 }
 
 /// Fetches live quote and 24h/7d/14d probability shifts for a Kalshi market ticker.

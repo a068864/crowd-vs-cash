@@ -102,6 +102,14 @@ pub struct CftcCotRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MacroSeriesObservationRecord {
+    pub series_id: String,
+    pub observation_date: String,
+    pub value: f64,
+    pub fetched_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarketQuoteRecord {
     pub symbol: String,
     pub source: String,

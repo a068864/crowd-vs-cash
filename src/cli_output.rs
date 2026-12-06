@@ -6,8 +6,10 @@ use serde_json::Value;
 
 use crate::db::repo::{EventLinkRecord, TickerRecord};
 use crate::error::{SourceErrorRecord, format_source_warning};
-use crate::service::{MacroRegimeReport, SyncStatusReport, TickerDossier, WatchlistScanRow};
-use crate::sources::polymarket::PredictionMarketCandidate;
+use crate::service::{
+    FredSeriesSummary, MacroRegimeReport, SyncStatusReport, TickerDossier, WatchlistScanRow,
+};
+use crate::sources::polymarket::{MACRO_MARKET_CATEGORIES, PredictionMarketCandidate};
 use crate::stats::{
     CompactTable, InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricStatus,
     PredictionMarketsStats, RecentFilingsStats, ScanChanges,
@@ -714,16 +716,33 @@ pub(crate) fn render_macro(r: &MacroRegimeReport) -> String {
     if r.polymarket_macro.is_empty() && r.kalshi_macro.is_empty() {
         writeln!(out, "  Not available — no macro markets returned.").unwrap();
     }
-    for m in r.polymarket_macro.iter().chain(&r.kalshi_macro) {
-        writeln!(out, "  {}", m.title).unwrap();
-        writeln!(
-            out,
-            "    {} · YES {} · volume {}",
-            m.venue,
-            fmt_opt_probability(m.yes_prob),
-            fmt_opt_compact_usd(m.volume_usd)
-        )
-        .unwrap();
+    for (category, _) in MACRO_MARKET_CATEGORIES {
+        let mut markets: Vec<_> = r
+            .polymarket_macro
+            .iter()
+            .chain(&r.kalshi_macro)
+            .filter(|m| m.matched_query.as_deref() == Some(*category))
+            .collect();
+        markets.sort_by(|a, b| {
+            b.volume_usd
+                .unwrap_or(0.0)
+                .total_cmp(&a.volume_usd.unwrap_or(0.0))
+        });
+        if markets.is_empty() {
+            continue;
+        }
+        writeln!(out, "  {category}").unwrap();
+        for m in markets {
+            writeln!(out, "    {}", m.title).unwrap();
+            writeln!(
+                out,
+                "      {} · YES {} · volume {}",
+                m.venue,
+                fmt_opt_probability(m.yes_prob),
+                fmt_opt_compact_usd(m.volume_usd)
+            )
+            .unwrap();
+        }
     }
 
     writeln!(
@@ -762,6 +781,35 @@ pub(crate) fn render_macro(r: &MacroRegimeReport) -> String {
                 .unwrap();
             }
             append_reason(&mut out, c.reason.as_deref());
+        }
+    }
+
+    writeln!(out, "\nMACRO INDICATORS (FRED)").unwrap();
+    if r.fred_macro.is_empty() {
+        writeln!(out, "  Not available — no FRED observations.").unwrap();
+    } else {
+        writeln!(
+            out,
+            "  {:<34} {:>12} {:>12} {:>14} {:>20}",
+            "Indicator", "Latest", "As of", "4w change", "52w percentile"
+        )
+        .unwrap();
+        let mut category = "";
+        for series in &r.fred_macro {
+            if series.category != category {
+                category = &series.category;
+                writeln!(out, "  {category}").unwrap();
+            }
+            writeln!(
+                out,
+                "  {:<34} {:>12} {:>12} {:>14} {:>20}",
+                truncate(&format!("{} ({})", series.label, series.unit), 34),
+                format_fred_latest(series),
+                series.observation_date,
+                format_fred_change(series),
+                fmt_opt_pctl_short(series.percentile_52w)
+            )
+            .unwrap();
         }
     }
 
@@ -1253,6 +1301,26 @@ fn fmt_opt_pp(value: Option<f64>) -> String {
         .filter(|v| v.is_finite())
         .map(|v| format!("{v:+.2} pp"))
         .unwrap_or_else(|| MISSING.to_string())
+}
+
+fn format_fred_latest(series: &FredSeriesSummary) -> String {
+    match series.unit.as_str() {
+        "persons" => fmt_i64(series.latest_value.round() as i64),
+        "USD bn" => format!("{:.1}", series.latest_value),
+        _ => format!("{:.2}", series.latest_value),
+    }
+}
+
+fn format_fred_change(series: &FredSeriesSummary) -> String {
+    let Some(value) = series.change_4w.filter(|value| value.is_finite()) else {
+        return MISSING.to_string();
+    };
+    match series.unit.as_str() {
+        "%" => format!("{value:+.2} pp"),
+        "persons" => format!("{:+}", value.round() as i64),
+        "USD bn" => format!("{value:+.1}"),
+        _ => format!("{value:+.2}"),
+    }
 }
 
 fn fmt_opt_probability(value: Option<f64>) -> String {
