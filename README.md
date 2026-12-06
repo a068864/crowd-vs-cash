@@ -8,11 +8,11 @@
 
 **Compare market hype against real-money positioning — right inside your AI assistant.**
 
-When everyone is excited (or terrified) about a stock, it is hard to tell whether the story is already priced in or whether insiders and traders are quietly doing the opposite. **Crowd vs. Cash** pulls free, public data from official filings, market venues, and news feeds into one clean report so your AI assistant (Antigravity, Claude Code, Gemini CLI, Codex, or Cursor) can give you a grounded, hype-vs.-reality check.
+When everyone is euphoric (or panicking) about a stock, it's hard to tell whether the story is already priced in or whether insiders and traders are quietly taking the other side. **Crowd vs. Cash** pulls free public data from official filings, market venues, and news feeds into one clean dossier so your AI assistant (Antigravity, Claude Code, Gemini CLI, Codex, or Cursor) can give you a grounded hype-vs.-reality check.
 
-* **No paid subscriptions required:** Core data sources are 100% free and need no API keys.
+* **No paid subscriptions:** Core data sources are 100% free and require no API keys.
 * **No black-box "buy/sell" scores:** You get real numbers, plain-English data-quality warnings, and zero made-up ratings.
-* **Private & local:** Everything is stored in a single database file on your own computer.
+* **Private and local:** Everything lives in a single database file on your machine.
 
 > **Note:** Crowd vs. Cash is a research tool, not financial advice.
 
@@ -24,30 +24,30 @@ Once installed, just ask in plain English:
 
 * *"Run a contrarian scan on **NVDA** — are insiders buying or selling while it's in the news?"*
 * *"Scan my watchlist and show me which stocks have unusual attention or insider buying."*
-* *"What is the current US macro mood on the Fed, inflation, and recession?"*
+* *"What's the current US macro mood on the Fed, inflation, and recession?"*
 
 ---
 
 ## What It Checks (in Plain English)
 
-For any US stock, `cvc` organizes the facts into five simple buckets:
+For any US stock, `cvc` organizes the facts into five buckets:
 
-1. **Public Attention:** How many people are looking up the company on Wikipedia compared to the past 90 days (with automatic checks to filter out non-financial spikes).
-2. **News, Velocity & Online Chatter:** Recent headlines (Yahoo Finance, Google News, Finnhub, optional Seeking Alpha) plus deduplicated 90-day news velocity (`log-MAD z`, Poisson tail, catalyst classification) and Reddit/4chan mention rank (ApeWisdom), cleaned up so your AI can spot hype, panic, or sarcasm.
-3. **Company Insiders (SEC Form 4):** What executives and board members are doing with their own money — automatically separated into **discretionary open-market buys**, **routine pre-scheduled (`10b5-1`) sales**, and **other sales**, plus whether multiple insiders acted together in clusters.
-4. **Short-Selling Activity (FINRA):** Daily off-exchange short-sale volume compared to the stock's own 90-day history.
-5. **Real-Money Prediction Markets:** Live odds and weekly shifts from **Polymarket** and **Kalshi** on events you choose to link to a stock or macro theme.
+1. **Public Attention:** Wikipedia pageviews compared against the stock's own 90-day baseline, with automatic checks to filter out non-financial spikes.
+2. **News, Velocity & Online Chatter:** Recent headlines (Yahoo Finance, Google News, Finnhub, optional Seeking Alpha), deduplicated 90-day news velocity (`log-MAD z`, Poisson tail, catalyst classification), and Reddit/4chan mention rank (ApeWisdom) — cleaned up so your AI can spot hype, panic, or sarcasm.
+3. **Company Insiders (SEC Form 4):** What executives and directors are doing with their own money, separated into **discretionary open-market buys**, **pre-scheduled (`10b5-1`) sales**, and **other sales**, plus flags when multiple insiders act together.
+4. **Short-Selling Activity (FINRA):** Daily off-exchange short-sale volume compared against the stock's 90-day history.
+5. **Real-Money Prediction Markets:** Live odds and weekly shifts from **Polymarket** and **Kalshi** on events you link to a stock or macro theme.
 
-It also pulls **company revenue & EPS** straight from official SEC filings and recent **material SEC announcements** (`8-K`, activist `13D`), plus **US macro consensus** (`cvc macro`) combining Polymarket/Kalshi Fed/recession/inflation odds with **CFTC COT** futures positioning (S&P 500, 10Y Treasury, Gold, Crude Oil).
+It also pulls **revenue and EPS** directly from official SEC filings alongside recent **material announcements** (`8-K`, activist `13D`). For the broader market, `cvc macro` combines Polymarket/Kalshi odds on the Fed, recession, and inflation with **CFTC COT** futures positioning (S&P 500, 10Y Treasury, Gold, Crude Oil).
 
 ### Built-In Data Safety Checks
 
-You don't have to guess whether a number is trustworthy. Every section carries a simple status badge:
+You don't have to guess whether a number is trustworthy. Every section carries a status badge:
 
 * **`ok`** — Enough history and clean data to interpret.
-* **`thin`** — Too little history (for example, a brand-new IPO); percentiles are hidden so you aren't misled.
-* **`suspect`** — Something looks off (for example, a broken Wikipedia link or IPO-day insider sales); the reason tells you why.
-* **`missing`** — Not available or not configured (for example, an unresolved SEC CIK or no linked prediction markets).
+* **`thin`** — Too little history (e.g., a recent IPO); percentiles are hidden so you aren't misled.
+* **`suspect`** — Something looks off (e.g., a broken Wikipedia link or IPO-day insider sales); the reason tells you why.
+* **`missing`** — Unavailable or unconfigured (e.g., an unresolved SEC CIK or no linked prediction markets).
 
 When you check the same stock again later, `cvc` automatically highlights **what changed since your last scan**.
 
@@ -57,7 +57,7 @@ When you check the same stock again later, `cvc` automatically highlights **what
 
 ### Step 1: Install `cvc`
 
-You need [Rust (`cargo`)](https://rustup.rs/) installed once on your computer. Then run the installer script:
+Make sure [Rust (`cargo`)](https://rustup.rs/) is installed, then run the installer script:
 
 **Windows (PowerShell):**
 ```powershell
@@ -69,11 +69,11 @@ You need [Rust (`cargo`)](https://rustup.rs/) installed once on your computer. T
 ./scripts/install.sh
 ```
 
-> **Windows tip:** If the installer asks for a C compiler, install either [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) or MinGW + `rustup toolchain install stable-x86_64-pc-windows-gnu` and run `cargo +stable-x86_64-pc-windows-gnu install --path .`.
+> **Windows tip:** If the installer asks for a C compiler, install either [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) or MinGW + `rustup toolchain install stable-x86_64-pc-windows-gnu`, then run `cargo +stable-x86_64-pc-windows-gnu install --path .`.
 
 ### Step 2: Add Your Contact Email (Free & Required by SEC / Wikipedia)
 
-The installer creates a config file at `~/.crowd-vs-cash/.env`. Open it in any text editor and replace the example email with your own (the SEC and Wikipedia require an email in the app name for free public access):
+The installer creates a config file at `~/.crowd-vs-cash/.env`. Open it and replace the placeholder email with your own — the SEC and Wikipedia require a contact email in the User-Agent header for free public access:
 
 ```env
 SEC_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
@@ -117,9 +117,9 @@ The installer automatically registers the plugin for **Antigravity**. For other 
 
 ## CLI Reference
 
-Every command below can be run directly in your terminal. Research commands use readable human output by default; add `--json` for the unchanged structured schemas.
+Every command below runs directly in your terminal. Research commands print readable text by default; pass `--json` for structured JSON output.
 
-For compatibility, `link`, `watch add`, and `watch remove` still emit JSON when redirected. They use human output in an interactive terminal unless `--json` is supplied. Set `NO_COLOR=1` to disable status colors. CLI errors explain how to recover; set `CVC_LOG=debug` for technical diagnostics. MCP error payloads remain unchanged.
+For scripting compatibility, `link`, `watch add`, and `watch remove` emit JSON when stdout is redirected, and human-readable text in an interactive terminal unless `--json` is passed. Set `NO_COLOR=1` to disable colors. CLI errors include recovery steps; set `CVC_LOG=debug` for technical diagnostics. MCP error payloads remain unchanged.
 
 ### Command Overview
 
@@ -132,12 +132,12 @@ For compatibility, `link`, `watch add`, and `watch remove` still emit JSON when 
 | `cvc search-markets <QUERY>` | Search live Polymarket and Kalshi prediction markets |
 | `cvc link <SYMBOL> ...` | Attach a Polymarket or Kalshi contract to a ticker |
 | `cvc sync [SYMBOLS...]` | Batch-refresh cached data for your watchlist (or specific symbols) |
-| `cvc status` | Inspect the local DB filename, cache stats, and configured headers/keys offline |
+| `cvc status` | Inspect the local DB path, cache stats, and configured headers/keys offline |
 | `cvc mcp` | Start the stdio MCP server for AI assistants |
 
 ### Client Manifests
 
-Each manifest points to the same local `cvc mcp` stdio command and is retained only for the client ecosystem that requires its filename/schema:
+Each manifest points to the same local `cvc mcp` stdio command and exists only to satisfy each client's expected filename and schema:
 
 | File | Required By |
 |---|---|
@@ -152,10 +152,10 @@ Each manifest points to the same local `cvc mcp` stdio command and is retained o
 ### Stock & Macro Research
 
 #### `cvc analyze <SYMBOL>`
-Builds a complete factual dossier for a US stock—including quote, valuation multiples, analyst ratings, EPS revisions, earnings surprises, SEC XBRL actuals, Wikipedia attention, news velocity, ApeWisdom retail chatter, FINRA short volume, SEC Form 4 insider buckets, linked or candidate prediction markets, recent SEC filings, headlines, and changes since your last scan. Filing, headline, and linked prediction-market entries include original source URLs when available. FINRA figures are short-volume share, not short interest.
+Builds a factual dossier for a US stock: quote, valuation multiples, analyst ratings, EPS revisions, earnings surprises, SEC XBRL actuals, Wikipedia attention, news velocity, ApeWisdom retail chatter, FINRA short volume, SEC Form 4 insider buckets, linked or candidate prediction markets, recent SEC filings, headlines, and changes since your last scan. Filings, headlines, and linked markets include original source URLs when available. Note that FINRA figures measure daily short-volume share, not short interest.
 
 * `--refresh` — Bypass the local cache and fetch fresh data from upstream sources.
-* `--json` — Print the full structured JSON report (`cvc.ticker_dossier`).
+* `--json` — Print the structured JSON report (`cvc.ticker_dossier`).
 
 ```bash
 cvc analyze NVDA
@@ -195,9 +195,9 @@ cvc macro --json
 #### `cvc watch <add|remove|list>`
 Manages the tickers stored in your local SQLite database.
 
-* `cvc watch add <SYMBOL> [--wiki-slug <SLUG>] [--json]` — Add or update a ticker. Use `--wiki-slug` to override Wikipedia auto-matching if a company's page title is ambiguous.
-* `cvc watch remove <SYMBOL> [--yes] [--json]` — Permanently remove a ticker and its local metrics, dossier history, market links, and related snapshots. Interactive terminals ask for confirmation; `--yes` skips it and `--json` never prompts.
-* `cvc watch list [--json]` — List all tracked tickers along with their SEC CIK and Wikipedia slug.
+* `cvc watch add <SYMBOL> [--wiki-slug <SLUG>] [--json]` — Add or update a ticker. Use `--wiki-slug` to override Wikipedia auto-matching when a company's page title is ambiguous.
+* `cvc watch remove <SYMBOL> [--yes] [--json]` — Permanently remove a ticker along with its local metrics, dossier history, market links, and snapshots. Interactive terminals ask for confirmation; `--yes` skips it, and `--json` never prompts.
+* `cvc watch list [--json]` — List all tracked tickers with their SEC CIK and Wikipedia slug.
 
 ```bash
 cvc watch add ANT --wiki-slug Anthropic
@@ -219,7 +219,7 @@ cvc search-markets "Nvidia" --venue polymarket --limit 5
 ```
 
 #### `cvc link <SYMBOL> <VENUE> <EXTERNAL_ID> <TITLE>`
-Links a Polymarket or Kalshi contract to a stock so it appears in future `cvc analyze` reports. The initial quote is fetched before the link is saved. If that request fails, the command returns an error and no link is saved; retry `cvc link`. After a link is saved, later refresh failures retain it and any cached snapshots; use `cvc analyze <SYMBOL> --refresh` to retry.
+Links a Polymarket or Kalshi contract to a stock so it appears in future `cvc analyze` reports. The initial quote is fetched before saving; if that fails, nothing is saved and you can retry `cvc link`. Once saved, future refresh failures keep the link and its cached snapshots intact — run `cvc analyze <SYMBOL> --refresh` to retry.
 
 * `--relation <RELATION>` — How the contract relates to the stock: `bullish`, `bearish`, or `macro` (default: `macro`).
 * `--json` — Output `link`, `initial_snapshot`, and `source_errors`.
@@ -233,14 +233,14 @@ cvc link NVDA polymarket <ID> "<Title>" --relation bullish
 ### Maintenance & Integration
 
 #### `cvc sync [SYMBOLS...]`
-
-Passing a symbol that is not already tracked permanently adds it to the watchlist. Use `cvc watch remove <SYMBOL>` afterwards if you only wanted an ad-hoc refresh.
-Batch-refreshes cached data for all tracked watchlist tickers—or only the specific symbols you pass—making it useful for cron jobs or scheduled updates.
+Batch-refreshes cached data for all tracked watchlist tickers — or only the symbols you specify — making it useful for cron jobs or scheduled updates. Note that passing an untracked symbol permanently adds it to your watchlist; run `cvc watch remove <SYMBOL>` afterwards if you only wanted a one-off refresh.
 
 * `[SYMBOLS...]` — Optional list of ticker symbols to sync (omit to sync the entire watchlist).
 * `--json` — Output the unchanged sync summary as JSON.
 
 Human output clearly distinguishes a complete update from one with source warnings; cached values are retained after non-fatal source failures. This command respects cache TTLs. Use `analyze --refresh` or `macro --refresh` to bypass them.
+
+Human output clearly distinguishes a clean update from one with source warnings, and cached values are kept after non-fatal source failures. `cvc sync` respects cache TTLs; use `analyze --refresh` or `macro --refresh` to bypass them.
 
 ```bash
 cvc sync
@@ -249,7 +249,7 @@ cvc sync --json
 ```
 
 #### `cvc status`
-Prints your local SQLite database filename, tracked ticker count, active/total cache entries, whether custom SEC/Wikipedia User-Agents are set, and which optional sources are active. Makes **no network calls**.
+Prints your local SQLite database path, tracked ticker count, active/total cache entries, whether custom SEC/Wikipedia User-Agents are set, and which optional sources are active. Runs completely offline with **no network calls**.
 
 * `--json` — Output status details as JSON.
 
@@ -261,7 +261,7 @@ cvc status --json
 ```
 
 #### `cvc mcp`
-Runs `cvc` as a Model Context Protocol (MCP) server over `stdio` for AI assistants. Logs are always written to `stderr` (controlled via the `CVC_LOG` environment variable, defaulting to `warn`) so `stdout` remains clean JSON-RPC.
+Runs `cvc` as a Model Context Protocol (MCP) server over `stdio` for AI assistants. Logs go to `stderr` (controlled via `CVC_LOG`, defaulting to `warn`) so `stdout` stays clean JSON-RPC.
 
 ```bash
 cvc mcp
