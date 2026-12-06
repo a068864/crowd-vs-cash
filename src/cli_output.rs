@@ -557,6 +557,27 @@ pub(crate) fn render_markets(
             fmt_opt_compact_usd(m.volume_usd)
         )
         .unwrap();
+        let mut signals = Vec::new();
+        if let Some(volume) = m.signals.volume_24h {
+            signals.push(format!("24h volume: {}", fmt_opt_compact_usd(Some(volume))));
+        }
+        if let Some(change) = m.signals.price_change_24h {
+            signals.push(format!("24h move: {:+.1}pp", change * 100.0));
+        }
+        if let Some(spread) = m.signals.bid_ask_spread
+            && spread > 0.10
+        {
+            signals.push(format!("wide spread: {:.1}pp", spread * 100.0));
+        }
+        if let Some(days) = m.signals.days_to_close {
+            signals.push(format!("closes in {days}d"));
+        }
+        if m.sibling_count > 0 {
+            signals.push(format!("+{} siblings", m.sibling_count));
+        }
+        if !signals.is_empty() {
+            writeln!(out, "   {}", signals.join(" · ")).unwrap();
+        }
         writeln!(out, "   Contract ID: {}", m.external_id).unwrap();
         if let Some(date) = &m.end_date {
             writeln!(out, "   End date: {}", fmt_timestamp(date)).unwrap();
@@ -1642,6 +1663,34 @@ mod tests {
     }
 
     #[test]
+    fn market_search_renders_objective_signals_and_omitted_siblings() {
+        let markets = [PredictionMarketCandidate {
+            venue: "polymarket".to_string(),
+            external_id: "contract-1".to_string(),
+            title: "Fed cut".to_string(),
+            yes_prob: Some(0.5),
+            volume_usd: Some(100_000.0),
+            end_date: None,
+            url: None,
+            matched_query: None,
+            signals: crate::sources::polymarket::MarketSignals {
+                implied_probability: Some(0.5),
+                bid_ask_spread: Some(0.20),
+                price_change_24h: Some(-0.003),
+                volume_24h: Some(24_000.0),
+                days_to_close: Some(25),
+            },
+            sibling_count: 2,
+        }];
+        let output = render_markets("Fed", &markets, &[]);
+        assert!(output.contains("24h volume: $24.00K"));
+        assert!(output.contains("24h move: -0.3pp"));
+        assert!(output.contains("wide spread: 20.0pp"));
+        assert!(output.contains("closes in 25d"));
+        assert!(output.contains("+2 siblings"));
+    }
+
+    #[test]
     fn command_hints_do_not_interpolate_shell_active_provider_fields() {
         let markets = [PredictionMarketCandidate {
             venue: "polymarket".to_string(),
@@ -1652,6 +1701,8 @@ mod tests {
             end_date: None,
             url: None,
             matched_query: None,
+            signals: Default::default(),
+            sibling_count: 0,
         }];
         let output = render_markets("bitcoin", &markets, &[]);
         let command = output

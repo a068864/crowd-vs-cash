@@ -12,7 +12,7 @@ use crate::error::{CvcError, Result};
 use crate::sources::{SourceClients, edgar, wikipedia};
 
 pub use dossier::build_untrusted_text_table;
-pub use markets::rank_and_dedupe_candidates;
+pub use markets::{MarketSearchOptions, rank_and_dedupe_candidates, rank_and_dedupe_candidates_by};
 pub use models::{
     AttentionDimension, EvidenceItem, FredSeriesSummary, MacroRegimeReport, MarketContext,
     NarrativeDimension, SyncStatusReport, TICKER_DOSSIER_SCHEMA, TickerDossier,

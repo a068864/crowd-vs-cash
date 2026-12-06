@@ -8,7 +8,7 @@ use crate::sources::{FetchSpec, SourceClients};
 pub use catalog::{KalshiSeriesEntry, match_series_entries, parse_kalshi_series_json};
 pub use markets::{
     fetch_market_quote, parse_kalshi_candle_deltas, parse_kalshi_events_filtered,
-    parse_kalshi_markets_json, search_macro_markets, search_markets,
+    parse_kalshi_markets_json, search_macro_markets, search_markets, search_markets_with_cache,
 };
 
 const KALSHI_PRIMARY: &str = "https://api.elections.kalshi.com/trade-api/v2";

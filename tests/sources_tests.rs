@@ -138,6 +138,11 @@ fn parses_polymarket_kalshi_and_social_fixtures() {
           "outcomePrices": "[\"0.64\", \"0.36\"]",
           "clobTokenIds": "[\"111111111111111111111111\", \"222222222222222222222222\"]",
           "volumeNum": 1500000.0,
+          "bestBid": "0.62",
+          "bestAsk": "0.66",
+          "oneDayPriceChange": "-0.03",
+          "volume24hr": "24000",
+          "endDate": "2999-01-01T00:00:00Z",
           "active": true,
           "closed": false
         }]
@@ -147,6 +152,10 @@ fn parses_polymarket_kalshi_and_social_fixtures() {
     assert_eq!(p_hits.len(), 1);
     assert_eq!(p_hits[0].external_id, "111111111111111111111111");
     assert!((p_hits[0].yes_prob.unwrap() - 0.64).abs() < 1e-6);
+    assert!((p_hits[0].signals.bid_ask_spread.unwrap() - 0.04).abs() < 1e-6);
+    assert_eq!(p_hits[0].signals.price_change_24h, Some(-0.03));
+    assert_eq!(p_hits[0].signals.volume_24h, Some(24_000.0));
+    assert!(p_hits[0].signals.days_to_close.is_some());
 
     let kalshi_ev = r#"{
       "events": [{
@@ -595,6 +604,8 @@ fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
             end_date: None,
             url: None,
             matched_query: Some("Nvidia".into()),
+            signals: Default::default(),
+            sibling_count: 0,
         }],
         5,
     );
@@ -622,6 +633,8 @@ fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
                     end_date: None,
                     url: Some("https://polymarket.com/event/nvda-price".into()),
                     matched_query: Some("NVDA".into()),
+                    signals: Default::default(),
+                    sibling_count: 0,
                 },
             ),
             (
@@ -635,6 +648,8 @@ fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
                     end_date: None,
                     url: Some("https://polymarket.com/event/china-tariffs".into()),
                     matched_query: Some("news: China tariffs".into()),
+                    signals: Default::default(),
+                    sibling_count: 0,
                 },
             ),
             (
@@ -648,6 +663,8 @@ fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
                     end_date: None,
                     url: Some("https://polymarket.com/event/china-tariffs".into()),
                     matched_query: Some("news: China tariffs".into()),
+                    signals: Default::default(),
+                    sibling_count: 0,
                 },
             ),
             (
@@ -661,6 +678,8 @@ fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
                     end_date: None,
                     url: Some("https://polymarket.com/event/nvda-board".into()),
                     matched_query: Some("Nvidia".into()),
+                    signals: Default::default(),
+                    sibling_count: 0,
                 },
             ),
         ],

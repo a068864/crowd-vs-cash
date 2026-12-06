@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,20 @@ pub const MACRO_MARKET_CATEGORIES: &[(&str, &str)] = &[
 ];
 pub const MACRO_MARKETS_PER_CATEGORY: usize = 3;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MarketSignals {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub implied_probability: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bid_ask_spread: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_change_24h: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_24h: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days_to_close: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PredictionMarketCandidate {
     pub venue: String,
@@ -34,6 +48,10 @@ pub struct PredictionMarketCandidate {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_query: Option<String>,
+    #[serde(default)]
+    pub signals: MarketSignals,
+    #[serde(default)]
+    pub sibling_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +96,8 @@ struct GammaMarket {
     best_bid: Option<serde_json::Value>,
     best_ask: Option<serde_json::Value>,
     spread: Option<serde_json::Value>,
+    one_day_price_change: Option<serde_json::Value>,
+    volume24hr: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,10 +129,21 @@ pub async fn search_markets(
     query: &str,
     limit: usize,
 ) -> Result<Vec<PredictionMarketCandidate>> {
+    search_markets_with_cache(clients, db, query, limit, TTL_SEARCH_SECS, false).await
+}
+
+pub async fn search_markets_with_cache(
+    clients: &SourceClients,
+    db: &Db,
+    query: &str,
+    limit: usize,
+    ttl_secs: i64,
+    force_refresh: bool,
+) -> Result<Vec<PredictionMarketCandidate>> {
     let q_trim = query.trim();
     let encoded = urlencoding::encode(q_trim);
     let search_url = format!("{GAMMA_BASE}/public-search?q={encoded}&limit_per_type=15");
-    let cache_key = format!("poly:search:{}", q_trim.to_lowercase());
+    let cache_key = format!("poly:search:{}:{ttl_secs}", q_trim.to_lowercase());
 
     let search_res = clients
         .cached_get(
@@ -123,8 +154,8 @@ pub async fn search_markets(
                 "polymarket",
                 &cache_key,
                 &search_url,
-                TTL_SEARCH_SECS,
-                false,
+                ttl_secs,
+                force_refresh,
             ),
             |body| {
                 let value: serde_json::Value =
@@ -159,6 +190,7 @@ pub async fn search_markets(
     let fallback_url = format!(
         "{GAMMA_BASE}/events?active=true&closed=false&order=volume24hr&ascending=false&limit=100"
     );
+    let fallback_key = format!("poly:top_active_events:{ttl_secs}");
     let (body, _) = clients
         .cached_get(
             db,
@@ -166,10 +198,10 @@ pub async fn search_markets(
             Some(&clients.poly_limiter),
             FetchSpec::new(
                 "polymarket",
-                "poly:top_active_events",
+                &fallback_key,
                 &fallback_url,
-                TTL_SEARCH_SECS,
-                false,
+                ttl_secs,
+                force_refresh,
             ),
             |body| parse_gamma_events_filtered(body, q_trim).map(|_| ()),
         )
@@ -653,16 +685,37 @@ fn market_to_candidate(
     let external_id = extract_first_string(&m.clob_token_ids)
         .or_else(|| m.slug.clone())
         .or_else(|| m.id.clone())?;
+    let event_slug = event_slug.or_else(|| {
+        m.events
+            .as_ref()?
+            .iter()
+            .find_map(|event| event.slug.as_deref())
+    });
     let url = polymarket_event_url(event_slug, m.slug.as_deref());
+    let yes_prob = extract_yes_prob(&m.outcome_prices).map(crate::stats::round4);
+    let spread = parse_json_f64(m.spread.as_ref()).or_else(|| {
+        let bid = parse_json_f64(m.best_bid.as_ref())?;
+        let ask = parse_json_f64(m.best_ask.as_ref())?;
+        Some(ask - bid).filter(|value| *value >= 0.0)
+    });
+    let signals = MarketSignals {
+        implied_probability: yes_prob,
+        bid_ask_spread: spread,
+        price_change_24h: parse_json_f64(m.one_day_price_change.as_ref()),
+        volume_24h: parse_json_f64(m.volume24hr.as_ref()),
+        days_to_close: days_to_close(m.end_date.as_deref()),
+    };
     Some(PredictionMarketCandidate {
         venue: "polymarket".to_string(),
         external_id,
         title,
-        yes_prob: extract_yes_prob(&m.outcome_prices).map(crate::stats::round4),
+        yes_prob,
         volume_usd: extract_volume(&m).map(crate::stats::round2),
         end_date: m.end_date,
         url,
         matched_query: None,
+        signals,
+        sibling_count: 0,
     })
 }
 
@@ -702,9 +755,23 @@ fn extract_volume(m: &GammaMarket) -> Option<f64> {
     m.volume_num.or_else(|| parse_json_f64(m.volume.as_ref()))
 }
 
+pub(crate) fn days_to_close(end_date: Option<&str>) -> Option<u32> {
+    let end = DateTime::parse_from_rfc3339(end_date?)
+        .ok()?
+        .with_timezone(&Utc);
+    let now = Utc::now();
+    if end <= now {
+        return None;
+    }
+    let days = (end - now).num_days();
+    Some(u32::try_from(days).unwrap_or(u32::MAX))
+}
+
 #[cfg(test)]
 mod delta_tests {
-    use super::{ClobHistoryPoint, nearest_prob_before, parse_gamma_market_metadata};
+    use super::{
+        ClobHistoryPoint, days_to_close, nearest_prob_before, parse_gamma_market_metadata,
+    };
 
     #[test]
     fn gamma_quote_metadata_keeps_event_url_and_supports_legacy_payloads() {
@@ -731,6 +798,42 @@ mod delta_tests {
         );
         let (_, legacy_url) = parse_gamma_market_metadata(r#"{"id":"1"}"#, "test").unwrap();
         assert!(legacy_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn fallback_cache_key_separates_search_ttls() {
+        use super::search_markets_with_cache;
+        use crate::config::AppConfig;
+        use crate::db::Db;
+        use crate::sources::SourceClients;
+
+        let db = Db::open_in_memory().await.unwrap();
+        let clients = SourceClients::new(&AppConfig::default()).unwrap();
+        db.cache_put("poly:search:fed:60", r#"{"events":[]}"#, 3_600)
+            .await
+            .unwrap();
+        db.cache_put("poly:top_active_events:{ttl_secs}", "[]", 3_600)
+            .await
+            .unwrap();
+        db.cache_put(
+            "poly:top_active_events:60",
+            r#"[{"slug":"fed","title":"Fed","markets":[{"id":"1","question":"Fed cut"}]}]"#,
+            3_600,
+        )
+        .await
+        .unwrap();
+
+        let markets = search_markets_with_cache(&clients, &db, "fed", 10, 60, false)
+            .await
+            .unwrap();
+        assert_eq!(markets.len(), 1);
+        assert_eq!(markets[0].external_id, "1");
+    }
+
+    #[test]
+    fn past_close_has_no_days_to_close() {
+        assert_eq!(days_to_close(Some("2000-01-01T00:00:00Z")), None);
+        assert!(days_to_close(Some("2999-01-01T00:00:00Z")).is_some());
     }
 
     #[test]

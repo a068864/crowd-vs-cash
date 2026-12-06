@@ -236,3 +236,31 @@ pub fn match_series_entries(
     matched.truncate(max_series);
     matched
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{KalshiSeriesEntry, SERIES_CATALOG_CACHE_KEY, load_series_catalog};
+    use crate::config::AppConfig;
+    use crate::db::Db;
+    use crate::sources::SourceClients;
+
+    #[tokio::test]
+    async fn fresh_series_catalog_is_reused_without_a_refresh_flag() {
+        let db = Db::open_in_memory().await.unwrap();
+        let clients = SourceClients::new(&AppConfig::default()).unwrap();
+        let cached = serde_json::to_string(&[KalshiSeriesEntry {
+            ticker: "KXFED".to_string(),
+            title: "Fed rates".to_string(),
+            tags: Vec::new(),
+            volume: Some(100.0),
+        }])
+        .unwrap();
+        db.cache_put(SERIES_CATALOG_CACHE_KEY, &cached, 3_600)
+            .await
+            .unwrap();
+
+        let entries = load_series_catalog(&clients, &db).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].ticker, "KXFED");
+    }
+}
