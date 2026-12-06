@@ -9,6 +9,8 @@ use crate::error::{CvcError, Result};
 use crate::sources::{FetchSpec, SourceClients, parse_source_json};
 
 const FRED_BASE: &str = "https://api.stlouisfed.org/fred";
+const CBOE_VIX_HISTORY_URL: &str =
+    "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv";
 const TTL_FRED_SECS: i64 = 6 * 3_600;
 const FRED_LOOKBACK_DAYS: i64 = 400;
 
@@ -139,8 +141,8 @@ pub const MACRO_FRED_SERIES: &[FredSeriesSpec] = &[
 ];
 
 /// FRED release IDs for major US macro catalyst releases.
+/// FOMC is intentionally omitted: FRED release 101 (target range) emits daily calendar dates, not meeting days.
 pub const FRED_MACRO_RELEASES: &[(u32, &str, &str)] = &[
-    (101, "FOMC", "FOMC Rate Decision"),
     (10, "CPI", "Consumer Price Index"),
     (50, "NFP", "Employment Situation (NFP)"),
     (54, "PCE", "Personal Income & Outlays (PCE)"),
@@ -316,4 +318,95 @@ pub fn parse_fred_release_dates_json(body: &str) -> Result<Vec<NaiveDate>> {
     dates.sort();
     dates.dedup();
     Ok(dates)
+}
+
+/// Fetches daily Spot VIX closes directly from Cboe's free historical CSV (no 1-day FRED lag).
+pub async fn fetch_cboe_vix_history(
+    clients: &SourceClients,
+    db: &Db,
+    force_refresh: bool,
+) -> Result<Vec<MacroSeriesObservationRecord>> {
+    fetch_cboe_vix_history_from_url(clients, db, CBOE_VIX_HISTORY_URL, force_refresh).await
+}
+
+#[doc(hidden)]
+pub async fn fetch_cboe_vix_history_from_url(
+    clients: &SourceClients,
+    db: &Db,
+    url: &str,
+    force_refresh: bool,
+) -> Result<Vec<MacroSeriesObservationRecord>> {
+    let cutoff = Utc::now().date_naive() - Duration::days(FRED_LOOKBACK_DAYS);
+    let now_ts = Utc::now().timestamp();
+    let (rows, _) = clients
+        .cached_get(
+            db,
+            &clients.default_http,
+            None,
+            FetchSpec::new(
+                "cboe",
+                "cboe:vix_history:v1",
+                url,
+                TTL_FRED_SECS,
+                force_refresh,
+            ),
+            |body| parse_cboe_vix_csv(body, cutoff, now_ts),
+        )
+        .await?;
+    Ok(rows)
+}
+
+/// Parses Cboe's `DATE,OPEN,HIGH,LOW,CLOSE` VIX CSV into `VIXCLS` observation records >= `cutoff`.
+pub fn parse_cboe_vix_csv(
+    body: &str,
+    cutoff: NaiveDate,
+    fetched_at: i64,
+) -> Result<Vec<MacroSeriesObservationRecord>> {
+    let mut by_date = BTreeMap::new();
+    let mut saw_header = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !saw_header && trimmed.to_ascii_uppercase().starts_with("DATE,") {
+            saw_header = true;
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split(',').collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let Ok(date) = NaiveDate::parse_from_str(cols[0].trim(), "%m/%d/%Y")
+            .or_else(|_| NaiveDate::parse_from_str(cols[0].trim(), "%Y-%m-%d"))
+        else {
+            continue;
+        };
+        if date < cutoff {
+            continue;
+        }
+        let Ok(close) = cols[4].trim().parse::<f64>() else {
+            continue;
+        };
+        if !close.is_finite() || close <= 0.0 {
+            continue;
+        }
+        let date_str = date.format("%Y-%m-%d").to_string();
+        by_date.insert(
+            date_str.clone(),
+            MacroSeriesObservationRecord {
+                series_id: "VIXCLS".to_string(),
+                observation_date: date_str,
+                value: close,
+                fetched_at,
+            },
+        );
+    }
+    if by_date.is_empty() {
+        return Err(CvcError::source(
+            "cboe",
+            "Cboe VIX CSV contained no valid recent close observations",
+        ));
+    }
+    Ok(by_date.into_values().collect())
 }

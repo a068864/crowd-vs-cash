@@ -3278,6 +3278,9 @@ fn macro_historical_diff_and_upcoming_catalyst_calendar() {
 
     let mut overrides = BTreeMap::new();
     overrides.insert("CPI".to_string(), NaiveDate::from_ymd_opt(2026, 12, 10).unwrap());
+    // Even if a daily FRED FOMC release date (Sunday) is present in overrides, FOMC must
+    // use the official Federal Reserve Day-2 decision date (2026-12-09).
+    overrides.insert("FOMC".to_string(), today);
     let catalysts = build_upcoming_macro_catalysts(today, &overrides);
     assert_eq!(catalysts.len(), 4);
     let cpi = catalysts.iter().find(|c| c.event == "CPI").unwrap();
@@ -3285,5 +3288,61 @@ fn macro_historical_diff_and_upcoming_catalyst_calendar() {
     assert_eq!(cpi.source, "fred");
     let fomc = catalysts.iter().find(|c| c.event == "FOMC").unwrap();
     assert_eq!(fomc.date, "2026-12-09");
-    assert_eq!(fomc.source, "estimated_schedule");
+    assert_eq!(fomc.days_away, 3);
+    assert_eq!(fomc.source, "fomc_schedule");
+    // NFP for Jan 2027 must shift from New Year's Day (2027-01-01) to second Friday (2027-01-08).
+    let nfp = catalysts.iter().find(|c| c.event == "NFP").unwrap();
+    assert_eq!(nfp.date, "2027-01-08");
+    assert_eq!(nfp.days_away, 33);
+    assert_eq!(nfp.source, "estimated_schedule");
+}
+
+#[test]
+fn macro_catalyst_fomc_schedule_and_nfp_holiday_shifts() {
+    use std::collections::BTreeMap;
+
+    use crowd_vs_cash::stats::{build_upcoming_macro_catalysts, is_us_federal_holiday};
+
+    let empty = BTreeMap::new();
+
+    // US federal holiday checks (actual + observed Friday/Monday rules).
+    assert!(is_us_federal_holiday(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap())); // New Year's Day (Fri)
+    assert!(is_us_federal_holiday(NaiveDate::from_ymd_opt(2026, 7, 3).unwrap())); // Jul 4 Sat -> observed Fri Jul 3
+    assert!(is_us_federal_holiday(NaiveDate::from_ymd_opt(2025, 7, 4).unwrap())); // Independence Day (Fri)
+    assert!(is_us_federal_holiday(NaiveDate::from_ymd_opt(2027, 12, 31).unwrap())); // Jan 1 2028 Sat -> observed Fri Dec 31 2027
+    assert!(!is_us_federal_holiday(NaiveDate::from_ymd_opt(2027, 1, 8).unwrap()));
+
+    // Mid-week after New Year's Day 2027 must still return Jan 8 (not skip to Feb).
+    let jan_4_2027 = NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
+    let jan_catalysts = build_upcoming_macro_catalysts(jan_4_2027, &empty);
+    let nfp_jan = jan_catalysts.iter().find(|c| c.event == "NFP").unwrap();
+    assert_eq!(nfp_jan.date, "2027-01-08");
+
+    // July 2025 (Jul 4 is Friday) and July 2026 (Jul 3 is observed Friday) shift to 2nd Friday.
+    let jul_2025 = build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2025, 6, 15).unwrap(), &empty);
+    assert_eq!(
+        jul_2025.iter().find(|c| c.event == "NFP").unwrap().date,
+        "2025-07-11"
+    );
+    let jul_2026 = build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(), &empty);
+    assert_eq!(
+        jul_2026.iter().find(|c| c.event == "NFP").unwrap().date,
+        "2026-07-10"
+    );
+
+    // Official revised 2027 FOMC calendar (June 8-9 -> Jun 9; Nov 16-17 -> Nov 17) + 2028+ fallback.
+    let may_2027 = build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2027, 5, 1).unwrap(), &empty);
+    let fomc_jun = may_2027.iter().find(|c| c.event == "FOMC").unwrap();
+    assert_eq!(fomc_jun.date, "2027-06-09");
+    assert_eq!(fomc_jun.source, "fomc_schedule");
+
+    let oct_2027 = build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2027, 10, 1).unwrap(), &empty);
+    let fomc_nov = oct_2027.iter().find(|c| c.event == "FOMC").unwrap();
+    assert_eq!(fomc_nov.date, "2027-11-17");
+    assert_eq!(fomc_nov.source, "fomc_schedule");
+
+    let feb_2028 = build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2028, 2, 1).unwrap(), &empty);
+    let fomc_extrap = feb_2028.iter().find(|c| c.event == "FOMC").unwrap();
+    assert_eq!(fomc_extrap.date, "2028-03-08");
+    assert_eq!(fomc_extrap.source, "estimated_schedule");
 }

@@ -1522,6 +1522,268 @@ fn macro_market_filter_drops_low_volume_and_distant_expiry_contracts() {
 }
 
 #[test]
+fn macro_market_filter_enforces_strict_us_only_scope() {
+    use crowd_vs_cash::sources::polymarket::{
+        MarketSignals, PredictionMarketCandidate, is_high_signal_macro_market, is_us_macro_market,
+        macro_category_matches,
+    };
+
+    let now_ts = chrono::DateTime::parse_from_rfc3339("2026-12-06T00:00:00Z")
+        .unwrap()
+        .timestamp();
+    let mk = |venue: &str, ext: &str, title: &str, url: Option<&str>| PredictionMarketCandidate {
+        venue: venue.into(),
+        external_id: ext.into(),
+        title: title.into(),
+        yes_prob: Some(0.30),
+        volume_usd: Some(75_000.0),
+        end_date: Some("2027-06-30T00:00:00Z".into()),
+        url: url.map(String::from),
+        matched_query: None,
+        signals: MarketSignals::default(),
+        sibling_count: 0,
+    };
+
+    // Foreign / global macro contracts must be rejected across all categories.
+    let foreign_cases = [
+        (
+            "Inflation",
+            mk(
+                "polymarket",
+                "will-south-african-inflation-be-greater-than-5pt0-in-2026",
+                "Will South African inflation be greater than 5.0% in 2026?",
+                Some("https://polymarket.com/event/south-africa-annual-inflation-2026"),
+            ),
+        ),
+        (
+            "Inflation",
+            mk(
+                "polymarket",
+                "will-chinas-cpi-increase",
+                "Will China’s CPI increase by 0.4% in November 2026?",
+                None,
+            ),
+        ),
+        (
+            "Inflation",
+            mk(
+                "polymarket",
+                "will-japans-core-cpi-increase",
+                "Will Japan's core CPI increase by less than or equal to 1.9% in 2026?",
+                None,
+            ),
+        ),
+        (
+            "Inflation",
+            mk(
+                "polymarket",
+                "will-the-uks-2026-inflation",
+                "Will the UK’s 2026 inflation be less than 1.0%?",
+                None,
+            ),
+        ),
+        (
+            "Inflation",
+            mk(
+                "polymarket",
+                "will-brazils-annual-inflation",
+                "Will Brazil’s Annual Inflation in 2026 be less than 3.00%?",
+                None,
+            ),
+        ),
+        (
+            "Inflation",
+            mk(
+                "polymarket",
+                "unlisted-country-inflation",
+                "Will Wakanda annual inflation exceed 5.0% in 2026?",
+                None,
+            ),
+        ),
+        (
+            "Rates",
+            mk(
+                "polymarket",
+                "ecb-rate-cut-dec-2026",
+                "Will the ECB cut interest rates in December 2026?",
+                None,
+            ),
+        ),
+        (
+            "Recession",
+            mk(
+                "polymarket",
+                "uk-recession-in-2026",
+                "UK Recession in 2026?",
+                None,
+            ),
+        ),
+        (
+            "Recession",
+            mk(
+                "kalshi",
+                "KXIMFRECESS-27",
+                "Will the IMF declare a global recession before 2027?",
+                None,
+            ),
+        ),
+        (
+            "Recession",
+            mk(
+                "kalshi",
+                "KXCANRECESSION-27",
+                "Will there be a recession in 2027?",
+                None,
+            ),
+        ),
+        (
+            "Labor & Growth",
+            mk(
+                "kalshi",
+                "KXEZGDPQOQF-26Q4",
+                "Will real GDP increase by more than 1.0% in Q4 2026?",
+                None,
+            ),
+        ),
+        (
+            "Labor & Growth",
+            mk(
+                "kalshi",
+                "CHINAUSGDP-30",
+                "Will China overtake US GDP by 2030?",
+                None,
+            ),
+        ),
+    ];
+
+    for (cat, item) in foreign_cases {
+        assert!(
+            !is_us_macro_market(&item),
+            "expected foreign market to be rejected: {}",
+            item.title
+        );
+        assert!(!is_high_signal_macro_market(&item, now_ts));
+        assert!(!macro_category_matches(&item, cat));
+    }
+
+    // Legitimate US contracts on Polymarket and Kalshi must pass.
+    let us_cases = [
+        (
+            "Rates",
+            mk(
+                "polymarket",
+                "fed-dec-2026",
+                "Will there be no change in Fed interest rates after the December 2026 meeting?",
+                None,
+            ),
+        ),
+        (
+            "Recession",
+            mk(
+                "kalshi",
+                "KXRECSSNBER-27",
+                "Will there be a recession in 2027?",
+                None,
+            ),
+        ),
+        (
+            "Inflation",
+            mk(
+                "kalshi",
+                "KXCPI-26NOV-T0.1",
+                "Will CPI rise more than 0.1% in November 2026?",
+                None,
+            ),
+        ),
+        (
+            "Inflation",
+            mk(
+                "polymarket",
+                "will-annual-inflation-be-3pt5-in-november",
+                "Will annual inflation be 3.5% in November?",
+                Some("https://polymarket.com/event/november-inflation-us-annual"),
+            ),
+        ),
+        (
+            "Inflation",
+            mk(
+                "polymarket",
+                "will-november-2026-core-cpi-mom-be-0pt2",
+                "Will November 2026 Core CPI MoM be 0.2%?",
+                Some("https://polymarket.com/event/core-cpi-mom-november-2026"),
+            ),
+        ),
+        (
+            "Labor & Growth",
+            mk(
+                "kalshi",
+                "KXGDP-26Q4-T3.5",
+                "Will **real GDP** increase by more than 3.5% in Q4 2026?",
+                None,
+            ),
+        ),
+        (
+            "Labor & Growth",
+            mk(
+                "polymarket",
+                "will-us-unemployment-reach-5pt5",
+                "Will US unemployment reach at least 5.5% in 2026?",
+                None,
+            ),
+        ),
+    ];
+
+    for (cat, item) in us_cases {
+        assert!(
+            is_us_macro_market(&item),
+            "expected US market to pass: {}",
+            item.title
+        );
+        assert!(is_high_signal_macro_market(&item, now_ts));
+        assert!(macro_category_matches(&item, cat));
+    }
+}
+
+#[test]
+fn parses_cboe_vix_csv_and_preserves_fred_observation_dates() {
+    use chrono::NaiveDate;
+    use crowd_vs_cash::service::summarize_fred_series;
+
+    let csv = "\
+DATE,OPEN,HIGH,LOW,CLOSE
+01/02/1990,17.24,17.24,17.24,17.24
+12/03/2026,18.610000,21.870000,18.060000,18.460000
+12/04/2026,21.490000,22.420000,18.980000,21.670000
+";
+    let cutoff = NaiveDate::from_ymd_opt(2025, 11, 1).unwrap();
+    let vix_rows = fred::parse_cboe_vix_csv(csv, cutoff, 1_796_568_000).unwrap();
+    assert_eq!(vix_rows.len(), 2);
+    assert_eq!(vix_rows[0].series_id, "VIXCLS");
+    assert_eq!(vix_rows[0].observation_date, "2026-12-03");
+    assert_eq!(vix_rows[1].observation_date, "2026-12-04");
+    assert!((vix_rows[1].value - 21.67).abs() < 1e-6);
+
+    // FRED observation_date must come from API `date`, never `fetched_at` or `realtime_start`.
+    let fred_json = r#"{
+        "observations": [
+            {"realtime_start": "2026-12-06", "realtime_end": "2026-12-06", "date": "2026-12-02", "value": "3.48"}
+        ]
+    }"#;
+    let fetched_on_dec_6 = chrono::DateTime::parse_from_rfc3339("2026-12-06T15:00:00Z")
+        .unwrap()
+        .timestamp();
+    let hy_rows = fred::parse_fred_observations_json(fred_json, "BAMLH0A0HYM2", fetched_on_dec_6)
+        .unwrap();
+    let hy_spec = fred::MACRO_FRED_SERIES
+        .iter()
+        .find(|s| s.id == "BAMLH0A0HYM2")
+        .unwrap();
+    let summary = summarize_fred_series(hy_spec, &hy_rows).unwrap();
+    assert_eq!(summary.observation_date, "2026-12-02");
+    assert!((summary.latest_value - 3.48).abs() < 1e-6);
+}
+
+#[test]
 fn parses_cftc_tff_and_disaggregated_and_merges_with_legacy() {
     let tff_json = r#"[
       {

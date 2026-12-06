@@ -106,14 +106,42 @@ impl CvcService {
             },
             async {
                 join_all(fred::MACRO_FRED_SERIES.iter().map(|spec| async move {
-                    let result = fred::fetch_fred_series(
-                        &self.clients,
-                        &self.db,
-                        spec.id,
-                        self.config.fred_api_key.as_deref(),
-                        force_refresh,
-                    )
-                    .await;
+                    let result = if spec.id == "VIXCLS" {
+                        // Prefer Cboe's free daily VIX CSV (no 1-day FRED lag); fall back to FRED VIXCLS.
+                        match fred::fetch_cboe_vix_history(&self.clients, &self.db, force_refresh)
+                            .await
+                        {
+                            Ok(rows) => Ok(Some(rows)),
+                            Err(cboe_err) => {
+                                tracing::warn!(
+                                    error = %cboe_err,
+                                    "Cboe VIX fetch failed; falling back to FRED VIXCLS"
+                                );
+                                match fred::fetch_fred_series(
+                                    &self.clients,
+                                    &self.db,
+                                    spec.id,
+                                    self.config.fred_api_key.as_deref(),
+                                    force_refresh,
+                                )
+                                .await
+                                {
+                                    Ok(Some(rows)) => Ok(Some(rows)),
+                                    Ok(None) => Err(cboe_err),
+                                    Err(fred_err) => Err(fred_err),
+                                }
+                            }
+                        }
+                    } else {
+                        fred::fetch_fred_series(
+                            &self.clients,
+                            &self.db,
+                            spec.id,
+                            self.config.fred_api_key.as_deref(),
+                            force_refresh,
+                        )
+                        .await
+                    };
                     (spec, result)
                 }))
                 .await

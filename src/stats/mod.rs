@@ -33,7 +33,7 @@ pub use macro_metrics::{
     DERIVED_SOFR_IORB_SPEC, MacroCatalystDate, MacroCotDiff, MacroDiffWindow, MacroHistoricalDiff,
     MacroSeriesDiff, YieldCurveState, build_upcoming_macro_catalysts, compute_copper_gold_metric,
     compute_hy_ig_spread_series, compute_macro_historical_diff, compute_net_liquidity_series,
-    compute_sofr_iorb_spread_series, compute_yield_curve_states,
+    compute_sofr_iorb_spread_series, compute_yield_curve_states, is_us_federal_holiday,
 };
 pub use markets::{
     CrossVenueMacroMarket, ImpliedFedMeetingPath, LinkedMarketStats, PredictionMarketsStats,

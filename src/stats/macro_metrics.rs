@@ -502,24 +502,33 @@ pub struct MacroCatalystDate {
     pub description: String,
     pub date: String,
     pub days_away: i64,
-    #[schemars(description = "Origin of schedule date: 'fred' or 'estimated_schedule'.")]
+    #[schemars(description = "Origin of schedule date: 'fred', 'fomc_schedule', or 'estimated_schedule'.")]
     pub source: String,
 }
 
-/// Builds the upcoming FOMC, CPI, NFP, and PCE catalyst calendar, preferring official FRED
-/// release dates when available and falling back to deterministic calendar estimates.
+/// Builds the upcoming FOMC, CPI, NFP, and PCE catalyst calendar, using the official Federal
+/// Reserve Day-2 decision calendar for FOMC and preferring official FRED release dates for
+/// CPI/NFP/PCE with US-holiday-aware deterministic fallbacks.
 pub fn build_upcoming_macro_catalysts(
     today: NaiveDate,
     fred_dates: &BTreeMap<String, NaiveDate>,
 ) -> Vec<MacroCatalystDate> {
+    let (fomc_date, fomc_source) = next_fomc_decision_date(today);
+    let mut out = Vec::with_capacity(4);
+    out.push(MacroCatalystDate {
+        event: "FOMC".to_string(),
+        description: "FOMC Rate Decision".to_string(),
+        date: fomc_date.format("%Y-%m-%d").to_string(),
+        days_away: (fomc_date - today).num_days(),
+        source: fomc_source.to_string(),
+    });
+
     let specs: &[(&str, &str, fn(NaiveDate) -> NaiveDate)] = &[
-        ("FOMC", "FOMC Rate Decision", next_estimated_fomc_date),
         ("CPI", "Consumer Price Index", next_estimated_cpi_date),
         ("NFP", "Employment Situation (NFP)", next_estimated_nfp_date),
         ("PCE", "Personal Income & Outlays (PCE)", next_estimated_pce_date),
     ];
 
-    let mut out = Vec::with_capacity(specs.len());
     for (event, desc, fallback_fn) in specs {
         let (date, source) = match fred_dates.get(*event).copied().filter(|d| *d >= today) {
             Some(d) => (d, "fred"),
@@ -537,7 +546,8 @@ pub fn build_upcoming_macro_catalysts(
     out
 }
 
-fn next_estimated_fomc_date(today: NaiveDate) -> NaiveDate {
+/// Official Federal Reserve FOMC Day-2 rate-decision dates (federalreserve.gov/monetarypolicy/fomccalendars.htm).
+fn next_fomc_decision_date(today: NaiveDate) -> (NaiveDate, &'static str) {
     const SCHEDULED_FOMC: &[(i32, u32, u32)] = &[
         (2025, 1, 29),
         (2025, 3, 19),
@@ -558,54 +568,107 @@ fn next_estimated_fomc_date(today: NaiveDate) -> NaiveDate {
         (2027, 1, 27),
         (2027, 3, 17),
         (2027, 4, 28),
-        (2027, 6, 16),
+        (2027, 6, 9),
         (2027, 7, 28),
-        (2027, 9, 22),
-        (2027, 11, 3),
-        (2027, 12, 15),
+        (2027, 9, 15),
+        // Oct 26-27, 2027 is designated a Monetary Policy Strategy Meeting (not a rate decision).
+        (2027, 11, 17),
+        (2028, 1, 26),
     ];
     for &(y, m, d) in SCHEDULED_FOMC {
         if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d)
             && dt >= today
         {
-            return dt;
+            return (dt, "fomc_schedule");
         }
     }
-    // Generic 6-week Wednesday cadence fallback beyond 2027
-    let mut candidate = NaiveDate::from_ymd_opt(2027, 12, 15).unwrap();
+    // Generic 6-week Wednesday cadence fallback beyond the published Fed schedule.
+    let mut candidate = NaiveDate::from_ymd_opt(2028, 1, 26).unwrap();
     while candidate < today {
         candidate += Duration::weeks(6);
     }
-    candidate
+    (candidate, "estimated_schedule")
+}
+
+fn estimated_nfp_for_month(year: i32, month: u32) -> NaiveDate {
+    let first_fri = nth_weekday_of_month(year, month, Weekday::Fri, 1);
+    // BLS shifts Employment Situation to the second Friday when the first Friday is a US federal holiday.
+    if is_us_federal_holiday(first_fri) {
+        first_fri + Duration::days(7)
+    } else {
+        first_fri
+    }
 }
 
 fn next_estimated_nfp_date(today: NaiveDate) -> NaiveDate {
-    let first_fri_this = nth_weekday_of_month(today.year(), today.month(), Weekday::Fri, 1);
-    if first_fri_this >= today {
-        first_fri_this
+    let this_month = estimated_nfp_for_month(today.year(), today.month());
+    if this_month >= today {
+        this_month
     } else {
         let (ny, nm) = next_month(today.year(), today.month());
-        nth_weekday_of_month(ny, nm, Weekday::Fri, 1)
+        estimated_nfp_for_month(ny, nm)
     }
 }
 
 fn next_estimated_cpi_date(today: NaiveDate) -> NaiveDate {
-    let second_wed_this = nth_weekday_of_month(today.year(), today.month(), Weekday::Wed, 2);
-    if second_wed_this >= today {
-        second_wed_this
+    let this_month = next_business_day(nth_weekday_of_month(
+        today.year(),
+        today.month(),
+        Weekday::Wed,
+        2,
+    ));
+    if this_month >= today {
+        this_month
     } else {
         let (ny, nm) = next_month(today.year(), today.month());
-        nth_weekday_of_month(ny, nm, Weekday::Wed, 2)
+        next_business_day(nth_weekday_of_month(ny, nm, Weekday::Wed, 2))
     }
 }
 
 fn next_estimated_pce_date(today: NaiveDate) -> NaiveDate {
-    let last_fri_this = last_weekday_of_month(today.year(), today.month(), Weekday::Fri);
-    if last_fri_this >= today {
-        last_fri_this
+    let this_month = next_business_day(last_weekday_of_month(
+        today.year(),
+        today.month(),
+        Weekday::Fri,
+    ));
+    if this_month >= today {
+        this_month
     } else {
         let (ny, nm) = next_month(today.year(), today.month());
-        last_weekday_of_month(ny, nm, Weekday::Fri)
+        next_business_day(last_weekday_of_month(ny, nm, Weekday::Fri))
+    }
+}
+
+fn next_business_day(mut date: NaiveDate) -> NaiveDate {
+    while matches!(date.weekday(), Weekday::Sat | Weekday::Sun) || is_us_federal_holiday(date) {
+        date += Duration::days(1);
+    }
+    date
+}
+
+/// Returns true if `date` is an observed US federal holiday (OPM rules).
+pub fn is_us_federal_holiday(date: NaiveDate) -> bool {
+    let y = date.year();
+    date == observed_fixed_holiday(y, 1, 1)
+        || date == observed_fixed_holiday(y + 1, 1, 1)
+        || date == nth_weekday_of_month(y, 1, Weekday::Mon, 3)
+        || date == nth_weekday_of_month(y, 2, Weekday::Mon, 3)
+        || date == last_weekday_of_month(y, 5, Weekday::Mon)
+        || date == observed_fixed_holiday(y, 6, 19)
+        || date == observed_fixed_holiday(y, 7, 4)
+        || date == nth_weekday_of_month(y, 9, Weekday::Mon, 1)
+        || date == nth_weekday_of_month(y, 10, Weekday::Mon, 2)
+        || date == observed_fixed_holiday(y, 11, 11)
+        || date == nth_weekday_of_month(y, 11, Weekday::Thu, 4)
+        || date == observed_fixed_holiday(y, 12, 25)
+}
+
+fn observed_fixed_holiday(year: i32, month: u32, day: u32) -> NaiveDate {
+    let dt = NaiveDate::from_ymd_opt(year, month, day).unwrap();
+    match dt.weekday() {
+        Weekday::Sat => dt - Duration::days(1),
+        Weekday::Sun => dt + Duration::days(1),
+        _ => dt,
     }
 }
 

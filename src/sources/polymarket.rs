@@ -14,9 +14,9 @@ const TTL_QUOTE_SECS: i64 = 15 * 60;
 
 pub const MACRO_MARKET_CATEGORIES: &[(&str, &str)] = &[
     ("Rates", "Fed interest rates"),
-    ("Recession", "recession"),
-    ("Inflation", "inflation CPI PCE"),
-    ("Labor & Growth", "unemployment payrolls GDP growth"),
+    ("Recession", "US recession"),
+    ("Inflation", "US inflation CPI PCE"),
+    ("Labor & Growth", "US unemployment payrolls GDP growth"),
 ];
 pub const MACRO_MARKETS_PER_CATEGORY: usize = 3;
 /// Minimum total volume (USD) required for a prediction market to appear on the default macro view.
@@ -216,8 +216,11 @@ pub async fn search_macro_markets(
     .await
 }
 
-/// Filters out low-volume or overly distant novelty contracts for the default macro dashboard.
+/// Filters out low-volume, overly distant, or non-US contracts for the default macro dashboard.
 pub fn is_high_signal_macro_market(item: &PredictionMarketCandidate, now_ts: i64) -> bool {
+    if !is_us_macro_market(item) {
+        return false;
+    }
     let Some(volume) = item.volume_usd.filter(|v| v.is_finite()) else {
         return false;
     };
@@ -243,7 +246,321 @@ pub fn is_high_signal_macro_market(item: &PredictionMarketCandidate, now_ts: i64
     true
 }
 
+/// Returns true only for US macro contracts: rejects any non-US country, region, foreign central
+/// bank, or foreign currency, and requires an explicit US macro indicator or US Kalshi series.
+pub fn is_us_macro_market(item: &PredictionMarketCandidate) -> bool {
+    let url_path = item
+        .url
+        .as_deref()
+        .map(|u| {
+            u.split_once("://")
+                .and_then(|(_, rest)| rest.split_once('/').map(|(_, p)| p))
+                .unwrap_or(u)
+        })
+        .unwrap_or("");
+    let raw = format!("{} {} {url_path}", item.title, item.external_id);
+    let normalized = normalize_geo_text(&raw);
+    let padded = format!(" {normalized} ");
+
+    const NON_US_PHRASES: &[&str] = &[
+        // Regions & global
+        "global",
+        "world",
+        "worldwide",
+        "which countries",
+        "imf",
+        "eurozone",
+        "euro area",
+        "european union",
+        "europe",
+        "european",
+        "eu",
+        "g7",
+        "g20",
+        "oecd",
+        "brics",
+        "emerging markets",
+        "latam",
+        "latin america",
+        "asia",
+        "asian",
+        // Foreign countries & demonyms
+        "south africa",
+        "south african",
+        "china",
+        "chinese",
+        "prc",
+        "uk",
+        "united kingdom",
+        "britain",
+        "british",
+        "england",
+        "canada",
+        "canadian",
+        "japan",
+        "japanese",
+        "germany",
+        "german",
+        "france",
+        "french",
+        "italy",
+        "italian",
+        "spain",
+        "spanish",
+        "brazil",
+        "brazilian",
+        "argentina",
+        "argentine",
+        "mexico",
+        "mexican",
+        "india",
+        "indian",
+        "australia",
+        "australian",
+        "new zealand",
+        "south korea",
+        "south korean",
+        "korea",
+        "korean",
+        "turkey",
+        "turkish",
+        "turkiye",
+        "russia",
+        "russian",
+        "switzerland",
+        "swiss",
+        "sweden",
+        "swedish",
+        "norway",
+        "norwegian",
+        "poland",
+        "polish",
+        "netherlands",
+        "dutch",
+        "belgium",
+        "belgian",
+        "austria",
+        "austrian",
+        "ireland",
+        "irish",
+        "portugal",
+        "portuguese",
+        "greece",
+        "greek",
+        "israel",
+        "israeli",
+        "saudi",
+        "indonesia",
+        "indonesian",
+        "thailand",
+        "thai",
+        "vietnam",
+        "vietnamese",
+        "philippines",
+        "philippine",
+        "malaysia",
+        "malaysian",
+        "singapore",
+        "taiwan",
+        "taiwanese",
+        "hong kong",
+        "colombia",
+        "colombian",
+        "chile",
+        "chilean",
+        "peru",
+        "peruvian",
+        "nigeria",
+        "nigerian",
+        "egypt",
+        "egyptian",
+        "pakistan",
+        "pakistani",
+        "ukraine",
+        "ukrainian",
+        "czech",
+        "czechia",
+        "hungary",
+        "hungarian",
+        "romania",
+        "romanian",
+        "denmark",
+        "danish",
+        "finland",
+        "finnish",
+        "iceland",
+        "venezuela",
+        "venezuelan",
+        // Foreign central banks & currencies
+        "ecb",
+        "european central bank",
+        "boe",
+        "bank of england",
+        "boj",
+        "bank of japan",
+        "pboc",
+        "rba",
+        "reserve bank of australia",
+        "rbnz",
+        "boc",
+        "bank of canada",
+        "snb",
+        "riksbank",
+        "norges bank",
+        "rbi",
+        "sarb",
+        "banxico",
+        "bcb",
+        "euro",
+        "eur",
+        "gbp",
+        "sterling",
+        "jpy",
+        "yen",
+        "cny",
+        "rmb",
+        "yuan",
+        "cad",
+        "aud",
+        "nzd",
+        "chf",
+        "zar",
+        "rand",
+        "brl",
+        "brazilian real",
+        "ars",
+        "peso",
+        "inr",
+        "rupee",
+        "krw",
+        "won",
+        "lira",
+    ];
+
+    if NON_US_PHRASES
+        .iter()
+        .any(|phrase| padded.contains(&format!(" {phrase} ")))
+    {
+        return false;
+    }
+
+    let ext_lower = item.external_id.to_ascii_lowercase();
+    const NON_US_TICKER_PREFIXES: &[&str] = &[
+        "kxcanrecession",
+        "kxcancpi",
+        "kxcangdp",
+        "kximfrecess",
+        "kxwrecss",
+        "wrecss",
+        "kxezgdp",
+        "kxezcpi",
+        "kxesgdp",
+        "kxfrgdp",
+        "kxdegdp",
+        "kxukcpi",
+        "kxukgdp",
+        "kxjpcpi",
+        "kxjpgdp",
+        "kxeucpi",
+        "kxeugdp",
+        "kxchinausgdp",
+        "chinausgdp",
+        "kxecb",
+        "kxboe",
+        "kxboj",
+        "kxboc",
+        "kxrba",
+        "kxsnb",
+    ];
+    if NON_US_TICKER_PREFIXES
+        .iter()
+        .any(|prefix| ext_lower.starts_with(prefix))
+    {
+        return false;
+    }
+
+    // Require positive US macro context or an official US-scoped Kalshi macro series prefix.
+    const US_CONTEXT_PHRASES: &[&str] = &[
+        "us",
+        "usa",
+        "united states",
+        "american",
+        "america",
+        "fed",
+        "fomc",
+        "federal reserve",
+        "federal funds",
+        "fed funds",
+        "powell",
+        "bls",
+        "bea",
+        "nber",
+        "treasury",
+        "pce",
+        "personal consumption",
+        "cpi",
+        "nonfarm",
+        "payroll",
+        "payrolls",
+        "jobless",
+    ];
+    if US_CONTEXT_PHRASES
+        .iter()
+        .any(|phrase| padded.contains(&format!(" {phrase} ")))
+    {
+        return true;
+    }
+
+    const US_KALSHI_PREFIXES: &[&str] = &[
+        "kxfed",
+        "kxratecut",
+        "kxratehike",
+        "kxemercuts",
+        "kxterminalrate",
+        "kxcpi",
+        "kxpce",
+        "kxgdp",
+        "kxrecssnber",
+        "recssnber",
+        "kxnber",
+        "kxtechrecess",
+        "kxu3",
+        "kxpayroll",
+        "kxjobless",
+        "kxus",
+    ];
+    item.venue.eq_ignore_ascii_case("kalshi")
+        && US_KALSHI_PREFIXES
+            .iter()
+            .any(|prefix| ext_lower.starts_with(prefix))
+}
+
+fn normalize_geo_text(raw: &str) -> String {
+    let lowered = raw
+        .to_lowercase()
+        .replace('\u{2019}', "'")
+        .replace("u.s.a.", " usa ")
+        .replace("u.s.", " us ")
+        .replace("u.k.", " uk ")
+        .replace("'s", " ");
+    let mut out = String::with_capacity(lowered.len());
+    let mut prev_space = true;
+    for ch in lowered.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
 pub fn macro_category_matches(item: &PredictionMarketCandidate, category: &str) -> bool {
+    if !is_us_macro_market(item) {
+        return false;
+    }
     let haystack = format!("{} {}", item.title, item.external_id).to_lowercase();
     let keywords: &[&str] = match category {
         "Rates" => &[
