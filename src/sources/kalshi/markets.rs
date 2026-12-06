@@ -297,7 +297,7 @@ pub async fn fetch_market_quote(
         .ok_or_else(|| CvcError::source("kalshi", format!("no price fields on {market_ticker}")))?;
 
     let spread = match (extract_bid(&mkt), extract_ask(&mkt)) {
-        (Some(b), Some(a)) if a >= b => Some(a - b),
+        (Some(b), Some(a)) if a > 0.0 && a >= b => Some(a - b),
         _ => None,
     };
 
@@ -339,7 +339,10 @@ pub async fn fetch_market_quote(
     )
     .await
     {
-        Ok(c_body) => parse_kalshi_candle_deltas(&c_body, yes_prob, now_sec),
+        Ok(c_body) => {
+            let delta_ref = extract_kalshi_last_prob(&mkt).unwrap_or(yes_prob);
+            parse_kalshi_candle_deltas(&c_body, delta_ref, now_sec)
+        }
         Err(e) => {
             tracing::warn!(market_ticker, error = %e, "Kalshi candlestick fetch failed");
             (None, None, None)
@@ -533,7 +536,7 @@ fn kalshi_market_to_candidate(m: KalshiMarket, fallback_title: &str) -> Predicti
     let ask = extract_ask(&m);
     let spread = bid
         .zip(ask)
-        .and_then(|(bid, ask)| Some(ask - bid).filter(|spread| *spread >= 0.0));
+        .and_then(|(bid, ask)| Some(ask - bid).filter(|spread| ask > 0.0 && *spread >= 0.0));
     let last_prob = extract_kalshi_last_prob(&m);
     let prob = match (bid, ask, spread) {
         (Some(bid), Some(ask), Some(spread)) if spread <= 0.10 => {
@@ -613,13 +616,16 @@ fn extract_ask(m: &KalshiMarket) -> Option<f64> {
 }
 
 fn extract_kalshi_prob(m: &KalshiMarket) -> Option<f64> {
-    if let (Some(b), Some(a)) = (extract_bid(m), extract_ask(m))
-        && a > 0.0
-        && a >= b
+    let mid = match (extract_bid(m), extract_ask(m)) {
+        (Some(b), Some(a)) if a > 0.0 && a >= b => Some((b, a, a - b)),
+        _ => None,
+    };
+    if let Some((b, a, spread)) = mid
+        && spread <= 0.10
     {
         return Some(((b + a) / 2.0).clamp(0.0, 1.0));
     }
-    extract_kalshi_last_prob(m)
+    extract_kalshi_last_prob(m).or_else(|| mid.map(|(b, a, _)| ((b + a) / 2.0).clamp(0.0, 1.0)))
 }
 
 fn extract_kalshi_last_prob(m: &KalshiMarket) -> Option<f64> {
@@ -688,7 +694,7 @@ pub fn parse_kalshi_candle_deltas(
 
 #[cfg(test)]
 mod source_url_tests {
-    use super::parse_kalshi_markets_json;
+    use super::{KalshiMarket, extract_kalshi_prob, parse_kalshi_markets_json};
 
     #[test]
     fn cent_only_wide_spread_uses_last_price_and_preserves_objective_signals() {
@@ -756,5 +762,35 @@ mod source_url_tests {
             series_only[0].url.as_deref(),
             Some("https://kalshi.com/markets/kxfed")
         );
+    }
+
+    #[test]
+    fn zero_book_uses_last_price_and_omits_spread() {
+        let markets = parse_kalshi_markets_json(
+            r#"{"markets":[{
+                "ticker":"KXFED-26DEC-T4.25",
+                "yes_bid_dollars":"0.00",
+                "yes_ask_dollars":"0.00",
+                "last_price_dollars":"0.62"
+            }]}"#,
+            "",
+        )
+        .unwrap();
+        assert_eq!(markets[0].yes_prob, Some(0.62));
+        assert_eq!(markets[0].signals.bid_ask_spread, None);
+    }
+
+    #[test]
+    fn wide_spread_quote_prefers_last_price_over_midpoint() {
+        let mkt: KalshiMarket = serde_json::from_str(
+            r#"{
+                "ticker":"KXFED-26DEC-T4.25",
+                "yes_bid_dollars":"0.10",
+                "yes_ask_dollars":"0.90",
+                "last_price_dollars":"0.75"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(extract_kalshi_prob(&mkt), Some(0.75));
     }
 }

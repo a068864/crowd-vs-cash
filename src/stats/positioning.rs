@@ -293,13 +293,19 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
             MetricStatus::Thin,
             Some("latest 10-trading-day FINRA window has a gap over 7 calendar days".into()),
         )
+    } else if rolling_10d.len() < 10 {
+        (
+            MetricStatus::Thin,
+            Some(format!(
+                "valid 10-day FINRA windows ({}) below 10-window guard",
+                rolling_10d.len()
+            )),
+        )
     } else {
         (MetricStatus::Ok, None)
     };
     let percentile_90d = match (status, avg_10d) {
-        (MetricStatus::Ok, Some(avg)) if !rolling_10d.is_empty() => {
-            empirical_percentile(&rolling_10d, avg)
-        }
+        (MetricStatus::Ok, Some(avg)) => empirical_percentile(&rolling_10d, avg),
         _ => None,
     };
 
@@ -577,7 +583,7 @@ fn compute_stake_change_pct(t: &InsiderTxRecord) -> Option<f64> {
         let pre = post - t.shares;
         if pre > 1e-6 {
             Some(round2((t.shares / pre) * 100.0))
-        } else if post > 0.0 {
+        } else if pre >= -1e-6 && post > 0.0 {
             Some(100.0)
         } else {
             None
@@ -602,16 +608,25 @@ pub fn apply_insider_sync_meta(insiders: &mut InsiderStats, meta: Option<&Inside
     }
     if m.truncated_by_fetch_cap {
         insiders.truncated_by_fetch_cap = Some(true);
-        insiders.confidence_flag = Some("fetch_cap_truncated".to_string());
+        let trunc_note = if m.skipped_non_issuer_filings > 0 {
+            format!(
+                "Form 4 fetch cap reached after skipping {} non-issuer filings; 90-day coverage may be incomplete",
+                m.skipped_non_issuer_filings
+            )
+        } else {
+            "Form 4 fetch cap reached; 90-day coverage may be incomplete".to_string()
+        };
         if insiders.status == MetricStatus::Ok {
+            insiders.confidence_flag = Some("fetch_cap_truncated".to_string());
             insiders.status = MetricStatus::Thin;
-            insiders.reason = Some(if m.skipped_non_issuer_filings > 0 {
-                format!(
-                    "Form 4 fetch cap reached after skipping {} non-issuer filings; 90-day coverage may be incomplete",
-                    m.skipped_non_issuer_filings
-                )
-            } else {
-                "Form 4 fetch cap reached; 90-day coverage may be incomplete".to_string()
+            insiders.reason = Some(trunc_note);
+        } else {
+            if insiders.confidence_flag.is_none() {
+                insiders.confidence_flag = Some("fetch_cap_truncated".to_string());
+            }
+            insiders.reason = Some(match insiders.reason.take() {
+                Some(existing) => format!("{existing}; {trunc_note}"),
+                None => trunc_note,
             });
         }
     }
@@ -733,11 +748,21 @@ pub fn compute_cftc_cot_stats(
         None
     };
 
-    let noncomm_net_4w_change_contracts = if rows.len() >= 5 {
-        Some(round2(last.noncomm_net - rows[rows.len() - 5].noncomm_net))
-    } else {
-        None
-    };
+    let noncomm_net_4w_change_contracts =
+        NaiveDate::parse_from_str(&last.report_date, "%Y-%m-%d")
+            .ok()
+            .and_then(|latest_dt| {
+                let target = latest_dt - chrono::Duration::days(28);
+                rows.iter()
+                    .take(rows.len().saturating_sub(1))
+                    .filter_map(|r| {
+                        let d = NaiveDate::parse_from_str(&r.report_date, "%Y-%m-%d").ok()?;
+                        let diff = (d - target).num_days().abs();
+                        (diff <= 7).then_some((diff, r.noncomm_net))
+                    })
+                    .min_by_key(|(diff, _)| *diff)
+                    .map(|(_, prev_net)| round2(last.noncomm_net - prev_net))
+            });
 
     CftcCotStats {
         status,

@@ -35,7 +35,7 @@ pub struct ValuationStats {
     pub sources: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Categorical hygiene flag ('high', 'share_class_or_adr_mismatch', 'currency_mismatch', 'negative_book_equity', 'financial_sector_ev_excluded')."
+        description = "Categorical hygiene flag ('high', 'share_class_or_adr_mismatch', 'currency_mismatch', 'negative_book_equity', 'xbrl_implied_mcap_fallback', 'financial_sector_ev_excluded')."
     )]
     pub confidence_flag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,7 +74,7 @@ pub struct ValuationStats {
     pub pb_5y_median: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Guarded 5-year empirical percentile (0..100) of current P/B vs historical series."
+        description = "Guarded 5-year empirical percentile (0..100) of Finnhub current P/B vs Finnhub historical series (may differ from XBRL-derived pb)."
     )]
     pub pb_5y_pctl: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,7 +86,9 @@ pub struct ValuationStats {
     #[schemars(description = "5-year historical median EV/EBITDA when available.")]
     pub ev_ebitda_5y_median: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Guarded 5-year empirical percentile (0..100) of current EV/EBITDA.")]
+    #[schemars(
+        description = "Guarded 5-year empirical percentile (0..100) of Finnhub current EV/EBITDA vs Finnhub historical series (may differ from XBRL-derived ev_ebitda)."
+    )]
     pub ev_ebitda_5y_pctl: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
@@ -180,7 +182,7 @@ pub fn compute_valuation_stats(
         .to_uppercase();
     let is_currency_mismatch = xbrl_ccy != "USD";
 
-    let ttm_sum = |extract: fn(&SecXbrlQuarterRecord) -> Option<f64>| -> Option<f64> {
+    let ttm_sum = |extract: fn(&SecXbrlQuarterRecord) -> Option<f64>| -> Option<(f64, String)> {
         let latest_fy = annual.first();
         let latest_quarter = quarterly.first();
         let prefer_fy = match (latest_fy, latest_quarter) {
@@ -192,7 +194,7 @@ pub fn compute_valuation_stats(
             _ => false,
         };
         if prefer_fy {
-            return latest_fy.and_then(|fy| extract(fy));
+            return latest_fy.and_then(|fy| extract(fy).map(|v| (v, fy.period_end.clone())));
         }
 
         let four: Vec<&&SecXbrlQuarterRecord> = quarterly.iter().take(4).collect();
@@ -218,7 +220,7 @@ pub fn compute_valuation_stats(
         if consecutive {
             let vals: Vec<f64> = four.iter().filter_map(|r| extract(r)).collect();
             if vals.len() == 4 {
-                return Some(vals.iter().sum());
+                return Some((vals.iter().sum(), four[0].period_end.clone()));
             }
         }
 
@@ -234,7 +236,7 @@ pub fn compute_valuation_stats(
             _ => false,
         };
         if fy_is_recent {
-            latest_fy.and_then(|fy| extract(fy))
+            latest_fy.and_then(|fy| extract(fy).map(|v| (v, fy.period_end.clone())))
         } else {
             None
         }
@@ -243,12 +245,12 @@ pub fn compute_valuation_stats(
     let ttm_rev = ttm_sum(|r| r.revenue_usd);
     let ttm_opinc = ttm_sum(|r| r.operating_income_usd);
     let ttm_da = ttm_sum(|r| r.da_usd);
-    let ttm_ni = ttm_sum(|r| r.net_income_usd);
+    let ttm_ni = ttm_sum(|r| r.net_income_usd).map(|(v, _)| v);
     let ttm_ocf = ttm_sum(|r| r.ocf_usd);
     let ttm_capex = ttm_sum(|r| r.capex_usd);
-    let ttm_buybacks = ttm_sum(|r| r.buybacks_usd);
-    let ttm_fcf = match (ttm_ocf, ttm_capex) {
-        (Some(ocf), Some(capex)) => Some(ocf - capex.abs()),
+    let ttm_buybacks = ttm_sum(|r| r.buybacks_usd).map(|(v, _)| v);
+    let ttm_fcf = match (&ttm_ocf, &ttm_capex) {
+        (Some((ocf, ow)), Some((capex, cw))) if ow == cw => Some(ocf - capex.abs()),
         _ => None,
     };
 
@@ -304,6 +306,13 @@ pub fn compute_valuation_stats(
         notes.push(format!(
             "SEC XBRL reports in {xbrl_ccy} (non-USD); suppressing raw USD/FX ratio division and deferring to Finnhub normalized multiples"
         ));
+    }
+
+    if finnhub_mcap.is_none() && implied_xbrl_mcap.is_some() {
+        if confidence_flag.is_none() {
+            confidence_flag = Some("xbrl_implied_mcap_fallback".to_string());
+        }
+        notes.push("consolidated market cap unavailable; using quote*XBRL_diluted_shares (assumes single share class / 1:1 ADS)".to_string());
     }
 
     let market_cap_usd = finnhub_mcap.or(implied_xbrl_mcap);
@@ -386,14 +395,24 @@ pub fn compute_valuation_stats(
         .and_then(|v| v.ev_to_ebitda_ttm)
         .filter(|v| *v > 0.0 && *v <= 200.0)
         .map(round2);
+    let xbrl_ebitda = match (&ttm_opinc, &ttm_da) {
+        (Some((op, ow)), Some((da, dw))) if ow == dw => Some(op + da),
+        _ => None,
+    };
+    let non_pos_xbrl_ev_ebitda = !is_currency_mismatch
+        && (enterprise_value_usd.is_some_and(|ev| ev <= 0.0)
+            || xbrl_ebitda.is_some_and(|eb| eb <= 0.0));
     let ev_ebitda = if is_financial_sector {
         notes.push("financial/REIT sector excluded from EV/EBITDA".to_string());
         None
+    } else if non_pos_xbrl_ev_ebitda {
+        notes.push("non-positive EV or EBITDA in SEC XBRL; EV/EBITDA nulled".to_string());
+        None
     } else {
         let xbrl_ev_ebitda = if !is_currency_mismatch {
-            match (enterprise_value_usd, ttm_opinc, ttm_da) {
-                (Some(ev), Some(op), Some(da)) if ev > 0.0 && (op + da) > 0.0 => {
-                    let multiple = ev / (op + da);
+            match (enterprise_value_usd, xbrl_ebitda) {
+                (Some(ev), Some(eb)) if ev > 0.0 && eb > 0.0 => {
+                    let multiple = ev / eb;
                     (multiple <= 200.0).then(|| round2(multiple))
                 }
                 _ => None,
@@ -419,8 +438,10 @@ pub fn compute_valuation_stats(
             .map(|mult| round2(100.0 / mult))
     };
 
-    let operating_margin_ttm_pct = match (ttm_opinc, ttm_rev) {
-        (Some(op), Some(rev)) if rev > 0.0 => Some(round2((op / rev) * 100.0)),
+    let operating_margin_ttm_pct = match (&ttm_opinc, &ttm_rev) {
+        (Some((op, ow)), Some((rev, rw))) if ow == rw && *rev > 0.0 => {
+            Some(round2((op / rev) * 100.0))
+        }
         _ => val_cache
             .and_then(|v| v.operating_margin_ttm_pct)
             .map(round2),
@@ -459,7 +480,7 @@ pub fn compute_valuation_stats(
     );
     let (ev_ebitda_5y_median, ev_ebitda_5y_pctl) = compute_series_5y_stats(
         &series.ev_ebitda,
-        finnhub_ev_ebitda.filter(|_| !is_financial_sector),
+        finnhub_ev_ebitda.filter(|_| !is_financial_sector && !non_pos_xbrl_ev_ebitda),
     );
 
     let has_any_multiple = pe_ttm.is_some()

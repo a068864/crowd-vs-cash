@@ -4,8 +4,9 @@ use chrono::{Duration, Months, NaiveDate, TimeZone, Utc};
 use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
-    DailyMetricRow, EpsEstimateSnapshotRecord, InsiderTxRecord, MarketQuoteRecord,
-    SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord,
+    AnalystRecommendationRecord, CftcCotRecord, CompanyValuationRecord, DailyMetricRow,
+    EarningsRecord, EpsEstimateSnapshotRecord, InsiderSyncMetaRecord, InsiderTxRecord,
+    MarketQuoteRecord, SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord,
 };
 use crowd_vs_cash::service::{
     CvcService, TICKER_DOSSIER_SCHEMA, TickerDossier, build_untrusted_text_table,
@@ -13,11 +14,13 @@ use crowd_vs_cash::service::{
 use crowd_vs_cash::sources::{SourceClients, apewisdom, edgar, finnhub, finra, wikipedia};
 use crowd_vs_cash::stats::{
     DossierSnapshot, EmpiricalFlagInputs, LinkedMarketStats, MetricStatus, WikiSpikeContext,
-    apply_wiki_spike_filter, classify_headline_event_type, compute_eps_revision_stats,
+    apply_insider_sync_meta, apply_wiki_spike_filter, classify_headline_event_type,
+    compute_analyst_rating_stats,
+    compute_cftc_cot_stats, compute_earnings_stats, compute_eps_revision_stats,
     compute_finra_short_stats, compute_insider_stats, compute_news_velocity_stats,
     compute_prediction_markets_stats, compute_retail_chatter_stats, compute_scan_changes,
     compute_valuation_stats, compute_wiki_stats, empirical_percentile, evaluate_empirical_flags,
-    median, poisson_upper_tail, round4,
+    median, poisson_upper_tail, rolling_dated_means, rolling_means, round2, round4,
 };
 
 fn synthetic_daily_rows(days: usize) -> Vec<DailyMetricRow> {
@@ -2331,10 +2334,7 @@ fn current_news_spike_is_excluded_from_its_own_baseline() {
     let stats = compute_news_velocity_stats(&rows, "finnhub", "ACME", "Acme", &[], now_ts);
     assert_eq!(stats.status, MetricStatus::Ok);
     assert_eq!(stats.unique_clusters_3d, Some(4));
-    assert_eq!(
-        stats.poisson_tail_p,
-        Some(round4(poisson_upper_tail(4, 0.15)))
-    );
+    assert_eq!(stats.poisson_tail_p, Some(0.0));
 
     let chatter = compute_retail_chatter_stats(&[], &[], true);
     let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
@@ -2343,4 +2343,455 @@ fn current_news_spike_is_excluded_from_its_own_baseline() {
         ..EmpiricalFlagInputs::default()
     });
     assert!(flags.contains(&"news_volume_spike".to_string()));
+}
+
+#[test]
+fn math_helpers_handle_tie_tolerance_nan_and_neg_zero() {
+    assert_eq!(empirical_percentile(&[0.3, 0.4, 0.5], 0.1 + 0.2), Some(16.67));
+    assert_eq!(rolling_means(&[1.0, f64::NAN, 3.0, 5.0], 2), vec![4.0]);
+    assert_eq!(
+        rolling_dated_means(
+            &[
+                ("2026-12-01", 1.0),
+                ("2026-12-02", f64::NAN),
+                ("2026-12-03", 3.0),
+                ("2026-12-04", 5.0),
+            ],
+            2,
+            3,
+        ),
+        vec![4.0]
+    );
+    assert!(round2(-0.001).is_sign_positive());
+    assert!(round4(-0.00001).is_sign_positive());
+}
+
+#[test]
+fn news_velocity_30d_guard_catalyst_ties_and_large_lambda_poisson() {
+    let now_ts = Utc
+        .with_ymd_and_hms(2026, 12, 4, 16, 0, 0)
+        .unwrap()
+        .timestamp();
+    let mut rows: Vec<TextEvidenceRecord> = Vec::new();
+    for d in [29_i64, 24, 18, 12, 6, 4] {
+        rows.push(TextEvidenceRecord {
+            id: format!("base_{d}"),
+            symbol: "ACME".into(),
+            source: "rss_local".into(),
+            published_at: now_ts - d * 86_400,
+            title_or_text: format!("[Reuters] Acme routine factory update #{d}"),
+            url: None,
+        });
+    }
+    rows.push(TextEvidenceRecord {
+        id: "cat_1".into(),
+        symbol: "ACME".into(),
+        source: "rss_local".into(),
+        published_at: now_ts - 3600,
+        title_or_text: "[Reuters] Acme Q4 earnings beat guidance".into(),
+        url: None,
+    });
+    rows.push(TextEvidenceRecord {
+        id: "noise_1".into(),
+        symbol: "ACME".into(),
+        source: "rss_local".into(),
+        published_at: now_ts - 1800,
+        title_or_text: "[Bloomberg] Acme general market chatter today".into(),
+        url: None,
+    });
+
+    let stats = compute_news_velocity_stats(&rows, "rss_local", "ACME", "Acme", &[], now_ts);
+    assert_eq!(stats.status, MetricStatus::Ok);
+    assert_eq!(stats.sample_days, 30);
+    assert!(stats.median_90d_3d_clusters.is_some());
+    assert!(stats.poisson_tail_p.is_some());
+    assert_eq!(stats.dominant_event_type.as_deref(), Some("earnings_guidance"));
+
+    let p_large = poisson_upper_tail(800, 750.0);
+    assert!(
+        (0.01..0.10).contains(&p_large),
+        "large-lambda poisson should not underflow to 1.0, got {p_large}"
+    );
+}
+
+#[test]
+fn valuation_rejects_mismatched_ttm_periods_and_negative_ebitda_fallback() {
+    let make_row = |end: &str, fp: &str, opinc: Option<f64>, da: Option<f64>| SecXbrlQuarterRecord {
+        symbol: "MISM".into(),
+        period_end: end.into(),
+        fiscal_period: fp.into(),
+        form: if fp == "FY" { "10-K".into() } else { "10-Q".into() },
+        revenue_usd: Some(1_000_000_000.0),
+        eps_diluted: None,
+        operating_income_usd: opinc,
+        da_usd: da,
+        net_income_usd: Some(100_000_000.0),
+        ocf_usd: None,
+        capex_usd: None,
+        buybacks_usd: None,
+        cash_st_inv_usd: Some(500_000_000.0),
+        total_debt_usd: Some(500_000_000.0),
+        equity_usd: Some(1_000_000_000.0),
+        diluted_shares: Some(100_000_000.0),
+        currency: Some("USD".into()),
+        filed_date: Some("2026-05-01".into()),
+        updated_at: 1_796_300_000,
+    };
+
+    let mismatched_rows = vec![
+        make_row("2026-03-31", "Q1", Some(100_000_000.0), None),
+        make_row("2025-12-31", "Q4", Some(100_000_000.0), None),
+        make_row("2025-12-31", "FY", None, Some(200_000_000.0)),
+        make_row("2025-09-30", "Q3", Some(100_000_000.0), None),
+        make_row("2025-06-30", "Q2", Some(100_000_000.0), None),
+    ];
+    let val_cache = CompanyValuationRecord {
+        symbol: "MISM".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: Some("Technology".into()),
+        market_cap_usd: Some(5_000_000_000.0),
+        shares_outstanding: Some(100_000_000.0),
+        pe_ttm: Some(15.0),
+        forward_pe: None,
+        pb_annual: Some(4.0),
+        ev_to_fcf_ttm: None,
+        ev_to_ebitda_ttm: Some(19.0),
+        operating_margin_ttm_pct: None,
+        week_52_high: None,
+        week_52_low: None,
+        series_json: Some(r#"{"ev_ebitda":[12.0,14.0,16.0,18.0]}"#.into()),
+        updated_at: 1_796_300_000,
+    };
+
+    // Operating income TTM ends 2026-03-31 while D&A only ends 2025-12-31:
+    // mismatched TTM windows must fall back safely rather than adding across quarters.
+    let v_mismatch = compute_valuation_stats(None, Some(&val_cache), &mismatched_rows);
+    assert_eq!(v_mismatch.ev_ebitda, Some(19.0));
+
+    // When both XBRL opinc and D&A align at 2025-12-31 and yield negative EBITDA,
+    // Finnhub ev_to_ebitda_ttm fallback and its 5y percentile must both be suppressed.
+    let neg_ebitda_rows = vec![make_row(
+        "2025-12-31",
+        "FY",
+        Some(-300_000_000.0),
+        Some(50_000_000.0),
+    )];
+    let v_neg = compute_valuation_stats(None, Some(&val_cache), &neg_ebitda_rows);
+    assert_eq!(v_neg.ev_ebitda, None);
+    assert_eq!(v_neg.ev_ebitda_5y_pctl, None);
+}
+
+#[test]
+fn cftc_analyst_and_earnings_date_and_empty_surprise_guards() {
+    let base = NaiveDate::from_ymd_opt(2026, 6, 2).unwrap();
+    let mut cot_rows: Vec<CftcCotRecord> = (0..26)
+        .filter(|w| *w != 21) // skip the exact 4-weeks-ago slot
+        .map(|w| CftcCotRecord {
+            contract_code: "13874+".into(),
+            report_date: (base + Duration::weeks(w)).format("%Y-%m-%d").to_string(),
+            market_name: "E-MINI S&P 500".into(),
+            open_interest: 2_000_000.0,
+            noncomm_long: 300_000.0,
+            noncomm_short: 250_000.0,
+            noncomm_net: 50_000.0 + w as f64 * 1_000.0,
+            comm_long: None,
+            comm_short: None,
+            updated_at: 1_796_300_000,
+        })
+        .collect();
+    // Nearest prior row around -28d is w=22 (-21d is within 28+/-7), so remove w=22 & w=20 too
+    // to create a true missing-4w gap (only w=19 = -42d exists before w=23 = -14d).
+    cot_rows.retain(|r| r.report_date != (base + Duration::weeks(22)).format("%Y-%m-%d").to_string());
+    cot_rows.retain(|r| r.report_date != (base + Duration::weeks(20)).format("%Y-%m-%d").to_string());
+    let cot = compute_cftc_cot_stats(&cot_rows, "13874+", "E-MINI S&P 500");
+    assert_eq!(cot.noncomm_net_4w_change_contracts, None);
+
+    let recs = vec![
+        AnalystRecommendationRecord {
+            symbol: "ACME".into(),
+            period: "2026-12-01".into(),
+            strong_buy: 10,
+            buy: 5,
+            hold: 5,
+            sell: 0,
+            strong_sell: 0,
+            updated_at: 1_796_300_000,
+        },
+        AnalystRecommendationRecord {
+            symbol: "ACME".into(),
+            period: "2026-09-01".into(),
+            strong_buy: 5,
+            buy: 5,
+            hold: 10,
+            sell: 0,
+            strong_sell: 0,
+            updated_at: 1_796_300_000,
+        },
+    ];
+    let ar = compute_analyst_rating_stats(&recs);
+    assert_eq!(ar.buy_pct_delta_1m_pp, None);
+
+    let upcoming_only = vec![EarningsRecord {
+        symbol: "ACME".into(),
+        period: "2027-02-01".into(),
+        record_type: "upcoming".into(),
+        quarter: Some(1),
+        year: Some(2027),
+        actual_eps: None,
+        estimate_eps: Some(1.5),
+        surprise: None,
+        surprise_pct: None,
+        revenue_estimate: None,
+        revenue_actual: None,
+        hour: Some("amc".into()),
+        updated_at: 1_796_300_000,
+    }];
+    let er_upcoming = compute_earnings_stats(&upcoming_only);
+    assert_eq!(er_upcoming.beats_count, None);
+    assert_eq!(er_upcoming.misses_count, None);
+
+    let derived_surprise = vec![EarningsRecord {
+        symbol: "ACME".into(),
+        period: "2026-09-30".into(),
+        record_type: "surprise".into(),
+        quarter: Some(3),
+        year: Some(2026),
+        actual_eps: Some(1.25),
+        estimate_eps: Some(1.10),
+        surprise: None,
+        surprise_pct: None,
+        revenue_estimate: None,
+        revenue_actual: None,
+        hour: None,
+        updated_at: 1_796_300_000,
+    }];
+    let er_derived = compute_earnings_stats(&derived_surprise);
+    assert_eq!(er_derived.beats_count, Some(1));
+    assert_eq!(er_derived.misses_count, Some(0));
+
+    let unscored_surprise = vec![EarningsRecord {
+        estimate_eps: None,
+        ..derived_surprise[0].clone()
+    }];
+    let er_unscored = compute_earnings_stats(&unscored_surprise);
+    assert_eq!(er_unscored.beats_count, None);
+    assert_eq!(er_unscored.misses_count, None);
+}
+
+#[tokio::test]
+async fn gapped_history_marks_wiki_and_finra_thin_and_dossier_uses_90d_insider_window() {
+    let end = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+    // 25 Wiki days every 2 days (no contiguous 7d windows) + latest 7 contiguous days = 32 rows, 1 valid 7d window.
+    let mut wiki_dates: Vec<NaiveDate> = (1..=25)
+        .rev()
+        .map(|k| end - Duration::days(6 + k * 2))
+        .collect();
+    wiki_dates.extend((0..7).rev().map(|d| end - Duration::days(d)));
+    let wiki_rows: Vec<DailyMetricRow> = wiki_dates
+        .into_iter()
+        .map(|d| DailyMetricRow {
+            symbol: "GAPS".into(),
+            trade_date: d.format("%Y-%m-%d").to_string(),
+            wiki_views: Some(5_000),
+            finra_short_vol: None,
+            finra_total_vol: None,
+            finra_short_ratio: None,
+            updated_at: 1,
+        })
+        .collect();
+    let wiki = compute_wiki_stats(&wiki_rows, Some("Gaps_Inc".into()), "GAPS", "Gaps Inc");
+    assert_eq!(wiki.status, MetricStatus::Thin);
+    assert_eq!(wiki.percentile_90d, None);
+    assert!(wiki.reason.is_some());
+
+    // 12 FINRA rows separated by 10-day gaps + latest 10 consecutive days = 22 rows, 1 valid 10d window.
+    let mut finra_dates: Vec<NaiveDate> = (1..=12)
+        .rev()
+        .map(|k| end - Duration::days(9 + k * 10))
+        .collect();
+    finra_dates.extend((0..10).rev().map(|d| end - Duration::days(d)));
+    let finra_rows: Vec<DailyMetricRow> = finra_dates
+        .into_iter()
+        .map(|d| DailyMetricRow {
+            symbol: "GAPS".into(),
+            trade_date: d.format("%Y-%m-%d").to_string(),
+            wiki_views: None,
+            finra_short_vol: Some(40_000.0),
+            finra_total_vol: Some(100_000.0),
+            finra_short_ratio: Some(0.40),
+            updated_at: 1,
+        })
+        .collect();
+    let finra = compute_finra_short_stats(&finra_rows);
+    assert_eq!(finra.status, MetricStatus::Thin);
+    assert_eq!(finra.percentile_90d, None);
+    assert!(finra.reason.is_some());
+
+    // Dossier insider query uses a 90-day cutoff (excludes trades 92 days old).
+    let db = Db::open_in_memory().await.unwrap();
+    let cfg = AppConfig::default();
+    let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
+    let today = Utc::now().date_naive();
+    db.upsert_ticker(&TickerRecord {
+        symbol: "WINS".into(),
+        name: "Wins Corp".into(),
+        cik: Some("0000111111".into()),
+        wiki_slug: None,
+        added_at: 1,
+    })
+    .await
+    .unwrap();
+    let make_tx = |acc: &str, days_ago: i64, usd: f64| InsiderTxRecord {
+        accession_no: acc.into(),
+        line_idx: 0,
+        symbol: "WINS".into(),
+        filing_date: (today - Duration::days(days_ago)).format("%Y-%m-%d").to_string(),
+        trade_date: (today - Duration::days(days_ago)).format("%Y-%m-%d").to_string(),
+        insider_name: "CEO".into(),
+        insider_title: "Chief Executive Officer".into(),
+        tx_code: "P".into(),
+        shares: 1_000.0,
+        price: usd / 1_000.0,
+        usd_value: usd,
+        is_10b5_1: false,
+        is_corporate_insider: true,
+        is_ten_pct_owner: false,
+        ownership_type: "D".into(),
+        nature_of_ownership: None,
+        post_tx_shares: None,
+        rpt_owner_cik: None,
+        is_amendment: false,
+    };
+    db.replace_insider_transactions_for_symbol(
+        "WINS",
+        "2020-01-01",
+        &[make_tx("acc-old", 92, 500_000.0), make_tx("acc-new", 10, 100_000.0)],
+    )
+    .await
+    .unwrap();
+    let rows = svc.scan_watchlist("flag_count", 10).await.unwrap();
+    let row = rows.iter().find(|r| r.symbol == "WINS").unwrap();
+    assert_eq!(row.insider_discretionary_buys_usd_90d, Some(100_000.0));
+}
+
+#[test]
+fn valuation_mcap_fallback_eps_neg_zero_word_boundaries_and_insider_meta() {
+    // 1. Implied XBRL mcap fallback flags single-class / 1:1 ADS assumption.
+    let quote = MarketQuoteRecord {
+        symbol: "ADR".into(),
+        source: "finnhub".into(),
+        price: 100.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(1_796_300_000),
+        updated_at: 1_796_300_000,
+    };
+    let mut row = xbrl_row("2025-12-31", "FY");
+    row.net_income_usd = Some(100_000_000.0);
+    row.diluted_shares = Some(10_000_000.0);
+    let val = compute_valuation_stats(Some(&quote), None, &[row]);
+    assert_eq!(
+        val.confidence_flag.as_deref(),
+        Some("xbrl_implied_mcap_fallback")
+    );
+    assert!(
+        val.reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("quote*XBRL_diluted_shares")
+    );
+
+    // 2. EPS revision treats -0.0 identically to +0.0 without false sign-crossing.
+    let base = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+    let neg_zero = compute_eps_revision_stats(
+        &[
+            EpsEstimateSnapshotRecord {
+                symbol: "Z".into(),
+                target_period: "2027Q1".into(),
+                captured_date: base.format("%Y-%m-%d").to_string(),
+                eps_estimate: 0.50,
+                revenue_est: None,
+            },
+            EpsEstimateSnapshotRecord {
+                symbol: "Z".into(),
+                target_period: "2027Q1".into(),
+                captured_date: (base + Duration::days(30)).format("%Y-%m-%d").to_string(),
+                eps_estimate: -0.0,
+                revenue_est: None,
+            },
+        ],
+        Some("2027Q1"),
+    );
+    assert_eq!(neg_zero.rev_30d_pct, Some(-100.0));
+
+    // 3. Headline classifier enforces word boundaries (no "eps" in "PepsiCo" or "cto"/"dies" in "sector studies").
+    assert_eq!(
+        classify_headline_event_type("PepsiCo launches new beverage line", "2026-12-04", &[]),
+        "unclassified_narrative"
+    );
+    assert_eq!(
+        classify_headline_event_type(
+            "Tech sector studies cool new chip design",
+            "2026-12-04",
+            &[]
+        ),
+        "unclassified_narrative"
+    );
+
+    // 4. Insider stake_change_pct rejects pre < 0 while keeping true pre == 0, and fetch-cap preserves post_ipo_window.
+    let bad_buy = InsiderTxRecord {
+        accession_no: "acc-bad".into(),
+        line_idx: 0,
+        symbol: "IPO".into(),
+        filing_date: "2026-11-20".into(),
+        trade_date: "2026-11-20".into(),
+        insider_name: "ALICE".into(),
+        insider_title: "CEO".into(),
+        tx_code: "P".into(),
+        shares: 1_000.0,
+        price: 10.0,
+        usd_value: 10_000.0,
+        is_10b5_1: false,
+        is_corporate_insider: true,
+        is_ten_pct_owner: false,
+        ownership_type: "D".into(),
+        nature_of_ownership: None,
+        post_tx_shares: Some(500.0), // pre = -500 -> invalid
+        rpt_owner_cik: None,
+        is_amendment: false,
+    };
+    let sell = InsiderTxRecord {
+        accession_no: "acc-sell".into(),
+        tx_code: "S".into(),
+        post_tx_shares: Some(5_000.0),
+        ..bad_buy.clone()
+    };
+    let mut ins = compute_insider_stats(&[bad_buy, sell], true, 5);
+    let notable = ins.notable_rows.as_ref().unwrap();
+    let buy_row = notable
+        .rows
+        .iter()
+        .find(|r| notable.cell(r, "side").and_then(|v| v.as_str()) == Some("P"))
+        .unwrap();
+    assert!(notable.cell(buy_row, "stake_chg_pct").unwrap().is_null());
+
+    assert_eq!(ins.status, MetricStatus::Suspect);
+    assert_eq!(ins.confidence_flag.as_deref(), Some("post_ipo_window"));
+    apply_insider_sync_meta(
+        &mut ins,
+        Some(&InsiderSyncMetaRecord {
+            symbol: "IPO".into(),
+            skipped_non_issuer_filings: 2,
+            truncated_by_fetch_cap: true,
+            updated_at: 1,
+        }),
+    );
+    assert_eq!(ins.confidence_flag.as_deref(), Some("post_ipo_window"));
+    assert_eq!(ins.truncated_by_fetch_cap, Some(true));
+    assert!(ins.reason.as_deref().unwrap_or("").contains("fetch cap"));
 }

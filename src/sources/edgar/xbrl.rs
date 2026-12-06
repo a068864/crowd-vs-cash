@@ -106,10 +106,8 @@ const ST_INV_CONCEPTS: &[&str] = &[
     "OtherShortTermInvestments",
     "ShorttermDepositsNotClassifiedAsCashEquivalents",
 ];
-const LT_DEBT_CONCEPTS: &[&str] = &[
+const LT_DEBT_NONCURRENT_CONCEPTS: &[&str] = &[
     "LongTermDebtNoncurrent",
-    "LongTermDebtAndCapitalLeaseObligations",
-    "LongTermDebt",
     "LongTermNotesAndLoans",
     "LongTermNotesPayable",
     "OtherLongTermDebtNoncurrent",
@@ -117,6 +115,12 @@ const LT_DEBT_CONCEPTS: &[&str] = &[
     "SeniorNotes",
     "NoncurrentPortionOfNoncurrentBorrowings",
     "LongtermBorrowings",
+];
+// Total LT-debt tags that often already include current maturities; pair only with short-term borrowings.
+const LT_DEBT_INCLUSIVE_CONCEPTS: &[&str] = &[
+    "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+    "LongTermDebt",
+    "LongTermDebtAndCapitalLeaseObligations",
 ];
 const ST_DEBT_COMBINED_CONCEPTS: &[&str] = &[
     "DebtCurrent",
@@ -135,7 +139,6 @@ const ST_DEBT_BORROWINGS_CONCEPTS: &[&str] = &[
     "ShorttermBorrowings",
 ];
 const TOTAL_DEBT_FALLBACK_CONCEPTS: &[&str] = &[
-    "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
     "DebtAndCapitalLeaseObligations",
     "NotesAndLoansPayable",
     "NotesPayable",
@@ -182,7 +185,7 @@ pub fn parse_xbrl_company_facts_json(
     let primary_ccy = detect_primary_currency(facts);
     let ccy_slice = [primary_ccy.as_str()];
     let eps_unit = format!("{primary_ccy}/shares");
-    let eps_slice = [eps_unit.as_str(), "USD/shares"];
+    let eps_slice = [eps_unit.as_str()];
 
     let rev_flows = collect_flow_points(facts, REVENUE_CONCEPTS, &ccy_slice, false);
     let opinc_flows = collect_flow_points(facts, OPINC_CONCEPTS, &ccy_slice, false);
@@ -209,7 +212,8 @@ pub fn parse_xbrl_company_facts_json(
     let cash_combined = collect_instant_points(facts, CASH_COMBINED_CONCEPTS, &ccy_slice);
     let cash_only = collect_instant_points(facts, CASH_ONLY_CONCEPTS, &ccy_slice);
     let st_inv = collect_instant_points(facts, ST_INV_CONCEPTS, &ccy_slice);
-    let lt_debt = collect_instant_points(facts, LT_DEBT_CONCEPTS, &ccy_slice);
+    let lt_debt_noncurrent = collect_instant_points(facts, LT_DEBT_NONCURRENT_CONCEPTS, &ccy_slice);
+    let lt_debt_inclusive = collect_instant_points(facts, LT_DEBT_INCLUSIVE_CONCEPTS, &ccy_slice);
     let st_debt_combined = collect_instant_points(facts, ST_DEBT_COMBINED_CONCEPTS, &ccy_slice);
     let st_debt_curr_lt = collect_instant_points(facts, ST_DEBT_CURR_LT_CONCEPTS, &ccy_slice);
     let st_debt_borrow = collect_instant_points(facts, ST_DEBT_BORROWINGS_CONCEPTS, &ccy_slice);
@@ -259,12 +263,15 @@ pub fn parse_xbrl_company_facts_json(
                 (None, None) => None,
             }
         };
-        let lt_part = lt_debt.get(end_str).map(|d| d.val.max(0.0));
-        b.total_debt = match (lt_part, st_part) {
-            (Some(lt), Some(st)) => Some(lt + st),
-            (Some(lt), None) => Some(lt),
-            (None, Some(st)) => Some(st),
-            (None, None) => debt_fallback.get(end_str).map(|d| d.val.max(0.0)),
+        let lt_noncurrent_part = lt_debt_noncurrent.get(end_str).map(|d| d.val.max(0.0));
+        let lt_inclusive_part = lt_debt_inclusive.get(end_str).map(|d| d.val.max(0.0));
+        let st_borrow_part = st_debt_borrow.get(end_str).map(|d| d.val.max(0.0));
+        b.total_debt = match (lt_noncurrent_part, lt_inclusive_part, st_part) {
+            (Some(lt), _, Some(st)) => Some(lt + st),
+            (Some(lt), _, None) => Some(lt),
+            (None, Some(lt_inc), _) => Some(lt_inc + st_borrow_part.unwrap_or(0.0)),
+            (None, None, Some(st)) => Some(st),
+            (None, None, None) => debt_fallback.get(end_str).map(|d| d.val.max(0.0)),
         };
 
         b.equity = equity_inst.get(end_str).map(|e| e.val);
@@ -320,29 +327,39 @@ pub fn parse_xbrl_company_facts_json(
 }
 
 fn detect_primary_currency(facts: &serde_json::Value) -> String {
+    let mut counts: HashMap<String, usize> = HashMap::new();
     for taxonomy in ["us-gaap", "ifrs-full"] {
         let Some(tax_obj) = facts.get(taxonomy).and_then(|v| v.as_object()) else {
             continue;
         };
         for concept in REVENUE_CONCEPTS.iter().chain(NET_INCOME_CONCEPTS.iter()) {
-            if let Some(units) = tax_obj
+            let Some(units) = tax_obj
                 .get(*concept)
                 .and_then(|c| c.get("units"))
                 .and_then(|u| u.as_object())
-            {
-                if units.contains_key("USD") {
-                    return "USD".to_string();
-                }
-                if let Some(k) = units
-                    .keys()
-                    .find(|k| k.len() == 3 && k.chars().all(|c| c.is_ascii_uppercase()))
+            else {
+                continue;
+            };
+            for (k, v) in units {
+                if k.len() == 3
+                    && k.chars().all(|c| c.is_ascii_uppercase())
+                    && let Some(arr) = v.as_array()
+                    && !arr.is_empty()
                 {
-                    return k.clone();
+                    *counts.entry(k.clone()).or_insert(0) += arr.len();
                 }
             }
         }
     }
-    "USD".to_string()
+    counts
+        .into_iter()
+        .max_by(|(ka, ca), (kb, cb)| {
+            ca.cmp(cb)
+                .then_with(|| (ka == "USD").cmp(&(kb == "USD")))
+                .then_with(|| kb.cmp(ka))
+        })
+        .map(|(k, _)| k)
+        .unwrap_or_else(|| "USD".to_string())
 }
 
 fn collect_flow_points(
@@ -385,7 +402,15 @@ fn collect_flow_points(
             }
         }
     }
-    best.into_values().collect()
+    let mut pts: Vec<FlowPoint> = best.into_values().collect();
+    pts.sort_by(|a, b| {
+        b.filed
+            .cmp(&a.filed)
+            .then_with(|| b.end.cmp(&a.end))
+            .then_with(|| a.priority.cmp(&b.priority))
+            .then_with(|| a.start.cmp(&b.start))
+    });
+    pts
 }
 
 fn collect_instant_points(
@@ -460,7 +485,7 @@ fn resolve_flow_series(
             FlowSpan::Q3m => {
                 q3m_list.push(p);
                 let key = (p.end_str.clone(), p.fiscal_period.clone());
-                let replace = out.get(&key).map(|(_, f, _)| p.filed >= *f).unwrap_or(true);
+                let replace = out.get(&key).map(|(_, f, _)| p.filed > *f).unwrap_or(true);
                 if replace {
                     out.insert(key, (p.form.clone(), p.filed.clone(), p.val));
                 }
@@ -470,7 +495,7 @@ fn resolve_flow_series(
             FlowSpan::Fy12m => {
                 fy_list.push(p);
                 let key = (p.end_str.clone(), "FY".to_string());
-                let replace = out.get(&key).map(|(_, f, _)| p.filed >= *f).unwrap_or(true);
+                let replace = out.get(&key).map(|(_, f, _)| p.filed > *f).unwrap_or(true);
                 if replace {
                     out.insert(key, (p.form.clone(), p.filed.clone(), p.val));
                 }
@@ -568,14 +593,14 @@ fn classify_flow_entry(e: &XbrlFactEntry, priority: usize) -> Option<FlowPoint> 
     let (span, fiscal_period) = if (60..=115).contains(&days) {
         let fp = if matches!(raw_fp.as_str(), "Q1" | "Q2" | "Q3" | "Q4") {
             raw_fp
-        } else if frame.ends_with("Q4") || raw_fp == "FY" {
-            "Q4".to_string()
         } else if frame.ends_with("Q1") {
             "Q1".to_string()
         } else if frame.ends_with("Q2") {
             "Q2".to_string()
         } else if frame.ends_with("Q3") {
             "Q3".to_string()
+        } else if frame.ends_with("Q4") || raw_fp == "FY" {
+            "Q4".to_string()
         } else {
             "Q".to_string()
         };

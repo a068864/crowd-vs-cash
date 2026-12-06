@@ -59,18 +59,7 @@ impl CvcService {
         let since_date = (Utc::now() - Duration::days(95))
             .format("%Y-%m-%d")
             .to_string();
-        let chatter_sync_dates = self
-            .db
-            .get_retail_chatter_sync_dates("apewisdom", &since_date)
-            .await?;
-        let ape_synced = !chatter_sync_dates.is_empty()
-            || self
-                .db
-                .cache_get("apewisdom:all-stocks:p1", true)
-                .await
-                .ok()
-                .flatten()
-                .is_some();
+        let (chatter_sync_dates, ape_synced) = self.load_apewisdom_sync_state(&since_date).await?;
         let shared = SharedTickerState {
             chatter_sync_dates,
             ape_synced,
@@ -139,6 +128,23 @@ impl CvcService {
         Ok(rows)
     }
 
+    async fn load_apewisdom_sync_state(&self, since_date: &str) -> Result<(Vec<String>, bool)> {
+        let dates = self
+            .db
+            .get_retail_chatter_sync_dates("apewisdom", since_date)
+            .await?;
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let synced = !dates.is_empty()
+            || self
+                .db
+                .cache_get(&format!("apewisdom:all-stocks:{today}:p1"), false)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+        Ok((dates, synced))
+    }
+
     async fn compute_cached_ticker_state(
         &self,
         ticker: &TickerRecord,
@@ -167,9 +173,12 @@ impl CvcService {
         let wiki_audit = self.db.get_wiki_spike_audit(&ticker.symbol).await?;
         let short_volume = compute_finra_short_stats(&daily);
 
+        let insider_since_date = (Utc::now() - Duration::days(90))
+            .format("%Y-%m-%d")
+            .to_string();
         let txs = self
             .db
-            .get_insider_transactions(&ticker.symbol, &since_date)
+            .get_insider_transactions(&ticker.symbol, &insider_since_date)
             .await?;
         let mut insiders =
             compute_insider_stats(&txs, ticker.cik.is_some(), short_volume.sample_days);
@@ -275,19 +284,7 @@ impl CvcService {
         let (chatter_sync_dates, ape_synced) = if let Some(shared) = shared {
             (shared.chatter_sync_dates.clone(), shared.ape_synced)
         } else {
-            let dates = self
-                .db
-                .get_retail_chatter_sync_dates("apewisdom", &since_date)
-                .await?;
-            let synced = !dates.is_empty()
-                || self
-                    .db
-                    .cache_get("apewisdom:all-stocks:p1", true)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some();
-            (dates, synced)
+            self.load_apewisdom_sync_state(&since_date).await?
         };
         let retail_chatter =
             compute_retail_chatter_stats(&chatter_rows, &chatter_sync_dates, ape_synced);

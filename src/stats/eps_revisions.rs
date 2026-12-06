@@ -95,7 +95,7 @@ pub fn compute_eps_revision_stats(
     let mut near_zero_guard = false;
     let calc_rev = |prior: Option<&EpsEstimateSnapshotRecord>, guard: &mut bool| -> Option<f64> {
         let p = prior?.eps_estimate;
-        if p.abs() < 0.10 || (p.signum() != latest.eps_estimate.signum() && p != 0.0) {
+        if p.abs() < 0.10 || p * latest.eps_estimate < 0.0 {
             *guard = true;
             return None;
         }

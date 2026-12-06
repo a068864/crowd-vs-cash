@@ -498,12 +498,7 @@ fn parse_gamma_market_metadata(
     let token_id = extract_first_string(&mkt.clob_token_ids).unwrap_or_default();
     let prob = extract_yes_prob(&mkt.outcome_prices);
     let vol = extract_volume(&mkt);
-    let bid = parse_json_f64(mkt.best_bid.as_ref());
-    let ask = parse_json_f64(mkt.best_ask.as_ref());
-    let spread = match (bid, ask) {
-        (Some(b), Some(a)) if a >= b => Some(a - b),
-        _ => parse_json_f64(mkt.spread.as_ref()).filter(|s| (0.0..=1.0).contains(s)),
-    };
+    let spread = extract_gamma_spread(&mkt);
     let event_slug = mkt.events.as_ref().and_then(|events| {
         events
             .iter()
@@ -579,11 +574,31 @@ async fn fetch_clob_deltas(
     }
 
     let now = Utc::now().timestamp();
-    let d1 = nearest_prob_before(&pts, now - 86_400, 12 * 3_600).map(|old| current_prob - old);
-    let d7 = nearest_prob_before(&pts, now - 7 * 86_400, 3 * 86_400).map(|old| current_prob - old);
-    let d14 =
-        nearest_prob_before(&pts, now - 14 * 86_400, 3 * 86_400).map(|old| current_prob - old);
+    compute_clob_deltas(&pts, current_prob, now)
+}
+
+fn compute_clob_deltas(
+    pts: &[ClobHistoryPoint],
+    current_prob: f64,
+    now: i64,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    // Compare CLOB history points against the latest history point (same midpoint/last basis)
+    // to avoid half-spread skew from live CLOB ask quotes.
+    let current_ref = nearest_prob_before(pts, now, 6 * 3_600).unwrap_or(current_prob);
+    let d1 = nearest_prob_before(pts, now - 86_400, 12 * 3_600).map(|old| current_ref - old);
+    let d7 = nearest_prob_before(pts, now - 7 * 86_400, 3 * 86_400).map(|old| current_ref - old);
+    let d14 = nearest_prob_before(pts, now - 14 * 86_400, 3 * 86_400).map(|old| current_ref - old);
     (d1, d7, d14)
+}
+
+fn extract_gamma_spread(mkt: &GammaMarket) -> Option<f64> {
+    let bid = parse_json_f64(mkt.best_bid.as_ref());
+    let ask = parse_json_f64(mkt.best_ask.as_ref());
+    match (bid, ask) {
+        (Some(b), Some(a)) if a > 0.0 && a >= b => Some(a - b),
+        (Some(_), Some(_)) => None, // explicit 0/0 or inverted book: ignore raw spread=0
+        _ => parse_json_f64(mkt.spread.as_ref()).filter(|s| (0.0..=1.0).contains(s)),
+    }
 }
 
 fn nearest_prob_before(
@@ -592,6 +607,7 @@ fn nearest_prob_before(
     tolerance_secs: i64,
 ) -> Option<f64> {
     pts.iter()
+        .filter(|pt| pt.p.is_finite())
         .min_by_key(|pt| (pt.t - target_ts).abs())
         .filter(|pt| (pt.t - target_ts).abs() <= tolerance_secs)
         .map(|pt| pt.p)
@@ -693,11 +709,7 @@ fn market_to_candidate(
     });
     let url = polymarket_event_url(event_slug, m.slug.as_deref());
     let yes_prob = extract_yes_prob(&m.outcome_prices).map(crate::stats::round4);
-    let spread = parse_json_f64(m.spread.as_ref()).or_else(|| {
-        let bid = parse_json_f64(m.best_bid.as_ref())?;
-        let ask = parse_json_f64(m.best_ask.as_ref())?;
-        Some(ask - bid).filter(|value| *value >= 0.0)
-    });
+    let spread = extract_gamma_spread(&m);
     let signals = MarketSignals {
         implied_probability: yes_prob,
         bid_ask_spread: spread,
@@ -770,7 +782,8 @@ pub(crate) fn days_to_close(end_date: Option<&str>) -> Option<u32> {
 #[cfg(test)]
 mod delta_tests {
     use super::{
-        ClobHistoryPoint, days_to_close, nearest_prob_before, parse_gamma_market_metadata,
+        ClobHistoryPoint, compute_clob_deltas, days_to_close, nearest_prob_before,
+        parse_gamma_market_metadata, parse_gamma_market_quote_json,
     };
 
     #[test]
@@ -856,5 +869,34 @@ mod delta_tests {
             nearest_prob_before(&recent, now - 7 * 86_400, 3 * 86_400),
             None
         );
+    }
+
+    #[test]
+    fn clob_deltas_use_history_basis_and_zero_book_ignores_zero_spread() {
+        let now = 1_800_000_000;
+        let pts = [
+            ClobHistoryPoint {
+                t: now - 86_400,
+                p: 0.50,
+            },
+            ClobHistoryPoint {
+                t: now - 1_800,
+                p: 0.50,
+            },
+        ];
+        // Even if live CLOB ask is 0.60, flat midpoint history yields 0.0 delta (no half-spread skew).
+        let (d1, _, _) = compute_clob_deltas(&pts, 0.60, now);
+        assert_eq!(d1, Some(0.0));
+
+        let zero_book_with_zero_spread = r#"{
+            "clobTokenIds": "[\"tok\"]",
+            "outcomePrices": "[\"0.50\",\"0.50\"]",
+            "bestBid": "0.0",
+            "bestAsk": "0.0",
+            "spread": "0.0"
+        }"#;
+        let (_, _, _, spread) =
+            parse_gamma_market_quote_json(zero_book_with_zero_spread, "z").unwrap();
+        assert_eq!(spread, None);
     }
 }

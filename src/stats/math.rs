@@ -25,10 +25,10 @@ pub fn empirical_percentile(series: &[f64], target: f64) -> Option<f64> {
     let mut less = 0usize;
     let mut equal = 0usize;
     for v in &clean {
-        if *v < target {
-            less += 1;
-        } else if (*v - target).abs() <= 1e-12 {
+        if (*v - target).abs() <= 1e-12 {
             equal += 1;
+        } else if *v < target {
+            less += 1;
         }
     }
     let rank = (less as f64 + 0.5 * equal as f64) / (clean.len() as f64) * 100.0;
@@ -50,6 +50,7 @@ pub fn rolling_means(values: &[f64], window: usize) -> Vec<f64> {
     }
     values
         .windows(window)
+        .filter(|w| w.iter().all(|v| v.is_finite()))
         .map(|w| w.iter().sum::<f64>() / window as f64)
         .collect()
 }
@@ -63,7 +64,10 @@ pub fn rolling_dated_means(values: &[(&str, f64)], window: usize, max_gap_days: 
         .windows(window)
         .filter_map(|window_values| {
             let mut previous = None;
-            for (date, _) in window_values {
+            for (date, value) in window_values {
+                if !value.is_finite() {
+                    return None;
+                }
                 let current = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
                 if previous.is_some_and(|prev: NaiveDate| {
                     let gap = (current - prev).num_days();
@@ -84,9 +88,11 @@ pub fn rolling_dated_means(values: &[(&str, f64)], window: usize, max_gap_days: 
 }
 
 pub fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    let r = (v * 100.0).round() / 100.0;
+    if r == 0.0 { 0.0 } else { r }
 }
 
 pub fn round4(v: f64) -> f64 {
-    (v * 10000.0).round() / 10000.0
+    let r = (v * 10000.0).round() / 10000.0;
+    if r == 0.0 { 0.0 } else { r }
 }

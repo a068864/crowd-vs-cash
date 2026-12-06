@@ -39,7 +39,7 @@ pub async fn fetch_apewisdom_retail_chatter(
 
     for page in 1..=APEWISDOM_PAGES {
         let url = format!("{APEWISDOM_BASE}/{page}");
-        let cache_key = format!("apewisdom:all-stocks:p{page}");
+        let cache_key = format!("apewisdom:all-stocks:{today}:p{page}");
         match clients
             .cached_get(
                 db,

@@ -345,7 +345,8 @@ pub fn compute_news_velocity_stats(
         ];
         let dom = cats
             .iter()
-            .max_by_key(|(_, cnt)| *cnt)
+            // Strict `>` keeps the first (hard-catalyst) category on ties.
+            .reduce(|best, cur| if cur.1 > best.1 { cur } else { best })
             .map(|(name, _)| (*name).to_string());
         let non_unclass = unique_clusters_3d.saturating_sub(breakdown.unclassified_narrative);
         let share = round2((non_unclass as f64 / unique_clusters_3d as f64) * 100.0);
@@ -357,7 +358,7 @@ pub fn compute_news_velocity_stats(
     let median_90d = median(&baseline_3d).unwrap_or(0.0);
     let ratio_3d = round2(unique_clusters_3d as f64 / median_90d.max(1.0));
 
-    let meets_guard = sample_days >= NEWS_VELOCITY_MIN_SAMPLE_DAYS && baseline_3d.len() >= 10;
+    let meets_guard = sample_days >= NEWS_VELOCITY_MIN_SAMPLE_DAYS && baseline_3d.len() >= 9;
     let (status, reason, confidence_flag, percentile_90d, log_mad_z, poisson_tail_p) =
         if !meets_guard {
             (
@@ -459,16 +460,16 @@ pub fn classify_headline_event_type(
             "revenue tops",
             "guidance",
             "outlook",
-            "forecast",
+            "forecast*",
             "same-store sales",
             "comp sales",
             "preliminary results",
             "10-q",
             "10-k",
-            "q1 ",
-            "q2 ",
-            "q3 ",
-            "q4 ",
+            "q1",
+            "q2",
+            "q3",
+            "q4",
         ],
     ) || (has_nearby_8k_item("2.02")
         && (low.contains("quarter") || low.contains("revenue") || low.contains("profit")))
@@ -483,24 +484,24 @@ pub fn classify_headline_event_type(
             "acquire",
             "acquires",
             "acquired",
-            "acquisition",
-            "merger",
-            "buyout",
-            "takeover",
-            "tender offer",
-            "spin-off",
-            "spinoff",
-            "divest",
+            "acquisition*",
+            "merger*",
+            "buyout*",
+            "takeover*",
+            "tender offer*",
+            "spin-off*",
+            "spinoff*",
+            "divest*",
             "going private",
-            "stock split",
-            "reverse split",
-            "buyback",
-            "share repurchase",
-            "special dividend",
-            "dividend hike",
-            "dividend cut",
-            "secondary offering",
-            "shelf offering",
+            "stock split*",
+            "reverse split*",
+            "buyback*",
+            "share repurchase*",
+            "special dividend*",
+            "dividend hike*",
+            "dividend cut*",
+            "secondary offering*",
+            "shelf offering*",
             "convertible notes",
             "chapter 11",
             "bankruptcy",
@@ -514,33 +515,34 @@ pub fn classify_headline_event_type(
     if contains_any_word(
         &low,
         &[
-            "sec ",
-            "ftc ",
-            "doj ",
-            "fda ",
+            "sec",
+            "ftc",
+            "doj",
+            "fda",
             "cfpb",
             "antitrust",
-            "subpoena",
-            "investigation",
-            "probe",
-            "lawsuit",
+            "subpoena*",
+            "investigation*",
+            "probe*",
+            "lawsuit*",
             "litigation",
             "class action",
-            "settlement",
+            "settlement*",
             "fined",
             "penalty",
-            "recall",
-            "warning letter",
+            "penalties",
+            "recall*",
+            "warning letter*",
             "pdufa",
-            "clinical trial",
+            "clinical trial*",
             "phase 3",
             "phase 2",
             "fda approval",
-            "tariff",
-            "export control",
-            "sanction",
-            "whistleblower",
-            "restatement",
+            "tariff*",
+            "export control*",
+            "sanction*",
+            "whistleblower*",
+            "restatement*",
             "accounting irregularity",
         ],
     ) || has_nearby_8k_item("4.02")
@@ -557,23 +559,23 @@ pub fn classify_headline_event_type(
             "cto",
             "coo",
             "chairman",
-            "founder",
+            "founder*",
             "president",
-            "director",
+            "director*",
             "board",
         ],
     );
     let has_exec_event = contains_any_word(
         &low,
         &[
-            "resign",
+            "resign*",
             "step down",
             "stepping down",
             "ousted",
             "fired",
-            "retire",
+            "retire*",
             "appointed",
-            "named ",
+            "named",
             "dies",
             "died",
             "death",
@@ -600,18 +602,18 @@ pub fn classify_headline_event_type(
                 "pay tribute",
                 "pays tribute",
                 "in memoriam",
-                "layoff",
+                "layoff*",
                 "job cuts",
                 "workforce reduction",
-                "strike",
-                "unioniz",
-                "boycott",
+                "strike*",
+                "unioniz*",
+                "boycott*",
                 "backlash",
-                "scandal",
-                "data breach",
-                "cyberattack",
+                "scandal*",
+                "data breach*",
+                "cyberattack*",
                 "ransomware",
-                "outage",
+                "outage*",
             ],
         )
     {
@@ -622,10 +624,10 @@ pub fn classify_headline_event_type(
     if contains_any_word(
         &low,
         &[
-            "upgrade",
-            "downgrade",
+            "upgrade*",
+            "downgrade*",
             "initiates coverage",
-            "price target",
+            "price target*",
             "overweight",
             "underweight",
             "outperform",
@@ -634,9 +636,9 @@ pub fn classify_headline_event_type(
             "market perform",
             "reiterates buy",
             "reiterates sell",
-            "short seller",
-            "short-seller",
-            "short report",
+            "short seller*",
+            "short-seller*",
+            "short report*",
         ],
     ) {
         return "analyst_action";
@@ -646,7 +648,20 @@ pub fn classify_headline_event_type(
 }
 
 fn contains_any_word(haystack: &str, patterns: &[&str]) -> bool {
-    patterns.iter().any(|p| haystack.contains(p))
+    let bytes = haystack.as_bytes();
+    patterns.iter().any(|raw| {
+        let (pat, prefix_only) = match raw.strip_suffix('*') {
+            Some(p) => (p, true),
+            None => (*raw, false),
+        };
+        haystack.match_indices(pat).any(|(start, _)| {
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let end = start + pat.len();
+            let right_ok =
+                prefix_only || end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            left_ok && right_ok
+        })
+    })
 }
 
 fn canonicalize_news_url(raw: &str) -> Option<String> {
@@ -720,11 +735,12 @@ pub fn poisson_upper_tail(k: usize, lambda: f64) -> f64 {
     if !lambda.is_finite() || lambda <= 0.0 {
         return 0.0;
     }
-    let mut term = (-lambda).exp();
-    let mut cdf = term;
+    let ln_lambda = lambda.ln();
+    let mut log_term = -lambda;
+    let mut cdf = log_term.exp();
     for i in 1..k {
-        term *= lambda / (i as f64);
-        cdf += term;
+        log_term += ln_lambda - (i as f64).ln();
+        cdf += log_term.exp();
         if cdf >= 1.0 {
             return 0.0;
         }

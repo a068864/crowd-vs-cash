@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -280,6 +280,11 @@ pub fn compute_analyst_rating_stats(rows: &[AnalystRecommendationRecord]) -> Ana
     let buy_pct = ((latest.strong_buy + latest.buy) as f64 / total as f64) * 100.0;
     let sell_pct = ((latest.sell + latest.strong_sell) as f64 / total as f64) * 100.0;
     let buy_pct_delta_1m_pp = rows.get(1).and_then(|prev| {
+        let cur_dt = NaiveDate::parse_from_str(&latest.period, "%Y-%m-%d").ok()?;
+        let prev_dt = NaiveDate::parse_from_str(&prev.period, "%Y-%m-%d").ok()?;
+        if !(20..=45).contains(&(cur_dt - prev_dt).num_days()) {
+            return None;
+        }
         let pt = prev.strong_buy + prev.buy + prev.hold + prev.sell + prev.strong_sell;
         if pt > 0 {
             let prev_pct = ((prev.strong_buy + prev.buy) as f64 / pt as f64) * 100.0;
@@ -330,7 +335,10 @@ pub fn compute_earnings_stats(rows: &[EarningsRecord]) -> EarningsStats {
         };
     }
 
-    let today = Utc::now().format("%Y-%m-%d").to_string();
+    // Use UTC-5 (US Eastern standard) so same-day US `amc` releases stay visible past 00:00 UTC.
+    let today = (Utc::now() - Duration::hours(5))
+        .format("%Y-%m-%d")
+        .to_string();
 
     let upcoming = rows
         .iter()
@@ -354,10 +362,15 @@ pub fn compute_earnings_stats(rows: &[EarningsRecord]) -> EarningsStats {
 
     let mut beats_count = 0usize;
     let mut misses_count = 0usize;
+    let mut scored_surprises = 0usize;
     let surprise_rows: Vec<Vec<Value>> = surprises
         .iter()
         .map(|r| {
-            if let Some(s) = r.surprise {
+            let derived_surprise = r
+                .surprise
+                .or_else(|| r.actual_eps.zip(r.estimate_eps).map(|(a, e)| a - e));
+            if let Some(s) = derived_surprise {
+                scored_surprises += 1;
                 if s > 1e-6 {
                     beats_count += 1;
                 } else if s < -1e-6 {
@@ -370,7 +383,7 @@ pub fn compute_earnings_stats(rows: &[EarningsRecord]) -> EarningsStats {
                 json!(r.year),
                 json!(r.actual_eps.map(round4)),
                 json!(r.estimate_eps.map(round4)),
-                json!(r.surprise.map(round4)),
+                json!(derived_surprise.map(round4)),
                 json!(r.surprise_pct.map(round2)),
             ]
         })
@@ -425,8 +438,8 @@ pub fn compute_earnings_stats(rows: &[EarningsRecord]) -> EarningsStats {
         reason: None,
         as_of,
         upcoming,
-        beats_count: Some(beats_count),
-        misses_count: Some(misses_count),
+        beats_count: (scored_surprises > 0).then_some(beats_count),
+        misses_count: (scored_surprises > 0).then_some(misses_count),
         recent_surprises,
     }
 }

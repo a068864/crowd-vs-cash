@@ -269,14 +269,20 @@ pub fn compute_wiki_stats(
             MetricStatus::Thin,
             Some("latest 7-day Wikipedia window has missing or invalid dates".into()),
         )
+    } else if rolling_7d.len() < 10 {
+        (
+            MetricStatus::Thin,
+            Some(format!(
+                "valid 7-day Wikipedia windows ({}) below 10-window guard",
+                rolling_7d.len()
+            )),
+        )
     } else {
         (MetricStatus::Ok, None)
     };
 
     let percentile_90d = match (status, latest_7d_avg) {
-        (MetricStatus::Ok, Some(avg)) if !rolling_7d.is_empty() => {
-            empirical_percentile(&rolling_7d, avg)
-        }
+        (MetricStatus::Ok, Some(avg)) => empirical_percentile(&rolling_7d, avg),
         _ => None,
     };
 

@@ -435,25 +435,92 @@ pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxR
             .then_with(|| a.line_idx.cmp(&b.line_idx))
     });
 
-    // Drop originals superseded by a 4/A for the same (owner_key, trade_date, tx_code, shares_rounded)
-    let mut amended_keys: HashSet<(String, String, String, i64)> = HashSet::new();
+    // Count non-amendment lines per (accession, owner, trade_date, tx_code, ownership) so a 4/A
+    // changing both shares and price only supersedes unambiguous single-line originals.
+    let mut orig_line_counts: HashMap<(String, String, String, String, String), usize> =
+        HashMap::new();
+    for tx in &txs {
+        if !tx.is_amendment {
+            let owner_key = tx
+                .rpt_owner_cik
+                .clone()
+                .unwrap_or_else(|| tx.insider_name.trim().to_uppercase());
+            *orig_line_counts
+                .entry((
+                    tx.accession_no.clone(),
+                    owner_key,
+                    tx.trade_date.clone(),
+                    tx.tx_code.clone(),
+                    tx.ownership_type.clone(),
+                ))
+                .or_insert(0) += 1;
+        }
+    }
+
+    // Drop originals superseded by a 4/A matching same shares, same price+ownership (share-count
+    // correction), or unambiguous single-line original filed on/before the 4/A.
+    let mut amended_shares: HashSet<(String, String, String, i64)> = HashSet::new();
+    let mut amended_price: HashSet<(String, String, String, i64, String)> = HashSet::new();
+    let mut amended_latest_filing: HashMap<(String, String, String, String), String> =
+        HashMap::new();
     let mut after_amend = Vec::with_capacity(txs.len());
     for tx in txs {
         let owner_key = tx
             .rpt_owner_cik
             .clone()
             .unwrap_or_else(|| tx.insider_name.trim().to_uppercase());
-        let akey = (
-            owner_key,
+        let shares_key = (
+            owner_key.clone(),
             tx.trade_date.clone(),
             tx.tx_code.clone(),
             tx.shares.round() as i64,
         );
+        let price_key = (
+            owner_key.clone(),
+            tx.trade_date.clone(),
+            tx.tx_code.clone(),
+            (tx.price * 10_000.0).round() as i64,
+            tx.ownership_type.clone(),
+        );
+        let base_key = (
+            owner_key.clone(),
+            tx.trade_date.clone(),
+            tx.tx_code.clone(),
+            tx.ownership_type.clone(),
+        );
         if tx.is_amendment {
-            amended_keys.insert(akey);
+            amended_shares.insert(shares_key);
+            amended_price.insert(price_key);
+            amended_latest_filing
+                .entry(base_key)
+                .and_modify(|d| {
+                    if tx.filing_date > *d {
+                        *d = tx.filing_date.clone();
+                    }
+                })
+                .or_insert_with(|| tx.filing_date.clone());
             after_amend.push(tx);
-        } else if !amended_keys.contains(&akey) {
-            after_amend.push(tx);
+        } else {
+            let single_orig_superseded = orig_line_counts
+                .get(&(
+                    tx.accession_no.clone(),
+                    owner_key,
+                    tx.trade_date.clone(),
+                    tx.tx_code.clone(),
+                    tx.ownership_type.clone(),
+                ))
+                .copied()
+                .unwrap_or(0)
+                == 1
+                && amended_latest_filing
+                    .get(&base_key)
+                    .is_some_and(|amend_dt| amend_dt >= &tx.filing_date);
+            if !amended_shares.contains(&shares_key)
+                && !amended_price.contains(&price_key)
+                && !single_orig_superseded
+            {
+                after_amend.push(tx);
+            }
         }
     }
 

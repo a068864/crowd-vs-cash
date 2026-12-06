@@ -1229,3 +1229,145 @@ fn parses_apewisdom_wiki_audit_and_text_helpers_without_sqlite() {
     assert!(tokens.contains("nvidia"));
     assert!(tokens.contains("jump"));
 }
+
+#[test]
+fn xbrl_10k_frame_overrides_fy_fp_and_polymarket_zero_spread_guard() {
+    let xbrl_json = r#"{
+      "entityName": "FRAME CO",
+      "facts": {
+        "us-gaap": {
+          "Revenues": {"units": {"USD": [
+            {"start":"2025-01-01","end":"2025-03-31","val":250000000,"fp":"FY","form":"10-K","frame":"CY2025Q1","filed":"2026-02-15"},
+            {"start":"2025-01-01","end":"2025-12-31","val":1200000000,"fp":"FY","form":"10-K","frame":"CY2025","filed":"2026-02-15"}
+          ]}},
+          "SalesRevenueNet": {"units": {"USD": [
+            {"start":"2025-01-02","end":"2025-12-31","val":999000000,"fp":"FY","form":"10-K","frame":"CY2025","filed":"2026-02-15"}
+          ]}}
+        }
+      }
+    }"#;
+    let rows = edgar::parse_xbrl_company_facts_json(xbrl_json, "FRAM").unwrap();
+    let q1 = rows.iter().find(|r| r.period_end == "2025-03-31").unwrap();
+    assert_eq!(q1.fiscal_period, "Q1");
+    let fy = rows
+        .iter()
+        .find(|r| r.period_end == "2025-12-31" && r.fiscal_period == "FY")
+        .unwrap();
+    assert_eq!(fy.revenue_usd, Some(1_200_000_000.0));
+
+    let gamma_zero_book = r#"{
+      "clobTokenIds": "[\"tok-yes\", \"tok-no\"]",
+      "outcomePrices": "[\"0.55\", \"0.45\"]",
+      "bestBid": "0.0",
+      "bestAsk": "0.0",
+      "volume24hr": "15000"
+    }"#;
+    let (_tok, prob, _vol, spread) =
+        polymarket::parse_gamma_market_quote_json(gamma_zero_book, "zero-book").unwrap();
+    assert_eq!(prob, Some(0.55));
+    assert_eq!(spread, None);
+
+    let search_zero_book = r#"{"events":[{"slug":"ev","markets":[{
+      "id":"m1","question":"Will X happen?","active":true,"closed":false,
+      "outcomePrices":"[\"0.55\",\"0.45\"]","bestBid":"0.0","bestAsk":"0.0","spread":"2.5"
+    }]}]}"#;
+    let cands = polymarket::parse_gamma_search_json(search_zero_book).unwrap();
+    assert_eq!(cands[0].signals.bid_ask_spread, None);
+}
+
+#[test]
+fn xbrl_debt_avoids_current_maturity_double_count_and_picks_majority_currency() {
+    let debt_json = r#"{
+      "entityName": "DEBT CO",
+      "facts": {
+        "us-gaap": {
+          "Revenues": {"units": {"USD": [
+            {"start":"2025-01-01","end":"2025-12-31","val":50000000000,"fp":"FY","form":"10-K","filed":"2026-02-15"}
+          ]}},
+          "LongTermDebt": {"units": {"USD": [
+            {"end":"2025-12-31","val":100000000000,"fp":"FY","form":"10-K","filed":"2026-02-15"}
+          ]}},
+          "LongTermDebtCurrent": {"units": {"USD": [
+            {"end":"2025-12-31","val":10000000000,"fp":"FY","form":"10-K","filed":"2026-02-15"}
+          ]}},
+          "CommercialPaper": {"units": {"USD": [
+            {"end":"2025-12-31","val":5000000000,"fp":"FY","form":"10-K","filed":"2026-02-15"}
+          ]}}
+        }
+      }
+    }"#;
+    let rows = edgar::parse_xbrl_company_facts_json(debt_json, "DEBT").unwrap();
+    assert_eq!(rows[0].total_debt_usd, Some(105_000_000_000.0));
+
+    let eur_json = r#"{
+      "entityName": "EURO CO",
+      "facts": {
+        "ifrs-full": {
+          "Revenue": {"units": {
+            "USD": [
+              {"start":"2025-01-01","end":"2025-12-31","val":1100000000,"fp":"FY","form":"20-F","filed":"2026-03-01"}
+            ],
+            "EUR": [
+              {"start":"2025-01-01","end":"2025-12-31","val":1000000000,"fp":"FY","form":"20-F","filed":"2026-03-01"},
+              {"start":"2024-01-01","end":"2024-12-31","val":900000000,"fp":"FY","form":"20-F","filed":"2026-03-01"},
+              {"start":"2023-01-01","end":"2023-12-31","val":800000000,"fp":"FY","form":"20-F","filed":"2026-03-01"}
+            ]
+          }},
+          "DilutedEarningsLossPerShare": {"units": {
+            "USD/shares": [
+              {"start":"2025-01-01","end":"2025-12-31","val":2.50,"fp":"FY","form":"20-F","filed":"2026-03-01"}
+            ]
+          }}
+        }
+      }
+    }"#;
+    let eur_rows = edgar::parse_xbrl_company_facts_json(eur_json, "EURO").unwrap();
+    assert_eq!(eur_rows[0].currency.as_deref(), Some("EUR"));
+    assert_eq!(eur_rows[0].revenue_usd, Some(1_000_000_000.0));
+    assert_eq!(eur_rows[0].eps_diluted, None);
+}
+
+#[test]
+fn form4_amendment_supersedes_share_count_correction_without_dropping_other_tranches() {
+    let make = |acc: &str, line: i64, filed: &str, shares: f64, price: f64, is_amend: bool| {
+        crowd_vs_cash::db::repo::InsiderTxRecord {
+            accession_no: acc.into(),
+            line_idx: line,
+            symbol: "ACME".into(),
+            filing_date: filed.into(),
+            trade_date: "2026-11-10".into(),
+            insider_name: "JANE DOE".into(),
+            insider_title: "CEO".into(),
+            tx_code: "P".into(),
+            shares,
+            price,
+            usd_value: shares * price,
+            is_10b5_1: false,
+            is_corporate_insider: true,
+            is_ten_pct_owner: false,
+            ownership_type: "D".into(),
+            nature_of_ownership: None,
+            post_tx_shares: None,
+            rpt_owner_cik: Some("0001234567".into()),
+            is_amendment: is_amend,
+        }
+    };
+
+    // Multi-tranche Form 4: 4/A corrects share count on the $50 tranche while $52 tranche survives.
+    let deduped = edgar::dedup_form4_transactions(vec![
+        make("acc-orig", 0, "2026-11-11", 10_000.0, 50.0, false),
+        make("acc-orig", 1, "2026-11-11", 2_000.0, 52.0, false),
+        make("acc-amend", 0, "2026-11-14", 1_000.0, 50.0, true),
+    ]);
+    assert_eq!(deduped.len(), 2);
+    assert!(deduped.iter().any(|t| t.is_amendment && (t.shares - 1_000.0).abs() < 1e-6));
+    assert!(deduped.iter().any(|t| !t.is_amendment && (t.price - 52.0).abs() < 1e-6));
+
+    // Single-tranche Form 4: 4/A correcting both shares and price supersedes original cleanly.
+    let deduped_both = edgar::dedup_form4_transactions(vec![
+        make("acc-orig2", 0, "2026-11-11", 10_000.0, 50.0, false),
+        make("acc-amend2", 0, "2026-11-14", 1_000.0, 51.0, true),
+    ]);
+    assert_eq!(deduped_both.len(), 1);
+    assert!(deduped_both[0].is_amendment);
+}
