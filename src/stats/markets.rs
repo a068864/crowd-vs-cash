@@ -1,8 +1,6 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-
-use crate::sources::polymarket::PredictionMarketCandidate;
+use serde_json::json;
 
 use super::{
     CompactTable, MetricStatus, PREDICTION_MAX_SPREAD_PP, PREDICTION_MIN_LIQUIDITY_USD, round2,
@@ -76,11 +74,6 @@ pub struct PredictionMarketsStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Compact table of linked contracts; omitted when linked_count is 0.")]
     pub contracts: Option<CompactTable>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(
-        description = "Auto-discovered unlinked Polymarket/Kalshi candidate contracts (matched by ticker, SEC company name, or recurring news catalysts) shown when linked_count is 0; call link_prediction_market to track 7d shifts."
-    )]
-    pub candidate_markets: Option<CompactTable>,
 }
 
 pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> PredictionMarketsStats {
@@ -95,7 +88,6 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
             linked_count: 0,
             max_abs_delta_7d_pp: None,
             contracts: None,
-            candidate_markets: None,
         };
     }
 
@@ -167,7 +159,6 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
             ],
             rows,
         )),
-        candidate_markets: None,
     }
 }
 
@@ -176,45 +167,4 @@ fn is_liquid_quote(m: &LinkedMarketStats) -> bool {
         && m.volume_usd
             .is_some_and(|v| v >= PREDICTION_MIN_LIQUIDITY_USD)
         && m.spread_pp.is_some_and(|s| s <= PREDICTION_MAX_SPREAD_PP)
-}
-
-/// Attaches up to `max_items` auto-discovered unlinked prediction-market candidates to a
-/// `PredictionMarketsStats` block when no contracts are manually linked yet.
-pub fn attach_candidate_markets(
-    stats: &mut PredictionMarketsStats,
-    candidates: &[PredictionMarketCandidate],
-    max_items: usize,
-) {
-    if stats.linked_count > 0 || candidates.is_empty() || max_items == 0 {
-        return;
-    }
-    let rows: Vec<Vec<Value>> = candidates
-        .iter()
-        .take(max_items)
-        .map(|c| {
-            vec![
-                json!(c.venue),
-                json!(c.external_id),
-                json!(c.title),
-                json!(c.yes_prob.map(|p| round2(p * 100.0))),
-                json!(c.volume_usd.map(round2)),
-                json!(c.matched_query.as_deref().unwrap_or("")),
-            ]
-        })
-        .collect();
-    let count = rows.len();
-    stats.candidate_markets = Some(CompactTable::new(
-        &[
-            "venue",
-            "external_id",
-            "title",
-            "yes_prob_pct",
-            "volume_usd",
-            "matched_query",
-        ],
-        rows,
-    ));
-    stats.reason = Some(format!(
-        "no prediction markets linked; showing {count} auto-discovered unlinked candidate(s) (call link_prediction_market to track 7d shifts)"
-    ));
 }

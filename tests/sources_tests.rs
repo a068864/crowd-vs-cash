@@ -501,9 +501,6 @@ async fn extended_sources_tables_roundtrip() {
 fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
     use crowd_vs_cash::sources::polymarket::PredictionMarketCandidate;
     use crowd_vs_cash::sources::{candidate_matches_query, extract_news_catalyst_queries};
-    use crowd_vs_cash::stats::{
-        MetricStatus, attach_candidate_markets, compute_prediction_markets_stats,
-    };
 
     let headlines = [
         "Nvidia CEO Jensen Huang warns of tighter China export controls - Reuters",
@@ -581,31 +578,6 @@ fn extracts_news_catalyst_queries_and_guards_candidate_matches() {
     let parsed_k = kalshi::parse_kalshi_markets_json(k_json, "").unwrap();
     assert_eq!(parsed_k.len(), 1);
     assert_eq!(parsed_k[0].volume_usd, Some(125432.5));
-
-    // Candidate attachment keeps MetricStatus::Missing when linked_count == 0
-    let mut pm = compute_prediction_markets_stats(&[]);
-    attach_candidate_markets(
-        &mut pm,
-        &[PredictionMarketCandidate {
-            venue: "polymarket".into(),
-            external_id: "tok123".into(),
-            title: "Another NVIDIA board member announced resignation?".into(),
-            yes_prob: Some(0.155),
-            volume_usd: Some(310_809.42),
-            end_date: None,
-            url: None,
-            matched_query: Some("Nvidia".into()),
-        }],
-        5,
-    );
-    assert_eq!(pm.status, MetricStatus::Missing);
-    assert_eq!(pm.linked_count, 0);
-    let tbl = pm
-        .candidate_markets
-        .expect("candidate_markets table attached");
-    assert_eq!(tbl.rows.len(), 1);
-    assert_eq!(tbl.rows[0][3], serde_json::json!(15.5));
-    assert_eq!(tbl.rows[0][5], serde_json::json!("Nvidia"));
 
     // Merged volume-first ranking: higher-volume news catalyst ranks ahead of thinner direct hit,
     // while capping to 1 contract per event URL.

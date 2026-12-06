@@ -27,10 +27,7 @@ pub use fundamentals::{
     UpcomingEarningsSummary, compute_analyst_rating_stats, compute_earnings_stats,
     compute_quote_stats, compute_sec_fundamentals_stats, find_prior_year_period,
 };
-pub use markets::{
-    LinkedMarketStats, PredictionMarketsStats, attach_candidate_markets,
-    compute_prediction_markets_stats,
-};
+pub use markets::{LinkedMarketStats, PredictionMarketsStats, compute_prediction_markets_stats};
 pub use math::{
     empirical_percentile, mean, median, rolling_dated_means, rolling_means, round2, round4,
 };

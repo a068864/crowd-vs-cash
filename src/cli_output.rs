@@ -926,25 +926,6 @@ fn render_prediction_markets(out: &mut String, pm: &PredictionMarketsStats) {
             .unwrap();
             append_source_url(out, tbl.cell(row, "url"));
         }
-    } else if let Some(tbl) = &pm.candidate_markets {
-        writeln!(
-            out,
-            "  {} auto-discovered, unlinked candidate(s)",
-            tbl.rows.len()
-        )
-        .unwrap();
-        for row in &tbl.rows {
-            writeln!(out, "  - {}", json_str(tbl.cell(row, "title"))).unwrap();
-            writeln!(
-                out,
-                "    {} · YES {} · volume {} · matched via {}",
-                json_str(tbl.cell(row, "venue")),
-                fmt_opt_pct(json_f64(tbl.cell(row, "yes_prob_pct"))),
-                fmt_opt_compact_usd(json_f64(tbl.cell(row, "volume_usd"))),
-                json_str(tbl.cell(row, "matched_query"))
-            )
-            .unwrap();
-        }
     } else {
         writeln!(out, "  No linked market.").unwrap();
         if let Some(reason) = pm.reason.as_deref()

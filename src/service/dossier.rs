@@ -6,21 +6,19 @@ use serde_json::json;
 use crate::db::repo::{TextEvidenceRecord, TickerRecord};
 use crate::error::{CvcError, Result, SourceErrorRecord};
 use crate::sources::clean_snippet;
-use crate::sources::polymarket::PredictionMarketCandidate;
 use crate::stats::{
     AnalystRatingStats, CompactTable, DossierSnapshot, EarningsStats, EmpiricalFlagInputs,
     EpsRevisionStats, FinraShortStats, InsiderStats, LinkedMarketStats, MarketQuoteStats,
     MetricStatus, NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats,
     RetailChatterStats, SecFundamentalsStats, ValuationStats, WikiStats, apply_insider_sync_meta,
-    apply_wiki_spike_filter, attach_candidate_markets, compute_analyst_rating_stats,
-    compute_earnings_stats, compute_eps_revision_stats, compute_finra_short_stats,
-    compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
-    compute_quote_stats, compute_retail_chatter_stats, compute_scan_changes,
-    compute_sec_fundamentals_stats, compute_valuation_stats, compute_wiki_stats,
-    detect_financial_co_movement, evaluate_empirical_flags,
+    apply_wiki_spike_filter, compute_analyst_rating_stats, compute_earnings_stats,
+    compute_eps_revision_stats, compute_finra_short_stats, compute_insider_stats,
+    compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
+    compute_retail_chatter_stats, compute_scan_changes, compute_sec_fundamentals_stats,
+    compute_valuation_stats, compute_wiki_stats, detect_financial_co_movement,
+    evaluate_empirical_flags,
 };
 
-use super::markets::MarketDiscoveryOpts;
 use super::{
     AttentionDimension, CvcService, MarketContext, NarrativeDimension, TICKER_DOSSIER_SCHEMA,
     TickerDossier, UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistScanRow, normalize_symbol,
@@ -46,35 +44,8 @@ impl CvcService {
         self.sync_ticker_sources(&ticker, force_refresh, &mut errors)
             .await;
 
-        let mut discovered_candidates: Vec<PredictionMarketCandidate> = Vec::new();
-        if self.db.list_event_links(&ticker.symbol).await?.is_empty() {
-            let (candidates, pm_errs) = self
-                .discover_ticker_prediction_markets(
-                    &ticker.symbol,
-                    &ticker.name,
-                    MarketDiscoveryOpts {
-                        venue: "all",
-                        limit: 10,
-                        min_volume_usd: 1_000.0,
-                        max_news_queries: 2,
-                        fetch_news_if_empty: false,
-                    },
-                )
-                .await;
-            errors.extend(pm_errs);
-
-            discovered_candidates = candidates;
-        }
-
-        let mut dossier = self
-            .build_ticker_dossier_with_links(&ticker, true, force_refresh, errors)
-            .await?;
-
-        if dossier.prediction_markets.linked_count == 0 && !discovered_candidates.is_empty() {
-            attach_candidate_markets(&mut dossier.prediction_markets, &discovered_candidates, 5);
-        }
-
-        Ok(dossier)
+        self.build_ticker_dossier_with_links(&ticker, true, force_refresh, errors)
+            .await
     }
 
     pub async fn scan_watchlist(
