@@ -44,6 +44,9 @@ pub struct LinkedMarketStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(description = "ISO-8601 UTC timestamp when this market quote was captured.")]
     pub as_of_utc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Original Polymarket event or Kalshi market URL, when available.")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -137,6 +140,7 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
                 json!(m.delta_14d_pp),
                 json!(m.volume_usd),
                 json!(m.spread_pp),
+                json!(m.url),
             ]
         })
         .collect();
@@ -159,6 +163,7 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
                 "delta_14d_pp",
                 "volume_usd",
                 "spread_pp",
+                "url",
             ],
             rows,
         )),

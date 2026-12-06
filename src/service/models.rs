@@ -104,7 +104,7 @@ pub struct MarketContext {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
-    description = "Isolated untrusted external text block placed last in the dossier; HTML and URLs stripped, deduplicated, with stable citation IDs (H1..)."
+    description = "Isolated untrusted external text block placed last in the dossier; HTML and inline URLs stripped from text, deduplicated, with stable citation IDs (H1..) and separate optional source URLs."
 )]
 pub struct UntrustedTextBlock {
     #[schemars(
@@ -112,7 +112,7 @@ pub struct UntrustedTextBlock {
     )]
     pub trust_boundary: String,
     #[schemars(
-        description = "Deduplicated news headlines table (`id`, `date`, `source`, `text`) with stable IDs H1, H2, ..."
+        description = "Deduplicated news headlines table (`id`, `date`, `source`, `text`, `url`) with stable IDs H1, H2, ... and nullable original article URLs."
     )]
     pub headlines: CompactTable,
 }
@@ -173,7 +173,7 @@ pub struct TickerDossier {
     #[schemars(description = "Non-fatal upstream source errors encountered during sync.")]
     pub source_errors: Vec<SourceErrorRecord>,
     #[schemars(
-        description = "ALWAYS LAST: Clearly labeled untrusted external text (headlines H1..), HTML/URL-stripped and deduplicated."
+        description = "ALWAYS LAST: Clearly labeled untrusted external text (headlines H1..), HTML and inline URLs stripped from text, deduplicated, with separate optional source URLs."
     )]
     pub untrusted_text: UntrustedTextBlock,
 }

@@ -384,15 +384,15 @@ impl CvcService {
         }
 
         let external_id = validate_external_id(external_id)?;
-        match venue_clean.as_str() {
+        let initial_quote = match venue_clean.as_str() {
             "polymarket" => {
-                polymarket::fetch_market_quote(&self.clients, &self.db, external_id, true).await?;
+                polymarket::fetch_market_quote(&self.clients, &self.db, external_id, true).await?
             }
             "kalshi" => {
-                kalshi::fetch_market_quote(&self.clients, &self.db, external_id, true).await?;
+                kalshi::fetch_market_quote(&self.clients, &self.db, external_id, true).await?
             }
             _ => unreachable!("venue validated above"),
-        }
+        };
 
         if self.db.get_ticker(&symbol).await?.is_none() {
             self.add_or_update_ticker(&symbol, None).await?;
@@ -401,7 +401,14 @@ impl CvcService {
         let clean_title = clean_snippet(title.trim(), 220);
         let link = self
             .db
-            .upsert_event_link(&symbol, &venue_clean, external_id, &clean_title, &rel_clean)
+            .upsert_event_link(
+                &symbol,
+                &venue_clean,
+                external_id,
+                &clean_title,
+                &rel_clean,
+                initial_quote.url.as_deref(),
+            )
             .await?;
 
         let mut errors = Vec::new();
@@ -445,6 +452,27 @@ impl CvcService {
             Ok(q) => {
                 let now = Utc::now().timestamp();
                 let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                if q.url.is_some()
+                    && q.url != link.url
+                    && let Err(e) = self
+                        .db
+                        .upsert_event_link(
+                            &link.symbol,
+                            &link.venue,
+                            &link.external_id,
+                            &link.title,
+                            &link.relation,
+                            q.url.as_deref(),
+                        )
+                        .await
+                {
+                    tracing::warn!(
+                        venue = %link.venue,
+                        external_id = %link.external_id,
+                        error = %e,
+                        "failed persisting prediction market source URL"
+                    );
+                }
                 if let Err(e) = self
                     .db
                     .insert_prediction_snapshot(link.id, now, q.yes_prob, q.volume_usd, q.spread)
@@ -469,6 +497,7 @@ impl CvcService {
                     volume_usd: q.volume_usd.map(round2),
                     spread_pp: q.spread.map(|s| round2(s * 100.0)),
                     as_of_utc: Some(as_of_utc),
+                    url: q.url.or_else(|| link.url.clone()),
                 })
             }
             Err(e) => {
@@ -508,6 +537,7 @@ impl CvcService {
             volume_usd: latest.volume_usd.map(round2),
             spread_pp: latest.spread.map(|s| round2(s * 100.0)),
             as_of_utc,
+            url: link.url.clone(),
         })
     }
 }

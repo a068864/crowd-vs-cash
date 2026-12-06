@@ -540,6 +540,7 @@ fn build_recent_filings_stats(rows: Vec<TextEvidenceRecord>) -> RecentFilingsSta
         table_rows.push(vec![
             json!(date),
             json!(clean_snippet(&r.title_or_text, 200)),
+            json!(r.url),
         ]);
     }
 
@@ -547,12 +548,12 @@ fn build_recent_filings_stats(rows: Vec<TextEvidenceRecord>) -> RecentFilingsSta
         status: MetricStatus::Ok,
         reason: None,
         as_of: latest_date,
-        items: Some(CompactTable::new(&["date", "summary"], table_rows)),
+        items: Some(CompactTable::new(&["date", "summary", "url"], table_rows)),
     }
 }
 
-/// Deterministically sanitizes (strips HTML & URLs), deduplicates, and assigns stable IDs (`H1..`)
-/// to untrusted headlines, returning a columnar `CompactTable`.
+/// Deterministically strips HTML and inline URLs from text, deduplicates, and assigns stable IDs
+/// (`H1..`) to untrusted headlines. Original article URLs remain in the separate `url` column.
 pub fn build_untrusted_text_table(
     mut rows: Vec<TextEvidenceRecord>,
     id_prefix: &str,
@@ -616,10 +617,11 @@ pub fn build_untrusted_text_table(
             json!(date),
             json!(r.source),
             json!(cleaned),
+            json!(r.url),
         ]);
     }
 
-    let table = CompactTable::new(&["id", "date", "source", "text"], kept_rows);
+    let table = CompactTable::new(&["id", "date", "source", "text", "url"], kept_rows);
     (table, deduped, latest_date, sources)
 }
 

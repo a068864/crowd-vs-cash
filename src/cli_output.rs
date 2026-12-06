@@ -8,7 +8,10 @@ use crate::db::repo::{EventLinkRecord, TickerRecord};
 use crate::error::{SourceErrorRecord, format_source_warning};
 use crate::service::{MacroRegimeReport, SyncStatusReport, TickerDossier, WatchlistScanRow};
 use crate::sources::polymarket::PredictionMarketCandidate;
-use crate::stats::{InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricStatus, ScanChanges};
+use crate::stats::{
+    CompactTable, InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricStatus,
+    PredictionMarketsStats, RecentFilingsStats, ScanChanges,
+};
 
 const MISSING: &str = "Not reported";
 
@@ -301,8 +304,12 @@ pub(crate) fn render_dossier(d: &TickerDossier) -> String {
 
     append_insider_stats(&mut out, &d.insiders);
 
-    render_prediction_markets(&mut out, d);
-    render_filings_and_headlines(&mut out, d);
+    render_prediction_markets(&mut out, &d.prediction_markets);
+    render_filings_and_headlines(
+        &mut out,
+        &d.market_context.recent_filings,
+        &d.untrusted_text.headlines,
+    );
     append_source_errors(&mut out, &d.source_errors);
     writeln!(out, "\nNext: cvc search-markets {}", d.symbol).unwrap();
     writeln!(out, "Raw data: cvc analyze {} --json", d.symbol).unwrap();
@@ -904,8 +911,7 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path) -> String {
     out
 }
 
-fn render_prediction_markets(out: &mut String, d: &TickerDossier) {
-    let pm = &d.prediction_markets;
+fn render_prediction_markets(out: &mut String, pm: &PredictionMarketsStats) {
     writeln!(out, "\nPREDICTION MARKETS [{}]", metric_status(pm.status)).unwrap();
     if let Some(tbl) = &pm.contracts {
         for row in &tbl.rows {
@@ -919,6 +925,7 @@ fn render_prediction_markets(out: &mut String, d: &TickerDossier) {
                 fmt_opt_pp(json_f64(tbl.cell(row, "delta_7d_pp")))
             )
             .unwrap();
+            append_source_url(out, tbl.cell(row, "url"));
         }
     } else if let Some(tbl) = &pm.candidate_markets {
         writeln!(
@@ -949,33 +956,78 @@ fn render_prediction_markets(out: &mut String, d: &TickerDossier) {
     }
 }
 
-fn render_filings_and_headlines(out: &mut String, d: &TickerDossier) {
-    if let Some(tbl) = &d.market_context.recent_filings.items {
+fn render_filings_and_headlines(
+    out: &mut String,
+    recent_filings: &RecentFilingsStats,
+    headlines: &CompactTable,
+) {
+    if let Some(tbl) = &recent_filings.items {
         writeln!(out, "\nRECENT SEC FILINGS").unwrap();
         for row in tbl.rows.iter().take(5) {
             writeln!(
                 out,
                 "  - {} {}",
                 fmt_timestamp(json_str(tbl.cell(row, "date"))),
-                json_str(tbl.cell(row, "summary"))
+                human_filing_summary(json_str(tbl.cell(row, "summary")))
             )
             .unwrap();
+            append_source_url(out, tbl.cell(row, "url"));
         }
     }
-    if !d.untrusted_text.headlines.rows.is_empty() {
+    if !headlines.rows.is_empty() {
         writeln!(out, "\nHEADLINES · untrusted source text").unwrap();
-        for row in d.untrusted_text.headlines.rows.iter().take(6) {
+        for row in headlines.rows.iter().take(6) {
             writeln!(
                 out,
                 "  - [{}] {} [{}] {}",
-                json_str(d.untrusted_text.headlines.cell(row, "id")),
-                fmt_timestamp(json_str(d.untrusted_text.headlines.cell(row, "date"))),
-                json_str(d.untrusted_text.headlines.cell(row, "source")),
-                json_str(d.untrusted_text.headlines.cell(row, "text"))
+                json_str(headlines.cell(row, "id")),
+                fmt_timestamp(json_str(headlines.cell(row, "date"))),
+                json_str(headlines.cell(row, "source")),
+                json_str(headlines.cell(row, "text"))
             )
             .unwrap();
+            append_source_url(out, headlines.cell(row, "url"));
         }
     }
+}
+
+fn append_source_url(out: &mut String, value: Option<&Value>) {
+    if let Some(url) = value.and_then(Value::as_str).filter(|url| {
+        (url.starts_with("https://") || url.starts_with("http://"))
+            && url.chars().all(|c| !c.is_control() && !c.is_whitespace())
+    }) {
+        writeln!(out, "    URL: {url}").unwrap();
+    }
+}
+
+fn human_filing_summary(summary: &str) -> String {
+    let Some(open) = summary.find(" [") else {
+        return summary.to_string();
+    };
+    let metadata_start = open + 2;
+    let Some(relative_end) = summary[metadata_start..].find("]: ") else {
+        return summary.to_string();
+    };
+    let metadata_end = metadata_start + relative_end;
+    let metadata = &summary[metadata_start..metadata_end];
+    let items = metadata
+        .split_once('|')
+        .map_or(metadata, |(items, _)| items);
+    let items = items
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if items.is_empty() {
+        return summary.to_string();
+    }
+    format!(
+        "{} (Items {}): {}",
+        &summary[..open],
+        items,
+        &summary[metadata_end + 3..]
+    )
 }
 
 fn attention_signal(d: &TickerDossier) -> String {
@@ -1547,6 +1599,85 @@ mod tests {
         assert!(!command.contains('`'));
         assert!(output.contains("Contract ID: contract-1$(touch BAD)`whoami`"));
         assert!(output.contains("Will BTC reach $100,000? $(touch BAD) `whoami`"));
+    }
+
+    #[test]
+    fn filing_and_headline_sections_render_optional_source_urls() {
+        let filings = RecentFilingsStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: None,
+            items: Some(CompactTable::new(
+                &["date", "summary", "url"],
+                vec![vec![
+                    serde_json::json!("2026-12-04"),
+                    serde_json::json!(
+                        "8-K [5.02,9.01 | primary_html]: Officer change and exhibits"
+                    ),
+                    serde_json::json!("https://www.sec.gov/Archives/edgar/data/1/filing.htm"),
+                ]],
+            )),
+        };
+        let headlines = CompactTable::new(
+            &["id", "date", "source", "text", "url"],
+            vec![
+                vec![
+                    serde_json::json!("H1"),
+                    serde_json::json!("2026-12-04"),
+                    serde_json::json!("finnhub"),
+                    serde_json::json!("Example article"),
+                    serde_json::json!("https://example.com/article"),
+                ],
+                vec![
+                    serde_json::json!("H2"),
+                    serde_json::json!("2026-12-03"),
+                    serde_json::json!("yahoo"),
+                    serde_json::json!("Legacy article without a URL"),
+                    serde_json::Value::Null,
+                ],
+            ],
+        );
+
+        let mut output = String::new();
+        render_filings_and_headlines(&mut output, &filings, &headlines);
+        assert!(output.contains("8-K (Items 5.02, 9.01): Officer change and exhibits"));
+        assert_eq!(
+            human_filing_summary("8-K [2.02]: Beat estimates"),
+            "8-K (Items 2.02): Beat estimates"
+        );
+        assert!(!output.contains("primary_html"));
+        assert!(output.contains("    URL: https://www.sec.gov/Archives/edgar/data/1/filing.htm\n"));
+        assert!(output.contains("    URL: https://example.com/article\n"));
+        assert_eq!(output.matches("    URL: https://").count(), 2);
+        assert!(output.contains("Legacy article without a URL"));
+    }
+
+    #[test]
+    fn linked_market_section_renders_url_and_omits_legacy_missing_url() {
+        let mut market = LinkedMarketStats {
+            venue: "kalshi".into(),
+            external_id: "KXTEST".into(),
+            title: "Test contract".into(),
+            relation: "macro".into(),
+            yes_prob_pct: Some(50.0),
+            delta_24h_pp: None,
+            delta_7d_pp: None,
+            delta_14d_pp: None,
+            volume_usd: Some(20_000.0),
+            spread_pp: Some(2.0),
+            as_of_utc: None,
+            url: Some("https://kalshi.com/markets/kxtest".into()),
+        };
+        let stats = crate::stats::compute_prediction_markets_stats(std::slice::from_ref(&market));
+        let mut output = String::new();
+        render_prediction_markets(&mut output, &stats);
+        assert!(output.contains("    URL: https://kalshi.com/markets/kxtest\n"));
+
+        market.url = None;
+        let stats = crate::stats::compute_prediction_markets_stats(&[market]);
+        output.clear();
+        render_prediction_markets(&mut output, &stats);
+        assert!(!output.contains("https://"));
     }
 
     #[test]

@@ -131,6 +131,19 @@ async fn fresh_database_matches_squashed_initial_schema() {
             "updated_at",
         ]
     );
+
+    let (url_type, url_not_null): (String, i64) = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT type, \"notnull\" FROM pragma_table_info('ticker_event_links') WHERE name = 'url'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(url_type, "TEXT");
+    assert_eq!(url_not_null, 0);
 }
 
 #[tokio::test]
@@ -218,7 +231,7 @@ async fn version_one_database_migrates_without_losing_text_evidence() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let has_eps_table: i64 = db
         .with_conn(|conn| {
             conn.query_row(
@@ -230,6 +243,81 @@ async fn version_one_database_migrates_without_losing_text_evidence() {
         .await
         .unwrap();
     assert_eq!(has_eps_table, 1);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[tokio::test]
+async fn version_three_event_links_gain_nullable_urls_without_data_loss() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "cvc-event-link-migration-{}-{unique}.db",
+        std::process::id()
+    ));
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!(
+            "../migrations/0002_text_evidence_symbol_key.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(include_str!("../migrations/0003_performance_indexes.sql"))
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO tickers (symbol, name, added_at) VALUES ('NVDA', 'Nvidia', 1);
+             INSERT INTO ticker_event_links
+                 (symbol, venue, external_id, title, relation, active)
+             VALUES
+                 ('NVDA', 'kalshi', 'KXNVDA', 'Nvidia milestone', 'bullish', 1);",
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&path).await.unwrap();
+    let links = db.list_event_links("NVDA").await.unwrap();
+    assert_eq!(links.len(), 1);
+    assert!(links[0].url.is_none());
+    let version: i64 = db
+        .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
+        .await
+        .unwrap();
+    assert_eq!(version, 4);
+
+    let linked = db
+        .upsert_event_link(
+            "NVDA",
+            "kalshi",
+            "KXNVDA",
+            "Nvidia milestone",
+            "bullish",
+            Some("https://kalshi.com/markets/kxnvda"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        linked.url.as_deref(),
+        Some("https://kalshi.com/markets/kxnvda")
+    );
+    let unchanged = db
+        .upsert_event_link(
+            "NVDA",
+            "kalshi",
+            "KXNVDA",
+            "Nvidia milestone",
+            "bullish",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(unchanged.url, linked.url);
+    assert_eq!(db.list_event_links("NVDA").await.unwrap().len(), 1);
+
     drop(db);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
@@ -249,11 +337,11 @@ async fn snapshots_and_text_evidence_have_bounded_retention() {
     .await
     .unwrap();
     let first = db
-        .upsert_event_link("ACME", "kalshi", "KXONE", "One", "macro")
+        .upsert_event_link("ACME", "kalshi", "KXONE", "One", "macro", None)
         .await
         .unwrap();
     let second = db
-        .upsert_event_link("ACME", "kalshi", "KXTWO", "Two", "macro")
+        .upsert_event_link("ACME", "kalshi", "KXTWO", "Two", "macro", None)
         .await
         .unwrap();
     let now = Utc::now().timestamp();
@@ -453,10 +541,21 @@ async fn repo_crud_roundtrips_for_tickers_metrics_links_evidence_and_metadata() 
     // Event links + prediction snapshots ordering & limit
     let now_ts = Utc::now().timestamp();
     let link = db
-        .upsert_event_link("AAPL", "kalshi", "KXAAPL", "Apple > $250", "bullish")
+        .upsert_event_link(
+            "AAPL",
+            "kalshi",
+            "KXAAPL",
+            "Apple > $250",
+            "bullish",
+            Some("https://kalshi.com/markets/kxaapl"),
+        )
         .await
         .unwrap();
     assert_eq!(link.symbol, "AAPL");
+    assert_eq!(
+        link.url.as_deref(),
+        Some("https://kalshi.com/markets/kxaapl")
+    );
     assert_eq!(db.list_event_links("AAPL").await.unwrap().len(), 1);
 
     db.insert_prediction_snapshot(link.id, now_ts - 86_400, 0.45, Some(10_000.0), Some(0.02))

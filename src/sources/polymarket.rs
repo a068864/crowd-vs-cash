@@ -35,6 +35,8 @@ pub struct MarketQuote {
     pub delta_24h: Option<f64>,
     pub delta_7d: Option<f64>,
     pub delta_14d: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +45,11 @@ struct GammaEvent {
     slug: Option<String>,
     title: Option<String>,
     markets: Option<Vec<GammaMarket>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GammaEventRef {
+    slug: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +65,7 @@ struct GammaMarket {
     end_date: Option<String>,
     active: Option<bool>,
     closed: Option<bool>,
+    events: Option<Vec<GammaEventRef>>,
     best_bid: Option<serde_json::Value>,
     best_ask: Option<serde_json::Value>,
     spread: Option<serde_json::Value>,
@@ -171,7 +179,7 @@ pub async fn fetch_market_quote(
     external_id: &str,
     force_refresh: bool,
 ) -> Result<MarketQuote> {
-    let (token_id, meta_prob, volume_usd, mut spread) = if external_id.len() > 20
+    let (token_id, meta_prob, volume_usd, mut spread, market_url) = if external_id.len() > 20
         && external_id.chars().all(|c| c.is_ascii_digit())
     {
         let url = format!(
@@ -182,14 +190,16 @@ pub async fn fetch_market_quote(
         match resolve_gamma_market_by_url(clients, db, &cache_key, &url, external_id, force_refresh)
             .await
         {
-            Ok((_, prob, vol, sp)) => (external_id.to_string(), prob, vol, sp),
+            Ok(((_, prob, vol, sp), url)) => (external_id.to_string(), prob, vol, sp, url),
             Err(e) => {
                 tracing::warn!(external_id, error = %e, "Polymarket Gamma metadata lookup failed for CLOB token");
-                (external_id.to_string(), None, None, None)
+                (external_id.to_string(), None, None, None, None)
             }
         }
     } else {
-        resolve_gamma_market(clients, db, external_id, force_refresh).await?
+        let ((token_id, prob, vol, spread), url) =
+            resolve_gamma_market(clients, db, external_id, force_refresh).await?;
+        (token_id, prob, vol, spread, url)
     };
 
     // Fetch live CLOB buy/midpoint price if we have a token_id
@@ -283,6 +293,7 @@ pub async fn fetch_market_quote(
         delta_24h,
         delta_7d,
         delta_14d,
+        url: market_url,
     })
 }
 
@@ -294,7 +305,7 @@ async fn resolve_gamma_market(
     db: &Db,
     slug_or_id: &str,
     force_refresh: bool,
-) -> Result<GammaMarketQuoteFields> {
+) -> Result<(GammaMarketQuoteFields, Option<String>)> {
     let url = if slug_or_id.chars().all(|c| c.is_ascii_digit()) {
         format!("{GAMMA_BASE}/markets/{}", urlencoding::encode(slug_or_id))
     } else {
@@ -314,7 +325,7 @@ async fn resolve_gamma_market_by_url(
     url: &str,
     label: &str,
     force_refresh: bool,
-) -> Result<GammaMarketQuoteFields> {
+) -> Result<(GammaMarketQuoteFields, Option<String>)> {
     let (body, _) = clients
         .cached_get(
             db,
@@ -335,11 +346,18 @@ async fn resolve_gamma_market_by_url(
         )
         .await?;
 
-    parse_gamma_market_quote_json(&body, label)
+    parse_gamma_market_metadata(&body, label)
 }
 
 /// Pure parser for Gamma single-market (or 1-element array) metadata JSON.
 pub fn parse_gamma_market_quote_json(body: &str, label: &str) -> Result<GammaMarketQuoteFields> {
+    parse_gamma_market_metadata(body, label).map(|(fields, _)| fields)
+}
+
+fn parse_gamma_market_metadata(
+    body: &str,
+    label: &str,
+) -> Result<(GammaMarketQuoteFields, Option<String>)> {
     let mkt: GammaMarket = if body.trim_start().starts_with('[') {
         let list: Vec<GammaMarket> = serde_json::from_str(body)?;
         list.into_iter()
@@ -358,7 +376,14 @@ pub fn parse_gamma_market_quote_json(body: &str, label: &str) -> Result<GammaMar
         (Some(b), Some(a)) if a >= b => Some(a - b),
         _ => parse_json_f64(mkt.spread.as_ref()).filter(|s| (0.0..=1.0).contains(s)),
     };
-    Ok((token_id, prob, vol, spread))
+    let event_slug = mkt.events.as_ref().and_then(|events| {
+        events
+            .iter()
+            .filter_map(|event| event.slug.as_deref())
+            .find(|slug| !slug.trim().is_empty())
+    });
+    let url = polymarket_event_url(event_slug, mkt.slug.as_deref());
+    Ok(((token_id, prob, vol, spread), url))
 }
 
 /// Pure parser for Polymarket CLOB `/spread?token_id=...` JSON response.
@@ -532,9 +557,7 @@ fn market_to_candidate(
     let external_id = extract_first_string(&m.clob_token_ids)
         .or_else(|| m.slug.clone())
         .or_else(|| m.id.clone())?;
-    let url = event_slug
-        .or(m.slug.as_deref())
-        .map(|s| format!("https://polymarket.com/event/{s}"));
+    let url = polymarket_event_url(event_slug, m.slug.as_deref());
     Some(PredictionMarketCandidate {
         venue: "polymarket".to_string(),
         external_id,
@@ -545,6 +568,14 @@ fn market_to_candidate(
         url,
         matched_query: None,
     })
+}
+
+fn polymarket_event_url(event_slug: Option<&str>, market_slug: Option<&str>) -> Option<String> {
+    event_slug
+        .or(market_slug)
+        .map(str::trim)
+        .filter(|slug| !slug.is_empty())
+        .map(|slug| format!("https://polymarket.com/event/{slug}"))
 }
 
 fn extract_yes_prob(val: &Option<serde_json::Value>) -> Option<f64> {
@@ -577,7 +608,34 @@ fn extract_volume(m: &GammaMarket) -> Option<f64> {
 
 #[cfg(test)]
 mod delta_tests {
-    use super::{ClobHistoryPoint, nearest_prob_before};
+    use super::{ClobHistoryPoint, nearest_prob_before, parse_gamma_market_metadata};
+
+    #[test]
+    fn gamma_quote_metadata_keeps_event_url_and_supports_legacy_payloads() {
+        let ((token_id, _, _, _), url) = parse_gamma_market_metadata(
+            r#"{
+                "slug":"market-slug",
+                "clobTokenIds":["123"],
+                "events":[{"slug":"canonical-event"}]
+            }"#,
+            "test",
+        )
+        .unwrap();
+        assert_eq!(token_id, "123");
+        assert_eq!(
+            url.as_deref(),
+            Some("https://polymarket.com/event/canonical-event")
+        );
+
+        let (_, fallback_url) =
+            parse_gamma_market_metadata(r#"{"slug":"market-slug"}"#, "test").unwrap();
+        assert_eq!(
+            fallback_url.as_deref(),
+            Some("https://polymarket.com/event/market-slug")
+        );
+        let (_, legacy_url) = parse_gamma_market_metadata(r#"{"id":"1"}"#, "test").unwrap();
+        assert!(legacy_url.is_none());
+    }
 
     #[test]
     fn recent_single_point_cannot_become_its_own_24h_baseline() {

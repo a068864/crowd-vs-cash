@@ -14,26 +14,29 @@ impl Db {
         external_id: &str,
         title: &str,
         relation: &str,
+        url: Option<&str>,
     ) -> Result<EventLinkRecord> {
         let symbol = symbol.to_string();
         let venue = venue.to_string();
         let external_id = external_id.to_string();
         let title = title.to_string();
         let relation = relation.to_string();
+        let url = url.map(str::to_string);
         self.with_conn(move |conn| {
             conn.execute(
                 r#"
-                INSERT INTO ticker_event_links (symbol, venue, external_id, title, relation, active)
-                VALUES (?1, ?2, ?3, ?4, ?5, 1)
+                INSERT INTO ticker_event_links (symbol, venue, external_id, title, relation, url, active)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)
                 ON CONFLICT(symbol, venue, external_id) DO UPDATE SET
                     title = excluded.title,
                     relation = excluded.relation,
+                    url = COALESCE(excluded.url, ticker_event_links.url),
                     active = 1
                 "#,
-                params![symbol, venue, external_id, title, relation],
+                params![symbol, venue, external_id, title, relation, url],
             )?;
             conn.query_row(
-                "SELECT id, symbol, venue, external_id, title, relation, active FROM ticker_event_links WHERE symbol = ?1 AND venue = ?2 AND external_id = ?3",
+                "SELECT id, symbol, venue, external_id, title, relation, url, active FROM ticker_event_links WHERE symbol = ?1 AND venue = ?2 AND external_id = ?3",
                 params![symbol, venue, external_id],
                 row_to_event_link,
             )
@@ -45,7 +48,7 @@ impl Db {
         let symbol = symbol.to_string();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, symbol, venue, external_id, title, relation, active FROM ticker_event_links WHERE symbol = ?1 AND active = 1 ORDER BY id ASC",
+                "SELECT id, symbol, venue, external_id, title, relation, url, active FROM ticker_event_links WHERE symbol = ?1 AND active = 1 ORDER BY id ASC",
             )?;
             let rows = stmt
                 .query_map(params![symbol], row_to_event_link)?
@@ -210,6 +213,7 @@ fn row_to_event_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventLinkRecord>
         external_id: r.get(3)?,
         title: r.get(4)?,
         relation: r.get(5)?,
-        active: r.get::<_, i64>(6)? != 0,
+        url: r.get(6)?,
+        active: r.get::<_, i64>(7)? != 0,
     })
 }

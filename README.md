@@ -152,7 +152,7 @@ Each manifest points to the same local `cvc mcp` stdio command and is retained o
 ### Stock & Macro Research
 
 #### `cvc analyze <SYMBOL>`
-Builds a complete factual dossier for a US stock—including quote, valuation multiples, analyst ratings, EPS revisions, earnings surprises, SEC XBRL actuals, Wikipedia attention, news velocity, ApeWisdom retail chatter, FINRA short volume, SEC Form 4 insider buckets, linked or candidate prediction markets, recent SEC filings, headlines, and changes since your last scan. FINRA figures are short-volume share, not short interest.
+Builds a complete factual dossier for a US stock—including quote, valuation multiples, analyst ratings, EPS revisions, earnings surprises, SEC XBRL actuals, Wikipedia attention, news velocity, ApeWisdom retail chatter, FINRA short volume, SEC Form 4 insider buckets, linked or candidate prediction markets, recent SEC filings, headlines, and changes since your last scan. Filing, headline, and linked prediction-market entries include original source URLs when available. FINRA figures are short-volume share, not short interest.
 
 * `--refresh` — Bypass the local cache and fetch fresh data from upstream sources.
 * `--json` — Print the full structured JSON report (`cvc.ticker_dossier`).

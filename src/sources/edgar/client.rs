@@ -397,10 +397,10 @@ async fn enrich_recent_8k_summaries(
             final_summary = Some((line, "primary_html"));
         }
 
-        if let Some((summary, doc_kind)) = final_summary {
-            let item_list = entry.items.join(",");
+        if let Some((summary, _)) = final_summary {
+            let item_list = entry.items.join(", ");
             item.title_or_text = clean_snippet(
-                &format!("{} [{} | {}]: {}", entry.form, item_list, doc_kind, summary),
+                &format!("{} (Items {}): {}", entry.form, item_list, summary),
                 220,
             );
         }

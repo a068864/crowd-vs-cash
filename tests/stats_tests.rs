@@ -164,10 +164,17 @@ fn empirical_percentiles_and_flags_work_without_composite_weights() {
         volume_usd: Some(50_000.0),
         spread_pp: Some(2.0),
         as_of_utc: Some("2026-12-04T08:00:00Z".into()),
+        url: Some("https://kalshi.com/markets/kxtest".into()),
     }];
     let pm = compute_prediction_markets_stats(&markets);
     assert_eq!(pm.status, MetricStatus::Ok);
     assert_eq!(pm.max_abs_delta_7d_pp, Some(14.0));
+    let contracts = pm.contracts.as_ref().unwrap();
+    assert_eq!(contracts.columns.last().map(String::as_str), Some("url"));
+    assert_eq!(
+        contracts.rows[0].last().and_then(|value| value.as_str()),
+        Some("https://kalshi.com/markets/kxtest")
+    );
 
     let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
         wiki: Some(&wiki),
@@ -196,6 +203,7 @@ fn prediction_markets_require_known_liquidity_and_spread_for_moves() {
         volume_usd: volume,
         spread_pp: spread,
         as_of_utc: None,
+        url: None,
     };
 
     let boundary =
@@ -485,7 +493,7 @@ fn untrusted_text_dedups_strips_html_urls_and_assigns_stable_ids() {
         },
     ];
     let (tbl, deduped, latest, sources) = build_untrusted_text_table(items, "H", 10);
-    assert_eq!(tbl.columns, vec!["id", "date", "source", "text"]);
+    assert_eq!(tbl.columns, vec!["id", "date", "source", "text", "url"]);
     assert_eq!(tbl.rows.len(), 2);
     assert_eq!(deduped, 1);
     assert_eq!(tbl.rows[0][0], "H1");
@@ -493,6 +501,14 @@ fn untrusted_text_dedups_strips_html_urls_and_assigns_stable_ids() {
     let first_text = tbl.rows[0][3].as_str().unwrap();
     assert!(!first_text.contains("<b>"));
     assert!(!first_text.contains("https://"));
+    assert_eq!(
+        tbl.rows[0][4].as_str(),
+        Some("https://finnhub.io/api/news?id=123")
+    );
+    assert_eq!(
+        tbl.rows[1][4].as_str(),
+        Some("https://finance.yahoo.com/news/2")
+    );
     assert!(latest.is_some());
     assert!(sources.contains("finnhub"));
 }
@@ -1953,7 +1969,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 3);
+    assert_eq!(user_ver, 4);
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[

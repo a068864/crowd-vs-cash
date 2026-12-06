@@ -291,7 +291,14 @@ async fn scan_watchlist_sorts_all_modes_clamps_limit_and_rejects_invalid_sort() 
 
     // Prediction market odds shift: ZZZ has a 20pp 7d jump, AAA has none
     let zzz_link = db
-        .upsert_event_link("ZZZ", "kalshi", "KXZZZ", "Zeta milestone", "bullish")
+        .upsert_event_link(
+            "ZZZ",
+            "kalshi",
+            "KXZZZ",
+            "Zeta milestone",
+            "bullish",
+            Some("https://kalshi.com/markets/kxzzz"),
+        )
         .await
         .unwrap();
     db.insert_prediction_snapshot(
@@ -457,6 +464,11 @@ async fn cached_dossier_populates_recent_filings_and_co_movement_from_quote() {
         .as_ref()
         .expect("recent_filings table populated");
     assert_eq!(tbl.rows.len(), 1);
+    assert_eq!(tbl.columns, vec!["date", "summary", "url"]);
+    assert_eq!(
+        tbl.rows[0][2].as_str(),
+        Some("https://www.sec.gov/Archives/edgar/data/123456/doc.htm")
+    );
     assert_eq!(dossier.market_context.quote.price_usd, Some(105.0));
 }
 
