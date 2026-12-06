@@ -169,7 +169,7 @@ pub fn format_source_warning(source: &str, message: &str) -> String {
     }
 }
 
-fn source_http_status(message: &str) -> Option<u16> {
+pub(crate) fn source_http_status(message: &str) -> Option<u16> {
     message
         .strip_prefix("HTTP ")?
         .split(|c: char| !c.is_ascii_digit())

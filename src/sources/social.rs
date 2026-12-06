@@ -4,10 +4,12 @@ use quick_xml::events::Event;
 
 use crate::db::Db;
 use crate::db::repo::TextEvidenceRecord;
-use crate::error::Result;
+use crate::error::{CvcError, Result, source_http_status};
 use crate::sources::{FetchSpec, SourceClients, clean_snippet, evidence_id};
 
 const TTL_SOCIAL_SECS: i64 = 6 * 3_600;
+const SA_COMBINED_RSS_BASE: &str = "https://seekingalpha.com/api/sa/combined";
+const SA_UNAVAILABLE_SENTINEL: &str = "__UNAVAILABLE__";
 
 /// Fetches recent financial/news headlines via zero-key Google News RSS.
 pub async fn fetch_google_news_rss(
@@ -66,34 +68,96 @@ pub async fn fetch_yahoo_finance_rss(
 }
 
 /// Fetches recent ticker-specific analysis & news via zero-key Seeking Alpha RSS.
+/// Resolves share-class separator differences (`BRK-B` -> `BRK.B`) and treats HTTP 404
+/// as "no feed published for this symbol" (negative-cached) rather than a source error.
 pub async fn fetch_seeking_alpha_rss(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
     force_refresh: bool,
 ) -> Result<Vec<TextEvidenceRecord>> {
+    fetch_seeking_alpha_rss_from_base(clients, db, SA_COMBINED_RSS_BASE, symbol, force_refresh)
+        .await
+}
+
+async fn fetch_seeking_alpha_rss_from_base(
+    clients: &SourceClients,
+    db: &Db,
+    base_url: &str,
+    symbol: &str,
+    force_refresh: bool,
+) -> Result<Vec<TextEvidenceRecord>> {
     let sym = symbol.trim().to_uppercase();
-    let encoded = urlencoding::encode(&sym);
-    let url = format!("https://seekingalpha.com/api/sa/combined/{encoded}.xml");
     let cache_key = format!("sa:rss:{}", sym.to_lowercase());
 
-    let (items, _) = clients
-        .cached_get(
-            db,
-            &clients.default_http,
-            Some(&clients.social_limiter),
-            FetchSpec::new(
-                "seeking_alpha",
-                &cache_key,
-                &url,
-                TTL_SOCIAL_SECS,
-                force_refresh,
-            ),
-            |body| Ok(parse_seeking_alpha_rss(body, &sym, 8)),
-        )
-        .await?;
+    for candidate in seeking_alpha_symbol_candidates(&sym) {
+        let encoded = urlencoding::encode(&candidate);
+        let url = format!("{base_url}/{encoded}.xml");
+        match clients
+            .cached_get(
+                db,
+                &clients.default_http,
+                Some(&clients.social_limiter),
+                FetchSpec::new(
+                    "seeking_alpha",
+                    &cache_key,
+                    &url,
+                    TTL_SOCIAL_SECS,
+                    force_refresh,
+                ),
+                |body| {
+                    if body == SA_UNAVAILABLE_SENTINEL {
+                        Ok(Vec::new())
+                    } else {
+                        Ok(parse_seeking_alpha_rss(body, &sym, 8))
+                    }
+                },
+            )
+            .await
+        {
+            Ok((items, _)) => return Ok(items),
+            Err(CvcError::Source { ref message, .. })
+                if source_http_status(message) == Some(404) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 
-    Ok(items)
+    tracing::debug!(
+        symbol = %sym,
+        "Seeking Alpha combined RSS feed not found (HTTP 404); caching absence"
+    );
+    clients
+        .cache_put(db, &cache_key, SA_UNAVAILABLE_SENTINEL, TTL_SOCIAL_SECS)
+        .await?;
+    Ok(Vec::new())
+}
+
+fn seeking_alpha_symbol_candidates(sym: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(2);
+    // Seeking Alpha serves US share classes with dots (`BRK.B`, `BF.B`), while SEC/Yahoo use hyphens.
+    if let Some((base, cls)) = sym.split_once('-')
+        && !base.is_empty()
+        && cls.len() == 1
+        && cls.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        out.push(format!("{base}.{cls}"));
+    }
+    out.push(sym.to_string());
+    if sym.contains('-') {
+        let dotted = sym.replace('-', ".");
+        if !out.contains(&dotted) {
+            out.push(dotted);
+        }
+    } else if sym.contains('.') {
+        let dashed = sym.replace('.', "-");
+        if !out.contains(&dashed) {
+            out.push(dashed);
+        }
+    }
+    out
 }
 
 /// Fetches recent market-wide headlines via zero-key Seeking Alpha Market News RSS.
@@ -244,4 +308,138 @@ pub fn parse_rss_feed(
         buf.clear();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use crate::config::AppConfig;
+
+    use super::*;
+
+    fn serve_sa_requests(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                paths.push(path);
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            paths
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn test_clients() -> SourceClients {
+        let mut clients = SourceClients::new(&AppConfig::default()).unwrap();
+        clients.default_http = reqwest::Client::builder().no_proxy().build().unwrap();
+        clients
+    }
+
+    const SAMPLE_SA_RSS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <item>
+    <title>Berkshire Hathaway: Steady Cash Flows</title>
+    <link>https://seekingalpha.com/article/4700001-brk</link>
+    <pubDate>Thu, 03 Dec 2026 16:00:00 -0500</pubDate>
+  </item>
+</channel></rss>"#;
+
+    #[test]
+    fn seeking_alpha_symbol_candidates_orders_share_class_dot_first() {
+        assert_eq!(seeking_alpha_symbol_candidates("AAPL"), vec!["AAPL"]);
+        assert_eq!(
+            seeking_alpha_symbol_candidates("BRK-B"),
+            vec!["BRK.B", "BRK-B"]
+        );
+        assert_eq!(
+            seeking_alpha_symbol_candidates("BRK.B"),
+            vec!["BRK.B", "BRK-B"]
+        );
+        assert_eq!(
+            seeking_alpha_symbol_candidates("BTC-USD"),
+            vec!["BTC-USD", "BTC.USD"]
+        );
+    }
+
+    #[tokio::test]
+    async fn seeking_alpha_resolves_share_class_dot_variant_and_preserves_canonical_symbol() {
+        let db = Db::open_in_memory().await.unwrap();
+        let clients = test_clients();
+        let (base, handle) = serve_sa_requests(vec![("200 OK", SAMPLE_SA_RSS)]);
+
+        let items = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "BRK-B", false)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].symbol, "BRK-B");
+        assert_eq!(items[0].source, "seeking_alpha");
+
+        // Second call hits cache with no additional HTTP request.
+        let cached = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "BRK-B", false)
+            .await
+            .unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(handle.join().unwrap(), vec!["/BRK.B.xml"]);
+    }
+
+    #[tokio::test]
+    async fn seeking_alpha_404_caches_absence_as_empty_without_error() {
+        let db = Db::open_in_memory().await.unwrap();
+        let clients = test_clients();
+        let (base, handle) =
+            serve_sa_requests(vec![("404 Not Found", ""), ("200 OK", SAMPLE_SA_RSS)]);
+
+        let first = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", false)
+            .await
+            .unwrap();
+        assert!(first.is_empty());
+
+        // Cached absence avoids hitting the 404 endpoint again.
+        let second = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", false)
+            .await
+            .unwrap();
+        assert!(second.is_empty());
+
+        // Explicit refresh bypasses the negative cache.
+        let refreshed = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", true)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(refreshed[0].symbol, "ROKU");
+        assert_eq!(handle.join().unwrap(), vec!["/ROKU.xml", "/ROKU.xml"]);
+    }
+
+    #[tokio::test]
+    async fn seeking_alpha_403_still_returns_error() {
+        let db = Db::open_in_memory().await.unwrap();
+        let clients = test_clients();
+        let (base, handle) = serve_sa_requests(vec![("403 Forbidden", "blocked")]);
+
+        let err = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HTTP 403"));
+        assert_eq!(handle.join().unwrap(), vec!["/ROKU.xml"]);
+    }
 }
