@@ -567,12 +567,11 @@ pub(crate) fn render_markets(
         }
     }
     append_source_errors(&mut out, errors);
-    if let Some(m) = markets.first() {
-        writeln!(out, "\nLink a market:").unwrap();
+    if !markets.is_empty() {
+        writeln!(out, "\nLink a market (polymarket or kalshi):").unwrap();
         writeln!(
             out,
-            "  cvc link <SYMBOL> {} <CONTRACT_ID> \"<TITLE>\" --relation macro",
-            m.venue
+            "  cvc link <SYMBOL> <VENUE> <CONTRACT_ID> \"<TITLE>\" --relation macro"
         )
         .unwrap();
     }
@@ -1593,7 +1592,7 @@ mod tests {
             .expect("link command hint");
         assert_eq!(
             command.trim(),
-            "cvc link <SYMBOL> polymarket <CONTRACT_ID> \"<TITLE>\" --relation macro"
+            "cvc link <SYMBOL> <VENUE> <CONTRACT_ID> \"<TITLE>\" --relation macro"
         );
         assert!(!command.contains('$'));
         assert!(!command.contains('`'));
