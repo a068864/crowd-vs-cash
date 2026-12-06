@@ -117,7 +117,9 @@ The installer automatically registers the plugin for **Antigravity**. For other 
 
 ## CLI Reference
 
-Every command below can be run directly in your terminal. Most data commands support `--json` for structured output.
+Every command below can be run directly in your terminal. Research commands use readable human output by default; add `--json` for the unchanged structured schemas.
+
+For compatibility, `link`, `watch add`, and `watch remove` still emit JSON when redirected. They use human output in an interactive terminal unless `--json` is supplied. Set `NO_COLOR=1` to disable status colors. CLI errors explain how to recover; set `CVC_LOG=debug` for technical diagnostics. MCP error payloads remain unchanged.
 
 ### Command Overview
 
@@ -150,26 +152,28 @@ Each manifest points to the same local `cvc mcp` stdio command and is retained o
 ### Stock & Macro Research
 
 #### `cvc analyze <SYMBOL>`
-Builds a complete factual dossier for a US stock—including quote, valuation multiples, analyst ratings, EPS revisions, earnings surprises, SEC XBRL actuals, Wikipedia attention, news velocity, ApeWisdom retail chatter, FINRA short volume, SEC Form 4 insider buckets, linked or candidate prediction markets, recent SEC filings, headlines, and changes since your last scan.
+Builds a complete factual dossier for a US stock—including quote, valuation multiples, analyst ratings, EPS revisions, earnings surprises, SEC XBRL actuals, Wikipedia attention, news velocity, ApeWisdom retail chatter, FINRA short volume, SEC Form 4 insider buckets, linked or candidate prediction markets, recent SEC filings, headlines, and changes since your last scan. FINRA figures are short-volume share, not short interest.
 
 * `--refresh` — Bypass the local cache and fetch fresh data from upstream sources.
 * `--json` — Print the full structured JSON report (`cvc.ticker_dossier`).
 
 ```bash
 cvc analyze NVDA
-cvc analyze NVDA --refresh --json
+cvc analyze NVDA --refresh
+cvc analyze NVDA --json
 ```
 
 #### `cvc scan`
 Triages all cached watchlist tickers in a compact table showing active empirical flags, Wikipedia/news/short percentiles, 90-day discretionary insider buys, analyst buy %, and trailing P/E.
 
-* `--sort-by <METRIC>` — Sort order (default: `flag_count`). Also supports: `wiki_pct_desc`, `news_vel_desc`, `short_pct_desc`, `insider_buys_desc`, `odds_move_desc`, `analyst_buy_desc`, `analyst_buy_asc`, `pe_asc`, `fcf_yield_desc`.
-* `--limit <N>` — Maximum number of rows to display (default: `25`).
+* `--sort-by <METRIC>` — Sort order (default: `flag_count`; alias `flag-count`). Also supports: `wiki_pct_desc`, `news_vel_desc`, `short_pct_desc`, `insider_buys_desc`, `odds_move_desc`, `analyst_buy_desc`, `analyst_buy_asc`, `pe_asc`, `fcf_yield_desc`.
+* `--limit <N>` — Maximum number of rows, from 1 to 100 (default: `25`).
 * `--json` — Output the ranked rows as JSON.
 
 ```bash
 cvc scan
 cvc scan --sort-by insider_buys_desc --limit 10
+cvc scan --sort-by flag-count --json
 ```
 
 #### `cvc macro`
@@ -181,6 +185,7 @@ Displays current US macro probabilities from Polymarket and Kalshi alongside CFT
 ```bash
 cvc macro
 cvc macro --refresh
+cvc macro --json
 ```
 
 ---
@@ -190,21 +195,22 @@ cvc macro --refresh
 #### `cvc watch <add|remove|list>`
 Manages the tickers stored in your local SQLite database.
 
-* `cvc watch add <SYMBOL> [--wiki-slug <SLUG>]` — Add or update a ticker. Use `--wiki-slug` to override Wikipedia auto-matching if a company's page title is ambiguous.
-* `cvc watch remove <SYMBOL>` — Remove a ticker from the watchlist.
+* `cvc watch add <SYMBOL> [--wiki-slug <SLUG>] [--json]` — Add or update a ticker. Use `--wiki-slug` to override Wikipedia auto-matching if a company's page title is ambiguous.
+* `cvc watch remove <SYMBOL> [--yes] [--json]` — Permanently remove a ticker and its local metrics, dossier history, market links, and related snapshots. Interactive terminals ask for confirmation; `--yes` skips it and `--json` never prompts.
 * `cvc watch list [--json]` — List all tracked tickers along with their SEC CIK and Wikipedia slug.
 
 ```bash
 cvc watch add ANT --wiki-slug Anthropic
 cvc watch list
 cvc watch remove ANT
+cvc watch remove ANT --yes
 ```
 
 #### `cvc search-markets <QUERY>`
 Searches live prediction markets on Polymarket and Kalshi to find contract IDs and current `YES` probabilities.
 
-* `--venue <VENUE>` — Filter by venue (default: `all`; e.g., `polymarket`, `kalshi`).
-* `--limit <N>` — Maximum results to return (default: `10`).
+* `--venue <VENUE>` — Filter by venue: `all`, `polymarket`, or `kalshi` (default: `all`).
+* `--limit <N>` — Maximum results, from 1 to 30 (default: `10`).
 * `--json` — Output markets and any source warnings as JSON.
 
 ```bash
@@ -213,9 +219,10 @@ cvc search-markets "Nvidia" --venue polymarket --limit 5
 ```
 
 #### `cvc link <SYMBOL> <VENUE> <EXTERNAL_ID> <TITLE>`
-Links a Polymarket or Kalshi contract to a stock so it appears in future `cvc analyze` reports, and immediately records an initial odds snapshot.
+Links a Polymarket or Kalshi contract to a stock so it appears in future `cvc analyze` reports. The initial quote is fetched before the link is saved. If that request fails, the command returns an error and no link is saved; retry `cvc link`. After a link is saved, later refresh failures retain it and any cached snapshots; use `cvc analyze <SYMBOL> --refresh` to retry.
 
-* `--relation <RELATION>` — How the contract relates to the stock (default: `macro`; e.g., `bullish`, `bearish`, `macro`).
+* `--relation <RELATION>` — How the contract relates to the stock: `bullish`, `bearish`, or `macro` (default: `macro`).
+* `--json` — Output `link`, `initial_snapshot`, and `source_errors`.
 
 ```bash
 cvc link NVDA polymarket <ID> "<Title>" --relation bullish
@@ -231,11 +238,14 @@ Passing a symbol that is not already tracked permanently adds it to the watchlis
 Batch-refreshes cached data for all tracked watchlist tickers—or only the specific symbols you pass—making it useful for cron jobs or scheduled updates.
 
 * `[SYMBOLS...]` — Optional list of ticker symbols to sync (omit to sync the entire watchlist).
-* `--json` — Output the sync summary as JSON.
+* `--json` — Output the unchanged sync summary as JSON.
+
+Human output clearly distinguishes a complete update from one with source warnings; cached values are retained after non-fatal source failures. This command respects cache TTLs. Use `analyze --refresh` or `macro --refresh` to bypass them.
 
 ```bash
 cvc sync
 cvc sync NVDA AAPL MSFT
+cvc sync --json
 ```
 
 #### `cvc status`
@@ -243,8 +253,11 @@ Prints your local SQLite database filename, tracked ticker count, active/total c
 
 * `--json` — Output status details as JSON.
 
+Status is offline: it reports local storage and configuration without checking provider connectivity.
+
 ```bash
 cvc status
+cvc status --json
 ```
 
 #### `cvc mcp`
