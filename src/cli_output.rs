@@ -313,8 +313,6 @@ pub(crate) fn render_dossier(d: &TickerDossier) -> String {
         &d.untrusted_text.headlines,
     );
     append_source_errors(&mut out, &d.source_errors);
-    writeln!(out, "\nNext: cvc search-markets {}", d.symbol).unwrap();
-    writeln!(out, "Raw data: cvc analyze {} --json", d.symbol).unwrap();
     out
 }
 
@@ -523,8 +521,6 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str) -> String {
     )
     .unwrap();
     writeln!(out, "FINRA short-volume share is not short interest.").unwrap();
-    writeln!(out, "\nNext: cvc analyze {}", rows[0].symbol).unwrap();
-    writeln!(out, "Raw data: cvc scan --sort-by {sort_by} --json").unwrap();
     out
 }
 
@@ -642,7 +638,6 @@ pub(crate) fn render_link(
         .unwrap();
     }
     append_source_errors(&mut out, errors);
-    writeln!(out, "\nNext: cvc analyze {} --refresh", link.symbol).unwrap();
     out
 }
 
@@ -688,15 +683,12 @@ pub(crate) fn render_watch_added(record: &TickerRecord) -> String {
         )
         .unwrap();
     }
-    writeln!(out, "\nNext: cvc sync {}", record.symbol).unwrap();
     out
 }
 
 pub(crate) fn render_watch_removed(symbol: &str, removed: bool) -> String {
     if removed {
-        format!(
-            "Removed {symbol} and its local history.\n\nRe-add later with: cvc watch add {symbol}\n"
-        )
+        format!("Removed {symbol} and its local history.\n")
     } else {
         format!("{symbol} is not on your watchlist; nothing was removed.\n")
     }
@@ -726,8 +718,6 @@ pub(crate) fn render_watchlist(list: &[TickerRecord]) -> String {
         )
         .unwrap();
     }
-    writeln!(out, "\nNext: cvc sync").unwrap();
-    writeln!(out, "Then: cvc scan").unwrap();
     out
 }
 
@@ -859,8 +849,6 @@ pub(crate) fn render_macro(r: &MacroRegimeReport) -> String {
             writeln!(out, "  - {source}").unwrap();
         }
     }
-    writeln!(out, "\nNext: cvc macro --refresh").unwrap();
-    writeln!(out, "Raw data: cvc macro --json").unwrap();
     out
 }
 
@@ -899,10 +887,6 @@ pub(crate) fn render_sync(r: &SyncStatusReport) -> String {
     } else {
         writeln!(out, "\nAvailable cached values were retained.").unwrap();
         append_source_errors(&mut out, &r.source_errors);
-    }
-    writeln!(out, "\nNext: cvc scan").unwrap();
-    if let Some(symbol) = r.synced_symbols.first() {
-        writeln!(out, "Inspect a company: cvc analyze {symbol}").unwrap();
     }
     out
 }
@@ -1003,8 +987,6 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path) -> String {
         }
     }
     append_source_errors(&mut out, &r.source_errors);
-    writeln!(out, "\nNext: cvc sync").unwrap();
-    writeln!(out, "Raw data: cvc status --json").unwrap();
     out
 }
 
@@ -1562,7 +1544,8 @@ mod tests {
         assert!(!output.contains("WATCHLIST UPDATE — COMPLETE\n"));
         assert!(output.contains("Rate limit reached"));
         assert!(output.contains("cached data is unchanged"));
-        assert!(output.contains("Next: cvc scan"));
+        assert!(!output.contains("Next:"));
+        assert!(!output.contains("Inspect a company:"));
         assert!(!output.contains("secret.example"));
     }
 
@@ -1583,7 +1566,8 @@ mod tests {
         assert!(status.contains("How to fix:"));
         assert!(status.contains("FINNHUB_API_KEY"));
         assert!(status.contains("FRED_API_KEY"));
-        assert!(status.contains("cvc status --json"));
+        assert!(!status.contains("Next:"));
+        assert!(!status.contains("Raw data:"));
     }
 
     #[test]
