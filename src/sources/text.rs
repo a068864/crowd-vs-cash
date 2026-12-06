@@ -816,3 +816,219 @@ pub fn canonicalize_news_url(raw: &str) -> Option<String> {
         Some(clean_base)
     }
 }
+
+/// Checks whether a news headline actually references the target ticker symbol, distinctive
+/// company-name tokens, or well-known parent-to-brand aliases. Strips publisher prefixes/suffixes
+/// first so outlet names cannot produce false positives, and requires exact uppercase matches for
+/// short (<=3 char) or common-English-word ticker symbols.
+pub fn headline_matches_ticker(headline: &str, symbol: &str, company_name: Option<&str>) -> bool {
+    let stripped = strip_headline_chrome(headline);
+    if stripped.is_empty() {
+        return false;
+    }
+
+    let raw_tokens: Vec<&str> = stripped
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if raw_tokens.is_empty() {
+        return false;
+    }
+
+    let sym_upper = symbol.trim().to_uppercase();
+    if !sym_upper.is_empty() {
+        const COMMON_WORD_TICKERS: &[&str] = &[
+            "ALL", "ARE", "BEST", "BIG", "BILL", "CASH", "COST", "FAST", "FIVE", "GOOD", "HOPE",
+            "LIFE", "LOVE", "MIND", "NEXT", "NOW", "OPEN", "PLAY", "REAL", "SAFE", "SAVE", "TEAM",
+            "TECH", "TIME", "TRUE", "VIEW", "WELL", "WISH", "WORK",
+        ];
+        let require_exact_upper =
+            sym_upper.len() <= 3 || COMMON_WORD_TICKERS.contains(&sym_upper.as_str());
+
+        let mut sym_variants = vec![sym_upper.clone()];
+        if sym_upper.contains('-') {
+            sym_variants.push(sym_upper.replace('-', "."));
+        } else if sym_upper.contains('.') {
+            sym_variants.push(sym_upper.replace('.', "-"));
+        }
+        if sym_upper == "GOOG" {
+            sym_variants.push("GOOGL".to_string());
+        } else if sym_upper == "GOOGL" {
+            sym_variants.push("GOOG".to_string());
+        }
+
+        let ticker_hit = raw_tokens.iter().any(|tok| {
+            sym_variants.iter().any(|variant| {
+                if require_exact_upper {
+                    *tok == variant.as_str()
+                } else {
+                    tok.eq_ignore_ascii_case(variant)
+                }
+            })
+        });
+        if ticker_hit {
+            return true;
+        }
+    }
+
+    let lower_words: Vec<String> = stripped
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+        .collect();
+    let lower_word_set: BTreeSet<&str> = lower_words.iter().map(String::as_str).collect();
+
+    // Major holding-company -> flagship consumer/news brand aliases
+    let brand_aliases: &[&str] = match sym_upper.as_str() {
+        "GOOG" | "GOOGL" => &["google", "youtube", "waymo"],
+        "META" => &["facebook", "instagram", "whatsapp"],
+        "AMZN" => &["amazon", "aws"],
+        "BRK-A" | "BRK-B" | "BRK.A" | "BRK.B" => &["berkshire", "hathaway"],
+        "DIS" => &["disney"],
+        "JPM" => &["jpmorgan", "chase"],
+        "GS" => &["goldman"],
+        _ => &[],
+    };
+    if brand_aliases
+        .iter()
+        .any(|alias| lower_word_set.contains(alias))
+    {
+        return true;
+    }
+
+    let Some(name) = company_name.map(str::trim).filter(|n| !n.is_empty()) else {
+        return false;
+    };
+
+    const GENERIC_COMPANY_TOKENS: &[&str] = &[
+        "the",
+        "and",
+        "for",
+        "of",
+        "inc",
+        "corp",
+        "corporation",
+        "incorporated",
+        "ltd",
+        "limited",
+        "plc",
+        "llc",
+        "pbc",
+        "co",
+        "company",
+        "holdings",
+        "holding",
+        "group",
+        "com",
+        "technologies",
+        "technology",
+        "systems",
+        "solutions",
+        "platforms",
+        "international",
+        "global",
+        "financial",
+        "services",
+        "capital",
+        "partners",
+        "communications",
+        "industries",
+        "enterprises",
+        "american",
+        "united",
+        "national",
+        "general",
+        "first",
+        "new",
+        "standard",
+        "resources",
+        "energy",
+        "health",
+        "healthcare",
+        "therapeutics",
+        "biosciences",
+        "pharmaceuticals",
+        "semiconductor",
+        "semiconductors",
+        "electronics",
+        "networks",
+        "software",
+        "digital",
+        "media",
+        "entertainment",
+        "retail",
+        "brands",
+        "foods",
+        "motors",
+        "airlines",
+        "air",
+        "lines",
+        "trust",
+        "bank",
+        "bancorp",
+        "insurance",
+        "properties",
+        "realty",
+        "management",
+        "ventures",
+        "labs",
+        "studio",
+        "studios",
+        "interactive",
+        "automotive",
+        "aerospace",
+        "defense",
+        "logistics",
+        "transport",
+        "transportation",
+    ];
+
+    let all_name_tokens: Vec<String> = name
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .map(String::from)
+        .collect();
+    let distinctive_tokens: Vec<&str> = all_name_tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|t| t.len() >= 3 && !GENERIC_COMPANY_TOKENS.contains(t))
+        .collect();
+
+    if !distinctive_tokens.is_empty() {
+        return distinctive_tokens
+            .iter()
+            .any(|tok| lower_word_set.contains(tok));
+    }
+
+    // All company tokens were generic (e.g. "General Motors", "United Airlines", "Capital One"):
+    // require the full normalized multi-word phrase to match contiguously.
+    const LEGAL_ONLY: &[&str] = &[
+        "inc",
+        "corp",
+        "corporation",
+        "incorporated",
+        "ltd",
+        "limited",
+        "plc",
+        "llc",
+        "pbc",
+        "co",
+        "company",
+        "holdings",
+        "com",
+    ];
+    let phrase_tokens: Vec<&str> = all_name_tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !LEGAL_ONLY.contains(t))
+        .collect();
+    if phrase_tokens.len() >= 2 {
+        return lower_words
+            .windows(phrase_tokens.len())
+            .any(|win| win.iter().map(String::as_str).eq(phrase_tokens.iter().copied()));
+    }
+
+    false
+}

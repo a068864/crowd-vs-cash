@@ -2028,6 +2028,18 @@ pub(crate) fn human_flag(flag: &str) -> String {
         "news_volume_spike" => "News volume spike".to_string(),
         "news_narrative_spike_no_catalyst" => "News spike without a clear catalyst".to_string(),
         "retail_chatter_spike" => "Retail chatter spike".to_string(),
+        "valuation_pe_bottom_quintile_5y" => "P/E in bottom 20% of 5-year history".to_string(),
+        "valuation_pb_bottom_quintile_5y" => {
+            "Price/book in bottom 20% of 5-year history".to_string()
+        }
+        "valuation_ev_ebitda_bottom_quintile_5y" => {
+            "EV/EBITDA in bottom 20% of 5-year history".to_string()
+        }
+        "valuation_pe_top_quintile_5y" => "P/E in top 20% of 5-year history".to_string(),
+        "valuation_pb_top_quintile_5y" => "Price/book in top 20% of 5-year history".to_string(),
+        "valuation_ev_ebitda_top_quintile_5y" => {
+            "EV/EBITDA in top 20% of 5-year history".to_string()
+        }
         "valuation_bottom_quintile_5y" => "Valuation in bottom 20% of 5-year history".to_string(),
         "valuation_top_quintile_5y" => "Valuation in top 20% of 5-year history".to_string(),
         "valuation_dislocation_positive_revisions" => {
@@ -2759,6 +2771,12 @@ mod tests {
             "wiki_attention_spike",
             "finra_short_top_decile",
             "insider_cluster_buying",
+            "valuation_pe_bottom_quintile_5y",
+            "valuation_pb_bottom_quintile_5y",
+            "valuation_ev_ebitda_bottom_quintile_5y",
+            "valuation_pe_top_quintile_5y",
+            "valuation_pb_top_quintile_5y",
+            "valuation_ev_ebitda_top_quintile_5y",
             "valuation_top_quintile_5y",
         ] {
             assert!(!human_flag(flag).contains('_'));
@@ -3177,7 +3195,7 @@ mod tests {
                 symbol: "NVDA".into(),
                 source: "google_news".into(),
                 published_at: 1_796_558_000,
-                title_or_text: "Semiconductor capex outlook stays resilient - Reuters".into(),
+                title_or_text: "Nvidia semiconductor capex outlook stays resilient - Reuters".into(),
                 url: Some("https://news.google.com/rss/articles/nvda-capex".into()),
             },
             crate::db::repo::TextEvidenceRecord {
@@ -3185,8 +3203,16 @@ mod tests {
                 symbol: "NVDA".into(),
                 source: "finnhub".into(),
                 published_at: 1_796_557_000,
-                title_or_text: "[CNBC] AI server shipments beat consensus".into(),
+                title_or_text: "[CNBC] NVDA AI server shipments beat consensus".into(),
                 url: Some("https://finnhub.io/news/nvda-servers".into()),
+            },
+            crate::db::repo::TextEvidenceRecord {
+                id: "y_offtopic".into(),
+                symbol: "NVDA".into(),
+                source: "yahoo".into(),
+                published_at: 1_796_561_000,
+                title_or_text: "I'm 45 and tired of stock market volatility. Can I park cash in savings?".into(),
+                url: Some("https://finance.yahoo.com/news/offtopic".into()),
             },
         ])
         .await
@@ -3198,9 +3224,10 @@ mod tests {
         let dossier = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
         assert!(dossier.narrative.sources.contains(&"seeking_alpha".to_string()));
         let rendered = render_dossier(&dossier, false);
+        assert!(!rendered.contains("I'm 45 and tired"));
         assert!(rendered.contains("[H01] 2026-12-06 [Yahoo] Nvidia launches next-gen cloud platform"));
         assert!(rendered.contains("[H02] 2026-12-06 [Seeking Alpha] Nvidia: Data Center Margin Deep Dive"));
-        assert!(rendered.contains("[H03] 2026-12-06 [Reuters] Semiconductor capex outlook stays resilient"));
-        assert!(rendered.contains("[H04] 2026-12-06 [CNBC] AI server shipments beat consensus"));
+        assert!(rendered.contains("[H03] 2026-12-06 [Reuters] Nvidia semiconductor capex outlook stays resilient"));
+        assert!(rendered.contains("[H04] 2026-12-06 [CNBC] NVDA AI server shipments beat consensus"));
     }
 }

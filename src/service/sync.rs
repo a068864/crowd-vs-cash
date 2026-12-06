@@ -77,6 +77,7 @@ impl CvcService {
                 &self.db,
                 macro_symbol,
                 "Federal Reserve OR US recession OR inflation",
+                None,
                 force_refresh,
             ),
             social::fetch_seeking_alpha_market_news_rss(
@@ -576,7 +577,7 @@ impl CvcService {
                 Err(e) => errors.push(SourceErrorRecord::new("finnhub_calendar", e.to_string())),
             }
 
-            let targets: Vec<TickerRecord> = match symbols {
+            let mut targets: Vec<TickerRecord> = match symbols {
                 Some(list) if !list.is_empty() => {
                     let wanted: Vec<String> = list
                         .into_iter()
@@ -601,7 +602,7 @@ impl CvcService {
                     errors.push(SourceErrorRecord::new("finra", e.to_string()));
                 }
 
-                for t in &targets {
+                for t in &mut targets {
                     self.sync_ticker_sources_with_apewisdom(t, false, false, &mut errors)
                         .await;
                     synced.push(t.symbol.clone());
@@ -637,7 +638,7 @@ impl CvcService {
 
     pub(super) async fn sync_ticker_sources(
         &self,
-        ticker: &TickerRecord,
+        ticker: &mut TickerRecord,
         force_refresh: bool,
         errors: &mut Vec<SourceErrorRecord>,
     ) {
@@ -674,11 +675,31 @@ impl CvcService {
 
     async fn sync_ticker_sources_with_apewisdom(
         &self,
-        ticker: &TickerRecord,
+        ticker: &mut TickerRecord,
         force_refresh: bool,
         sync_apewisdom: bool,
         errors: &mut Vec<SourceErrorRecord>,
     ) {
+        // Self-heal previously cached ambiguous common-noun Wikipedia slugs (e.g., `Apple` fruit
+        // -> `Apple_Inc.`, `Alphabet` writing system -> `Alphabet_Inc.`).
+        if let Some(cur_slug) = ticker.wiki_slug.as_deref()
+            && ticker.cik.is_some()
+            && let Ok(Some(better_slug)) = wikipedia::repair_non_company_wiki_slug(
+                &self.clients,
+                &self.db,
+                cur_slug,
+                &ticker.name,
+            )
+            .await
+        {
+            ticker.wiki_slug = Some(better_slug);
+            if let Err(e) = self.db.upsert_ticker(ticker).await {
+                tracing::warn!(symbol = %ticker.symbol, error = %e, "failed persisting repaired Wikipedia slug");
+            } else if let Err(e) = self.db.clear_wiki_history(&ticker.symbol).await {
+                tracing::warn!(symbol = %ticker.symbol, error = %e, "failed clearing stale Wikipedia history after slug repair");
+            }
+        }
+
         let gnews_query = if ticker.name != ticker.symbol {
             if ticker.symbol.len() < 3 {
                 format!(
@@ -785,13 +806,21 @@ impl CvcService {
                 &self.db,
                 &ticker.symbol,
                 &gnews_query,
+                Some(&ticker.name),
                 force_refresh,
             ),
-            social::fetch_yahoo_finance_rss(&self.clients, &self.db, &ticker.symbol, force_refresh,),
+            social::fetch_yahoo_finance_rss(
+                &self.clients,
+                &self.db,
+                &ticker.symbol,
+                Some(&ticker.name),
+                force_refresh,
+            ),
             social::fetch_seeking_alpha_rss(
                 &self.clients,
                 &self.db,
                 &ticker.symbol,
+                Some(&ticker.name),
                 force_refresh,
             ),
             async {

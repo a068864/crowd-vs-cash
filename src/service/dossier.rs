@@ -5,7 +5,7 @@ use serde_json::json;
 
 use crate::db::repo::{TextEvidenceRecord, TickerRecord};
 use crate::error::{CvcError, Result, SourceErrorRecord};
-use crate::sources::clean_snippet;
+use crate::sources::{clean_snippet, headline_matches_ticker};
 use crate::stats::{
     AnalystRatingStats, CompactTable, DossierSnapshot, EarningsStats, EmpiricalFlagInputs,
     EpsRevisionStats, FinraShortStats, InsiderStats, LinkedMarketStats, MarketQuoteStats,
@@ -34,13 +34,13 @@ impl CvcService {
         }
 
         let symbol = normalize_symbol(raw_symbol)?;
-        let ticker = match self.db.get_ticker(&symbol).await? {
+        let mut ticker = match self.db.get_ticker(&symbol).await? {
             Some(t) if t.cik.is_some() && t.wiki_slug.is_some() => t,
             Some(_) | None => self.add_or_update_ticker(&symbol, None).await?,
         };
 
         let mut errors: Vec<SourceErrorRecord> = Vec::new();
-        self.sync_ticker_sources(&ticker, force_refresh, &mut errors)
+        self.sync_ticker_sources(&mut ticker, force_refresh, &mut errors)
             .await;
 
         self.build_ticker_dossier_with_links(&ticker, true, force_refresh, errors)
@@ -250,7 +250,7 @@ impl CvcService {
             .get_text_evidence_since(&ticker.symbol, &["finnhub"], since_90d_ts, 3000)
             .await?;
         let rss_sources = self.config.rss_news_sources();
-        let (vel_rows, vel_source) = if !raw_finnhub_news.is_empty() {
+        let (raw_vel_rows, vel_source) = if !raw_finnhub_news.is_empty() {
             (raw_finnhub_news, "finnhub")
         } else {
             (
@@ -265,6 +265,10 @@ impl CvcService {
                 "rss_local",
             )
         };
+        let vel_rows: Vec<TextEvidenceRecord> = raw_vel_rows
+            .into_iter()
+            .filter(|r| headline_matches_ticker(&r.title_or_text, &ticker.symbol, Some(&ticker.name)))
+            .collect();
         let news_velocity = compute_news_velocity_stats(
             &vel_rows,
             vel_source,
@@ -359,10 +363,15 @@ impl CvcService {
 
         // Dimension 2 (metadata) + Untrusted Text block (placed last)
         let news_sources = self.config.all_news_sources();
-        let raw_headlines = self
+        let raw_headlines: Vec<TextEvidenceRecord> = self
             .db
-            .get_recent_text_evidence(&ticker.symbol, news_sources, 24)
-            .await?;
+            .get_recent_text_evidence(&ticker.symbol, news_sources, 48)
+            .await?
+            .into_iter()
+            .filter(|r| {
+                headline_matches_ticker(&r.title_or_text, &ticker.symbol, Some(&ticker.name))
+            })
+            .collect();
 
         let (headlines_table, headlines_deduped, latest_text_date, all_sources) =
             build_untrusted_text_table(raw_headlines, "H", 12);

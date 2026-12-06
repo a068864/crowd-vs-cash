@@ -1876,3 +1876,274 @@ fn parses_treasury_fiscal_data_tga_debt_and_fred_release_dates() {
     assert_eq!(dates[0].to_string(), "2026-11-13");
     assert_eq!(dates[1].to_string(), "2026-12-10");
 }
+
+#[test]
+fn xbrl_includes_debt_securities_current_and_derives_q4_diluted_eps() {
+    let body = r#"{
+      "facts": {
+        "us-gaap": {
+          "Revenues": {
+            "units": {
+              "USD": [
+                {"start":"2025-09-28","end":"2026-06-27","val":364357000000,"fp":"Q3","form":"10-Q","filed":"2026-07-31"},
+                {"start":"2025-09-28","end":"2026-09-26","val":478834000000,"fp":"FY","form":"10-K","filed":"2026-11-03"}
+              ]
+            }
+          },
+          "EarningsPerShareDiluted": {
+            "units": {
+              "USD/shares": [
+                {"start":"2025-09-28","end":"2026-06-27","val":6.88,"fp":"Q3","form":"10-Q","filed":"2026-07-31"},
+                {"start":"2026-03-29","end":"2026-06-27","val":2.02,"fp":"Q3","form":"10-Q","filed":"2026-07-31"},
+                {"start":"2025-09-28","end":"2026-09-26","val":8.98,"fp":"FY","form":"10-K","filed":"2026-11-03"}
+              ]
+            }
+          },
+          "CashAndCashEquivalentsAtCarryingValue": {
+            "units": {
+              "USD": [
+                {"end":"2026-09-26","val":22443000000,"form":"10-K","filed":"2026-11-03"}
+              ]
+            }
+          },
+          "DebtSecuritiesCurrent": {
+            "units": {
+              "USD": [
+                {"end":"2026-09-26","val":34143000000,"form":"10-K","filed":"2026-11-03"}
+              ]
+            }
+          },
+          "LongTermDebtNoncurrent": {
+            "units": {
+              "USD": [
+                {"end":"2026-09-26","val":32366000000,"form":"10-K","filed":"2026-11-03"}
+              ]
+            }
+          },
+          "DebtCurrent": {
+            "units": {
+              "USD": [
+                {"end":"2026-09-26","val":1000000000,"form":"10-K","filed":"2026-11-03"}
+              ]
+            }
+          }
+        }
+      }
+    }"#;
+
+    let rows = edgar::parse_xbrl_company_facts_json(body, "NVDA").unwrap();
+    let q4 = rows
+        .iter()
+        .find(|r| r.fiscal_period == "Q4" && r.period_end == "2026-09-26")
+        .expect("derived Q4 row should exist");
+    assert_eq!(q4.revenue_usd, Some(114_477_000_000.0));
+    assert_eq!(q4.eps_diluted, Some(2.1));
+    assert_eq!(q4.cash_st_inv_usd, Some(56_586_000_000.0));
+    assert_eq!(q4.total_debt_usd, Some(33_366_000_000.0));
+
+    let q3 = rows
+        .iter()
+        .find(|r| r.fiscal_period == "Q3" && r.period_end == "2026-06-27")
+        .expect("standalone Q3 row should exist");
+    assert_eq!(q3.eps_diluted, Some(2.02));
+}
+
+#[test]
+fn material_filings_include_late_filing_notices_and_amendments() {
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let body = format!(
+        r#"{{
+      "filings": {{
+        "recent": {{
+          "accessionNumber": ["0001045810-26-000095", "0001045810-26-000094", "0001045810-26-000093"],
+          "filingDate": ["{today}", "{today}", "{today}"],
+          "form": ["NT 10-Q", "10-Q/A", "4"],
+          "primaryDocument": ["nt10q.htm", "q3a.htm", "form4.xml"],
+          "items": [[], [], []],
+          "primaryDocDescription": ["NT 10-Q", "10-Q/A", "FORM 4"]
+        }}
+      }}
+    }}"#
+    );
+    let filings = edgar::parse_submissions_material_filings(&body, "NVDA", 1045810).unwrap();
+    assert_eq!(filings.len(), 2);
+    assert_eq!(
+        filings[0].title_or_text,
+        "NT 10-Q: Notification of Late Quarterly Filing"
+    );
+    assert_eq!(
+        filings[1].title_or_text,
+        "10-Q/A: Amended Quarterly Financial Report"
+    );
+}
+
+#[test]
+fn finnhub_series_prefers_quarterly_pe_ttm_and_ev_ebitda_ttm_over_annual() {
+    let body = r#"{
+      "metric": {
+        "peTTM": 14.89,
+        "evEbitdaTTM": 21.48,
+        "pbQuarterly": 6.18
+      },
+      "series": {
+        "quarterly": {
+          "peTTM": [
+            {"period": "2026-09-30", "v": 17.78},
+            {"period": "2026-06-30", "v": 17.73},
+            {"period": "2026-03-31", "v": 21.69},
+            {"period": "2025-12-31", "v": 28.61},
+            {"period": "2025-09-30", "v": 24.50},
+            {"period": "2025-06-30", "v": 23.10}
+          ],
+          "evEbitdaTTM": [
+            {"period": "2026-09-30", "v": 25.57},
+            {"period": "2026-06-30", "v": 29.27},
+            {"period": "2026-03-31", "v": 25.03},
+            {"period": "2025-12-31", "v": 22.10},
+            {"period": "2025-09-30", "v": 19.80},
+            {"period": "2025-06-30", "v": 18.90}
+          ]
+        },
+        "annual": {
+          "pe": [
+            {"period": "2025-12-31", "v": 28.61},
+            {"period": "2024-12-31", "v": 23.21}
+          ],
+          "evEbitda": [
+            {"period": "2025-12-31", "v": 22.10},
+            {"period": "2024-12-31", "v": 18.14}
+          ]
+        }
+      }
+    }"#;
+    let rec = finnhub::parse_basic_financials_json(body, "GOOG")
+        .unwrap()
+        .expect("should parse valuation record");
+    let series: finnhub::FinnhubMetricSeries =
+        serde_json::from_str(rec.series_json.as_deref().unwrap()).unwrap();
+    assert_eq!(series.pe.len(), 6, "should pick quarterly peTTM over annual pe");
+    assert_eq!(series.pe[0].0, "2026-09-30");
+    assert_eq!(
+        series.ev_ebitda.len(),
+        6,
+        "should pick quarterly evEbitdaTTM over annual evEbitda"
+    );
+    assert_eq!(series.ev_ebitda[0].0, "2026-09-30");
+}
+
+#[test]
+fn wikipedia_corporate_slug_selection_avoids_common_nouns_and_repairs_stale_slugs() {
+    let apple_resp = r#"{
+      "query": {
+        "pages": [
+          {"title": "Apple", "description": "Edible fruit"},
+          {"title": "Apple Inc.", "description": "American multinational technology company"}
+        ]
+      }
+    }"#;
+    assert_eq!(
+        wikipedia::parse_corporate_wiki_slug_json(apple_resp).unwrap(),
+        Some("Apple_Inc.".to_string())
+    );
+    assert_eq!(
+        wikipedia::detect_non_corporate_slug_repair(apple_resp, "Apple").unwrap(),
+        Some("Apple_Inc.".to_string())
+    );
+
+    let alphabet_resp = r#"{
+      "query": {
+        "pages": [
+          {"title": "Alphabet", "description": "Set of letters used to write a given language"},
+          {"title": "Alphabet Inc.", "description": "American international technology conglomerate"}
+        ]
+      }
+    }"#;
+    assert_eq!(
+        wikipedia::detect_non_corporate_slug_repair(alphabet_resp, "Alphabet").unwrap(),
+        Some("Alphabet_Inc.".to_string())
+    );
+
+    // Already-corporate canonical pages (e.g. Nvidia) must not be altered.
+    let nvidia_resp = r#"{
+      "query": {
+        "pages": [
+          {"title": "Nvidia", "description": "American multinational technology company"}
+        ]
+      }
+    }"#;
+    assert_eq!(
+        wikipedia::parse_corporate_wiki_slug_json(nvidia_resp).unwrap(),
+        Some("Nvidia".to_string())
+    );
+    assert_eq!(
+        wikipedia::detect_non_corporate_slug_repair(nvidia_resp, "Nvidia").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn headline_relevance_filter_drops_off_topic_rss_and_handles_brands_and_short_tickers() {
+    use crowd_vs_cash::sources::headline_matches_ticker;
+
+    // Brand aliases for Alphabet (GOOG)
+    assert!(headline_matches_ticker(
+        "Constellation's Google Deal Is Large",
+        "GOOG",
+        Some("Alphabet")
+    ));
+    assert!(headline_matches_ticker(
+        "GOOG Stock $281.75: YouTube Ad Sales Talks Before Fed Week - FinanceFeeds",
+        "GOOG",
+        Some("Alphabet")
+    ));
+    assert!(!headline_matches_ticker(
+        "Jeff Bezos Sold Amazon Stock on the Day of Its 2026 High",
+        "GOOG",
+        Some("Alphabet")
+    ));
+    assert!(!headline_matches_ticker(
+        "Why One Wall Street Analyst Sees 60% Upside in Broadcom",
+        "GOOG",
+        Some("Alphabet")
+    ));
+
+    // Short / common-word tickers must not match lowercase English words
+    assert!(!headline_matches_ticker(
+        "Markets rally on strong jobs data",
+        "ON",
+        Some("ON Semiconductor")
+    ));
+    assert!(headline_matches_ticker(
+        "ON beats quarterly estimates on auto chip demand",
+        "ON",
+        Some("ON Semiconductor")
+    ));
+    assert!(!headline_matches_ticker(
+        "I'm 45 and tired of stock market volatility - Yahoo",
+        "NVDA",
+        Some("Nvidia")
+    ));
+
+    // Filtered RSS drops off-topic entries BEFORE enforcing limit
+    let rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <item>
+    <title>Jeff Bezos Sold Amazon Stock</title>
+    <link>https://example.com/1</link>
+    <pubDate>Sun, 06 Dec 2026 12:00:00 GMT</pubDate>
+  </item>
+  <item>
+    <title>Musk Wants a Cybercab Every 5 Seconds</title>
+    <link>https://example.com/2</link>
+    <pubDate>Sun, 06 Dec 2026 11:00:00 GMT</pubDate>
+  </item>
+  <item>
+    <title>Anthropic vs. Alphabet: Better AI Stock?</title>
+    <link>https://example.com/3</link>
+    <pubDate>Sun, 06 Dec 2026 10:00:00 GMT</pubDate>
+  </item>
+</channel></rss>"#;
+    let kept = social::parse_rss_feed_filtered(rss, "GOOG", "yahoo", "yahoo_rss", Some("Alphabet"), 1);
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].title_or_text.contains("Alphabet"));
+}

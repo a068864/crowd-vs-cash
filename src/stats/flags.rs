@@ -174,18 +174,35 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
     if let Some(val) = inputs.valuation
         && val.status == MetricStatus::Ok
     {
-        let cheap_multiple = val.pe_ttm_5y_pctl.map(|p| p <= 20.0).unwrap_or(false)
-            || val.pb_5y_pctl.map(|p| p <= 20.0).unwrap_or(false)
-            || val.ev_ebitda_5y_pctl.map(|p| p <= 20.0).unwrap_or(false);
-        let rich_multiple = val.pe_ttm_5y_pctl.map(|p| p >= 80.0).unwrap_or(false)
-            || val.pb_5y_pctl.map(|p| p >= 80.0).unwrap_or(false)
-            || val.ev_ebitda_5y_pctl.map(|p| p >= 80.0).unwrap_or(false);
-
-        if cheap_multiple {
-            flags.push("valuation_bottom_quintile_5y".to_string());
-        }
-        if rich_multiple {
-            flags.push("valuation_top_quintile_5y".to_string());
+        let mut cheap_multiple = false;
+        let mut rich_multiple = false;
+        for (pctl, bottom_flag, top_flag) in [
+            (
+                val.pe_ttm_5y_pctl,
+                "valuation_pe_bottom_quintile_5y",
+                "valuation_pe_top_quintile_5y",
+            ),
+            (
+                val.pb_5y_pctl,
+                "valuation_pb_bottom_quintile_5y",
+                "valuation_pb_top_quintile_5y",
+            ),
+            (
+                val.ev_ebitda_5y_pctl,
+                "valuation_ev_ebitda_bottom_quintile_5y",
+                "valuation_ev_ebitda_top_quintile_5y",
+            ),
+        ] {
+            if let Some(p) = pctl {
+                if p <= 20.0 {
+                    cheap_multiple = true;
+                    flags.push(bottom_flag.to_string());
+                }
+                if p >= 80.0 {
+                    rich_multiple = true;
+                    flags.push(top_flag.to_string());
+                }
+            }
         }
 
         if let Some(rev) = inputs.eps_revisions

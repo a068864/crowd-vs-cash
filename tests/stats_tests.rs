@@ -1736,7 +1736,8 @@ fn obituary_headlines_share_class_mismatch_and_mixed_valuation_quintiles_are_cau
     );
     assert!(val.reason.as_deref().unwrap_or("").contains("diverges >3x"));
 
-    // 3. Mixed valuation quintiles (cheap P/E <= 20th pctl AND rich P/B >= 80th pctl) emit both flags
+    // 3. Mixed valuation quintiles (cheap P/E <= 20th pctl AND rich P/B >= 80th pctl) emit
+    // multiple-specific flags rather than ambiguous generic valuation flags.
     let vel =
         compute_news_velocity_stats(&[], "rss_local", "BRK-B", "Berkshire", &[], 1_796_300_000, None);
     let chatter = compute_retail_chatter_stats(&[], &[], true);
@@ -1746,8 +1747,10 @@ fn obituary_headlines_share_class_mismatch_and_mixed_valuation_quintiles_are_cau
         valuation: Some(&val),
         ..EmpiricalFlagInputs::default()
     });
-    assert!(flags.contains(&"valuation_bottom_quintile_5y".to_string()));
-    assert!(flags.contains(&"valuation_top_quintile_5y".to_string()));
+    assert!(flags.contains(&"valuation_pe_bottom_quintile_5y".to_string()));
+    assert!(flags.contains(&"valuation_pb_top_quintile_5y".to_string()));
+    assert!(!flags.contains(&"valuation_bottom_quintile_5y".to_string()));
+    assert!(!flags.contains(&"valuation_top_quintile_5y".to_string()));
 }
 
 #[tokio::test]
@@ -3345,4 +3348,103 @@ fn macro_catalyst_fomc_schedule_and_nfp_holiday_shifts() {
     let fomc_extrap = feb_2028.iter().find(|c| c.event == "FOMC").unwrap();
     assert_eq!(fomc_extrap.date, "2028-03-08");
     assert_eq!(fomc_extrap.source, "estimated_schedule");
+}
+
+#[test]
+fn news_velocity_nulls_ratio_on_cold_start_and_truncated_provider_baselines() {
+    let now_ts = Utc
+        .with_ymd_and_hms(2026, 12, 6, 16, 0, 0)
+        .unwrap()
+        .timestamp();
+
+    // 1. Cold-start (1-day span) with high volume must NOT emit 143.00x against a 1.0 floor.
+    let mut cold_rows = Vec::new();
+    for i in 0..40 {
+        cold_rows.push(TextEvidenceRecord {
+            id: format!("cold_{i}"),
+            symbol: "NVDA".into(),
+            source: "finnhub".into(),
+            published_at: now_ts - (i as i64) * 600,
+            title_or_text: format!("[Reuters] Nvidia story #{i} unique topic word_{i}"),
+            url: None,
+        });
+    }
+    let cold = compute_news_velocity_stats(&cold_rows, "finnhub", "NVDA", "Nvidia", &[], now_ts, None);
+    assert_eq!(cold.status, MetricStatus::Thin);
+    assert_eq!(cold.ratio_3d_to_90d_median, None);
+    assert_eq!(cold.median_90d_3d_clusters, None);
+    assert_eq!(cold.percentile_90d, None);
+
+    // 2. Truncated 90d baseline (periodic 15-day Finnhub cap gaps: bursts only every 15d, empty in between)
+    // must be marked Thin / truncated_baseline with velocity stats nulled and no spike flags.
+    let topics = [
+        "earnings", "guidance", "supply", "china", "foundry", "packaging", "memory", "networking",
+        "datacenter", "gaming", "automotive", "robotics", "software", "compiler", "driver",
+        "antitrust", "export", "tariff", "hyperscaler", "inference", "training", "blackwell",
+        "rubin", "spectrum", "cuda",
+    ];
+    let verbs = [
+        "expands", "delays", "accelerates", "revises", "launches", "partners", "audits", "ships",
+        "cuts", "raises", "wins", "loses", "forecasts", "tests", "deploys", "updates", "builds",
+        "scales", "announces", "reviews", "blocks", "approves", "extends", "refines", "unveils",
+    ];
+    let subjects = [
+        "taiwan", "arizona", "japan", "europe", "korea", "texas", "california", "oregon", "india",
+        "singapore", "ireland", "israel", "canada", "mexico", "brazil", "sweden", "germany",
+        "france", "london", "tokyo", "seoul", "austin", "seattle", "boston", "zurich",
+    ];
+    let mut trunc_rows = Vec::new();
+    for day_offset in [84_i64, 69, 54, 39, 24, 9] {
+        for j in 0..25 {
+            trunc_rows.push(TextEvidenceRecord {
+                id: format!("tr_{day_offset}_{j}"),
+                symbol: "NVDA".into(),
+                source: "finnhub".into(),
+                published_at: now_ts - day_offset * 86_400 - (j as i64) * 120,
+                title_or_text: format!(
+                    "[Bloomberg] Nvidia {} {} in {}",
+                    verbs[j],
+                    topics[j],
+                    subjects[(j + day_offset as usize) % subjects.len()]
+                ),
+                url: None,
+            });
+        }
+    }
+    for j in 0..25 {
+        trunc_rows.push(TextEvidenceRecord {
+            id: format!("cur_{j}"),
+            symbol: "NVDA".into(),
+            source: "finnhub".into(),
+            published_at: now_ts - (j as i64) * 300,
+            title_or_text: format!(
+                "[Reuters] Nvidia {} {} across {}",
+                verbs[j],
+                topics[(j + 7) % topics.len()],
+                subjects[(j + 13) % subjects.len()]
+            ),
+            url: None,
+        });
+    }
+    let trunc = compute_news_velocity_stats(&trunc_rows, "finnhub", "NVDA", "Nvidia", &[], now_ts, None);
+    assert_eq!(trunc.status, MetricStatus::Thin);
+    assert_eq!(trunc.confidence_flag.as_deref(), Some("truncated_baseline"));
+    assert_eq!(trunc.ratio_3d_to_90d_median, None);
+    assert_eq!(trunc.median_90d_3d_clusters, None);
+    assert_eq!(trunc.percentile_90d, None);
+    assert!(trunc.reason.as_deref().unwrap_or("").contains("truncation gaps"));
+
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        news_velocity: Some(&trunc),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(!flags.contains(&"news_volume_spike".to_string()));
+    assert!(!flags.contains(&"news_narrative_spike_no_catalyst".to_string()));
+
+    // 3. Wikipedia thin history (<30d) nulls ratio_7d_to_90d_median consistently with percentile_90d.
+    let short_wiki_rows = synthetic_daily_rows(12);
+    let thin_wiki = compute_wiki_stats(&short_wiki_rows, Some("Nvidia".into()), "NVDA", "Nvidia");
+    assert_eq!(thin_wiki.status, MetricStatus::Thin);
+    assert_eq!(thin_wiki.percentile_90d, None);
+    assert_eq!(thin_wiki.ratio_7d_to_90d_median, None);
 }

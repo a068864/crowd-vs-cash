@@ -4,7 +4,9 @@ use serde::Deserialize;
 use crate::db::Db;
 use crate::db::repo::TextEvidenceRecord;
 use crate::error::Result;
-use crate::sources::{SourceClients, clean_snippet, evidence_id, parse_source_json};
+use crate::sources::{
+    SourceClients, clean_snippet, evidence_id, headline_matches_ticker, parse_source_json,
+};
 
 use super::client::{FINNHUB_BASE, finnhub_get};
 
@@ -136,17 +138,6 @@ fn parse_company_news_with_raw_len(
     let raw_len = entries.len();
 
     let sym = symbol.to_uppercase();
-    let sym_low = sym.to_lowercase();
-    let name_tokens: Vec<String> = company_name
-        .map(|n| {
-            n.to_lowercase()
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|t| t.len() >= 3)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-
     let mut out = Vec::new();
 
     for entry in entries {
@@ -157,7 +148,7 @@ fn parse_company_news_with_raw_len(
         if cleaned.is_empty() {
             continue;
         }
-        if company_name.is_some() && !headline_matches_ticker(&cleaned, &sym_low, &name_tokens) {
+        if company_name.is_some() && !headline_matches_ticker(&cleaned, &sym, company_name) {
             continue;
         }
         let title_or_text = match entry
@@ -192,19 +183,6 @@ fn parse_company_news_with_raw_len(
     }
 
     Ok((out, raw_len))
-}
-
-fn headline_matches_ticker(headline: &str, sym_low: &str, name_tokens: &[String]) -> bool {
-    let tokens: Vec<&str> = headline
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.iter().any(|t| t.eq_ignore_ascii_case(sym_low)) {
-        return true;
-    }
-    name_tokens
-        .iter()
-        .any(|nt| tokens.iter().any(|t| t.eq_ignore_ascii_case(nt)))
 }
 
 #[cfg(test)]

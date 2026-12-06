@@ -35,6 +35,12 @@ struct MediaWikiQueryBody {
 #[derive(Debug, Deserialize)]
 struct MediaWikiPage {
     #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    missing: bool,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
     categories: Vec<MediaWikiCategory>,
     #[serde(default)]
     revisions: Vec<MediaWikiRevision>,
@@ -53,17 +59,200 @@ struct MediaWikiRevision {
     tags: Vec<String>,
 }
 
-/// Uses Wikimedia OpenSearch to infer a canonical English Wikipedia article slug for a company/topic.
+fn is_corporate_wiki_description(desc: &str) -> bool {
+    let low = desc.to_lowercase();
+    if low.contains("topics referred to by the same term") || low.contains("disambiguation") {
+        return false;
+    }
+    const CORP_HINTS: &[&str] = &[
+        "company",
+        "corporation",
+        "conglomerate",
+        "bank",
+        "manufacturer",
+        "retailer",
+        "airline",
+        "insurer",
+        "insurance",
+        "financial services",
+        "holding",
+        "firm",
+        "enterprise",
+        "automaker",
+        "biotechnology",
+        "pharmaceutical",
+        "semiconductor",
+        "software",
+        "telecommunications",
+        "utility",
+        "exchange-traded",
+        "fund",
+        "investment",
+        "brokerage",
+        "retail",
+        "publisher",
+        "marketplace",
+        "restaurant",
+        "aerospace",
+        "railroad",
+        "logistics",
+        "hospitality",
+        "streaming",
+        "e-commerce",
+        "department store",
+        "supermarket",
+        "chain",
+        "brand",
+        "real estate",
+        "reit",
+        "oil and gas",
+        "mining",
+        "casino",
+    ];
+    CORP_HINTS.iter().any(|h| low.contains(h))
+}
+
+fn corporate_title_candidates(query: &str, extra_slug: Option<&str>) -> Vec<String> {
+    let trimmed = query.trim();
+    let base = trimmed.replace(' ', "_");
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(&s)) {
+            out.push(s);
+        }
+    };
+    if let Some(slug) = extra_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(slug.replace(' ', "_"));
+    }
+    if !base.is_empty() {
+        let low = base.to_lowercase();
+        if !low.ends_with("_inc.") && !low.ends_with("_inc") && !low.ends_with("_corporation") {
+            push_unique(format!("{base}_Inc."));
+            push_unique(format!("{base}_Corporation"));
+            push_unique(format!("{base}_(company)"));
+        }
+        push_unique(base);
+    }
+    out
+}
+
+/// Pure parser for MediaWiki `action=query&redirects=1&prop=description&formatversion=2` JSON.
+/// Picks the canonical non-redirect corporate article slug, ignoring non-company common-noun
+/// articles (e.g., `Apple` fruit, `Alphabet` writing system) and disambiguation pages.
+pub fn parse_corporate_wiki_slug_json(body: &str) -> Result<Option<String>> {
+    let parsed: MediaWikiQueryResp =
+        parse_source_json("wikipedia", "MediaWiki corporate slug JSON", body)?;
+    let Some(pages) = parsed.query.map(|q| q.pages) else {
+        return Ok(None);
+    };
+
+    let mut corporate_titles: Vec<String> = pages
+        .into_iter()
+        .filter(|p| !p.missing)
+        .filter_map(|p| {
+            let title = p.title?.trim().to_string();
+            let desc = p.description.as_deref()?;
+            if title.is_empty() || !is_corporate_wiki_description(desc) {
+                return None;
+            }
+            Some(title)
+        })
+        .collect();
+
+    if corporate_titles.is_empty() {
+        return Ok(None);
+    }
+
+    // Prefer explicit corporate titles (`Inc.`, `Corporation`, `(company)`) when multiple
+    // corporate pages exist, otherwise return the canonical redirected title (e.g., `Nvidia`).
+    corporate_titles.sort_by_key(|t| {
+        let low = t.to_lowercase();
+        if low.ends_with(" inc.") || low.ends_with(" corporation") || low.ends_with(" (company)") {
+            0
+        } else {
+            1
+        }
+    });
+    Ok(corporate_titles.into_iter().next().map(|t| t.replace(' ', "_")))
+}
+
+/// Pure check on a MediaWiki `action=query&redirects=1&prop=description&formatversion=2` response:
+/// returns `Some(better_slug)` when `current_slug` resolves to a clearly non-corporate article
+/// (such as `Apple` -> "Edible fruit" or `Alphabet` -> "Set of letters...") and a distinct
+/// canonical corporate article is present among the candidates.
+pub fn detect_non_corporate_slug_repair(body: &str, current_slug: &str) -> Result<Option<String>> {
+    let parsed: MediaWikiQueryResp =
+        parse_source_json("wikipedia", "MediaWiki slug repair JSON", body)?;
+    let Some(pages) = parsed.query.map(|q| q.pages) else {
+        return Ok(None);
+    };
+
+    let current_title = current_slug.trim().replace('_', " ");
+    let current_is_non_corporate = pages.iter().any(|p| {
+        !p.missing
+            && p.title
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(&current_title))
+            && p.description
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty() && !is_corporate_wiki_description(d))
+    });
+    if !current_is_non_corporate {
+        return Ok(None);
+    }
+
+    let best = parse_corporate_wiki_slug_json(body)?;
+    Ok(best.filter(|slug| !slug.eq_ignore_ascii_case(current_slug.trim())))
+}
+
+/// Uses MediaWiki canonical redirect + description probing (with OpenSearch fallback) to infer a
+/// canonical English Wikipedia article slug for a company/topic without landing on common nouns.
 pub async fn resolve_wiki_slug(
     clients: &SourceClients,
     db: &Db,
     query: &str,
 ) -> Result<Option<String>> {
-    let encoded = urlencoding::encode(query.trim());
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    // Step 1: single-call canonical redirect + description probe for corporate variants
+    let candidates = corporate_title_candidates(trimmed, None);
+    if !candidates.is_empty() {
+        let joined = candidates.join("|");
+        let encoded_titles = urlencoding::encode(&joined);
+        let probe_url = format!(
+            "https://en.wikipedia.org/w/api.php?action=query&redirects=1&prop=description&titles={encoded_titles}&format=json&formatversion=2"
+        );
+        let probe_key = format!("wiki:corp:{}", trimmed.to_lowercase());
+        let _permit = clients.wiki_sem.acquire().await.ok();
+        if let Ok((Some(slug), _)) = clients
+            .cached_get(
+                db,
+                &clients.wiki_http,
+                Some(&clients.wiki_limiter),
+                FetchSpec::new(
+                    "wikipedia",
+                    &probe_key,
+                    &probe_url,
+                    TTL_OPENSEARCH_SECS,
+                    false,
+                ),
+                parse_corporate_wiki_slug_json,
+            )
+            .await
+        {
+            return Ok(Some(slug));
+        }
+    }
+
+    // Step 2: OpenSearch fallback, preferring explicit corporate-titled hits over bare nouns
+    let encoded = urlencoding::encode(trimmed);
     let url = format!(
-        "https://en.wikipedia.org/w/api.php?action=opensearch&search={encoded}&limit=3&namespace=0&format=json"
+        "https://en.wikipedia.org/w/api.php?action=opensearch&search={encoded}&limit=5&namespace=0&format=json"
     );
-    let cache_key = format!("wiki:opensearch:{}", query.trim().to_lowercase());
+    let cache_key = format!("wiki:opensearch:{}", trimmed.to_lowercase());
 
     let _permit = clients.wiki_sem.acquire().await.ok();
     let (val, _) = clients
@@ -87,16 +276,34 @@ pub async fn resolve_wiki_slug(
         )
         .await?;
 
-    if let Some(urls) = val.get(3).and_then(|v| v.as_array())
-        && let Some(first_url) = urls.first().and_then(|u| u.as_str())
-        && let Some(raw_slug) = first_url.rsplit("/wiki/").next()
-        && !raw_slug.is_empty()
-        && raw_slug != first_url
-    {
-        let decoded = urlencoding::decode(raw_slug)
-            .map(|s| s.into_owned())
-            .unwrap_or_else(|_| raw_slug.to_string());
-        return Ok(Some(decoded));
+    if let Some(urls) = val.get(3).and_then(|v| v.as_array()) {
+        let slugs: Vec<String> = urls
+            .iter()
+            .filter_map(|u| u.as_str())
+            .filter_map(|u| {
+                let raw_slug = u.rsplit("/wiki/").next()?;
+                if raw_slug.is_empty() || raw_slug == u {
+                    return None;
+                }
+                Some(
+                    urlencoding::decode(raw_slug)
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| raw_slug.to_string()),
+                )
+            })
+            .collect();
+        if let Some(corp) = slugs.iter().find(|s| {
+            let l = s.to_lowercase();
+            l.ends_with("_inc.")
+                || l.ends_with("_corporation")
+                || l.ends_with("_(company)")
+                || l.ends_with("_company")
+        }) {
+            return Ok(Some(corp.clone()));
+        }
+        if let Some(first) = slugs.into_iter().next() {
+            return Ok(Some(first));
+        }
     }
 
     if let Some(titles) = val.get(1).and_then(|v| v.as_array())
@@ -106,6 +313,53 @@ pub async fn resolve_wiki_slug(
     }
 
     Ok(None)
+}
+
+/// Checks whether a cached single-word/ambiguous Wikipedia slug actually points to a non-company
+/// article (e.g., `Apple` fruit or `Alphabet` writing system) and returns the canonical corporate
+/// article slug (`Apple_Inc.`, `Alphabet_Inc.`) when one exists.
+pub async fn repair_non_company_wiki_slug(
+    clients: &SourceClients,
+    db: &Db,
+    current_slug: &str,
+    company_name: &str,
+) -> Result<Option<String>> {
+    let cur = current_slug.trim();
+    let name = company_name.trim();
+    if cur.is_empty() || name.is_empty() {
+        return Ok(None);
+    }
+    let cur_low = cur.to_lowercase();
+    if cur_low.ends_with("_inc.")
+        || cur_low.ends_with("_corporation")
+        || cur_low.ends_with("_(company)")
+        || cur_low.ends_with("_company")
+    {
+        return Ok(None);
+    }
+
+    let candidates = corporate_title_candidates(name, Some(cur));
+    if candidates.len() < 2 {
+        return Ok(None);
+    }
+    let joined = candidates.join("|");
+    let encoded_titles = urlencoding::encode(&joined);
+    let url = format!(
+        "https://en.wikipedia.org/w/api.php?action=query&redirects=1&prop=description&titles={encoded_titles}&format=json&formatversion=2"
+    );
+    let cache_key = format!("wiki:repair:{}:{}", cur_low, name.to_lowercase());
+
+    let _permit = clients.wiki_sem.acquire().await.ok();
+    let (repair, _) = clients
+        .cached_get(
+            db,
+            &clients.wiki_http,
+            Some(&clients.wiki_limiter),
+            FetchSpec::new("wikipedia", &cache_key, &url, TTL_OPENSEARCH_SECS, false),
+            |body| detect_non_corporate_slug_repair(body, cur),
+        )
+        .await?;
+    Ok(repair)
 }
 
 /// Fetches 95 days of daily English Wikipedia user pageviews for `wiki_slug`.

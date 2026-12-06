@@ -719,12 +719,13 @@ fn append_empirical_flags_covers_news_chatter_valuation_and_eps_matrix() {
     assert!(flags.contains(&"news_volume_spike".to_string()));
     assert!(!flags.contains(&"news_narrative_spike_no_catalyst".to_string()));
     assert!(flags.contains(&"retail_chatter_spike".to_string()));
-    assert!(flags.contains(&"valuation_top_quintile_5y".to_string()));
+    assert!(flags.contains(&"valuation_pe_top_quintile_5y".to_string()));
     assert!(flags.contains(&"valuation_rich_falling_estimates".to_string()));
 
     // Cheap multiple + falling estimates emits valuation_cheap_falling_estimates
     let mut cheap_val = rich_val;
     cheap_val.pe_ttm_5y_pctl = Some(10.0);
+    cheap_val.ev_ebitda_5y_pctl = Some(85.0);
     let mut narrative_news = base_news;
     narrative_news.catalyst_share_pct = Some(10.0);
     let flags2 = evaluate_empirical_flags(&EmpiricalFlagInputs {
@@ -735,8 +736,10 @@ fn append_empirical_flags_covers_news_chatter_valuation_and_eps_matrix() {
         ..EmpiricalFlagInputs::default()
     });
     assert!(flags2.contains(&"news_narrative_spike_no_catalyst".to_string()));
-    assert!(flags2.contains(&"valuation_bottom_quintile_5y".to_string()));
+    assert!(flags2.contains(&"valuation_pe_bottom_quintile_5y".to_string()));
+    assert!(flags2.contains(&"valuation_ev_ebitda_top_quintile_5y".to_string()));
     assert!(flags2.contains(&"valuation_cheap_falling_estimates".to_string()));
+    assert!(flags2.contains(&"valuation_rich_falling_estimates".to_string()));
 }
 
 #[test]

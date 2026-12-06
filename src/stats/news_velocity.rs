@@ -65,7 +65,7 @@ pub struct NewsVelocityStats {
     pub sample_days: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Categorical confidence/hygiene flag ('high', 'thin_baseline', 'low_volume_floor')."
+        description = "Categorical confidence/hygiene flag ('high', 'thin_baseline', 'truncated_baseline', 'low_volume_floor')."
     )]
     pub confidence_flag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -90,12 +90,12 @@ pub struct NewsVelocityStats {
     pub distinct_publishers_3d: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "90-day empirical median of rolling 3-day deduplicated cluster counts."
+        description = "90-day empirical median of rolling 3-day deduplicated cluster counts; null when baseline is thin or truncated."
     )]
     pub median_90d_3d_clusters: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Smoothed velocity multiplier: unique_clusters_3d / max(median_90d_3d_clusters, 1.0)."
+        description = "Smoothed velocity multiplier: unique_clusters_3d / max(median_90d_3d_clusters, 1.0); null when baseline is thin or truncated."
     )]
     pub ratio_3d_to_90d_median: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -364,56 +364,98 @@ pub fn compute_news_velocity_stats(
     };
 
     let median_90d = median(&baseline_3d).unwrap_or(0.0);
-    let ratio_3d = round2(unique_clusters_3d as f64 / median_90d.max(1.0));
+    let zero_blocks = baseline_3d.iter().filter(|&&v| v == 0.0).count();
+    let nonzero_blocks: Vec<f64> = baseline_3d
+        .iter()
+        .copied()
+        .filter(|&v| v > 0.0)
+        .collect();
+    let nonzero_mean = if nonzero_blocks.is_empty() {
+        0.0
+    } else {
+        nonzero_blocks.iter().sum::<f64>() / nonzero_blocks.len() as f64
+    };
+    let truncated_baseline = !baseline_3d.is_empty()
+        && zero_blocks > 0
+        && ((zero_blocks * 4 >= baseline_3d.len() && nonzero_mean >= 8.0)
+            || (median_90d == 0.0 && nonzero_mean >= 5.0));
 
     let meets_guard = sample_days >= NEWS_VELOCITY_MIN_SAMPLE_DAYS && baseline_3d.len() >= 9;
-    let (status, reason, confidence_flag, percentile_90d, log_mad_z, poisson_tail_p) =
-        if !meets_guard {
-            (
-                MetricStatus::Thin,
-                Some(format!(
-                    "sample_days ({sample_days}) below {NEWS_VELOCITY_MIN_SAMPLE_DAYS}-day guard"
-                )),
-                Some("thin_baseline".to_string()),
-                None,
-                None,
-                None,
-            )
+    let (
+        status,
+        reason,
+        confidence_flag,
+        median_90d_3d_clusters,
+        ratio_3d_to_90d_median,
+        percentile_90d,
+        log_mad_z,
+        poisson_tail_p,
+    ) = if !meets_guard {
+        (
+            MetricStatus::Thin,
+            Some(format!(
+                "sample_days ({sample_days}) below {NEWS_VELOCITY_MIN_SAMPLE_DAYS}-day guard"
+            )),
+            Some("thin_baseline".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    } else if truncated_baseline {
+        (
+            MetricStatus::Thin,
+            Some(format!(
+                "upstream news baseline has truncation gaps ({zero_blocks}/{} empty 3d windows while active windows average {}); velocity stats nulled",
+                baseline_3d.len(),
+                round2(nonzero_mean),
+            )),
+            Some("truncated_baseline".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    } else {
+        let ratio_3d = round2(unique_clusters_3d as f64 / median_90d.max(1.0));
+        let pctl = empirical_percentile(&baseline_3d, unique_clusters_3d as f64);
+
+        // Variance-stabilized log-MAD z-score with Iglewicz-Hoaglin zero-MAD fallback
+        let y: Vec<f64> = baseline_3d.iter().map(|v| (1.0 + v).ln()).collect();
+        let med_y = median(&y).unwrap_or(0.0);
+        let abs_devs: Vec<f64> = y.iter().map(|v| (v - med_y).abs()).collect();
+        let mad_y = median(&abs_devs).unwrap_or(0.0);
+        let scale = if mad_y > 1e-9 {
+            1.4826 * mad_y
         } else {
-            let pctl = empirical_percentile(&baseline_3d, unique_clusters_3d as f64);
-
-            // Variance-stabilized log-MAD z-score with Iglewicz-Hoaglin zero-MAD fallback
-            let y: Vec<f64> = baseline_3d.iter().map(|v| (1.0 + v).ln()).collect();
-            let med_y = median(&y).unwrap_or(0.0);
-            let abs_devs: Vec<f64> = y.iter().map(|v| (v - med_y).abs()).collect();
-            let mad_y = median(&abs_devs).unwrap_or(0.0);
-            let scale = if mad_y > 1e-9 {
-                1.4826 * mad_y
-            } else {
-                let mean_ad = abs_devs.iter().sum::<f64>() / abs_devs.len().max(1) as f64;
-                (1.2533 * mean_ad).max(0.25)
-            };
-            let y_now = (1.0 + unique_clusters_3d as f64).ln();
-            let z = round2((y_now - med_y) / scale);
-
-            // Exact Poisson upper-tail p-value using 5%-upper-trimmed baseline lambda
-            let lambda = upper_trimmed_mean(&baseline_3d, 0.05).max(0.15);
-            let p_pois = round4(poisson_upper_tail(unique_clusters_3d, lambda));
-
-            let conf = if unique_clusters_3d < 4 || distinct_publishers_3d < 2 {
-                "low_volume_floor"
-            } else {
-                "high"
-            };
-            (
-                MetricStatus::Ok,
-                None,
-                Some(conf.to_string()),
-                pctl,
-                Some(z),
-                Some(p_pois),
-            )
+            let mean_ad = abs_devs.iter().sum::<f64>() / abs_devs.len().max(1) as f64;
+            (1.2533 * mean_ad).max(0.25)
         };
+        let y_now = (1.0 + unique_clusters_3d as f64).ln();
+        let z = round2((y_now - med_y) / scale);
+
+        // Exact Poisson upper-tail p-value using 5%-upper-trimmed baseline lambda
+        let lambda = upper_trimmed_mean(&baseline_3d, 0.05).max(0.15);
+        let p_pois = round4(poisson_upper_tail(unique_clusters_3d, lambda));
+
+        let conf = if unique_clusters_3d < 4 || distinct_publishers_3d < 2 {
+            "low_volume_floor"
+        } else {
+            "high"
+        };
+        (
+            MetricStatus::Ok,
+            None,
+            Some(conf.to_string()),
+            Some(round2(median_90d)),
+            Some(ratio_3d),
+            pctl,
+            Some(z),
+            Some(p_pois),
+        )
+    };
 
     NewsVelocityStats {
         status,
@@ -426,8 +468,8 @@ pub fn compute_news_velocity_stats(
         raw_articles_3d: Some(raw_articles_3d),
         syndication_ratio_3d: Some(syndication_ratio_3d),
         distinct_publishers_3d: Some(distinct_publishers_3d),
-        median_90d_3d_clusters: Some(round2(median_90d)),
-        ratio_3d_to_90d_median: Some(ratio_3d),
+        median_90d_3d_clusters,
+        ratio_3d_to_90d_median,
         percentile_90d,
         log_mad_z,
         poisson_tail_p,

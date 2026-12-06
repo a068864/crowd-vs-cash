@@ -35,8 +35,8 @@ use crate::error::{CvcError, Result};
 pub use text::{
     MACRO_HEADLINE_JACCARD_THRESHOLD, candidate_matches_query, canonicalize_news_url,
     clean_snippet, decode_html_entities, deduplicate_headlines, deduplicate_macro_headlines,
-    extract_news_catalyst_queries, is_duplicate_headline, normalize_headline_tokens,
-    strip_html_tags, token_overlap,
+    extract_news_catalyst_queries, headline_matches_ticker, is_duplicate_headline,
+    normalize_headline_tokens, strip_html_tags, token_overlap,
 };
 
 pub type DirectLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;

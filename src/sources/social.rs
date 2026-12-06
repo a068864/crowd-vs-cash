@@ -5,18 +5,22 @@ use quick_xml::events::Event;
 use crate::db::Db;
 use crate::db::repo::TextEvidenceRecord;
 use crate::error::{CvcError, Result, source_http_status};
-use crate::sources::{FetchSpec, SourceClients, clean_snippet, evidence_id};
+use crate::sources::{
+    FetchSpec, SourceClients, clean_snippet, evidence_id, headline_matches_ticker,
+};
 
 const TTL_SOCIAL_SECS: i64 = 6 * 3_600;
 const SA_COMBINED_RSS_BASE: &str = "https://seekingalpha.com/api/sa/combined";
 const SA_UNAVAILABLE_SENTINEL: &str = "__UNAVAILABLE__";
 
 /// Fetches recent financial/news headlines via zero-key Google News RSS.
+/// When `company_name` is `Some(...)`, filters out loosely tagged off-topic headlines before capping.
 pub async fn fetch_google_news_rss(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
     query: &str,
+    company_name: Option<&str>,
     force_refresh: bool,
 ) -> Result<Vec<TextEvidenceRecord>> {
     let encoded = urlencoding::encode(query.trim());
@@ -35,7 +39,16 @@ pub async fn fetch_google_news_rss(
                 TTL_SOCIAL_SECS,
                 force_refresh,
             ),
-            |body| Ok(parse_google_news_rss(body, symbol, 8)),
+            |body| {
+                Ok(parse_rss_feed_filtered(
+                    body,
+                    symbol,
+                    "google_news",
+                    "gnews",
+                    company_name,
+                    8,
+                ))
+            },
         )
         .await?;
 
@@ -43,10 +56,12 @@ pub async fn fetch_google_news_rss(
 }
 
 /// Fetches recent ticker-specific financial news headlines via zero-key Yahoo Finance RSS.
+/// When `company_name` is `Some(...)`, filters out broad ticker-tagged off-topic headlines before capping.
 pub async fn fetch_yahoo_finance_rss(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
+    company_name: Option<&str>,
     force_refresh: bool,
 ) -> Result<Vec<TextEvidenceRecord>> {
     let sym = symbol.trim().to_uppercase();
@@ -60,7 +75,16 @@ pub async fn fetch_yahoo_finance_rss(
             &clients.default_http,
             Some(&clients.social_limiter),
             FetchSpec::new("yahoo", &cache_key, &url, TTL_SOCIAL_SECS, force_refresh),
-            |body| Ok(parse_rss_feed(body, &sym, "yahoo", "yahoo_rss", 8)),
+            |body| {
+                Ok(parse_rss_feed_filtered(
+                    body,
+                    &sym,
+                    "yahoo",
+                    "yahoo_rss",
+                    company_name,
+                    8,
+                ))
+            },
         )
         .await?;
 
@@ -74,10 +98,18 @@ pub async fn fetch_seeking_alpha_rss(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
+    company_name: Option<&str>,
     force_refresh: bool,
 ) -> Result<Vec<TextEvidenceRecord>> {
-    fetch_seeking_alpha_rss_from_base(clients, db, SA_COMBINED_RSS_BASE, symbol, force_refresh)
-        .await
+    fetch_seeking_alpha_rss_from_base(
+        clients,
+        db,
+        SA_COMBINED_RSS_BASE,
+        symbol,
+        company_name,
+        force_refresh,
+    )
+    .await
 }
 
 async fn fetch_seeking_alpha_rss_from_base(
@@ -85,6 +117,7 @@ async fn fetch_seeking_alpha_rss_from_base(
     db: &Db,
     base_url: &str,
     symbol: &str,
+    company_name: Option<&str>,
     force_refresh: bool,
 ) -> Result<Vec<TextEvidenceRecord>> {
     let sym = symbol.trim().to_uppercase();
@@ -109,7 +142,14 @@ async fn fetch_seeking_alpha_rss_from_base(
                     if body == SA_UNAVAILABLE_SENTINEL {
                         Ok(Vec::new())
                     } else {
-                        Ok(parse_seeking_alpha_rss(body, &sym, 8))
+                        Ok(parse_rss_feed_filtered(
+                            body,
+                            &sym,
+                            "seeking_alpha",
+                            "sa_rss",
+                            company_name,
+                            8,
+                        ))
                     }
                 },
             )
@@ -204,6 +244,17 @@ pub fn parse_rss_feed(
     id_prefix: &str,
     limit: usize,
 ) -> Vec<TextEvidenceRecord> {
+    parse_rss_feed_filtered(xml, symbol, source_name, id_prefix, None, limit)
+}
+
+pub fn parse_rss_feed_filtered(
+    xml: &str,
+    symbol: &str,
+    source_name: &str,
+    id_prefix: &str,
+    company_name: Option<&str>,
+    limit: usize,
+) -> Vec<TextEvidenceRecord> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
@@ -246,7 +297,10 @@ pub fn parse_rss_feed(
                     if item_depth == 0 && e.name().as_ref() == b"item" {
                         in_item = false;
                         let title = clean_snippet(&cur_title, 220);
+                        let relevant = company_name
+                            .is_none_or(|name| headline_matches_ticker(&title, symbol, Some(name)));
                         if !title.is_empty()
+                            && relevant
                             && let Ok(published_at) =
                                 DateTime::parse_from_rfc2822(cur_pub_date.trim())
                                     .or_else(|_| DateTime::parse_from_rfc3339(cur_pub_date.trim()))
@@ -388,7 +442,7 @@ mod tests {
         let clients = test_clients();
         let (base, handle) = serve_sa_requests(vec![("200 OK", SAMPLE_SA_RSS)]);
 
-        let items = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "BRK-B", false)
+        let items = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "BRK-B", None, false)
             .await
             .unwrap();
         assert_eq!(items.len(), 1);
@@ -396,7 +450,7 @@ mod tests {
         assert_eq!(items[0].source, "seeking_alpha");
 
         // Second call hits cache with no additional HTTP request.
-        let cached = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "BRK-B", false)
+        let cached = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "BRK-B", None, false)
             .await
             .unwrap();
         assert_eq!(cached.len(), 1);
@@ -410,19 +464,19 @@ mod tests {
         let (base, handle) =
             serve_sa_requests(vec![("404 Not Found", ""), ("200 OK", SAMPLE_SA_RSS)]);
 
-        let first = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", false)
+        let first = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", None, false)
             .await
             .unwrap();
         assert!(first.is_empty());
 
         // Cached absence avoids hitting the 404 endpoint again.
-        let second = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", false)
+        let second = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", None, false)
             .await
             .unwrap();
         assert!(second.is_empty());
 
         // Explicit refresh bypasses the negative cache.
-        let refreshed = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", true)
+        let refreshed = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", None, true)
             .await
             .unwrap();
         assert_eq!(refreshed.len(), 1);
@@ -436,7 +490,7 @@ mod tests {
         let clients = test_clients();
         let (base, handle) = serve_sa_requests(vec![("403 Forbidden", "blocked")]);
 
-        let err = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", false)
+        let err = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", None, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("HTTP 403"));

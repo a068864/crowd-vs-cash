@@ -295,9 +295,15 @@ impl CvcService {
                 } else {
                     format!("{symbol} stock")
                 };
-                if let Ok(items) =
-                    social::fetch_google_news_rss(&self.clients, &self.db, symbol, &gnews_q, false)
-                        .await
+                if let Ok(items) = social::fetch_google_news_rss(
+                    &self.clients,
+                    &self.db,
+                    symbol,
+                    &gnews_q,
+                    Some(company_name),
+                    false,
+                )
+                .await
                 {
                     if self.db.get_ticker(symbol).await.ok().flatten().is_some()
                         && let Err(e) = self.db.upsert_text_evidence(&items).await

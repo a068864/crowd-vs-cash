@@ -275,9 +275,9 @@ fn extract_metric_series(series_val: Option<&Value>) -> FinnhubMetricSeries {
     let q_obj = series_obj.get("quarterly").and_then(|v| v.as_object());
     let a_obj = series_obj.get("annual").and_then(|v| v.as_object());
 
-    out.pe = pick_series_points(q_obj, a_obj, &["pe"], 20);
+    out.pe = pick_series_points(q_obj, a_obj, &["peTTM", "pe"], 20);
     out.pb = pick_series_points(q_obj, a_obj, &["pb"], 20);
-    out.ev_ebitda = pick_series_points(q_obj, a_obj, &["evEbitda", "ev/ebitda"], 20);
+    out.ev_ebitda = pick_series_points(q_obj, a_obj, &["evEbitdaTTM", "evEbitda", "ev/ebitda"], 20);
     out
 }
 

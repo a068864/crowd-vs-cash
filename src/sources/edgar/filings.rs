@@ -41,7 +41,21 @@ pub(super) fn extract_material_filings_from_entries(
         let form = entry.form.as_str();
         let is_material = matches!(
             form,
-            "8-K" | "8-K/A" | "SC 13D" | "SC 13D/A" | "SC 13G" | "SC 13G/A" | "10-Q" | "10-K"
+            "8-K"
+                | "8-K/A"
+                | "SC 13D"
+                | "SC 13D/A"
+                | "SC 13G"
+                | "SC 13G/A"
+                | "10-Q"
+                | "10-Q/A"
+                | "10-K"
+                | "10-K/A"
+                | "20-F"
+                | "20-F/A"
+                | "NT 10-Q"
+                | "NT 10-K"
+                | "NT 20-F"
         );
         if !is_material {
             continue;
@@ -378,7 +392,14 @@ fn format_material_filing_label(form: &str, items: &[String], desc: &str) -> Str
         "SC 13D" | "SC 13D/A" => format!("{form}: Activist / >5% Beneficial Ownership Filing"),
         "SC 13G" | "SC 13G/A" => format!("{form}: Passive >5% Beneficial Ownership Filing"),
         "10-Q" => "10-Q: Quarterly Financial Report".to_string(),
+        "10-Q/A" => "10-Q/A: Amended Quarterly Financial Report".to_string(),
         "10-K" => "10-K: Annual Financial Report".to_string(),
+        "10-K/A" => "10-K/A: Amended Annual Financial Report".to_string(),
+        "20-F" => "20-F: Annual Report (Foreign Private Issuer)".to_string(),
+        "20-F/A" => "20-F/A: Amended Annual Report (Foreign Private Issuer)".to_string(),
+        "NT 10-Q" => "NT 10-Q: Notification of Late Quarterly Filing".to_string(),
+        "NT 10-K" => "NT 10-K: Notification of Late Annual Filing".to_string(),
+        "NT 20-F" => "NT 20-F: Notification of Late Annual Filing (20-F)".to_string(),
         _ if !desc.is_empty() && !desc.eq_ignore_ascii_case(form) => format!("{form}: {desc}"),
         _ => format!("{form} SEC Filing"),
     }

@@ -102,7 +102,9 @@ const CASH_ONLY_CONCEPTS: &[&str] = &[
 const ST_INV_CONCEPTS: &[&str] = &[
     "MarketableSecuritiesCurrent",
     "ShortTermInvestments",
+    "DebtSecuritiesCurrent",
     "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+    "AvailableForSaleSecuritiesCurrent",
     "OtherShortTermInvestments",
     "ShorttermDepositsNotClassifiedAsCashEquivalents",
 ];
@@ -201,7 +203,8 @@ pub fn parse_xbrl_company_facts_json(
     let rev_resolved = resolve_flow_series(&rev_flows, true);
     let opinc_resolved = resolve_flow_series(&opinc_flows, true);
     let ni_resolved = resolve_flow_series(&ni_flows, true);
-    let eps_resolved = resolve_flow_series(&eps_flows, false); // non-additive per-share
+    // Standalone 3M EPS from 10-Q takes precedence; derive missing Q4 EPS as FY - 9M YTD.
+    let eps_resolved = resolve_flow_series(&eps_flows, true);
     let shares_resolved = resolve_flow_series(&shares_flows, false); // non-additive weighted avg
     let da_resolved = resolve_flow_series(&da_flows, true);
     let ocf_resolved = resolve_flow_series(&ocf_flows, true);
@@ -520,7 +523,7 @@ fn resolve_flow_series(
         }) {
             out.insert(
                 (y6.end_str.clone(), "Q2".to_string()),
-                (y6.form.clone(), y6.filed.clone(), y6.val - q1.val),
+                (y6.form.clone(), y6.filed.clone(), clean_diff(y6.val - q1.val)),
             );
         }
     }
@@ -536,7 +539,7 @@ fn resolve_flow_series(
         }) {
             out.insert(
                 (y9.end_str.clone(), "Q3".to_string()),
-                (y9.form.clone(), y9.filed.clone(), y9.val - y6.val),
+                (y9.form.clone(), y9.filed.clone(), clean_diff(y9.val - y6.val)),
             );
         }
     }
@@ -552,12 +555,22 @@ fn resolve_flow_series(
         }) {
             out.insert(
                 (fy.end_str.clone(), "Q4".to_string()),
-                (fy.form.clone(), fy.filed.clone(), fy.val - y9.val),
+                (fy.form.clone(), fy.filed.clone(), clean_diff(fy.val - y9.val)),
             );
         }
     }
 
     out
+}
+
+fn clean_diff(v: f64) -> f64 {
+    // Eliminate binary float dust on small per-share differences (e.g., 8.98 - 6.88 = 2.0999999999999996)
+    // without altering large dollar flows.
+    if v.abs() < 1e6 {
+        (v * 10_000.0).round() / 10_000.0
+    } else {
+        v
+    }
 }
 
 fn extract_unit_entries(

@@ -60,7 +60,7 @@ pub struct WikiStats {
     pub median_90d_views_per_day: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Ratio of trailing 7-day average views to 90-day median views (dimensionless multiplier)."
+        description = "Ratio of trailing 7-day average views to 90-day median views (dimensionless multiplier); null when sample_days < 30 or slug_verified is false."
     )]
     pub ratio_7d_to_90d_median: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -281,9 +281,9 @@ pub fn compute_wiki_stats(
         (MetricStatus::Ok, None)
     };
 
-    let percentile_90d = match (status, latest_7d_avg) {
-        (MetricStatus::Ok, Some(avg)) => empirical_percentile(&rolling_7d, avg),
-        _ => None,
+    let (ratio_7d_to_90d_median, percentile_90d) = match (status, latest_7d_avg) {
+        (MetricStatus::Ok, Some(avg)) => (ratio, empirical_percentile(&rolling_7d, avg)),
+        _ => (None, None),
     };
 
     WikiStats {
@@ -295,7 +295,7 @@ pub fn compute_wiki_stats(
         spike_context: None,
         avg_7d_views_per_day: latest_7d_avg.map(round2),
         median_90d_views_per_day: Some(round2(baseline_90d_median)),
-        ratio_7d_to_90d_median: ratio,
+        ratio_7d_to_90d_median,
         percentile_90d,
         sample_days,
     }
