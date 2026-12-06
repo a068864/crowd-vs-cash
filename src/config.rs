@@ -28,6 +28,10 @@ pub(crate) const FINRA_RATE_LIMIT_RPS: u32 = 6;
 // Finnhub free tier allows 60 calls/min; cap conservatively at 25/min.
 pub(crate) const FINNHUB_RATE_LIMIT_RPM: u32 = 25;
 
+pub const RSS_NEWS_SOURCES: &[&str] = &["yahoo", "seeking_alpha", "google_news"];
+pub const ALL_NEWS_SOURCES: &[&str] = &["finnhub", "yahoo", "seeking_alpha", "google_news"];
+pub const MACRO_NEWS_SOURCES: &[&str] = &["seeking_alpha", "google_news"];
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub db_path: PathBuf,
@@ -38,7 +42,6 @@ pub struct AppConfig {
     pub has_custom_wiki_ua: bool,
     pub finnhub_api_key: Option<String>,
     pub fred_api_key: Option<String>,
-    pub enable_seeking_alpha: bool,
 }
 
 impl Default for AppConfig {
@@ -52,7 +55,6 @@ impl Default for AppConfig {
             has_custom_wiki_ua: false,
             finnhub_api_key: None,
             fred_api_key: None,
-            enable_seeking_alpha: false,
         }
     }
 }
@@ -85,8 +87,6 @@ impl AppConfig {
         let sec_user_agent = sec_env.unwrap_or_else(|| DEFAULT_SEC_USER_AGENT.to_string());
         let wiki_user_agent = wiki_env.unwrap_or_else(|| DEFAULT_WIKI_USER_AGENT.to_string());
 
-        let enable_seeking_alpha = bool_env("CVC_ENABLE_SEEKING_ALPHA");
-
         Self {
             db_path,
             sec_user_agent,
@@ -96,7 +96,6 @@ impl AppConfig {
             has_custom_wiki_ua,
             finnhub_api_key: non_empty_env("FINNHUB_API_KEY"),
             fred_api_key: non_empty_env("FRED_API_KEY"),
-            enable_seeking_alpha,
         }
     }
 
@@ -108,10 +107,19 @@ impl AppConfig {
         if self.fred_api_key.is_some() {
             v.push("fred");
         }
-        if self.enable_seeking_alpha {
-            v.push("seeking_alpha");
-        }
         v
+    }
+
+    pub fn rss_news_sources(&self) -> &'static [&'static str] {
+        RSS_NEWS_SOURCES
+    }
+
+    pub fn all_news_sources(&self) -> &'static [&'static str] {
+        ALL_NEWS_SOURCES
+    }
+
+    pub fn macro_news_sources(&self) -> &'static [&'static str] {
+        MACRO_NEWS_SOURCES
     }
 }
 
@@ -120,12 +128,6 @@ fn non_empty_env(key: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-fn bool_env(key: &str) -> bool {
-    env::var(key)
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
 }
 
 fn is_real_custom_user_agent(ua: &str) -> bool {
@@ -166,5 +168,20 @@ mod tests {
         assert!(is_real_custom_user_agent(
             "CrowdVsCash/0.1 (research@my-company.io)"
         ));
+    }
+
+    #[test]
+    fn seeking_alpha_is_always_included_in_default_news_sources() {
+        let config = AppConfig::default();
+        assert_eq!(
+            config.rss_news_sources(),
+            &["yahoo", "seeking_alpha", "google_news"]
+        );
+        assert_eq!(
+            config.all_news_sources(),
+            &["finnhub", "yahoo", "seeking_alpha", "google_news"]
+        );
+        assert_eq!(config.macro_news_sources(), &["seeking_alpha", "google_news"]);
+        assert!(!config.active_optional_sources().contains(&"seeking_alpha"));
     }
 }

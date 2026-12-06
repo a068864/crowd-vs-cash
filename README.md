@@ -33,7 +33,7 @@ Once installed, just ask in plain English:
 For any US stock, `cvc` splits the facts into five buckets:
 
 1. **Public Attention:** Wikipedia pageviews measured against the stock's own 90-day baseline, with automatic filters to strip out non-financial spikes.
-2. **News, Velocity & Online Chatter:** Recent headlines (Yahoo Finance, Google News, Finnhub, optional Seeking Alpha), deduplicated 90-day news velocity (`log-MAD z`, Poisson tail, catalyst classification), and Reddit/4chan mention rank (ApeWisdom), cleaned up so your AI can spot hype, panic, or sarcasm.
+2. **News, Velocity & Online Chatter:** Recent headlines (Yahoo Finance, Seeking Alpha, Google News, and optional Finnhub), deduplicated 90-day news velocity (`log-MAD z`, Poisson tail, catalyst classification), and Reddit/4chan mention rank (ApeWisdom), cleaned up so your AI can spot hype, panic, or sarcasm.
 3. **Company Insiders (SEC Form 4):** What executives and directors are doing with their own money, separated into **discretionary open-market buys**, **pre-scheduled (`10b5-1`) sales**, and **other sales**, plus flags when multiple insiders move together.
 4. **Short-Selling Activity (FINRA):** Daily off-exchange short-sale volume compared against the stock's 90-day history.
 5. **Real-Money Prediction Markets:** Live odds and weekly shifts from **Polymarket** and **Kalshi** on events you link to a stock or macro theme.
@@ -86,9 +86,6 @@ WIKI_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
 # Optional (free key at https://fred.stlouisfed.org/docs/api/api_key.html):
 # Adds rates, credit, inflation, labor, financial-conditions, and liquidity indicators to cvc macro.
 # FRED_API_KEY=""
-
-# Optional opt-in RSS feed:
-# CVC_ENABLE_SEEKING_ALPHA=1
 ```
 
 ### Step 3: Try It Out
@@ -124,6 +121,8 @@ The installer automatically registers the plugin for **Antigravity**. For other 
 Every command below runs directly in your terminal. Research commands print readable text by default; pass `--json` for structured JSON output.
 
 For scripting, `link`, `watch add`, and `watch remove` emit JSON when `stdout` is redirected, and human-readable text in an interactive terminal unless `--json` is passed. Set `NO_COLOR=1` to disable colors. CLI errors include recovery steps; set `CVC_LOG=debug` for technical diagnostics. MCP error payloads remain unchanged.
+
+CLI news sections (in `analyze` and `macro`) share one deduplicated format: `[H01] YYYY-MM-DD [Publisher] <Clean Headline>` (using `unknown-date` when undated and displaying publisher-only tags), pulling directly from Yahoo Finance, Seeking Alpha, Google News, and Finnhub (when configured).
 
 ### Command Overview
 
@@ -183,7 +182,7 @@ cvc scan --sort-by flag-count --json
 ```
 
 #### `cvc macro`
-Displays high-volume US macro probabilities from Polymarket and Kalshi alongside CFTC Commitment of Traders (COT) speculative positioning (net contracts, % of open interest, 4-week change, and 52-week percentile). With `FRED_API_KEY` configured, it also shows nine rates, credit, inflation, labor, financial-conditions, and liquidity series with recent changes and 52-week percentiles; without the key, FRED is skipped with a non-fatal warning.
+Displays high-volume US macro probabilities from Polymarket and Kalshi alongside CFTC Commitment of Traders (COT) speculative positioning (net contracts, % of open interest, 4-week change, and 52-week percentile), macro headlines (Google News and Seeking Alpha market news), and regime synthesis. With `FRED_API_KEY` configured, it also shows nine rates, credit, inflation, labor, financial-conditions, and liquidity series with recent changes and 52-week percentiles; without the key, FRED is skipped with a non-fatal warning.
 
 * `--refresh` — Force a fresh fetch instead of reading from cache.
 * `--urls` / `--no-urls` — Show or omit prediction-market URLs in human-readable output (omitted by default).

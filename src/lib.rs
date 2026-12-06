@@ -1,5 +1,5 @@
 pub mod cli;
-mod cli_output;
+pub mod cli_output;
 pub mod config;
 pub mod db;
 pub mod error;

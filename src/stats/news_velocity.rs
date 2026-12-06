@@ -194,7 +194,7 @@ pub fn compute_news_velocity_stats(
     // Stage 1-4: ±48h story clustering with canonical URL + wire stripping + containment/Jaccard
     let mut clusters: Vec<StoryCluster> = Vec::new();
     for r in &filtered {
-        let canon_url = r.url.as_deref().and_then(canonicalize_news_url);
+        let canon_url = r.url.as_deref().and_then(crate::sources::canonicalize_news_url);
         let pub_name = extract_publisher_name(&r.title_or_text, &r.source);
         let (norm_text, tokens) = crate::sources::normalize_headline_tokens(
             &r.title_or_text,
@@ -670,39 +670,6 @@ fn contains_any_word(haystack: &str, patterns: &[&str]) -> bool {
             left_ok && right_ok
         })
     })
-}
-
-fn canonicalize_news_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
-    let (base, query) = match no_frag.split_once('?') {
-        Some((b, q)) => (b, Some(q)),
-        None => (no_frag, None),
-    };
-    let clean_base = base
-        .trim_end_matches('/')
-        .replace("://www.", "://")
-        .to_lowercase();
-    if let Some(q) = query {
-        let kept: Vec<&str> = q
-            .split('&')
-            .filter(|kv| {
-                let k = kv.split('=').next().unwrap_or("").to_lowercase();
-                !k.starts_with("utm_")
-                    && !matches!(k.as_str(), "yptr" | "guccounter" | "ncid" | "cmpid" | "ref")
-            })
-            .collect();
-        if kept.is_empty() {
-            Some(clean_base)
-        } else {
-            Some(format!("{clean_base}?{}", kept.join("&")))
-        }
-    } else {
-        Some(clean_base)
-    }
 }
 
 fn extract_publisher_name(title_or_text: &str, fallback_source: &str) -> String {

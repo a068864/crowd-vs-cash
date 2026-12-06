@@ -781,3 +781,38 @@ pub fn candidate_matches_query(title: &str, query: &str, is_ticker: bool) -> boo
     };
     hits >= required
 }
+
+/// Canonicalizes a news article URL for cross-feed deduplication by lowercasing the host/path,
+/// dropping `www.`, fragments, trailing slashes, and common tracking query parameters.
+pub fn canonicalize_news_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (base, query) = match no_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (no_frag, None),
+    };
+    let clean_base = base
+        .trim_end_matches('/')
+        .replace("://www.", "://")
+        .to_lowercase();
+    if let Some(q) = query {
+        let kept: Vec<&str> = q
+            .split('&')
+            .filter(|kv| {
+                let k = kv.split('=').next().unwrap_or("").to_lowercase();
+                !k.starts_with("utm_")
+                    && !matches!(k.as_str(), "yptr" | "guccounter" | "ncid" | "cmpid" | "ref")
+            })
+            .collect();
+        if kept.is_empty() {
+            Some(clean_base)
+        } else {
+            Some(format!("{clean_base}?{}", kept.join("&")))
+        }
+    } else {
+        Some(clean_base)
+    }
+}

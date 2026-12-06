@@ -74,7 +74,7 @@ impl CvcError {
                     && source_name.to_ascii_lowercase().starts_with("seeking_alpha")
                 {
                     format!(
-                        "The {source} RSS feed was not found. Cached data is unchanged.\n\nHow to fix:\n  Retry later. To disable this optional source, set CVC_ENABLE_SEEKING_ALPHA=false."
+                        "The {source} RSS feed was not found. Cached data is unchanged.\n\nHow to fix:\n  Retry later; some symbols do not publish a Seeking Alpha RSS feed."
                     )
                 } else if status == Some(404) && source_uses_contract_id(source_name) {
                     format!(
@@ -149,9 +149,7 @@ pub fn format_source_warning(source: &str, message: &str) -> String {
             "{label}: Request rejected. Retry later; cached data is unchanged. Check the source's access requirements if the problem continues."
         )
     } else if status == Some(404) && source.to_ascii_lowercase().starts_with("seeking_alpha") {
-        format!(
-            "{label}: RSS feed not found. Retry later, or set CVC_ENABLE_SEEKING_ALPHA=false; cached data is unchanged."
-        )
+        format!("{label}: RSS feed not found. Retry later; cached data is unchanged.")
     } else if status == Some(404) && source_uses_contract_id(source) {
         format!("{label}: Item not found. Check the contract ID, then retry.")
     } else if status == Some(404) {
@@ -371,13 +369,14 @@ mod tests {
         let warning = format_source_warning("seeking_alpha", "HTTP 404");
         assert_eq!(
             warning,
-            "Seeking Alpha: RSS feed not found. Retry later, or set CVC_ENABLE_SEEKING_ALPHA=false; cached data is unchanged."
+            "Seeking Alpha: RSS feed not found. Retry later; cached data is unchanged."
         );
         assert!(!warning.contains("contract ID"));
 
         let error = cli_message(CvcError::source("seeking_alpha", "HTTP 404"));
         assert!(error.contains("RSS feed was not found"));
-        assert!(error.contains("CVC_ENABLE_SEEKING_ALPHA=false"));
+        assert!(error.contains("Retry later"));
+        assert!(!error.contains("CVC_ENABLE_SEEKING_ALPHA"));
         assert!(!error.contains("contract ID"));
     }
 

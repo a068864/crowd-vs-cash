@@ -33,7 +33,7 @@
 对于任意一只美股，`cvc` 会把事实拆成五个维度：
 
 1. **公众关注度：** 将维基百科页面浏览量与该股过去 90 天的基线做对比，并自动过滤非金融类突发流量。
-2. **新闻、热度增速与社区讨论：** 抓取近期头条（Yahoo Finance、Google News、Finnhub，可选 Seeking Alpha）、去重后的 90 天新闻增速（`log-MAD z`、泊松尾部、催化剂分类），以及 Reddit/4chan 提及排名（ApeWisdom），清洗干净后交给 AI 识别炒作、恐慌或反讽。
+2. **新闻、热度增速与社区讨论：** 抓取近期头条（Yahoo Finance、Seeking Alpha、Google News 及可选 Finnhub）、去重后的 90 天新闻增速（`log-MAD z`、泊松尾部、催化剂分类），以及 Reddit/4chan 提及排名（ApeWisdom），清洗干净后交给 AI 识别炒作、恐慌或反讽。
 3. **公司内部人交易（SEC Form 4）：** 看高管和董事怎么动自己的钱，明确区分**自主公开市场买入**、**预先排期的（`10b5-1`）卖出**以及**其他卖出**，并在多名内部人同步动作时给出标记。
 4. **卖空活动（FINRA）：** 将每日场外卖空成交量与该股过去 90 天的历史做对比。
 5. **真金白银的预测市场：** 从 **Polymarket** 和 **Kalshi** 获取与个股或宏观主题关联事件的实时赔率及周度变化。
@@ -86,9 +86,6 @@ WIKI_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
 # 可选（在 https://fred.stlouisfed.org/docs/api/api_key.html 免费申请）：
 # 为 cvc macro 增加利率、信用、通胀、就业、金融状况和流动性指标。
 # FRED_API_KEY=""
-
-# 可选 RSS 源（默认关闭）：
-# CVC_ENABLE_SEEKING_ALPHA=1
 ```
 
 ### 第 3 步：试跑一下
@@ -124,6 +121,8 @@ cvc macro               # 查看美联储 / 衰退 / 通胀赔率
 以下所有命令都可以直接在终端运行。研究类命令默认输出易读的纯文本；加上 `--json` 即可输出结构化 JSON。
 
 为了方便脚本调用，`link`、`watch add` 和 `watch remove` 在 `stdout` 被重定向时会自动输出 JSON，在交互式终端里则默认输出人类可读文本（除非显式传入 `--json`）。设置 `NO_COLOR=1` 可关闭终端配色。CLI 报错会附带排查步骤；设置 `CVC_LOG=debug` 可查看底层技术日志。MCP 的错误返回结构保持不变。
+
+CLI 新闻区块（`analyze` 与 `macro`）统一采用去重后的标准格式：`[H01] YYYY-MM-DD [Publisher] <Clean Headline>`（无日期时显示 `unknown-date`，仅展示出版方标签），直接整合 Yahoo Finance、Seeking Alpha、Google News 以及已配置的 Finnhub 新闻。
 
 ### 命令总览
 
@@ -183,7 +182,7 @@ cvc scan --sort-by flag-count --json
 ```
 
 #### `cvc macro`
-展示 Polymarket 和 Kalshi 上高成交量的美国宏观事件概率，并列呈现 CFTC 交易员持仓报告（COT）投机仓位（净合约数、占未平仓合约比例、4 周变化及 52 周分位数）。如果配置了 `FRED_API_KEY`，还会展示 9 项涵盖利率、信用、通胀、就业、金融状况和流动性的指标及其近期变化与 52 周分位数；未配置密钥时会跳过 FRED 并给出非致命警告。
+展示 Polymarket 和 Kalshi 上高成交量的美国宏观事件概率，并列呈现 CFTC 交易员持仓报告（COT）投机仓位（净合约数、占未平仓合约比例、4 周变化及 52 周分位数）、宏观头条（Google News 与 Seeking Alpha 市场新闻）以及宏观状态综述。如果配置了 `FRED_API_KEY`，还会展示 9 项涵盖利率、信用、通胀、就业、金融状况和流动性的指标及其近期变化与 52 周分位数；未配置密钥时会跳过 FRED 并给出非致命警告。
 
 * `--refresh` — 强制拉取最新数据，不读取缓存。
 * `--urls` / `--no-urls` — 在文本输出中显示或隐藏预测市场 URL（默认隐藏）。

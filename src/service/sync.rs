@@ -63,6 +63,7 @@ impl CvcService {
             poly_res,
             kalshi_res,
             gnews_res,
+            sa_macro_res,
             cot_results,
             fred_results,
             tga_res,
@@ -76,6 +77,12 @@ impl CvcService {
                 &self.db,
                 macro_symbol,
                 "Federal Reserve OR US recession OR inflation",
+                force_refresh,
+            ),
+            social::fetch_seeking_alpha_market_news_rss(
+                &self.clients,
+                &self.db,
+                macro_symbol,
                 force_refresh,
             ),
             async {
@@ -179,6 +186,8 @@ impl CvcService {
 
         self.persist_text_items("google_news", gnews_res, &mut errors)
             .await;
+        self.persist_text_items("seeking_alpha", sa_macro_res, &mut errors)
+            .await;
 
         let mut cftc_macro_cot = Vec::new();
         let mut cot_histories: Vec<(&str, &str, Vec<CftcCotRecord>)> = Vec::new();
@@ -275,16 +284,17 @@ impl CvcService {
         }
 
         // Macro headlines: deduplicate syndicated wire stories + compute 30d narrative velocity.
+        let macro_sources = self.config.macro_news_sources();
         let velocity_since = now_ts - 35 * 86_400;
         let velocity_rows = self
             .db
-            .get_text_evidence_since(macro_symbol, &["google_news"], velocity_since, 300)
+            .get_text_evidence_since(macro_symbol, macro_sources, velocity_since, 300)
             .await?;
         let macro_news_velocity = Some(compute_macro_news_velocity(&velocity_rows, now_ts));
 
         let raw_headlines = self
             .db
-            .get_recent_text_evidence(macro_symbol, &["google_news"], 40)
+            .get_recent_text_evidence(macro_symbol, macro_sources, 40)
             .await?;
         let mut deduped_headlines = deduplicate_macro_headlines(raw_headlines);
         deduped_headlines.truncate(8);
@@ -654,8 +664,6 @@ impl CvcService {
             format!("{} stock", ticker.symbol)
         };
 
-        let enable_sa = self.config.enable_seeking_alpha;
-
         let (wiki_res, edgar_res, xbrl_res, gnews_res, yahoo_res, sa_res, ape_res, finnhub_data) = tokio::join!(
             async {
                 let Some(slug) = &ticker.wiki_slug else {
@@ -752,21 +760,12 @@ impl CvcService {
                 force_refresh,
             ),
             social::fetch_yahoo_finance_rss(&self.clients, &self.db, &ticker.symbol, force_refresh,),
-            async {
-                if enable_sa {
-                    Some(
-                        social::fetch_seeking_alpha_rss(
-                            &self.clients,
-                            &self.db,
-                            &ticker.symbol,
-                            force_refresh,
-                        )
-                        .await,
-                    )
-                } else {
-                    None
-                }
-            },
+            social::fetch_seeking_alpha_rss(
+                &self.clients,
+                &self.db,
+                &ticker.symbol,
+                force_refresh,
+            ),
             async {
                 if sync_apewisdom {
                     Some(
@@ -816,9 +815,8 @@ impl CvcService {
         self.persist_text_items("google_news", gnews_res, errors)
             .await;
         self.persist_text_items("yahoo", yahoo_res, errors).await;
-        if let Some(res) = sa_res {
-            self.persist_text_items("seeking_alpha", res, errors).await;
-        }
+        self.persist_text_items("seeking_alpha", sa_res, errors)
+            .await;
         if let Some(res) = ape_res {
             self.persist_apewisdom(res, errors).await;
         }

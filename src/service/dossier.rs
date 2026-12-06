@@ -249,6 +249,7 @@ impl CvcService {
             .db
             .get_text_evidence_since(&ticker.symbol, &["finnhub"], since_90d_ts, 3000)
             .await?;
+        let rss_sources = self.config.rss_news_sources();
         let (vel_rows, vel_source) = if !raw_finnhub_news.is_empty() {
             (raw_finnhub_news, "finnhub")
         } else {
@@ -256,7 +257,7 @@ impl CvcService {
                 self.db
                     .get_text_evidence_since(
                         &ticker.symbol,
-                        &["yahoo", "seeking_alpha", "google_news"],
+                        rss_sources,
                         since_90d_ts,
                         1000,
                     )
@@ -357,13 +358,10 @@ impl CvcService {
             .await?;
 
         // Dimension 2 (metadata) + Untrusted Text block (placed last)
+        let news_sources = self.config.all_news_sources();
         let raw_headlines = self
             .db
-            .get_recent_text_evidence(
-                &ticker.symbol,
-                &["finnhub", "yahoo", "seeking_alpha", "google_news"],
-                24,
-            )
+            .get_recent_text_evidence(&ticker.symbol, news_sources, 24)
             .await?;
 
         let (headlines_table, headlines_deduped, latest_text_date, all_sources) =

@@ -83,7 +83,6 @@ WIKI_USER_AGENT="CrowdVsCash/0.1 (https://github.com/you/crowd-vs-cash; your-ema
 # FINNHUB_API_KEY=""
 # FRED (https://fred.stlouisfed.org/docs/api/api_key.html): macro rates, credit, inflation, labor, financial conditions, liquidity
 # FRED_API_KEY=""
-# CVC_ENABLE_SEEKING_ALPHA=1
 "@
 [System.IO.File]::WriteAllText($EnvExample, $EnvExampleContent, [System.Text.UTF8Encoding]::new($false))
 

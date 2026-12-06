@@ -282,13 +282,10 @@ impl CvcService {
 
         // Tier 1: recurring catalyst keywords extracted from recent headlines (cached or quick Google News RSS)
         if max_news_queries > 0 {
+            let news_sources = self.config.all_news_sources();
             let mut raw_headlines = self
                 .db
-                .get_recent_text_evidence(
-                    symbol,
-                    &["finnhub", "yahoo", "seeking_alpha", "google_news"],
-                    24,
-                )
+                .get_recent_text_evidence(symbol, news_sources, 24)
                 .await
                 .unwrap_or_default();
 

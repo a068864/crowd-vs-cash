@@ -65,7 +65,7 @@ pub async fn fetch_yahoo_finance_rss(
     Ok(items)
 }
 
-/// Fetches recent ticker-specific analysis & news via zero-key Seeking Alpha RSS (opt-in only).
+/// Fetches recent ticker-specific analysis & news via zero-key Seeking Alpha RSS.
 pub async fn fetch_seeking_alpha_rss(
     clients: &SourceClients,
     db: &Db,
@@ -90,6 +90,35 @@ pub async fn fetch_seeking_alpha_rss(
                 force_refresh,
             ),
             |body| Ok(parse_seeking_alpha_rss(body, &sym, 8)),
+        )
+        .await?;
+
+    Ok(items)
+}
+
+/// Fetches recent market-wide headlines via zero-key Seeking Alpha Market News RSS.
+pub async fn fetch_seeking_alpha_market_news_rss(
+    clients: &SourceClients,
+    db: &Db,
+    symbol: &str,
+    force_refresh: bool,
+) -> Result<Vec<TextEvidenceRecord>> {
+    let url = "https://seekingalpha.com/market_currents.xml";
+    let cache_key = "sa:rss:market_currents";
+
+    let (items, _) = clients
+        .cached_get(
+            db,
+            &clients.default_http,
+            Some(&clients.social_limiter),
+            FetchSpec::new(
+                "seeking_alpha",
+                cache_key,
+                url,
+                TTL_SOCIAL_SECS,
+                force_refresh,
+            ),
+            |body| Ok(parse_seeking_alpha_rss(body, symbol, 8)),
         )
         .await?;
 

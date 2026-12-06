@@ -33,7 +33,7 @@
 針對任何一檔美股，`cvc` 會把事實拆成五個區塊：
 
 1. **公眾關注度：** 將維基百科頁面瀏覽量與該股過去 90 天的基準線對比，並自動過濾非金融類的突發流量。
-2. **新聞、熱度增速與社群討論：** 彙整近期頭條（Yahoo Finance、Google News、Finnhub，可選 Seeking Alpha）、去重後的 90 天新聞增速（`log-MAD z`、卜瓦松尾部、催化劑分類），以及 Reddit/4chan 提及排名（ApeWisdom），整理乾淨讓 AI 能辨識炒作、恐慌或反諷。
+2. **新聞、熱度增速與社群討論：** 彙整近期頭條（Yahoo Finance、Seeking Alpha、Google News 及可選 Finnhub）、去重後的 90 天新聞增速（`log-MAD z`、卜瓦松尾部、催化劑分類），以及 Reddit/4chan 提及排名（ApeWisdom），整理乾淨讓 AI 能辨識炒作、恐慌或反諷。
 3. **公司內部人交易（SEC Form 4）：** 看高階主管和董事怎麼動自己的錢，明確拆分為**自主公開市場買進**、**預先排程的（`10b5-1`）賣出**以及**其他賣出**，並在多名內部人同步行動時標記提醒。
 4. **放空活動（FINRA）：** 將每日場外放空成交量與該股過去 90 天的歷史紀錄對比。
 5. **真金白銀的預測市場：** 從 **Polymarket** 與 **Kalshi** 取得與個股或總經主題關聯事件的即時賠率及每週變動。
@@ -86,9 +86,6 @@ WIKI_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
 # 可選（於 https://fred.stlouisfed.org/docs/api/api_key.html 免費申請）：
 # 為 cvc macro 加入利率、信用、通膨、就業、金融狀況與流動性指標。
 # FRED_API_KEY=""
-
-# 可選 RSS 來源（預設關閉）：
-# CVC_ENABLE_SEEKING_ALPHA=1
 ```
 
 ### 步驟 3：試跑看看
@@ -124,6 +121,8 @@ cvc macro               # 查看聯準會 / 衰退 / 通膨賠率
 以下所有指令都能直接在終端機執行。研究類指令預設輸出易讀的純文字；加上 `--json` 即可輸出結構化 JSON。
 
 為了方便腳本串接，`link`、`watch add` 與 `watch remove` 在 `stdout` 被重新導向時會自動輸出 JSON，在互動式終端機則預設輸出人類可讀文字（除非明確傳入 `--json`）。設定 `NO_COLOR=1` 可關閉終端機配色。CLI 錯誤訊息會附帶修復步驟；設定 `CVC_LOG=debug` 可檢視底層技術診斷日誌。MCP 的錯誤回傳格式維持不變。
+
+CLI 新聞區塊（`analyze` 與 `macro`）統一採用去重後的標準格式：`[H01] YYYY-MM-DD [Publisher] <Clean Headline>`（無日期時顯示 `unknown-date`，僅顯示出版方標籤），直接整合 Yahoo Finance、Seeking Alpha、Google News 以及已設定的 Finnhub 新聞。
 
 ### 指令總覽
 
@@ -183,7 +182,7 @@ cvc scan --sort-by flag-count --json
 ```
 
 #### `cvc macro`
-顯示 Polymarket 與 Kalshi 上高成交量的美國總經事件機率，並並列 CFTC 交易員持倉報告（COT）投機部位（淨合約數、佔未平倉量比例、4 週變化與 52 週百分位）。若已設定 `FRED_API_KEY`，還會顯示 9 項涵蓋利率、信用、通膨、就業、金融狀況與流動性的指標及其近期變化與 52 週百分位；未設定金鑰時會略過 FRED 並發出非致命警告。
+顯示 Polymarket 與 Kalshi 上高成交量的美國總經事件機率，並並列 CFTC 交易員持倉報告（COT）投機部位（淨合約數、佔未平倉量比例、4 週變化與 52 週百分位）、總經頭條（Google News 與 Seeking Alpha 市場新聞）以及總經狀態綜整。若已設定 `FRED_API_KEY`，還會顯示 9 項涵蓋利率、信用、通膨、就業、金融狀況與流動性的指標及其近期變化與 52 週百分位；未設定金鑰時會略過 FRED 並發出非致命警告。
 
 * `--refresh` — 強制重新抓取最新資料，不讀取快取。
 * `--urls` / `--no-urls` — 在文字輸出中顯示或隱藏預測市場 URL（預設隱藏）。
