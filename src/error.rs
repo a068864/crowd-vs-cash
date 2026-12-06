@@ -71,6 +71,12 @@ impl CvcError {
                     format!(
                         "{source} rejected the request. Cached data is unchanged.\n\nHow to fix:\n  Retry later. If the problem continues, check the source's access requirements and run with CVC_LOG=debug for technical details."
                     )
+                } else if lower.contains("http 404")
+                    && source_name.to_ascii_lowercase().starts_with("seeking_alpha")
+                {
+                    format!(
+                        "The {source} RSS feed was not found. Cached data is unchanged.\n\nHow to fix:\n  Retry later. To disable this optional source, set CVC_ENABLE_SEEKING_ALPHA=false."
+                    )
                 } else if lower.contains("http 404") {
                     format!(
                         "{source} could not find the requested item.\n\nHow to fix:\n  Check the symbol or contract ID, then retry."
@@ -138,6 +144,11 @@ pub fn format_source_warning(source: &str, message: &str) -> String {
     } else if lower.contains("http 401") || lower.contains("http 403") {
         format!(
             "{label}: Request rejected. Retry later; cached data is unchanged. Check the source's access requirements if the problem continues."
+        )
+    } else if lower.contains("http 404") && source.to_ascii_lowercase().starts_with("seeking_alpha")
+    {
+        format!(
+            "{label}: RSS feed not found. Retry later, or set CVC_ENABLE_SEEKING_ALPHA=false; cached data is unchanged."
         )
     } else if lower.contains("http 404") {
         format!("{label}: Item not found. Check the symbol or contract ID.")
@@ -289,6 +300,21 @@ mod tests {
             "Wikipedia: Request rejected. Retry later; cached data is unchanged. Check the source's access requirements if the problem continues."
         );
         assert!(!warning.contains("API key"));
+    }
+
+    #[test]
+    fn seeking_alpha_404_has_feed_specific_recovery() {
+        let warning = format_source_warning("seeking_alpha", "HTTP 404");
+        assert_eq!(
+            warning,
+            "Seeking Alpha: RSS feed not found. Retry later, or set CVC_ENABLE_SEEKING_ALPHA=false; cached data is unchanged."
+        );
+        assert!(!warning.contains("contract ID"));
+
+        let error = cli_message(CvcError::source("seeking_alpha", "HTTP 404"));
+        assert!(error.contains("RSS feed was not found"));
+        assert!(error.contains("CVC_ENABLE_SEEKING_ALPHA=false"));
+        assert!(!error.contains("contract ID"));
     }
 
     #[test]
