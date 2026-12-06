@@ -17,7 +17,7 @@ use crate::stats::{
 
 const MISSING: &str = "Not reported";
 
-pub(crate) fn render_dossier(d: &TickerDossier) -> String {
+pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool) -> String {
     let mut out = String::new();
     writeln!(out, "{} ({})", d.name, d.symbol).unwrap();
     writeln!(out, "As of {}", fmt_timestamp(&d.as_of_utc)).unwrap();
@@ -306,11 +306,12 @@ pub(crate) fn render_dossier(d: &TickerDossier) -> String {
 
     append_insider_stats(&mut out, &d.insiders);
 
-    render_prediction_markets(&mut out, &d.prediction_markets);
+    render_prediction_markets(&mut out, &d.prediction_markets, show_urls);
     render_filings_and_headlines(
         &mut out,
         &d.market_context.recent_filings,
         &d.untrusted_text.headlines,
+        show_urls,
     );
     append_source_errors(&mut out, &d.source_errors);
     out
@@ -528,6 +529,7 @@ pub(crate) fn render_markets(
     query: &str,
     markets: &[PredictionMarketCandidate],
     errors: &[SourceErrorRecord],
+    show_urls: bool,
 ) -> String {
     let mut out = String::new();
     writeln!(out, "PREDICTION MARKETS — “{query}”").unwrap();
@@ -578,9 +580,7 @@ pub(crate) fn render_markets(
         if let Some(date) = &m.end_date {
             writeln!(out, "   End date: {}", fmt_timestamp(date)).unwrap();
         }
-        if let Some(url) = &m.url {
-            writeln!(out, "   URL: {url}").unwrap();
-        }
+        append_url_line(&mut out, "   ", m.url.as_deref(), show_urls);
         if let Some(via) = &m.matched_query {
             writeln!(out, "   Matched via: {via}").unwrap();
         }
@@ -721,7 +721,7 @@ pub(crate) fn render_watchlist(list: &[TickerRecord]) -> String {
     out
 }
 
-pub(crate) fn render_macro(r: &MacroRegimeReport) -> String {
+pub(crate) fn render_macro(r: &MacroRegimeReport, show_urls: bool) -> String {
     let mut out = String::new();
     writeln!(out, "US MACRO DASHBOARD").unwrap();
     writeln!(out, "As of {}", fmt_timestamp(&r.as_of_utc)).unwrap();
@@ -757,6 +757,7 @@ pub(crate) fn render_macro(r: &MacroRegimeReport) -> String {
                 fmt_opt_compact_usd(m.volume_usd)
             )
             .unwrap();
+            append_url_line(&mut out, "      ", m.url.as_deref(), show_urls);
         }
     }
 
@@ -990,7 +991,7 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path) -> String {
     out
 }
 
-fn render_prediction_markets(out: &mut String, pm: &PredictionMarketsStats) {
+fn render_prediction_markets(out: &mut String, pm: &PredictionMarketsStats, show_urls: bool) {
     writeln!(out, "\nPREDICTION MARKETS [{}]", metric_status(pm.status)).unwrap();
     if let Some(tbl) = &pm.contracts {
         for row in &tbl.rows {
@@ -1004,7 +1005,12 @@ fn render_prediction_markets(out: &mut String, pm: &PredictionMarketsStats) {
                 fmt_opt_pp(json_f64(tbl.cell(row, "delta_7d_pp")))
             )
             .unwrap();
-            append_source_url(out, tbl.cell(row, "url"));
+            append_url_line(
+                out,
+                "    ",
+                tbl.cell(row, "url").and_then(Value::as_str),
+                show_urls,
+            );
         }
     } else {
         writeln!(out, "  No linked market.").unwrap();
@@ -1020,6 +1026,7 @@ fn render_filings_and_headlines(
     out: &mut String,
     recent_filings: &RecentFilingsStats,
     headlines: &CompactTable,
+    show_urls: bool,
 ) {
     if let Some(tbl) = &recent_filings.items {
         writeln!(out, "\nRECENT SEC FILINGS").unwrap();
@@ -1031,7 +1038,12 @@ fn render_filings_and_headlines(
                 human_filing_summary(json_str(tbl.cell(row, "summary")))
             )
             .unwrap();
-            append_source_url(out, tbl.cell(row, "url"));
+            append_url_line(
+                out,
+                "    ",
+                tbl.cell(row, "url").and_then(Value::as_str),
+                show_urls,
+            );
         }
     }
     if !headlines.rows.is_empty() {
@@ -1046,17 +1058,25 @@ fn render_filings_and_headlines(
                 json_str(headlines.cell(row, "text"))
             )
             .unwrap();
-            append_source_url(out, headlines.cell(row, "url"));
+            append_url_line(
+                out,
+                "    ",
+                headlines.cell(row, "url").and_then(Value::as_str),
+                show_urls,
+            );
         }
     }
 }
 
-fn append_source_url(out: &mut String, value: Option<&Value>) {
-    if let Some(url) = value.and_then(Value::as_str).filter(|url| {
+fn append_url_line(out: &mut String, indent: &str, url: Option<&str>, show_urls: bool) {
+    if !show_urls {
+        return;
+    }
+    if let Some(url) = url.filter(|url| {
         (url.starts_with("https://") || url.starts_with("http://"))
             && url.chars().all(|c| !c.is_control() && !c.is_whitespace())
     }) {
-        writeln!(out, "    URL: {url}").unwrap();
+        writeln!(out, "{indent}URL: {url}").unwrap();
     }
 }
 
@@ -1658,12 +1678,12 @@ mod tests {
 
     #[test]
     fn empty_market_search_distinguishes_no_matches_from_failed_sources() {
-        let output = render_markets("missing", &[], &[]);
+        let output = render_markets("missing", &[], &[], false);
         assert!(output.contains("No active markets matched"));
         assert!(output.contains("--venue all"));
 
         let errors = [SourceErrorRecord::new("polymarket", "HTTP 500")];
-        let output = render_markets("missing", &[], &errors);
+        let output = render_markets("missing", &[], &errors, false);
         assert!(output.contains("the search was incomplete"));
         assert!(output.contains("Polymarket: Refresh failed"));
         assert!(!output.contains("No active markets matched"));
@@ -1678,7 +1698,7 @@ mod tests {
             yes_prob: Some(0.5),
             volume_usd: Some(100_000.0),
             end_date: None,
-            url: None,
+            url: Some("https://polymarket.com/event/fed-cut".to_string()),
             matched_query: None,
             signals: crate::sources::polymarket::MarketSignals {
                 implied_probability: Some(0.5),
@@ -1689,12 +1709,16 @@ mod tests {
             },
             sibling_count: 2,
         }];
-        let output = render_markets("Fed", &markets, &[]);
-        assert!(output.contains("24h volume: $24.00K"));
-        assert!(output.contains("24h move: -0.3pp"));
-        assert!(output.contains("wide spread: 20.0pp"));
-        assert!(output.contains("closes in 25d"));
-        assert!(output.contains("+2 siblings"));
+        let hidden = render_markets("Fed", &markets, &[], false);
+        assert!(hidden.contains("24h volume: $24.00K"));
+        assert!(hidden.contains("24h move: -0.3pp"));
+        assert!(hidden.contains("wide spread: 20.0pp"));
+        assert!(hidden.contains("closes in 25d"));
+        assert!(hidden.contains("+2 siblings"));
+        assert!(!hidden.contains("URL:"));
+
+        let shown = render_markets("Fed", &markets, &[], true);
+        assert!(shown.contains("   URL: https://polymarket.com/event/fed-cut\n"));
     }
 
     #[test]
@@ -1711,7 +1735,7 @@ mod tests {
             signals: Default::default(),
             sibling_count: 0,
         }];
-        let output = render_markets("bitcoin", &markets, &[]);
+        let output = render_markets("bitcoin", &markets, &[], false);
         let command = output
             .lines()
             .find(|line| line.trim_start().starts_with("cvc link "))
@@ -1728,7 +1752,7 @@ mod tests {
     }
 
     #[test]
-    fn filing_and_headline_sections_render_optional_source_urls() {
+    fn filing_and_headline_sections_toggle_optional_source_urls() {
         let filings = RecentFilingsStats {
             status: MetricStatus::Ok,
             reason: None,
@@ -1764,22 +1788,27 @@ mod tests {
             ],
         );
 
-        let mut output = String::new();
-        render_filings_and_headlines(&mut output, &filings, &headlines);
-        assert!(output.contains("8-K (Items 5.02, 9.01): Officer change and exhibits"));
+        let mut hidden = String::new();
+        render_filings_and_headlines(&mut hidden, &filings, &headlines, false);
+        assert!(hidden.contains("8-K (Items 5.02, 9.01): Officer change and exhibits"));
         assert_eq!(
             human_filing_summary("8-K [2.02]: Beat estimates"),
             "8-K (Items 2.02): Beat estimates"
         );
-        assert!(!output.contains("primary_html"));
-        assert!(output.contains("    URL: https://www.sec.gov/Archives/edgar/data/1/filing.htm\n"));
-        assert!(output.contains("    URL: https://example.com/article\n"));
-        assert_eq!(output.matches("    URL: https://").count(), 2);
-        assert!(output.contains("Legacy article without a URL"));
+        assert!(!hidden.contains("primary_html"));
+        assert!(!hidden.contains("URL:"));
+        assert!(hidden.contains("Legacy article without a URL"));
+
+        let mut shown = String::new();
+        render_filings_and_headlines(&mut shown, &filings, &headlines, true);
+        assert!(shown.contains("    URL: https://www.sec.gov/Archives/edgar/data/1/filing.htm\n"));
+        assert!(shown.contains("    URL: https://example.com/article\n"));
+        assert_eq!(shown.matches("    URL: https://").count(), 2);
+        assert!(shown.contains("Legacy article without a URL"));
     }
 
     #[test]
-    fn linked_market_section_renders_url_and_omits_legacy_missing_url() {
+    fn linked_market_section_toggles_url_and_omits_legacy_missing_url() {
         let mut market = LinkedMarketStats {
             venue: "kalshi".into(),
             external_id: "KXTEST".into(),
@@ -1796,14 +1825,51 @@ mod tests {
         };
         let stats = crate::stats::compute_prediction_markets_stats(std::slice::from_ref(&market));
         let mut output = String::new();
-        render_prediction_markets(&mut output, &stats);
+        render_prediction_markets(&mut output, &stats, false);
+        assert!(!output.contains("URL:"));
+
+        output.clear();
+        render_prediction_markets(&mut output, &stats, true);
         assert!(output.contains("    URL: https://kalshi.com/markets/kxtest\n"));
 
         market.url = None;
         let stats = crate::stats::compute_prediction_markets_stats(&[market]);
         output.clear();
-        render_prediction_markets(&mut output, &stats);
+        render_prediction_markets(&mut output, &stats, true);
         assert!(!output.contains("https://"));
+    }
+
+    #[test]
+    fn macro_dashboard_toggles_prediction_market_urls() {
+        let report = MacroRegimeReport {
+            as_of_utc: "2026-12-06T12:00:00Z".into(),
+            polymarket_macro: vec![PredictionMarketCandidate {
+                venue: "polymarket".into(),
+                external_id: "fed-1".into(),
+                title: "Fed cuts rates?".into(),
+                yes_prob: Some(0.6),
+                volume_usd: Some(250_000.0),
+                end_date: None,
+                url: Some("https://polymarket.com/event/fed-cuts".into()),
+                matched_query: Some(MACRO_MARKET_CATEGORIES[0].0.into()),
+                signals: Default::default(),
+                sibling_count: 0,
+            }],
+            kalshi_macro: vec![],
+            cftc_macro_cot: vec![],
+            fred_macro: vec![],
+            trust_boundary: String::new(),
+            macro_headlines: vec![],
+            source_errors: vec![],
+            optional_enhancers_inactive: vec![],
+        };
+
+        let hidden = render_macro(&report, false);
+        assert!(hidden.contains("Fed cuts rates?"));
+        assert!(!hidden.contains("URL:"));
+
+        let shown = render_macro(&report, true);
+        assert!(shown.contains("      URL: https://polymarket.com/event/fed-cuts\n"));
     }
 
     #[test]
@@ -1839,7 +1905,7 @@ mod tests {
         dossier.insiders.status = MetricStatus::Suspect;
         dossier.insiders.reason = Some("post-IPO lockup window".into());
 
-        let rendered = render_dossier(&dossier);
+        let rendered = render_dossier(&dossier, false);
         assert!(rendered.contains("Crowd attention   Suspect — wrong wikipedia slug"));
         assert!(rendered.contains("Cash / insiders   Suspect — post-IPO lockup window"));
         assert!(!rendered.contains("Wikipedia 7d / 90d median: 4.20x"));

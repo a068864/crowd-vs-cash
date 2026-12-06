@@ -156,13 +156,15 @@ cvc macro               # 查看聯準會 / 衰退 / 通膨賠率
 ### 個股與總經研究
 
 #### `cvc analyze <SYMBOL>`
-為一檔美股建立事實檔案：報價、估值倍數、分析師評級、EPS 預估修正、財報驚喜紀錄、SEC XBRL 實際財報數據、維基百科關注度、新聞增速、ApeWisdom 散戶討論、FINRA 放空量、SEC Form 4 內部人交易分類、關聯預測市場、近期 SEC 公告、新聞頭條，以及自上次掃描以來的變化。公告、頭條與關聯市場在可用時皆會附上原始連結。注意：FINRA 數據衡量的是每日放空成交佔比，而非放空餘額（Short Interest）。
+為一檔美股建立事實檔案：報價、估值倍數、分析師評級、EPS 預估修正、財報驚喜紀錄、SEC XBRL 實際財報數據、維基百科關注度、新聞增速、ApeWisdom 散戶討論、FINRA 放空量、SEC Form 4 內部人交易分類、關聯預測市場、近期 SEC 公告、新聞頭條，以及自上次掃描以來的變化。公告、頭條與關聯市場在 `--json` 輸出中保留原始連結，文字模式下加上 `--urls` 時顯示。注意：FINRA 數據衡量的是每日放空成交佔比，而非放空餘額（Short Interest）。
 
 * `--refresh` — 略過本機快取，直接從上游抓取最新資料。
+* `--urls` / `--no-urls` — 在文字輸出中顯示或隱藏來源 URL（預設隱藏）。
 * `--json` — 輸出結構化 JSON 報告（`cvc.ticker_dossier`）。
 
 ```bash
 cvc analyze NVDA
+cvc analyze NVDA --urls
 cvc analyze NVDA --refresh
 cvc analyze NVDA --json
 ```
@@ -184,6 +186,7 @@ cvc scan --sort-by flag-count --json
 顯示 Polymarket 與 Kalshi 上高成交量的美國總經事件機率，並並列 CFTC 交易員持倉報告（COT）投機部位（淨合約數、佔未平倉量比例、4 週變化與 52 週百分位）。若已設定 `FRED_API_KEY`，還會顯示 9 項涵蓋利率、信用、通膨、就業、金融狀況與流動性的指標及其近期變化與 52 週百分位；未設定金鑰時會略過 FRED 並發出非致命警告。
 
 * `--refresh` — 強制重新抓取最新資料，不讀取快取。
+* `--urls` / `--no-urls` — 在文字輸出中顯示或隱藏預測市場 URL（預設隱藏）。
 * `--json` — 以 JSON 格式輸出完整總經報告。
 
 ```bash
@@ -224,6 +227,7 @@ cvc watch remove ANT --yes
 * `--min-volume-24h <AMOUNT>` — 24 小時成交量下限。
 * `--max-spread <PROBABILITY>` — YES 盤口買賣價差上限（`0`–`1`，例如 `0.05`）。
 * `--no-cache` — 略過搜尋結果快取（24 小時排序預設 60 秒 TTL，其餘 10 分鐘）。
+* `--urls` / `--no-urls` — 在文字輸出中顯示或隱藏市場 URL（預設隱藏）。
 * `--json` — 以 JSON 格式輸出市場清單與資料來源警告。
 
 ```bash

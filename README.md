@@ -156,13 +156,15 @@ Each manifest points to the same local `cvc mcp` stdio command and exists only t
 ### Stock & Macro Research
 
 #### `cvc analyze <SYMBOL>`
-Builds a factual dossier for a US stock: quote, valuation multiples, analyst ratings, EPS revisions, earnings surprises, SEC XBRL actuals, Wikipedia attention, news velocity, ApeWisdom retail chatter, FINRA short volume, SEC Form 4 insider buckets, linked prediction markets, recent SEC filings, headlines, and changes since your last scan. Filings, headlines, and linked markets include original source URLs when available. Note that FINRA figures measure daily short-volume share, not short interest.
+Builds a factual dossier for a US stock: quote, valuation multiples, analyst ratings, EPS revisions, earnings surprises, SEC XBRL actuals, Wikipedia attention, news velocity, ApeWisdom retail chatter, FINRA short volume, SEC Form 4 insider buckets, linked prediction markets, recent SEC filings, headlines, and changes since your last scan. Filings, headlines, and linked markets include original source URLs in `--json` output, and in human-readable output when `--urls` is passed. Note that FINRA figures measure daily short-volume share, not short interest.
 
 * `--refresh` — Bypass the local cache and fetch fresh data from upstream sources.
+* `--urls` / `--no-urls` — Show or omit source URLs in human-readable output (omitted by default).
 * `--json` — Print the structured JSON report (`cvc.ticker_dossier`).
 
 ```bash
 cvc analyze NVDA
+cvc analyze NVDA --urls
 cvc analyze NVDA --refresh
 cvc analyze NVDA --json
 ```
@@ -184,6 +186,7 @@ cvc scan --sort-by flag-count --json
 Displays high-volume US macro probabilities from Polymarket and Kalshi alongside CFTC Commitment of Traders (COT) speculative positioning (net contracts, % of open interest, 4-week change, and 52-week percentile). With `FRED_API_KEY` configured, it also shows nine rates, credit, inflation, labor, financial-conditions, and liquidity series with recent changes and 52-week percentiles; without the key, FRED is skipped with a non-fatal warning.
 
 * `--refresh` — Force a fresh fetch instead of reading from cache.
+* `--urls` / `--no-urls` — Show or omit prediction-market URLs in human-readable output (omitted by default).
 * `--json` — Output the full macro report as JSON.
 
 ```bash
@@ -224,6 +227,7 @@ Searches live prediction markets on Polymarket and Kalshi for contract IDs, curr
 * `--min-volume-24h <AMOUNT>` — Minimum 24-hour volume.
 * `--max-spread <PROBABILITY>` — Maximum YES bid/ask spread (`0`–`1`, for example `0.05`).
 * `--no-cache` — Bypass cached search responses (60s TTL for 24h sorts, 10m otherwise).
+* `--urls` / `--no-urls` — Show or omit market URLs in human-readable output (omitted by default).
 * `--json` — Output markets and any source warnings as JSON.
 
 ```bash

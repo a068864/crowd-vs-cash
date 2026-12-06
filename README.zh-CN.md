@@ -156,13 +156,15 @@ cvc macro               # 查看美联储 / 衰退 / 通胀赔率
 ### 个股与宏观研究
 
 #### `cvc analyze <SYMBOL>`
-为一只美股生成事实档案：行情、估值倍数、分析师评级、EPS 预期修正、财报超预期记录、SEC XBRL 实际财务数据、维基百科关注度、新闻增速、ApeWisdom 散户讨论、FINRA 卖空量、SEC Form 4 内部人交易分类、关联预测市场、近期 SEC 公告、新闻头条，以及自上次扫描以来的变化。公告、头条和关联市场在可用时会附带原始链接。注意：FINRA 数据衡量的是每日卖空成交占比，而非空头持仓（Short Interest）。
+为一只美股生成事实档案：行情、估值倍数、分析师评级、EPS 预期修正、财报超预期记录、SEC XBRL 实际财务数据、维基百科关注度、新闻增速、ApeWisdom 散户讨论、FINRA 卖空量、SEC Form 4 内部人交易分类、关联预测市场、近期 SEC 公告、新闻头条，以及自上次扫描以来的变化。公告、头条和关联市场在 `--json` 输出中保留原始链接，文本模式下传入 `--urls` 时显示。注意：FINRA 数据衡量的是每日卖空成交占比，而非空头持仓（Short Interest）。
 
 * `--refresh` — 绕过本地缓存，直接从上游拉取最新数据。
+* `--urls` / `--no-urls` — 在文本输出中显示或隐藏来源 URL（默认隐藏）。
 * `--json` — 输出结构化 JSON 报告（`cvc.ticker_dossier`）。
 
 ```bash
 cvc analyze NVDA
+cvc analyze NVDA --urls
 cvc analyze NVDA --refresh
 cvc analyze NVDA --json
 ```
@@ -184,6 +186,7 @@ cvc scan --sort-by flag-count --json
 展示 Polymarket 和 Kalshi 上高成交量的美国宏观事件概率，并列呈现 CFTC 交易员持仓报告（COT）投机仓位（净合约数、占未平仓合约比例、4 周变化及 52 周分位数）。如果配置了 `FRED_API_KEY`，还会展示 9 项涵盖利率、信用、通胀、就业、金融状况和流动性的指标及其近期变化与 52 周分位数；未配置密钥时会跳过 FRED 并给出非致命警告。
 
 * `--refresh` — 强制拉取最新数据，不读取缓存。
+* `--urls` / `--no-urls` — 在文本输出中显示或隐藏预测市场 URL（默认隐藏）。
 * `--json` — 以 JSON 格式输出完整宏观报告。
 
 ```bash
@@ -224,6 +227,7 @@ cvc watch remove ANT --yes
 * `--min-volume-24h <AMOUNT>` — 24 小时成交量下限。
 * `--max-spread <PROBABILITY>` — YES 盘口买卖价差上限（`0`–`1`，例如 `0.05`）。
 * `--no-cache` — 绕过搜索结果缓存（24 小时排序默认 60 秒 TTL，其余 10 分钟）。
+* `--urls` / `--no-urls` — 在文本输出中显示或隐藏市场 URL（默认隐藏）。
 * `--json` — 以 JSON 格式输出市场列表及数据源警告。
 
 ```bash

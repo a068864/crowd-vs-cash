@@ -1,6 +1,6 @@
 use std::io::{self, IsTerminal, Write as _};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use crate::cli_output as output;
 use crate::error::CvcError;
@@ -145,6 +145,22 @@ fn normalize_sort(sort_by: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Args)]
+pub struct UrlOutputArgs {
+    /// Include source URLs in human-readable output
+    #[arg(long, overrides_with = "no_urls")]
+    pub urls: bool,
+    /// Omit source URLs from human-readable output (default)
+    #[arg(long, overrides_with = "urls")]
+    pub no_urls: bool,
+}
+
+impl UrlOutputArgs {
+    pub fn show_urls(self) -> bool {
+        self.urls && !self.no_urls
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Advanced: connect cvc to an AI assistant using MCP over stdio
@@ -155,7 +171,7 @@ pub enum Commands {
 
     /// Fetch and display a factual contrarian dossier for a US stock
     #[command(
-        after_help = "Example:\n  cvc analyze <SYMBOL>\n  cvc analyze <SYMBOL> --refresh\n  cvc analyze <SYMBOL> --json"
+        after_help = "Example:\n  cvc analyze <SYMBOL>\n  cvc analyze <SYMBOL> --refresh\n  cvc analyze <SYMBOL> --urls\n  cvc analyze <SYMBOL> --json"
     )]
     Analyze {
         /// US ticker symbol, such as NVDA, TSLA, or AAPL
@@ -163,6 +179,8 @@ pub enum Commands {
         /// Bypass cached data and refresh upstream sources
         #[arg(long)]
         refresh: bool,
+        #[command(flatten)]
+        url_output: UrlOutputArgs,
         /// Print the unchanged structured dossier for scripts
         #[arg(long)]
         json: bool,
@@ -224,6 +242,8 @@ pub enum Commands {
         /// Bypass cached search responses
         #[arg(long)]
         no_cache: bool,
+        #[command(flatten)]
+        url_output: UrlOutputArgs,
         /// Print structured markets and source_errors for scripts
         #[arg(long)]
         json: bool,
@@ -261,6 +281,8 @@ pub enum Commands {
         /// Bypass cached data and refresh upstream sources
         #[arg(long)]
         refresh: bool,
+        #[command(flatten)]
+        url_output: UrlOutputArgs,
         /// Print the unchanged structured macro report
         #[arg(long)]
         json: bool,
@@ -325,13 +347,14 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
         Commands::Analyze {
             symbol,
             refresh,
+            url_output,
             json,
         } => {
             let d = Box::pin(service.analyze_ticker(&symbol, refresh)).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&d)?);
             } else {
-                print_human(&output::render_dossier(&d));
+                print_human(&output::render_dossier(&d, url_output.show_urls()));
             }
             Ok(())
         }
@@ -362,6 +385,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             min_volume_24h,
             max_spread,
             no_cache,
+            url_output,
             json,
         } => {
             let options = MarketSearchOptions {
@@ -387,7 +411,12 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                     }))?
                 );
             } else {
-                print_human(&output::render_markets(&query, &markets, &errors));
+                print_human(&output::render_markets(
+                    &query,
+                    &markets,
+                    &errors,
+                    url_output.show_urls(),
+                ));
             }
             Ok(())
         }
@@ -461,12 +490,16 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                 Ok(())
             }
         },
-        Commands::Macro { refresh, json } => {
+        Commands::Macro {
+            refresh,
+            url_output,
+            json,
+        } => {
             let r = service.macro_regime(refresh).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
-                print_human(&output::render_macro(&r));
+                print_human(&output::render_macro(&r, url_output.show_urls()));
             }
             Ok(())
         }
@@ -690,5 +723,35 @@ mod tests {
         let alias = Cli::try_parse_from(["cvc", "scan", "--sort-by", "flag-count"]).unwrap();
         alias.validate().unwrap();
         assert_eq!(normalize_sort("flag-count"), "flag_count");
+    }
+
+    #[test]
+    fn parses_url_toggle_flags_with_default_hidden_and_last_flag_wins() {
+        let cases: &[(&[&str], bool)] = &[
+            (&["cvc", "analyze", "NVDA"], false),
+            (&["cvc", "analyze", "NVDA", "--urls"], true),
+            (&["cvc", "analyze", "NVDA", "--no-urls"], false),
+            (&["cvc", "analyze", "NVDA", "--urls", "--no-urls"], false),
+            (&["cvc", "analyze", "NVDA", "--no-urls", "--urls"], true),
+            (&["cvc", "search-markets", "Fed"], false),
+            (&["cvc", "search-markets", "Fed", "--urls"], true),
+            (&["cvc", "search-markets", "Fed", "--urls", "--no-urls"], false),
+            (&["cvc", "macro"], false),
+            (&["cvc", "macro", "--urls"], true),
+            (&["cvc", "macro", "--no-urls"], false),
+            (&["cvc", "macro", "--no-urls", "--urls"], true),
+        ];
+
+        for (args, expected) in cases {
+            let cli = Cli::try_parse_from(*args).unwrap();
+            cli.validate().unwrap();
+            let actual = match cli.command {
+                Commands::Analyze { url_output, .. }
+                | Commands::SearchMarkets { url_output, .. }
+                | Commands::Macro { url_output, .. } => url_output.show_urls(),
+                _ => panic!("unexpected command for {args:?}"),
+            };
+            assert_eq!(actual, *expected, "args={args:?}");
+        }
     }
 }
