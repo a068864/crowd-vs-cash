@@ -6,9 +6,9 @@
 
 ![Crowd vs. Cash banner](cvc_banner.jpg)
 
-**Compare market hype against real-money positioning — right inside your AI assistant.**
+**Compare market hype against real-money positioning, right inside your AI assistant.**
 
-When everyone is euphoric (or panicking) about a stock, it's hard to tell whether the story is already priced in or whether insiders and traders are quietly taking the other side. **Crowd vs. Cash** pulls free public data from official filings, market venues, and news feeds into one clean dossier so your AI assistant (Antigravity, Claude Code, Gemini CLI, Codex, or Cursor) can give you a grounded hype-vs.-reality check.
+When everyone is euphoric—or panicking—about a stock, it's hard to tell whether the story is already priced in or whether insiders and traders are quietly taking the other side. **Crowd vs. Cash** pulls free public data from official filings, market venues, and news feeds into one clean dossier, so your AI assistant (Antigravity, Claude Code, Gemini CLI, Codex, or Cursor) can give you a grounded hype-vs.-reality check.
 
 * **No paid subscriptions:** Core data sources are 100% free and require no API keys.
 * **No black-box "buy/sell" scores:** You get real numbers, plain-English data-quality warnings, and zero made-up ratings.
@@ -28,21 +28,21 @@ Once installed, just ask in plain English:
 
 ---
 
-## What It Checks (in Plain English)
+## What It Checks
 
-For any US stock, `cvc` organizes the facts into five buckets:
+For any US stock, `cvc` splits the facts into five buckets:
 
-1. **Public Attention:** Wikipedia pageviews compared against the stock's own 90-day baseline, with automatic checks to filter out non-financial spikes.
-2. **News, Velocity & Online Chatter:** Recent headlines (Yahoo Finance, Google News, Finnhub, optional Seeking Alpha), deduplicated 90-day news velocity (`log-MAD z`, Poisson tail, catalyst classification), and Reddit/4chan mention rank (ApeWisdom) — cleaned up so your AI can spot hype, panic, or sarcasm.
-3. **Company Insiders (SEC Form 4):** What executives and directors are doing with their own money, separated into **discretionary open-market buys**, **pre-scheduled (`10b5-1`) sales**, and **other sales**, plus flags when multiple insiders act together.
+1. **Public Attention:** Wikipedia pageviews measured against the stock's own 90-day baseline, with automatic filters to strip out non-financial spikes.
+2. **News, Velocity & Online Chatter:** Recent headlines (Yahoo Finance, Google News, Finnhub, optional Seeking Alpha), deduplicated 90-day news velocity (`log-MAD z`, Poisson tail, catalyst classification), and Reddit/4chan mention rank (ApeWisdom), cleaned up so your AI can spot hype, panic, or sarcasm.
+3. **Company Insiders (SEC Form 4):** What executives and directors are doing with their own money, separated into **discretionary open-market buys**, **pre-scheduled (`10b5-1`) sales**, and **other sales**, plus flags when multiple insiders move together.
 4. **Short-Selling Activity (FINRA):** Daily off-exchange short-sale volume compared against the stock's 90-day history.
 5. **Real-Money Prediction Markets:** Live odds and weekly shifts from **Polymarket** and **Kalshi** on events you link to a stock or macro theme.
 
-It also pulls **revenue and EPS** directly from official SEC filings alongside recent **material announcements** (`8-K`, activist `13D`). For the broader market, `cvc macro` combines Polymarket/Kalshi odds on rates, recession, inflation, labor, and growth with **CFTC COT** futures positioning and optional **FRED** rates, credit, inflation, labor, financial-conditions, and liquidity indicators.
+It also pulls **revenue and EPS** directly from official SEC filings alongside recent **material announcements** (`8-K`, activist `13D`). For the broader market, `cvc macro` pairs Polymarket/Kalshi odds on rates, recession, inflation, labor, and growth with **CFTC COT** futures positioning and optional **FRED** series covering rates, credit, inflation, labor, financial conditions, and liquidity.
 
 ### Built-In Data Safety Checks
 
-You don't have to guess whether a number is trustworthy. Every section carries a status badge:
+You shouldn't have to guess whether a number is trustworthy. Every section carries a status badge:
 
 * **`ok`** — Enough history and clean data to interpret.
 * **`thin`** — Too little history (e.g., a recent IPO); percentiles are hidden so you aren't misled.
@@ -73,7 +73,7 @@ Make sure [Rust (`cargo`)](https://rustup.rs/) is installed, then run the instal
 
 ### Step 2: Add Your Contact Email (Free & Required by SEC / Wikipedia)
 
-The installer creates a config file at `~/.crowd-vs-cash/.env`. Open it and replace the placeholder email with your own — the SEC and Wikipedia require a contact email in the User-Agent header for free public access:
+The installer creates a config file at `~/.crowd-vs-cash/.env`. Open it and replace the placeholder email with your own—both the SEC and Wikipedia require a contact email in the `User-Agent` header for free public access:
 
 ```env
 SEC_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
@@ -123,7 +123,7 @@ The installer automatically registers the plugin for **Antigravity**. For other 
 
 Every command below runs directly in your terminal. Research commands print readable text by default; pass `--json` for structured JSON output.
 
-For scripting compatibility, `link`, `watch add`, and `watch remove` emit JSON when stdout is redirected, and human-readable text in an interactive terminal unless `--json` is passed. Set `NO_COLOR=1` to disable colors. CLI errors include recovery steps; set `CVC_LOG=debug` for technical diagnostics. MCP error payloads remain unchanged.
+For scripting, `link`, `watch add`, and `watch remove` emit JSON when `stdout` is redirected, and human-readable text in an interactive terminal unless `--json` is passed. Set `NO_COLOR=1` to disable colors. CLI errors include recovery steps; set `CVC_LOG=debug` for technical diagnostics. MCP error payloads remain unchanged.
 
 ### Command Overview
 
@@ -141,7 +141,7 @@ For scripting compatibility, `link`, `watch add`, and `watch remove` emit JSON w
 
 ### Client Manifests
 
-Each manifest points to the same local `cvc mcp` stdio command and exists only to satisfy each client's expected filename and schema:
+Each manifest points to the same local `cvc mcp` stdio command and exists only to match each client's expected filename and schema:
 
 | File | Required By |
 |---|---|
@@ -156,7 +156,7 @@ Each manifest points to the same local `cvc mcp` stdio command and exists only t
 ### Stock & Macro Research
 
 #### `cvc analyze <SYMBOL>`
-Builds a factual dossier for a US stock: quote, valuation multiples, analyst ratings, EPS revisions, earnings surprises, SEC XBRL actuals, Wikipedia attention, news velocity, ApeWisdom retail chatter, FINRA short volume, SEC Form 4 insider buckets, linked or candidate prediction markets, recent SEC filings, headlines, and changes since your last scan. Filings, headlines, and linked markets include original source URLs when available. Note that FINRA figures measure daily short-volume share, not short interest.
+Builds a factual dossier for a US stock: quote, valuation multiples, analyst ratings, EPS revisions, earnings surprises, SEC XBRL actuals, Wikipedia attention, news velocity, ApeWisdom retail chatter, FINRA short volume, SEC Form 4 insider buckets, linked prediction markets, recent SEC filings, headlines, and changes since your last scan. Filings, headlines, and linked markets include original source URLs when available. Note that FINRA figures measure daily short-volume share, not short interest.
 
 * `--refresh` — Bypass the local cache and fetch fresh data from upstream sources.
 * `--json` — Print the structured JSON report (`cvc.ticker_dossier`).
@@ -168,7 +168,7 @@ cvc analyze NVDA --json
 ```
 
 #### `cvc scan`
-Triages all cached watchlist tickers in a compact table showing active empirical flags, Wikipedia/news/short percentiles, 90-day discretionary insider buys, analyst buy %, and trailing P/E.
+Ranks all cached watchlist tickers in a compact table showing active empirical flags, Wikipedia/news/short percentiles, 90-day discretionary insider buys, analyst buy %, and trailing P/E.
 
 * `--sort-by <METRIC>` — Sort order (default: `flag_count`; alias `flag-count`). Also supports: `wiki_pct_desc`, `news_vel_desc`, `short_pct_desc`, `insider_buys_desc`, `odds_move_desc`, `analyst_buy_desc`, `analyst_buy_asc`, `pe_asc`, `fcf_yield_desc`.
 * `--limit <N>` — Maximum number of rows, from 1 to 100 (default: `25`).
@@ -211,19 +211,29 @@ cvc watch remove ANT --yes
 ```
 
 #### `cvc search-markets <QUERY>`
-Searches live prediction markets on Polymarket and Kalshi to find contract IDs and current `YES` probabilities.
+Searches live prediction markets on Polymarket and Kalshi for contract IDs, current `YES` probabilities, and objective market signals (24h volume, 24h probability move, wide bid/ask spread warnings, days to close, and omitted sibling contract counts), with event deduplication, sorting, and filtering.
 
 * `--venue <VENUE>` — Filter by venue: `all`, `polymarket`, or `kalshi` (default: `all`).
 * `--limit <N>` — Maximum results, from 1 to 30 (default: `10`).
+* `--sort <FIELD>` — Sort order: `volume` (default), `volume-24h`, `price-change-24h`, or `close-time`.
+* `--max-per-event <N>` — Maximum contracts shown per event, at least 1 (default: `1`).
+* `--extreme <PROBABILITY>` — Keep probabilities within this distance of `0` or `1` (`0`–`0.5`).
+* `--min-move-24h <PROBABILITY>` — Minimum absolute 24-hour probability move (for example `0.05`).
+* `--max-days <DAYS>` — Maximum days until contract close.
+* `--min-volume <AMOUNT>` — Minimum lifetime volume.
+* `--min-volume-24h <AMOUNT>` — Minimum 24-hour volume.
+* `--max-spread <PROBABILITY>` — Maximum YES bid/ask spread (`0`–`1`, for example `0.05`).
+* `--no-cache` — Bypass cached search responses (60s TTL for 24h sorts, 10m otherwise).
 * `--json` — Output markets and any source warnings as JSON.
 
 ```bash
 cvc search-markets "Fed"
 cvc search-markets "Nvidia" --venue polymarket --limit 5
+cvc search-markets "Fed rate cut" --sort price-change-24h --min-volume-24h 5000 --max-spread 0.05
 ```
 
 #### `cvc link <SYMBOL> <VENUE> <EXTERNAL_ID> <TITLE>`
-Links a Polymarket or Kalshi contract to a stock so it appears in future `cvc analyze` reports. The initial quote is fetched before saving; if that fails, nothing is saved and you can retry `cvc link`. Once saved, future refresh failures keep the link and its cached snapshots intact — run `cvc analyze <SYMBOL> --refresh` to retry.
+Links a Polymarket or Kalshi contract to a stock so it appears in future `cvc analyze` reports. The initial quote is fetched before saving; if that fails, nothing is saved and you can retry `cvc link`. Once saved, future refresh failures keep the link and its cached snapshots intact—run `cvc analyze <SYMBOL> --refresh` to retry.
 
 * `--relation <RELATION>` — How the contract relates to the stock: `bullish`, `bearish`, or `macro` (default: `macro`).
 * `--json` — Output `link`, `initial_snapshot`, and `source_errors`.
@@ -237,12 +247,10 @@ cvc link NVDA polymarket <ID> "<Title>" --relation bullish
 ### Maintenance & Integration
 
 #### `cvc sync [SYMBOLS...]`
-Batch-refreshes cached data for all tracked watchlist tickers — or only the symbols you specify — making it useful for cron jobs or scheduled updates. Note that passing an untracked symbol permanently adds it to your watchlist; run `cvc watch remove <SYMBOL>` afterwards if you only wanted a one-off refresh.
+Batch-refreshes cached data for all tracked watchlist tickers—or only the symbols you specify—making it useful for cron jobs or scheduled updates. Note that passing an untracked symbol permanently adds it to your watchlist; run `cvc watch remove <SYMBOL>` afterwards if you only wanted a one-off refresh.
 
 * `[SYMBOLS...]` — Optional list of ticker symbols to sync (omit to sync the entire watchlist).
 * `--json` — Output the unchanged sync summary as JSON.
-
-Human output clearly distinguishes a complete update from one with source warnings; cached values are retained after non-fatal source failures. This command respects cache TTLs. Use `analyze --refresh` or `macro --refresh` to bypass them.
 
 Human output clearly distinguishes a clean update from one with source warnings, and cached values are kept after non-fatal source failures. `cvc sync` respects cache TTLs; use `analyze --refresh` or `macro --refresh` to bypass them.
 
@@ -253,11 +261,9 @@ cvc sync --json
 ```
 
 #### `cvc status`
-Prints your local SQLite database path, tracked ticker count, active/total cache entries, whether custom SEC/Wikipedia User-Agents are set, and which optional sources are active. Runs completely offline with **no network calls**.
+Prints your local SQLite database path, tracked ticker count, active/total cache entries, whether custom SEC/Wikipedia User-Agents are set, and which optional sources are active. Runs completely offline with **no network calls**—it inspects local storage and configuration without testing upstream connectivity.
 
 * `--json` — Output status details as JSON.
-
-Status is offline: it reports local storage and configuration without checking provider connectivity.
 
 ```bash
 cvc status

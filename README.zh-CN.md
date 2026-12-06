@@ -6,58 +6,58 @@
 
 ![Crowd vs. Cash banner](cvc_banner.jpg)
 
-**在你的 AI 助手里，直接把市场炒作与真金白银的仓位摆在一起看。**
+**直接在你的 AI 助手里，把市场炒作和真金白银的持仓摆在一起对照。**
 
-当所有人都在为一只股票狂热（或恐慌）时，很难判断故事是不是已经充分定价，还是说公司内部人和交易员正在悄悄反向操作。**Crowd vs. Cash** 从官方披露文件、交易场所和新闻源抓取免费公开数据，整理成一份干净的报告，让你的 AI 助手（Antigravity、Claude Code、Gemini CLI、Codex 或 Cursor）帮你做一次脚踏实地的“情绪 vs. 现实”核查。
+当所有人都在为一只股票狂热（或恐慌）时，你很难判断利好利空是不是早就计入价格，还是内部人和交易员正在悄悄做对手盘。**Crowd vs. Cash** 从官方公告、交易场所和新闻源抓取免费公开数据，整理成一份干净的档案，让你的 AI 助手（Antigravity、Claude Code、Gemini CLI、Codex 或 Cursor）给你做一次有据可查的“情绪 vs. 现实”核查。
 
 * **无需付费订阅：** 核心数据源 100% 免费，不需要任何 API Key。
-* **没有黑箱“买卖评分”：** 只提供真实数据、通俗易懂的数据质量提示，绝不编造评级。
-* **本地私密运行：** 所有数据都保存在你电脑上的单个数据库文件中。
+* **没有黑箱“买卖评分”：** 只给真实数据、大白话的数据质量警告，绝不编造评级。
+* **本地运行、保护隐私：** 所有数据都存在你本机的单个数据库文件里。
 
-> **免责声明：** Crowd vs. Cash 是研究工具，不构成任何投资建议。
-
----
-
-## 你可以怎么问 AI 助手？
-
-安装完成后，直接用自然语言提问即可：
-
-* *“帮我反向扫描一下 **NVDA** —— 最近新闻这么热，公司内部人是在买还是在卖？”*
-* *“扫描我的自选股，看看哪些股票出现了异常关注度或内部人买入。”*
-* *“目前美国宏观市场对美联储、通胀和衰退的情绪怎么样？”*
+> **注意：** Crowd vs. Cash 是研究工具，不构成投资建议。
 
 ---
 
-## 它会检查什么（大白话版）
+## 你可以怎么问你的 AI 助手？
 
-对于任意一只美股，`cvc` 会把事实归纳为五个维度：
+装好之后，直接用自然语言提问就行：
 
-1. **公众关注度：** 将该公司的维基百科浏览量与过去 90 天的基线对比，并自动过滤非金融类突发事件带来的噪音。
-2. **新闻热度、增速与社区讨论：** 汇总近期新闻标题（Yahoo Finance、Google News、Finnhub，可选 Seeking Alpha）、去重后的 90 天新闻增速（`log-MAD z`、泊松尾部、催化剂分类）以及 Reddit/4chan 提及排名（ApeWisdom），清洗文本以帮助 AI 识别炒作、恐慌或反讽。
-3. **公司内部人交易（SEC Form 4）：** 高管和董事如何用自己的真金白银下注——自动区分为**自主公开市场买入**、**预先排期（`10b5-1`）卖出**和**其他卖出**，并在多位内部人集中行动时给出标记。
-4. **做空活动（FINRA）：** 每日场外做空成交量占比，并与该股自身 90 天历史数据对比。
-5. **真金白银的预测市场：** 来自 **Polymarket** 和 **Kalshi** 的实时赔率与周度变化，覆盖你关联到个股或宏观主题的预测事件。
+* *“帮我对 **NVDA** 做一次逆向扫描——新闻满天飞的时候，内部人是在买还是在卖？”*
+* *“扫一下我的自选股，看看哪些股票出现了异常关注度或内部人买入。”*
+* *“现在美国宏观市场对美联储、通胀和衰退的情绪怎么样？”*
 
-此外，它还会直接从 SEC 官方文件提取**营收与 EPS** 以及近期**重大公告**（`8-K`、激进投资者 `13D`）。在宏观层面，`cvc macro` 将 Polymarket/Kalshi 上关于美联储、衰退和通胀的赔率与 **CFTC COT** 期货持仓（标普 500、10 年期美债、黄金、原油）结合展示。
+---
+
+## 它到底查什么
+
+对于任意一只美股，`cvc` 会把事实拆成五个维度：
+
+1. **公众关注度：** 将维基百科页面浏览量与该股过去 90 天的基线做对比，并自动过滤非金融类突发流量。
+2. **新闻、热度增速与社区讨论：** 抓取近期头条（Yahoo Finance、Google News、Finnhub，可选 Seeking Alpha）、去重后的 90 天新闻增速（`log-MAD z`、泊松尾部、催化剂分类），以及 Reddit/4chan 提及排名（ApeWisdom），清洗干净后交给 AI 识别炒作、恐慌或反讽。
+3. **公司内部人交易（SEC Form 4）：** 看高管和董事怎么动自己的钱，明确区分**自主公开市场买入**、**预先排期的（`10b5-1`）卖出**以及**其他卖出**，并在多名内部人同步动作时给出标记。
+4. **卖空活动（FINRA）：** 将每日场外卖空成交量与该股过去 90 天的历史做对比。
+5. **真金白银的预测市场：** 从 **Polymarket** 和 **Kalshi** 获取与个股或宏观主题关联事件的实时赔率及周度变化。
+
+它还会直接从 SEC 官方财报拉取**营收和 EPS**，并附上近期的**重大公告**（`8-K`、激进投资者 `13D`）。在宏观层面，`cvc macro` 将 Polymarket/Kalshi 上关于利率、衰退、通胀、就业和增长的赔率，与 **CFTC COT** 期货持仓数据以及可选的 **FRED** 指标（涵盖利率、信用、通胀、就业、金融状况与流动性）结合在一起。
 
 ### 内置数据安全检查
 
-你不需要自己猜某个数字靠不靠谱。每个板块都带有清晰的状态标记：
+你不用自己猜某个数字靠不靠谱。每个板块都带有状态徽章：
 
-* **`ok`** — 历史数据充足、质量干净，可以直接解读。
-* **`thin`** — 历史样本太少（例如刚上市的新股）；分位数会被隐藏，避免误导。
-* **`suspect`** — 数据看起来有异常（例如维基百科词条匹配错误或 IPO 当日的内部人减持）；系统会说明具体原因。
-* **`missing`** — 数据不可用或未配置（例如未解析到 SEC CIK，或尚未关联预测市场）。
+* **`ok`** — 历史样本充足、数据干净，可以放心解读。
+* **`thin`** — 历史样本太少（比如刚 IPO 的公司）；分位数会被隐藏，避免误导。
+* **`suspect`** — 数据看着不太对劲（比如维基百科链接失效，或 IPO 当天的内部人卖出）；会直接说明原因。
+* **`missing`** — 暂无数据或未配置（比如未能解析 SEC CIK，或尚未关联预测市场）。
 
-以后再次查看同一只股票时，`cvc` 会自动高亮显示**自上次扫描以来的变化**。
+当你之后再次查看同一只股票时，`cvc` 会自动标出**自上次扫描以来发生了哪些变化**。
 
 ---
 
-## 快速配置（3 步）
+## 快速上手（3 步）
 
 ### 第 1 步：安装 `cvc`
 
-确保电脑已安装 [Rust (`cargo`)](https://rustup.rs/)，然后运行安装脚本：
+确保已安装 [Rust (`cargo`)](https://rustup.rs/)，然后运行安装脚本：
 
 **Windows (PowerShell)：**
 ```powershell
@@ -69,41 +69,45 @@
 ./scripts/install.sh
 ```
 
-> **Windows 提示：** 如果安装过程提示缺少 C 编译器，请安装 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)，或者安装 MinGW 并运行 `rustup toolchain install stable-x86_64-pc-windows-gnu`，随后执行 `cargo +stable-x86_64-pc-windows-gnu install --path .`。
+> **Windows 提示：** 如果安装脚本提示缺少 C 编译器，请安装 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)，或者安装 MinGW 并运行 `rustup toolchain install stable-x86_64-pc-windows-gnu`，随后执行 `cargo +stable-x86_64-pc-windows-gnu install --path .`。
 
-### 第 2 步：填写联系邮箱（免费，SEC / 维基百科强制要求）
+### 第 2 步：填写联系邮箱（免费，SEC 与维基百科强制要求）
 
-安装脚本会在 `~/.crowd-vs-cash/.env` 生成配置文件。用任意文本编辑器打开它，将示例邮箱替换为你的真实邮箱——SEC 和维基百科要求在 User-Agent 请求头中包含联系邮箱，才能免费访问公开接口：
+安装脚本会在 `~/.crowd-vs-cash/.env` 生成配置文件。打开它，把占位邮箱换成你自己的——SEC 和维基百科要求在 `User-Agent` 请求头里提供联系邮箱，才允许免费公开访问：
 
 ```env
 SEC_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
 WIKI_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
 
 # 可选（在 https://finnhub.io/register 免费注册）：
-# 增加实时股价、华尔街分析师评级，以及财报日期/业绩超预期数据。
+# 增加实时股价、华尔街分析师评级、财报日期及业绩超预期数据。
 # FINNHUB_API_KEY=""
 
-# 可选开启的 RSS 订阅源：
+# 可选（在 https://fred.stlouisfed.org/docs/api/api_key.html 免费申请）：
+# 为 cvc macro 增加利率、信用、通胀、就业、金融状况和流动性指标。
+# FRED_API_KEY=""
+
+# 可选 RSS 源（默认关闭）：
 # CVC_ENABLE_SEEKING_ALPHA=1
 ```
 
-### 第 3 步：开始体验
+### 第 3 步：试跑一下
 
-在终端里跑几个命令试试，或者直接切回你的 AI 助手：
+在终端里跑几条命令确认一下，或者直接切回你的 AI 助手：
 
 ```powershell
-cvc status              # 确认本地配置正常
-cvc analyze NVDA        # 获取英伟达的完整纯文本分析报告
-cvc watch add AAPL      # 将股票加入个人自选列表
-cvc scan                # 按异常活跃度对自选股排序
-cvc macro               # 查看美国美联储 / 衰退 / 通胀赔率
+cvc status              # 确认本地配置是否正常
+cvc analyze NVDA        # 获取英伟达的完整纯文本分析摘要
+cvc watch add AAPL      # 将股票加入个人自选股列表
+cvc scan                # 按异常活跃度给自选股排序
+cvc macro               # 查看美联储 / 衰退 / 通胀赔率
 ```
 
 ---
 
-## 接入你的 AI 助手
+## 连接到你的 AI 助手
 
-安装脚本会自动为 **Antigravity** 注册插件。其他 AI 工具的接入方式如下：
+安装脚本会自动为 **Antigravity** 注册插件。其他 AI 工具的配置方式如下：
 
 | AI 工具 | 配置命令 |
 |---|---|
@@ -117,27 +121,27 @@ cvc macro               # 查看美国美联储 / 衰退 / 通胀赔率
 
 ## CLI 命令参考
 
-以下所有命令均可直接在终端运行。研究类命令默认输出易读的纯文本；加上 `--json` 即可输出结构化 JSON。
+以下所有命令都可以直接在终端运行。研究类命令默认输出易读的纯文本；加上 `--json` 即可输出结构化 JSON。
 
-为了兼容脚本管道，当 stdout 被重定向时，`link`、`watch add` 和 `watch remove` 会输出 JSON；在交互式终端中默认输出人类可读文本，除非显式传入 `--json`。设置 `NO_COLOR=1` 可关闭颜色输出。CLI 报错会附带恢复指引；设置 `CVC_LOG=debug` 可查看技术诊断日志。
+为了方便脚本调用，`link`、`watch add` 和 `watch remove` 在 `stdout` 被重定向时会自动输出 JSON，在交互式终端里则默认输出人类可读文本（除非显式传入 `--json`）。设置 `NO_COLOR=1` 可关闭终端配色。CLI 报错会附带排查步骤；设置 `CVC_LOG=debug` 可查看底层技术日志。MCP 的错误返回结构保持不变。
 
 ### 命令总览
 
 | 命令 | 用途 |
 |---|---|
-| `cvc analyze <SYMBOL>` | 获取并展示单只美股的完整反向研究档案 |
-| `cvc scan` | 按客观指标对所有已缓存的自选股进行排序 |
-| `cvc macro` | 查看美国宏观预测市场赔率、CFTC COT 持仓及宏观新闻 |
+| `cvc analyze <SYMBOL>` | 获取并展示某只美股的完整逆向研究档案 |
+| `cvc scan` | 按客观指标对本地缓存的自选股进行排序 |
+| `cvc macro` | 查看美国宏观预测市场赔率、CFTC COT 持仓、FRED 指标及宏观头条 |
 | `cvc watch <add\|remove\|list>` | 管理本地 SQLite 自选股列表 |
 | `cvc search-markets <QUERY>` | 搜索 Polymarket 和 Kalshi 上的实时预测市场 |
 | `cvc link <SYMBOL> ...` | 将 Polymarket 或 Kalshi 合约关联到指定股票 |
 | `cvc sync [SYMBOLS...]` | 批量刷新自选股（或指定代码）的缓存数据 |
 | `cvc status` | 离线检查本地数据库路径、缓存统计及已配置的请求头/密钥 |
-| `cvc mcp` | 启动面向 AI 助手的 stdio MCP 服务器 |
+| `cvc mcp` | 为 AI 助手启动 stdio MCP 服务 |
 
 ### 客户端清单文件
 
-以下清单文件全部指向同一个本地 `cvc mcp` stdio 命令，仅用于满足各客户端生态的文件名与 Schema 要求：
+以下每个清单文件都指向同一个本地 `cvc mcp` stdio 命令，仅用于满足各客户端约定的文件名和 Schema：
 
 | 文件 | 适用客户端 |
 |---|---|
@@ -152,9 +156,9 @@ cvc macro               # 查看美国美联储 / 衰退 / 通胀赔率
 ### 个股与宏观研究
 
 #### `cvc analyze <SYMBOL>`
-为单只美股生成完整的事实档案：报价、估值倍数、分析师评级、EPS 预期修正、财报超预期记录、SEC XBRL 实际财报数据、维基百科关注度、新闻增速、ApeWisdom 散户讨论度、FINRA 做空成交量、SEC Form 4 内部人交易分类、已关联或候选预测市场、近期 SEC 公告、新闻标题，以及自上次扫描以来的变化。公告、新闻和已关联预测市场均在可用时附带原始来源链接。注意：FINRA 数据衡量的是每日做空成交量占比，而非空头持仓（short interest）。
+为一只美股生成事实档案：行情、估值倍数、分析师评级、EPS 预期修正、财报超预期记录、SEC XBRL 实际财务数据、维基百科关注度、新闻增速、ApeWisdom 散户讨论、FINRA 卖空量、SEC Form 4 内部人交易分类、关联预测市场、近期 SEC 公告、新闻头条，以及自上次扫描以来的变化。公告、头条和关联市场在可用时会附带原始链接。注意：FINRA 数据衡量的是每日卖空成交占比，而非空头持仓（Short Interest）。
 
-* `--refresh` — 绕过本地缓存，直接从上游数据源拉取最新数据。
+* `--refresh` — 绕过本地缓存，直接从上游拉取最新数据。
 * `--json` — 输出结构化 JSON 报告（`cvc.ticker_dossier`）。
 
 ```bash
@@ -164,9 +168,9 @@ cvc analyze NVDA --json
 ```
 
 #### `cvc scan`
-以紧凑表格汇总所有已缓存的自选股，展示触发的经验标记、维基百科/新闻/做空分位数、90 天自主内部人买入笔数、分析师买入评级占比及滚动市盈率（TTM P/E）。
+以紧凑表格对所有已缓存的自选股进行筛选排序，展示触发的经验标记、维基百科/新闻/卖空分位数、90 天自主内部人买入、分析师买入评级占比以及滚动市盈率（Trailing P/E）。
 
-* `--sort-by <METRIC>` — 排序指标（默认：`flag_count`；别名 `flag-count`）。还支持：`wiki_pct_desc`、`news_vel_desc`、`short_pct_desc`、`insider_buys_desc`、`odds_move_desc`、`analyst_buy_desc`、`analyst_buy_asc`、`pe_asc`、`fcf_yield_desc`。
+* `--sort-by <METRIC>` — 排序方式（默认：`flag_count`；别名 `flag-count`）。还支持：`wiki_pct_desc`、`news_vel_desc`、`short_pct_desc`、`insider_buys_desc`、`odds_move_desc`、`analyst_buy_desc`、`analyst_buy_asc`、`pe_asc`、`fcf_yield_desc`。
 * `--limit <N>` — 最大返回行数，范围 1 到 100（默认：`25`）。
 * `--json` — 以 JSON 格式输出排序结果。
 
@@ -177,7 +181,7 @@ cvc scan --sort-by flag-count --json
 ```
 
 #### `cvc macro`
-展示 Polymarket 和 Kalshi 上当前的美国宏观事件概率，并附带 CFTC 交易员持仓报告（COT）的投机持仓数据（净合约数、未平仓合约占比、4 周变化及 52 周分位数）。
+展示 Polymarket 和 Kalshi 上高成交量的美国宏观事件概率，并列呈现 CFTC 交易员持仓报告（COT）投机仓位（净合约数、占未平仓合约比例、4 周变化及 52 周分位数）。如果配置了 `FRED_API_KEY`，还会展示 9 项涵盖利率、信用、通胀、就业、金融状况和流动性的指标及其近期变化与 52 周分位数；未配置密钥时会跳过 FRED 并给出非致命警告。
 
 * `--refresh` — 强制拉取最新数据，不读取缓存。
 * `--json` — 以 JSON 格式输出完整宏观报告。
@@ -193,11 +197,11 @@ cvc macro --json
 ### 自选股与预测市场
 
 #### `cvc watch <add|remove|list>`
-管理保存在本地 SQLite 数据库中的自选股代码。
+管理保存在本地 SQLite 数据库中的股票代码。
 
-* `cvc watch add <SYMBOL> [--wiki-slug <SLUG>] [--json]` — 添加或更新股票代码。如果公司维基百科词条存在歧义，可用 `--wiki-slug` 手动指定词条名称。
-* `cvc watch remove <SYMBOL> [--yes] [--json]` — 永久删除股票及其本地指标、历史档案、市场关联和快照。交互式终端会要求确认；传入 `--yes` 可跳过确认，传入 `--json` 不会弹窗提示。
-* `cvc watch list [--json]` — 列出所有跟踪中的股票代码及其 SEC CIK 和维基百科词条名。
+* `cvc watch add <SYMBOL> [--wiki-slug <SLUG>] [--json]` — 添加或更新股票。当公司名称在维基百科上有歧义时，可用 `--wiki-slug` 手动指定词条。
+* `cvc watch remove <SYMBOL> [--yes] [--json]` — 永久删除该股票及其本地指标、档案历史、市场关联和快照。交互式终端会要求确认；传入 `--yes` 可跳过确认，`--json` 模式下绝不弹出提示。
+* `cvc watch list [--json]` — 列出所有已追踪的股票及其 SEC CIK 和维基百科词条。
 
 ```bash
 cvc watch add ANT --wiki-slug Anthropic
@@ -207,21 +211,31 @@ cvc watch remove ANT --yes
 ```
 
 #### `cvc search-markets <QUERY>`
-搜索 Polymarket 和 Kalshi 上的实时预测市场，查找合约 ID 及当前 `YES` 概率。
+搜索 Polymarket 和 Kalshi 上的实时预测市场，返回合约 ID、当前 `YES` 概率以及客观市场信号（24 小时成交量、24 小时概率变动、买卖价差过宽警告、距离收盘天数及省略的同事件合约数量），支持按事件去重、排序与筛选。
 
 * `--venue <VENUE>` — 按平台筛选：`all`、`polymarket` 或 `kalshi`（默认：`all`）。
 * `--limit <N>` — 最大结果数，范围 1 到 30（默认：`10`）。
+* `--sort <FIELD>` — 排序字段：`volume`（默认）、`volume-24h`、`price-change-24h` 或 `close-time`。
+* `--max-per-event <N>` — 每个事件最多显示的合约数，至少为 1（默认：`1`）。
+* `--extreme <PROBABILITY>` — 仅保留距离 `0` 或 `1` 在该阈值内的概率（`0`–`0.5`）。
+* `--min-move-24h <PROBABILITY>` — 24 小时概率绝对变动的最小值（例如 `0.05`）。
+* `--max-days <DAYS>` — 距离合约结算的最大天数。
+* `--min-volume <AMOUNT>` — 历史累计成交量下限。
+* `--min-volume-24h <AMOUNT>` — 24 小时成交量下限。
+* `--max-spread <PROBABILITY>` — YES 盘口买卖价差上限（`0`–`1`，例如 `0.05`）。
+* `--no-cache` — 绕过搜索结果缓存（24 小时排序默认 60 秒 TTL，其余 10 分钟）。
 * `--json` — 以 JSON 格式输出市场列表及数据源警告。
 
 ```bash
 cvc search-markets "Fed"
 cvc search-markets "Nvidia" --venue polymarket --limit 5
+cvc search-markets "Fed rate cut" --sort price-change-24h --min-volume-24h 5000 --max-spread 0.05
 ```
 
 #### `cvc link <SYMBOL> <VENUE> <EXTERNAL_ID> <TITLE>`
-将 Polymarket 或 Kalshi 合约关联到指定股票，使其出现在后续的 `cvc analyze` 报告中。保存前会先拉取一次初始报价；若拉取失败，则不会保存关联，可重新运行 `cvc link`。保存成功后，如果日后刷新失败，系统会保留该关联及已缓存的快照，届时可运行 `cvc analyze <SYMBOL> --refresh` 重试。
+将 Polymarket 或 Kalshi 合约关联到某只股票，使其出现在后续的 `cvc analyze` 报告中。保存前会先拉取一次初始报价；若拉取失败则不会保存，你可以直接重试 `cvc link`。一旦保存成功，后续刷新失败也不会破坏关联关系或已缓存的快照——运行 `cvc analyze <SYMBOL> --refresh` 即可重试。
 
-* `--relation <RELATION>` — 合约与股票的关系：`bullish`、`bearish` 或 `macro`（默认：`macro`）。
+* `--relation <RELATION>` — 合约与该股票的关联方向：`bullish`（看多）、`bearish`（看空）或 `macro`（宏观，默认）。
 * `--json` — 输出 `link`、`initial_snapshot` 和 `source_errors`。
 
 ```bash
@@ -233,12 +247,12 @@ cvc link NVDA polymarket <ID> "<Title>" --relation bullish
 ### 维护与集成
 
 #### `cvc sync [SYMBOLS...]`
-批量刷新所有自选股（或你指定的股票代码）的缓存数据，适合配合 cron 或定时任务使用。注意：传入尚未跟踪的股票代码会将其永久加入自选股列表；如果只是想临时刷新一次，事后请运行 `cvc watch remove <SYMBOL>`。
+批量刷新所有自选股（或仅限你指定的股票）的缓存数据，适合配合 cron 或定时任务使用。注意：传入尚未追踪的股票代码会将其永久加入自选股；如果只是临时刷新一次，事后请运行 `cvc watch remove <SYMBOL>`。
 
-* `[SYMBOLS...]` — 可选的股票代码列表（省略则同步整个自选股列表）。
+* `[SYMBOLS...]` — 可选，指定要同步的股票代码列表（省略则同步整个自选股列表）。
 * `--json` — 以 JSON 格式输出同步摘要。
 
-人类可读输出会清晰区分“完全成功”与“包含数据源警告”的更新；遇到非致命数据源错误时，系统会保留既有缓存值。`cvc sync` 会遵循缓存 TTL；如需强制绕过缓存，请使用 `analyze --refresh` 或 `macro --refresh`。
+人类可读输出会清晰区分“完全成功”与“带有数据源警告的更新”，发生非致命拉取失败时也会保留原有缓存。`cvc sync` 遵循缓存 TTL；如需强制绕过缓存，请使用 `analyze --refresh` 或 `macro --refresh`。
 
 ```bash
 cvc sync
@@ -247,7 +261,7 @@ cvc sync --json
 ```
 
 #### `cvc status`
-打印本地 SQLite 数据库路径、跟踪股票数量、有效/总计缓存条目数、是否已设置自定义 SEC/维基百科 User-Agent，以及哪些可选数据源已启用。完全离线运行，**不发起任何网络请求**。
+打印本地 SQLite 数据库路径、已追踪股票数、有效/总缓存条目数、是否已配置自定义 SEC/维基百科 User-Agent，以及哪些可选数据源处于启用状态。全程**完全离线、不发起任何网络请求**——只检查本地存储与配置，不测试上游连通性。
 
 * `--json` — 以 JSON 格式输出状态详情。
 
@@ -257,7 +271,7 @@ cvc status --json
 ```
 
 #### `cvc mcp`
-通过 `stdio` 将 `cvc` 作为 Model Context Protocol (MCP) 服务器运行，供 AI 助手调用。日志固定输出到 `stderr`（通过 `CVC_LOG` 环境变量控制，默认为 `warn`），确保 `stdout` 保持纯净的 JSON-RPC 通信。
+以 `stdio` 模式启动 Model Context Protocol (MCP) 服务供 AI 助手调用。日志输出到 `stderr`（通过 `CVC_LOG` 控制，默认 `warn`），确保 `stdout` 保持纯净的 JSON-RPC 通信。
 
 ```bash
 cvc mcp
@@ -266,11 +280,11 @@ cvc mcp
 ---
 
 <details>
-<summary><strong>开发者指南：架构与 Schema 概览</strong></summary>
+<summary><strong>开发者参考：架构与 Schema 概览</strong></summary>
 
-* **单一确定性 Rust 二进制文件（`cvc`）：** 同时作为 CLI（`clap`）和 stdio MCP 服务器（`rmcp`，7 个工具，日志输出至 `stderr`）。
-* **本地 SQLite WAL 数据库（`~/.crowd-vs-cash/data.db`）：** 使用 `STRICT` 表结构、TTL HTTP 缓存（包含 FINRA 节假日负缓存）、Finnhub API 配额账本，以及用于纵向对比（`changes_since_last_scan`）的 `dossier_snapshots`。
-* **面向 LLM 优化的 Schema（`cvc.ticker_dossier`）：** 每个字段均带有 `#[schemars(description = ...)]` 描述、统一 `0..100` 尺度且带样本量保护的可空分位数、估值倍数及 5 年分位数、90 天去重新闻增速、ApeWisdom 散户讨论度、经发行人校验的 Form 4 分类（区分 `10%-owner` 与 `10b5-1`）、列式 `CompactTable` 数组（`columns` + `rows`），以及末尾剥离了 HTML 和 URL、带 `H#` 编号的 `untrusted_text` 区块。
+* **单一确定性 Rust 二进制文件（`cvc`）：** 同时作为 CLI（`clap`）和 stdio MCP 服务端（`rmcp`，提供 7 个工具，日志走 `stderr`）。
+* **本地 SQLite WAL 数据库：** 位于 `~/.crowd-vs-cash/data.db`，采用 `STRICT` 表、带 TTL 的 HTTP 缓存（包含 FINRA 节假日负缓存）、Finnhub API 配额账本，以及用于纵向对比（`changes_since_last_scan`）的 `dossier_snapshots`。
+* **对 LLM 友好的 Schema（`cvc.ticker_dossier`）：** 每个字段均带有 `#[schemars(description = ...)]` 说明；统一 `0..100` 标度且受样本量保护的可空分位数；估值倍数与 5 年分位数；90 天去重新闻增速；ApeWisdom 散户讨论；经发行人校验的 Form 4 分类（独立拆出 `10%-owner` 与 `10b5-1`）；列式 `CompactTable` 数组（`columns` + `rows`）；以及末尾去除 HTML 和 URL、带 `H#` 编号的 `untrusted_text` 区块。
 * **Agent 指导文件：** `skills/contrarian-scan/SKILL.md`（分析工作流）与 `rules/AGENTS.md`（数据完整性护栏）。
 
 </details>
