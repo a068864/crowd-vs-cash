@@ -193,8 +193,8 @@ pub async fn fetch_cftc_detailed_cot(
     Ok(rows)
 }
 
-/// Merges Legacy Combined COT rows with TFF/Disaggregated rows by `report_date`, enriching
-/// each record with fast-money vs. slow-money positioning without dropping either source.
+/// Enriches Legacy Combined COT rows with matching TFF/Disaggregated positioning by `report_date`.
+/// Detailed-only dates are omitted because their non-commercial fields are not legacy positioning.
 pub fn merge_legacy_and_detailed_cot(
     legacy_rows: Vec<CftcCotRecord>,
     detailed_rows: Vec<CftcCotRecord>,
@@ -204,18 +204,15 @@ pub fn merge_legacy_and_detailed_cot(
         by_date.insert(row.report_date.clone(), row);
     }
     for det in detailed_rows {
-        by_date
-            .entry(det.report_date.clone())
-            .and_modify(|existing| {
-                existing.report_type = det.report_type.clone();
-                existing.fast_money_long = det.fast_money_long;
-                existing.fast_money_short = det.fast_money_short;
-                existing.fast_money_net = det.fast_money_net;
-                existing.slow_money_long = det.slow_money_long;
-                existing.slow_money_short = det.slow_money_short;
-                existing.slow_money_net = det.slow_money_net;
-            })
-            .or_insert(det);
+        if let Some(existing) = by_date.get_mut(&det.report_date) {
+            existing.report_type = det.report_type.clone();
+            existing.fast_money_long = det.fast_money_long;
+            existing.fast_money_short = det.fast_money_short;
+            existing.fast_money_net = det.fast_money_net;
+            existing.slow_money_long = det.slow_money_long;
+            existing.slow_money_short = det.slow_money_short;
+            existing.slow_money_net = det.slow_money_net;
+        }
     }
     by_date.into_values().collect()
 }

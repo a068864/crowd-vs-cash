@@ -1863,6 +1863,28 @@ fn parses_cftc_tff_and_disaggregated_and_merges_with_legacy() {
 }
 
 #[test]
+fn cftc_detailed_only_rows_do_not_become_legacy_positioning() {
+    let detailed = CftcCotRecord {
+        contract_code: "NQ".into(),
+        report_date: "2026-12-01".into(),
+        market_name: "NASDAQ 100".into(),
+        open_interest: 1_000.0,
+        noncomm_long: 300.0,
+        noncomm_short: 100.0,
+        noncomm_net: 200.0,
+        report_type: Some("tff".into()),
+        fast_money_net: Some(200.0),
+        ..Default::default()
+    };
+
+    let merged = cftc::merge_legacy_and_detailed_cot(vec![], vec![detailed]);
+    assert!(merged.is_empty());
+    let stats = compute_cftc_cot_stats(&merged, "NQ", "NASDAQ 100");
+    assert_eq!(stats.noncomm_net_contracts, None);
+    assert_eq!(stats.fast_money_net_contracts, None);
+}
+
+#[test]
 fn parses_treasury_fiscal_data_tga_debt_and_fred_release_dates() {
     use crowd_vs_cash::sources::treasury;
 

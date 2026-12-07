@@ -108,20 +108,23 @@ foreach ($item in @('plugin.json','mcp.json','.mcp.json','.claude-plugin','gemin
 }
 $PluginDest = Join-Path $env:USERPROFILE ".gemini\config\plugins\crowd-vs-cash"
 try {
+    if (-not (Get-Command agy -ErrorAction SilentlyContinue)) {
+        throw "agy CLI was not found (install Antigravity and retry)"
+    }
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
         agy plugin install $StageDir
-        $agyExit = $LASTEXITCODE
+        $agySucceeded = $?
     } finally {
         $ErrorActionPreference = $prevPref
     }
-    if ($agyExit -ne 0) {
+    if (-not $agySucceeded) {
         if (Test-Path $PluginDest) {
             Write-Host "agy plugin install could not rename locked plugin directory; updating files in place at $PluginDest ..."
             Copy-Item (Join-Path $StageDir "*") -Destination $PluginDest -Recurse -Force
         } else {
-            throw "agy plugin install failed with exit code $agyExit (close Antigravity and retry)"
+            throw "agy plugin install failed or agy was not found (close Antigravity and retry)"
         }
     }
 } finally {
