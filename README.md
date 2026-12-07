@@ -285,6 +285,8 @@ cvc mcp
 <details>
 <summary><strong>For Developers: Architecture &amp; Schema Overview</strong></summary>
 
+![Crowd vs. Cash architecture](cvc_architecture.png)
+
 * **Single deterministic Rust binary (`cvc`)** acting as both a CLI (`clap`) and a stdio MCP server (`rmcp`, 7 tools, logs on `stderr`).
 * **Local SQLite WAL database** (`~/.crowd-vs-cash/data.db`) with `STRICT` tables, TTL HTTP cache (including FINRA holiday negative caching), Finnhub API quota ledger, and `dossier_snapshots` for longitudinal diffs (`changes_since_last_scan`).
 * **LLM-friendly schema (`cvc.ticker_dossier`)** with `#[schemars(description = ...)]` on every field, sample-guarded nullable percentiles on a unified `0..100` scale, valuation multiples & 5y percentiles, 90-day deduplicated news velocity, ApeWisdom retail chatter, issuer-verified Form 4 buckets (`10%-owner` & `10b5-1` separated), columnar `CompactTable` arrays (`columns` + `rows`), and a final `untrusted_text` block with `H#` IDs stripped of HTML and URLs.

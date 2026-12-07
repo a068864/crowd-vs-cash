@@ -285,6 +285,8 @@ cvc mcp
 <details>
 <summary><strong>開發者參考：架構與 Schema 概覽</strong></summary>
 
+![Crowd vs. Cash architecture](cvc_architecture.png)
+
 * **單一確定性 Rust 執行檔（`cvc`）：** 同時作為 CLI（`clap`）與 stdio MCP 伺服器（`rmcp`，提供 7 個工具，日誌輸出至 `stderr`）。
 * **本機 SQLite WAL 資料庫：** 位於 `~/.crowd-vs-cash/data.db`，採用 `STRICT` 資料表、具 TTL 的 HTTP 快取（包含 FINRA 假日負快取）、Finnhub API 配額帳本，以及用於縱向對比（`changes_since_last_scan`）的 `dossier_snapshots`。
 * **對 LLM 友善的 Schema（`cvc.ticker_dossier`）：** 每個欄位皆附有 `#[schemars(description = ...)]` 說明；統一 `0..100` 尺度且受樣本數保護的可空百分位；估值倍數與 5 年百分位；90 天去重新聞增速；ApeWisdom 散戶討論；經發行人驗證的 Form 4 分類（獨立拆出 `10%-owner` 與 `10b5-1`）；欄式 `CompactTable` 陣列（`columns` + `rows`）；以及末尾移除 HTML 與 URL、附帶 `H#` 編號的 `untrusted_text` 區塊。
