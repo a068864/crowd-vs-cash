@@ -2,8 +2,16 @@ use std::ffi::OsStr;
 use std::io::IsTerminal;
 
 use anstyle::{AnsiColor, Color, Effects, Style};
+use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 pub const DEFAULT_MAX_WIDTH: usize = 116;
+
+fn detect_max_width() -> usize {
+    terminal_size::terminal_size()
+        .map(|(cols, _)| (cols.0 as usize).clamp(80, DEFAULT_MAX_WIDTH))
+        .unwrap_or(DEFAULT_MAX_WIDTH)
+}
 
 /// Shared terminal styling and ANSI-safe layout configuration.
 ///
@@ -13,30 +21,49 @@ pub const DEFAULT_MAX_WIDTH: usize = 116;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     color: bool,
+    max_width: usize,
 }
 
 impl Theme {
-    /// Detect terminal color support from stdout TTY status and `NO_COLOR`.
+    /// Detect terminal color support and width from stdout TTY status, `NO_COLOR`, and terminal size.
     pub fn detect() -> Self {
         let is_tty = std::io::stdout().is_terminal();
         let no_color = std::env::var_os("NO_COLOR");
         Self {
             color: should_enable_color(is_tty, no_color.as_deref()),
+            max_width: detect_max_width(),
         }
     }
 
     /// Plain unstyled theme for tests, pipes, and `NO_COLOR`.
     pub const fn plain() -> Self {
-        Self { color: false }
+        Self {
+            color: false,
+            max_width: DEFAULT_MAX_WIDTH,
+        }
     }
 
     /// Force ANSI color output (primarily for unit tests).
     pub const fn colored() -> Self {
-        Self { color: true }
+        Self {
+            color: true,
+            max_width: DEFAULT_MAX_WIDTH,
+        }
     }
 
     pub const fn is_colored(&self) -> bool {
         self.color
+    }
+
+    pub const fn max_width(&self) -> usize {
+        self.max_width
+    }
+
+    pub fn with_max_width(self, width: usize) -> Self {
+        Self {
+            max_width: width.clamp(80, DEFAULT_MAX_WIDTH),
+            ..self
+        }
     }
 
     fn apply(&self, fg: Option<AnsiColor>, effects: Effects, text: &str) -> String {
@@ -97,11 +124,32 @@ impl Theme {
 }
 
 /// Evaluate whether color should be enabled given TTY status and `NO_COLOR`.
+/// `CLICOLOR_FORCE=1` or `FORCE_COLOR` forces color even for redirected output.
 pub fn should_enable_color(is_tty: bool, no_color: Option<&OsStr>) -> bool {
-    is_tty && no_color.is_none_or(|v| v.is_empty())
+    let clicolor_force = std::env::var_os("CLICOLOR_FORCE");
+    let force_color = std::env::var_os("FORCE_COLOR");
+    color_decision(
+        is_tty,
+        no_color,
+        clicolor_force.as_deref(),
+        force_color.as_deref(),
+    )
 }
 
-/// Compute visible display width (in Unicode scalar chars), ignoring ANSI CSI escape sequences.
+fn color_decision(
+    is_tty: bool,
+    no_color: Option<&OsStr>,
+    clicolor_force: Option<&OsStr>,
+    force_color: Option<&OsStr>,
+) -> bool {
+    let forced = [clicolor_force, force_color]
+        .into_iter()
+        .flatten()
+        .any(|v| !v.is_empty() && v != "0");
+    (is_tty || forced) && no_color.is_none_or(|v| v.is_empty())
+}
+
+/// Compute visible display width (in terminal display columns), ignoring ANSI CSI escape sequences.
 pub fn visible_width(s: &str) -> usize {
     let mut width = 0usize;
     let mut chars = s.chars().peekable();
@@ -115,7 +163,7 @@ pub fn visible_width(s: &str) -> usize {
             }
             continue;
         }
-        width += 1;
+        width += ch.width().unwrap_or(0);
     }
     width
 }
@@ -159,7 +207,7 @@ pub fn wrap_plain_text(text: &str, first_width: usize, cont_width: usize) -> Vec
     let mut current_len = 0usize;
 
     for word in trimmed.split_whitespace() {
-        let word_len = word.chars().count();
+        let word_len = word.width();
         let max_w = if lines.is_empty() {
             first_max
         } else {
@@ -266,11 +314,26 @@ mod tests {
 
     #[test]
     fn color_detection_respects_tty_and_no_color() {
-        assert!(!should_enable_color(false, None));
-        assert!(should_enable_color(true, None));
-        assert!(should_enable_color(true, Some(OsStr::new(""))));
-        assert!(!should_enable_color(true, Some(OsStr::new("1"))));
-        assert!(!should_enable_color(true, Some(OsStr::new("true"))));
+        assert!(!color_decision(false, None, None, None));
+        assert!(color_decision(true, None, None, None));
+        assert!(color_decision(true, Some(OsStr::new("")), None, None));
+        assert!(!color_decision(true, Some(OsStr::new("1")), None, None));
+        assert!(!color_decision(true, Some(OsStr::new("true")), None, None));
+    }
+
+    #[test]
+    fn forced_color_is_explicit_and_no_color_still_wins() {
+        assert!(color_decision(false, None, Some(OsStr::new("1")), None));
+        assert!(color_decision(false, None, None, Some(OsStr::new("1"))));
+        assert!(color_decision(false, None, None, Some(OsStr::new("true"))));
+        assert!(!color_decision(false, None, Some(OsStr::new("0")), None));
+        assert!(!color_decision(false, None, None, Some(OsStr::new(""))));
+        assert!(!color_decision(
+            false,
+            Some(OsStr::new("1")),
+            Some(OsStr::new("1")),
+            Some(OsStr::new("1")),
+        ));
     }
 
     #[test]
@@ -304,6 +367,24 @@ mod tests {
         }
         assert_eq!(visible_width(&t.positive("$3.48M")), 6);
         assert_eq!(visible_width(&t.danger("94th percentile")), 15);
+    }
+
+    #[test]
+    fn visible_width_counts_display_columns_not_scalars() {
+        // CJK chars are double-width, zero-width joiners/variation selectors take no column,
+        // and an ANSI-wrapped CJK string must measure the same as its plain text.
+        assert_eq!(visible_width("中国"), 4);
+        assert_eq!(visible_width("日本株"), 6);
+        assert_eq!(visible_width("🚀"), 2);
+        // shortcut: ZWJ / modifier emoji sequences still count per scalar (2 each); terminal
+        // rendering of those varies anyway — upgrade only if real tables misalign on them.
+        let t = Theme::colored();
+        assert_eq!(visible_width(&t.symbol("中国")), 4);
+        // Padding must align CJK cells with ASCII cells in the same column width.
+        assert_eq!(visible_width(&pad_right("中国", 8, |s| t.symbol(s))), 8);
+        assert_eq!(visible_width(&pad_right("ORCL", 8, |s| t.symbol(s))), 8);
+        // Words wrap by display width: a 6-column CJK word cannot share a 4-column line.
+        assert_eq!(wrap_plain_text("中国 日本", 4, 4).len(), 2);
     }
 
     #[test]
