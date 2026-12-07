@@ -49,7 +49,7 @@ You shouldn't have to guess whether a number is trustworthy. Every section carri
 * **`suspect`** — Something looks off (e.g., a broken Wikipedia link or IPO-day insider sales); the reason tells you why.
 * **`missing`** — Unavailable or unconfigured (e.g., an unresolved SEC CIK or no linked prediction markets).
 
-When you check the same stock again later, `cvc` automatically highlights **what changed since your last scan**.
+When you check the same stock again on a later date, `cvc` automatically highlights **what changed since your last scan**—and you can query stored daily changes offline anytime with `cvc diff` or `cvc scan --diff`.
 
 ---
 
@@ -129,7 +129,8 @@ CLI news sections (in `analyze` and `macro`) share one deduplicated format: `[H0
 | Command | Purpose |
 |---|---|
 | `cvc analyze <SYMBOL>` | Fetch and display a full contrarian dossier for a US stock |
-| `cvc scan` | Rank all cached watchlist tickers by an objective metric |
+| `cvc scan` | Rank all cached watchlist tickers by an objective metric (optional `--diff` triage) |
+| `cvc diff <SYMBOL>` | Compare a ticker's latest stored daily snapshot against a prior baseline offline |
 | `cvc macro` | View US macro prediction-market odds, CFTC COT positioning, FRED indicators, and macro headlines |
 | `cvc watch <add\|remove\|list>` | Manage tickers in your local SQLite watchlist |
 | `cvc search-markets <QUERY>` | Search live Polymarket and Kalshi prediction markets |
@@ -173,12 +174,27 @@ Ranks all cached watchlist tickers in a compact table showing active empirical f
 
 * `--sort-by <METRIC>` — Sort order (default: `flag_count`; alias `flag-count`). Also supports: `wiki_pct_desc`, `news_vel_desc`, `short_pct_desc`, `insider_buys_desc`, `odds_move_desc`, `analyst_buy_desc`, `analyst_buy_asc`, `pe_asc`, `fcf_yield_desc`.
 * `--limit <N>` — Maximum number of rows, from 1 to 100 (default: `25`).
-* `--json` — Output the ranked rows as JSON.
+* `--diff` — Print stored daily snapshot changes before the scan table (with `--json`, outputs `{"scan": [...], "diff": [...]}`).
+* `--since <BASELINE>` — Baseline for `--diff`: `last` (default), `7d`, `30d` (or `<N>d`), or `YYYY-MM-DD`. Requires `--diff`.
+* `--json` — Output the ranked rows (or `{scan, diff}` with `--diff`) as JSON.
 
 ```bash
 cvc scan
+cvc scan --diff --since 7d
 cvc scan --sort-by insider_buys_desc --limit 10
 cvc scan --sort-by flag-count --json
+```
+
+#### `cvc diff <SYMBOL>`
+Compares a stock's latest stored daily snapshot against an earlier baseline completely offline (read-only, no network calls). Surfaces added or cleared empirical flags, new Form 4 / 10-Q / 10-K filings, and thresholded valuation, insider, attention z-score, or prediction-market moves (`actionable`, `minor`, or `unchanged`).
+
+* `--since <BASELINE>` — Comparison baseline: `last` (default), `7d`, `30d` (or `<N>d`), or `YYYY-MM-DD`.
+* `--json` — Print the structured snapshot diff report as JSON.
+
+```bash
+cvc diff NVDA
+cvc diff NVDA --since 7d
+cvc diff NVDA --since 2026-01-01 --json
 ```
 
 #### `cvc macro`
@@ -290,8 +306,8 @@ cvc mcp
 
 ![Crowd vs. Cash architecture](cvc_architecture.png)
 
-* **Single deterministic Rust binary (`cvc`)** acting as both a CLI (`clap`) and a stdio MCP server (`rmcp`, 7 tools, logs on `stderr`).
-* **Local SQLite WAL database** (`~/.crowd-vs-cash/data.db`) with `STRICT` tables, TTL HTTP cache (including FINRA holiday negative caching), Finnhub API quota ledger, and `dossier_snapshots` for longitudinal diffs (`changes_since_last_scan`).
+* **Single deterministic Rust binary (`cvc`)** acting as both a CLI (`clap`) and a stdio MCP server (`rmcp`, 9 tools including `get_ticker_diff` and `get_watchlist_diff`, logs on `stderr`).
+* **Local SQLite WAL database** (`~/.crowd-vs-cash/data.db`) with `STRICT` tables, TTL HTTP cache (including FINRA holiday negative caching), Finnhub API quota ledger, and `ticker_snapshots` (content-hashed daily snapshots for `changes_since_last_scan`, `cvc diff`, and `cvc scan --diff`).
 * **LLM-friendly schema (`cvc.ticker_dossier`)** with `#[schemars(description = ...)]` on every field, sample-guarded nullable percentiles on a unified `0..100` scale, valuation multiples & 5y percentiles, 90-day deduplicated news velocity, ApeWisdom retail chatter, issuer-verified Form 4 buckets (`10%-owner` & `10b5-1` separated), columnar `CompactTable` arrays (`columns` + `rows`), and a final `untrusted_text` block with `H#` IDs stripped of HTML and URLs.
 * **Agent guidance files:** `skills/contrarian-scan/SKILL.md` (analytical workflow) and `rules/AGENTS.md` (data-integrity guardrails).
 
