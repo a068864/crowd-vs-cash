@@ -60,12 +60,8 @@ pub(crate) struct SearchMarketsArgs {
 pub(crate) struct LinkMarketArgs {
     /// Ticker symbol to attach the contract to (e.g. NVDA, AAPL)
     pub symbol: String,
-    /// Prediction market venue: polymarket or kalshi
-    pub venue: String,
     /// Polymarket CLOB token_id/slug or Kalshi market ticker (from search_prediction_markets)
-    pub external_id: String,
-    /// Human-readable contract title
-    pub title: String,
+    pub contract_id: String,
     /// Directional relation of a YES outcome to the ticker: bullish, bearish, or macro
     #[serde(default = "default_relation")]
     pub relation: String,
@@ -226,7 +222,7 @@ impl CvcMcpServer {
 
     #[tool(
         name = "link_prediction_market",
-        description = "Bind a Polymarket or Kalshi prediction market contract to a tracked ticker in local SQLite and capture an initial probability snapshot."
+        description = "Bind a Polymarket or Kalshi contract to a tracked ticker by contract_id (venue and title are resolved automatically) and capture an initial probability snapshot."
     )]
     async fn link_prediction_market(
         &self,
@@ -234,13 +230,7 @@ impl CvcMcpServer {
     ) -> Result<String, String> {
         let (link, snapshot, source_errors) = self
             .service
-            .link_prediction_market(
-                &args.symbol,
-                &args.venue,
-                &args.external_id,
-                &args.title,
-                &args.relation,
-            )
+            .link_prediction_market(&args.symbol, &args.contract_id, &args.relation)
             .await
             .map_err(|e| e.to_string())?;
         serde_json::to_string(&serde_json::json!({
@@ -512,24 +502,20 @@ mod tests {
         assert!(sort_err.contains("unsupported sort_by"));
 
         // link_prediction_market validation errors (no network hit)
-        let bad_venue = server
+        let bad_id = server
             .link_prediction_market(Parameters(LinkMarketArgs {
                 symbol: "NVDA".into(),
-                venue: "manifold".into(),
-                external_id: "123".into(),
-                title: "Test".into(),
+                contract_id: "bad id!".into(),
                 relation: "bullish".into(),
             }))
             .await
             .unwrap_err();
-        assert!(bad_venue.contains("unsupported venue"));
+        assert!(bad_id.contains("contract_id"));
 
         let bad_rel = server
             .link_prediction_market(Parameters(LinkMarketArgs {
                 symbol: "NVDA".into(),
-                venue: "kalshi".into(),
-                external_id: "KX1".into(),
-                title: "Test".into(),
+                contract_id: "KX1".into(),
                 relation: "neutral".into(),
             }))
             .await

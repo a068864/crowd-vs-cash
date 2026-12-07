@@ -307,7 +307,16 @@ pub async fn fetch_market_quote(
         }
     };
 
+    let title = mkt
+        .title
+        .clone()
+        .or_else(|| mkt.subtitle.clone())
+        .or_else(|| mkt.yes_sub_title.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     Ok(MarketQuote {
+        title,
         yes_prob,
         volume_usd: extract_kalshi_volume(&mkt),
         spread,

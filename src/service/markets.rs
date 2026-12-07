@@ -453,9 +453,7 @@ impl CvcService {
     pub async fn link_prediction_market(
         &self,
         raw_symbol: &str,
-        venue: &str,
-        external_id: &str,
-        title: &str,
+        contract_id: &str,
         relation: &str,
     ) -> Result<(
         EventLinkRecord,
@@ -463,12 +461,6 @@ impl CvcService {
         Vec<SourceErrorRecord>,
     )> {
         let symbol = normalize_symbol(raw_symbol)?;
-        let venue_clean = venue.trim().to_lowercase();
-        if !matches!(venue_clean.as_str(), "polymarket" | "kalshi") {
-            return Err(CvcError::InvalidArg(format!(
-                "unsupported venue '{venue}'; expected polymarket or kalshi"
-            )));
-        }
         let rel_clean = relation.trim().to_lowercase();
         if !matches!(rel_clean.as_str(), "bullish" | "bearish" | "macro") {
             return Err(CvcError::InvalidArg(format!(
@@ -476,28 +468,21 @@ impl CvcService {
             )));
         }
 
-        let external_id = validate_external_id(external_id)?;
-        let initial_quote = match venue_clean.as_str() {
-            "polymarket" => {
-                polymarket::fetch_market_quote(&self.clients, &self.db, external_id, true).await?
-            }
-            "kalshi" => {
-                kalshi::fetch_market_quote(&self.clients, &self.db, external_id, true).await?
-            }
-            _ => unreachable!("venue validated above"),
-        };
+        let contract_id = validate_contract_id(contract_id)?;
+        let (venue, initial_quote) = self.resolve_contract_quote(contract_id).await?;
 
         if self.db.get_ticker(&symbol).await?.is_none() {
             self.add_or_update_ticker(&symbol, None).await?;
         }
 
-        let clean_title = clean_snippet(title.trim(), 220);
+        let raw_title = initial_quote.title.as_deref().unwrap_or(contract_id).trim();
+        let clean_title = clean_snippet(if raw_title.is_empty() { contract_id } else { raw_title }, 220);
         let link = self
             .db
             .upsert_event_link(
                 &symbol,
-                &venue_clean,
-                external_id,
+                venue,
+                contract_id,
                 &clean_title,
                 &rel_clean,
                 initial_quote.url.as_deref(),
@@ -511,6 +496,51 @@ impl CvcService {
         );
 
         Ok((link, stats, errors))
+    }
+
+    async fn resolve_contract_quote(&self, contract_id: &str) -> Result<(&'static str, MarketQuote)> {
+        if contract_id.chars().all(|c| c.is_ascii_digit()) {
+            let quote = polymarket::fetch_market_quote(&self.clients, &self.db, contract_id, true)
+                .await?;
+            return Ok(("polymarket", quote));
+        }
+
+        let prefer_polymarket = contract_id.chars().any(|c| c.is_ascii_lowercase());
+        if prefer_polymarket {
+            match polymarket::fetch_market_quote(&self.clients, &self.db, contract_id, true).await {
+                Ok(quote) => Ok(("polymarket", quote)),
+                Err(poly_err) => {
+                    match kalshi::fetch_market_quote(&self.clients, &self.db, contract_id, true)
+                        .await
+                    {
+                        Ok(quote) => Ok(("kalshi", quote)),
+                        Err(kalshi_err) => Err(CvcError::source(
+                            "prediction_markets",
+                            format!(
+                                "unable to resolve contract '{contract_id}' on Polymarket or Kalshi ({poly_err}; {kalshi_err})"
+                            ),
+                        )),
+                    }
+                }
+            }
+        } else {
+            match kalshi::fetch_market_quote(&self.clients, &self.db, contract_id, true).await {
+                Ok(quote) => Ok(("kalshi", quote)),
+                Err(kalshi_err) => {
+                    match polymarket::fetch_market_quote(&self.clients, &self.db, contract_id, true)
+                        .await
+                    {
+                        Ok(quote) => Ok(("polymarket", quote)),
+                        Err(poly_err) => Err(CvcError::source(
+                            "prediction_markets",
+                            format!(
+                                "unable to resolve contract '{contract_id}' on Kalshi or Polymarket ({kalshi_err}; {poly_err})"
+                            ),
+                        )),
+                    }
+                }
+            }
+        }
     }
 
     async fn persist_quote_snapshot(
@@ -668,7 +698,7 @@ fn find_snapshot_delta_pp(
         .map(|s| round2((latest.yes_prob - s.yes_prob) * 100.0))
 }
 
-fn validate_external_id(raw: &str) -> Result<&str> {
+fn validate_contract_id(raw: &str) -> Result<&str> {
     let value = raw.trim();
     if value.is_empty()
         || value.len() > 128
@@ -677,7 +707,7 @@ fn validate_external_id(raw: &str) -> Result<&str> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
         return Err(CvcError::InvalidArg(
-            "external_id must be 1-128 ASCII alphanumeric, '-', '_' or '.' characters".into(),
+            "contract_id must be 1-128 ASCII alphanumeric, '-', '_' or '.' characters".into(),
         ));
     }
     Ok(value)
@@ -847,7 +877,7 @@ fn market_matches_filters(
 mod tests {
     use super::{
         MarketSearchOptions, find_snapshot_delta_pp, rank_and_dedupe_candidates_by,
-        validate_external_id,
+        validate_contract_id,
     };
     use crate::db::repo::PredictionSnapshotRecord;
     use crate::sources::polymarket::{MarketSignals, PredictionMarketCandidate};
@@ -875,14 +905,14 @@ mod tests {
     }
 
     #[test]
-    fn external_ids_reject_url_injection_and_accept_valid_contract_ids() {
+    fn contract_ids_reject_url_injection_and_accept_valid_contract_ids() {
         for valid in [
             "KX-FED_26DEC",
             "KXFED-26DEC-T4.25",
             "fed-rate-cut-dec",
             "1234567890",
         ] {
-            assert_eq!(validate_external_id(valid).unwrap(), valid);
+            assert_eq!(validate_contract_id(valid).unwrap(), valid);
         }
         for invalid in [
             "",
@@ -894,11 +924,11 @@ mod tests {
             "x\0",
         ] {
             assert!(
-                validate_external_id(invalid).is_err(),
+                validate_contract_id(invalid).is_err(),
                 "accepted {invalid:?}"
             );
         }
-        assert!(validate_external_id(&"x".repeat(129)).is_err());
+        assert!(validate_contract_id(&"x".repeat(129)).is_err());
     }
 
     #[test]
