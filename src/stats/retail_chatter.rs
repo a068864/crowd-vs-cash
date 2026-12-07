@@ -120,7 +120,13 @@ pub fn compute_retail_chatter_stats(
     let sample_days = window_dates.len();
     let mentions_series: Vec<f64> = window_dates
         .iter()
-        .map(|d| by_date.get(d).and_then(|r| r.mentions_24h).unwrap_or(0).max(0) as f64)
+        .map(|d| {
+            by_date
+                .get(d)
+                .and_then(|r| r.mentions_24h)
+                .unwrap_or(0)
+                .max(0) as f64
+        })
         .collect();
     let has_any_mentions = mentions_series.iter().any(|&m| m > 0.0);
 

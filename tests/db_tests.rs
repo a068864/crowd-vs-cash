@@ -885,7 +885,12 @@ async fn delete_ticker_removes_non_fk_chatter_and_eps_rows_alongside_cascaded_ta
             .len(),
         1
     );
-    assert!(db.cache_get("test:nvda:keep", false).await.unwrap().is_some());
+    assert!(
+        db.cache_get("test:nvda:keep", false)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]

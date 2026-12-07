@@ -94,13 +94,9 @@ pub fn compute_hy_ig_spread_series(
     hy_oas: &[MacroSeriesObservationRecord],
     ig_oas: &[MacroSeriesObservationRecord],
 ) -> Vec<MacroSeriesObservationRecord> {
-    align_pair_observations(
-        DERIVED_HY_IG_SPREAD_SPEC.id,
-        hy_oas,
-        ig_oas,
-        3,
-        |hy, ig| round2(hy - ig),
-    )
+    align_pair_observations(DERIVED_HY_IG_SPREAD_SPEC.id, hy_oas, ig_oas, 3, |hy, ig| {
+        round2(hy - ig)
+    })
 }
 
 /// Computes the SOFR-IORB overnight funding stress spread `(SOFR - IORB) * 100` in basis points.
@@ -108,13 +104,9 @@ pub fn compute_sofr_iorb_spread_series(
     sofr: &[MacroSeriesObservationRecord],
     iorb: &[MacroSeriesObservationRecord],
 ) -> Vec<MacroSeriesObservationRecord> {
-    align_pair_observations(
-        DERIVED_SOFR_IORB_SPEC.id,
-        sofr,
-        iorb,
-        3,
-        |s, i| round2((s - i) * 100.0),
-    )
+    align_pair_observations(DERIVED_SOFR_IORB_SPEC.id, sofr, iorb, 3, |s, i| {
+        round2((s - i) * 100.0)
+    })
 }
 
 /// Computes the VIX / VIX3M volatility term-structure ratio (`VIXCLS / VIX3M`).
@@ -123,19 +115,13 @@ pub fn compute_vix_vix3m_ratio_series(
     vix: &[MacroSeriesObservationRecord],
     vix3m: &[MacroSeriesObservationRecord],
 ) -> Vec<MacroSeriesObservationRecord> {
-    align_pair_observations(
-        DERIVED_VIX_VIX3M_SPEC.id,
-        vix,
-        vix3m,
-        3,
-        |spot, three_m| {
-            if three_m > 0.0 {
-                (spot / three_m * 1000.0).round() / 1000.0
-            } else {
-                f64::NAN
-            }
-        },
-    )
+    align_pair_observations(DERIVED_VIX_VIX3M_SPEC.id, vix, vix3m, 3, |spot, three_m| {
+        if three_m > 0.0 {
+            (spot / three_m * 1000.0).round() / 1000.0
+        } else {
+            f64::NAN
+        }
+    })
 }
 
 fn align_pair_observations<F>(
@@ -194,7 +180,11 @@ fn parse_sorted_observations(rows: &[MacroSeriesObservationRecord]) -> Vec<(Naiv
     pts
 }
 
-fn latest_on_or_before(pts: &[(NaiveDate, f64)], target: NaiveDate, max_lag_days: i64) -> Option<f64> {
+fn latest_on_or_before(
+    pts: &[(NaiveDate, f64)],
+    target: NaiveDate,
+    max_lag_days: i64,
+) -> Option<f64> {
     let floor = target - Duration::days(max_lag_days);
     pts.iter()
         .rev()
@@ -311,11 +301,15 @@ pub struct CopperGoldMetric {
     #[schemars(description = "CFTC Gold 52-week positioning percentile (0..100).")]
     pub gold_percentile_52w: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Optional Copper/Gold spot price ratio when price series are available.")]
+    #[schemars(
+        description = "Optional Copper/Gold spot price ratio when price series are available."
+    )]
     pub price_ratio: Option<f64>,
     #[schemars(description = "Objective stance: growth_favored, fear_favored, or balanced.")]
     pub stance: String,
-    #[schemars(description = "Factual one-line summary of the Copper vs. Gold growth/fear signal.")]
+    #[schemars(
+        description = "Factual one-line summary of the Copper vs. Gold growth/fear signal."
+    )]
     pub summary: String,
 }
 
@@ -543,13 +537,17 @@ pub fn compute_macro_historical_diff(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[schemars(description = "Next scheduled US macro economic catalyst date (FOMC, CPI, NFP, or PCE).")]
+#[schemars(
+    description = "Next scheduled US macro economic catalyst date (FOMC, CPI, NFP, or PCE)."
+)]
 pub struct MacroCatalystDate {
     pub event: String,
     pub description: String,
     pub date: String,
     pub days_away: i64,
-    #[schemars(description = "Origin of schedule date: 'fred', 'fomc_schedule', or 'estimated_schedule'.")]
+    #[schemars(
+        description = "Origin of schedule date: 'fred', 'fomc_schedule', or 'estimated_schedule'."
+    )]
     pub source: String,
 }
 
@@ -570,10 +568,15 @@ pub fn build_upcoming_macro_catalysts(
         source: fomc_source.to_string(),
     });
 
-    let specs: &[(&str, &str, fn(NaiveDate) -> NaiveDate)] = &[
+    type EventSpec = (&'static str, &'static str, fn(NaiveDate) -> NaiveDate);
+    let specs: &[EventSpec] = &[
         ("CPI", "Consumer Price Index", next_estimated_cpi_date),
         ("NFP", "Employment Situation (NFP)", next_estimated_nfp_date),
-        ("PCE", "Personal Income & Outlays (PCE)", next_estimated_pce_date),
+        (
+            "PCE",
+            "Personal Income & Outlays (PCE)",
+            next_estimated_pce_date,
+        ),
     ];
 
     for (event, desc, fallback_fn) in specs {

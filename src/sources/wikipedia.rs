@@ -173,7 +173,10 @@ pub fn parse_corporate_wiki_slug_json(body: &str) -> Result<Option<String>> {
             1
         }
     });
-    Ok(corporate_titles.into_iter().next().map(|t| t.replace(' ', "_")))
+    Ok(corporate_titles
+        .into_iter()
+        .next()
+        .map(|t| t.replace(' ', "_")))
 }
 
 /// Pure check on a MediaWiki `action=query&redirects=1&prop=description&formatversion=2` response:

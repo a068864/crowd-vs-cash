@@ -199,7 +199,10 @@ pub fn compute_news_velocity_stats(
     // Stage 1-4: ±48h story clustering with canonical URL + wire stripping + containment/Jaccard
     let mut clusters: Vec<StoryCluster> = Vec::new();
     for r in &filtered {
-        let canon_url = r.url.as_deref().and_then(crate::sources::canonicalize_news_url);
+        let canon_url = r
+            .url
+            .as_deref()
+            .and_then(crate::sources::canonicalize_news_url);
         let pub_name = extract_publisher_name(&r.title_or_text, &r.source);
         let (norm_text, tokens) = crate::sources::normalize_headline_tokens(
             &r.title_or_text,
@@ -371,11 +374,7 @@ pub fn compute_news_velocity_stats(
 
     let median_90d = median(&baseline_3d).unwrap_or(0.0);
     let zero_blocks = baseline_3d.iter().filter(|&&v| v == 0.0).count();
-    let nonzero_blocks: Vec<f64> = baseline_3d
-        .iter()
-        .copied()
-        .filter(|&v| v > 0.0)
-        .collect();
+    let nonzero_blocks: Vec<f64> = baseline_3d.iter().copied().filter(|&v| v > 0.0).collect();
     let nonzero_mean = if nonzero_blocks.is_empty() {
         0.0
     } else {
@@ -715,8 +714,7 @@ fn contains_any_word(haystack: &str, patterns: &[&str]) -> bool {
         haystack.match_indices(pat).any(|(start, _)| {
             let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
             let end = start + pat.len();
-            let right_ok =
-                prefix_only || end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            let right_ok = prefix_only || end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
             left_ok && right_ok
         })
     })
@@ -947,7 +945,8 @@ pub fn compute_macro_news_velocity(
     let sample_days = (((now_ts - earliest_ts).max(0)) / 86_400 + 1) as usize;
     let recent_cutoff = now_ts - 3 * 86_400;
     let baseline_start = recent_cutoff - 30 * 86_400;
-    let baseline_days = (((recent_cutoff - earliest_ts.max(baseline_start)).max(0)) as f64 / 86_400.0)
+    let baseline_days = (((recent_cutoff - earliest_ts.max(baseline_start)).max(0)) as f64
+        / 86_400.0)
         .clamp(0.0, 30.0);
 
     let total_clusters_3d = clusters

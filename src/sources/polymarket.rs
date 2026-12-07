@@ -240,10 +240,10 @@ pub fn is_high_signal_macro_market(item: &PredictionMarketCandidate, now_ts: i64
         if days > MACRO_MAX_EXPIRY_DAYS {
             return false;
         }
-    } else if let Some(days) = item.signals.days_to_close {
-        if days > MACRO_MAX_EXPIRY_DAYS {
-            return false;
-        }
+    } else if let Some(days) = item.signals.days_to_close
+        && days > MACRO_MAX_EXPIRY_DAYS
+    {
+        return false;
     }
     true
 }

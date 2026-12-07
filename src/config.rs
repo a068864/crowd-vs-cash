@@ -181,7 +181,10 @@ mod tests {
             config.all_news_sources(),
             &["finnhub", "yahoo", "seeking_alpha", "google_news"]
         );
-        assert_eq!(config.macro_news_sources(), &["seeking_alpha", "google_news"]);
+        assert_eq!(
+            config.macro_news_sources(),
+            &["seeking_alpha", "google_news"]
+        );
         assert!(!config.active_optional_sources().contains(&"seeking_alpha"));
     }
 }

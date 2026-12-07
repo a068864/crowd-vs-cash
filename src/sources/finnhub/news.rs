@@ -197,8 +197,14 @@ mod tests {
         let w2 = build_news_windows(d2);
 
         // First window is the current partial half-month and starts newest-first.
-        assert_eq!(w1[0], (NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), d1, true));
-        assert_eq!(w2[0], (NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), d2, true));
+        assert_eq!(
+            w1[0],
+            (NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), d1, true)
+        );
+        assert_eq!(
+            w2[0],
+            (NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), d2, true)
+        );
         // Closed historical buckets remain identical across consecutive days.
         assert_eq!(&w1[1..], &w2[1..]);
         assert!(!w1[1].2);

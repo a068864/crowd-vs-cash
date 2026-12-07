@@ -42,9 +42,7 @@ pub use markets::{
     compute_implied_fed_path, compute_implied_fed_path_as_of, compute_prediction_markets_stats,
     merge_cross_venue_macro_markets,
 };
-pub use math::{
-    empirical_percentile, mean, median, rolling_dated_means, round2, round4,
-};
+pub use math::{empirical_percentile, mean, median, rolling_dated_means, round2, round4};
 pub use news_velocity::{
     EventBreakdown3d, MacroNarrativeSurge, MacroNewsVelocityStats, NewsVelocityStats,
     classify_headline_event_type, compute_macro_news_velocity, compute_news_velocity_stats,

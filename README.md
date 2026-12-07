@@ -185,6 +185,9 @@ cvc scan --sort-by flag-count --json
 Displays high-volume US macro probabilities from Polymarket and Kalshi alongside CFTC Commitment of Traders (COT) speculative positioning (net contracts, % of open interest, 4-week change, and 52-week percentile), macro headlines (Google News and Seeking Alpha market news), and regime synthesis. With `FRED_API_KEY` configured, it also shows nine rates, credit, inflation, labor, financial-conditions, and liquidity series with recent changes and 52-week percentiles; without the key, FRED is skipped with a non-fatal warning.
 
 * `--refresh` — Force a fresh fetch instead of reading from cache.
+* `--diff <WINDOW>` — Compare against a previous snapshot: `7d` or `30d`.
+* `--section <SECTION>` — Show only one section: `odds`, `cot`, `fred`, `news`, or `flags`.
+* `--compact` — Show only the Regime/Divergence Banner and extreme flags.
 * `--urls` / `--no-urls` — Show or omit prediction-market URLs in human-readable output (omitted by default).
 * `--json` — Output the full macro report as JSON.
 

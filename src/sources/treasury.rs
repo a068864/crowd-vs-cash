@@ -79,7 +79,13 @@ pub async fn fetch_daily_tga_with_base(
             db,
             &clients.default_http,
             Some(&clients.cftc_limiter),
-            FetchSpec::new("treasury", cache_key, &url, TTL_TREASURY_SECS, force_refresh),
+            FetchSpec::new(
+                "treasury",
+                cache_key,
+                &url,
+                TTL_TREASURY_SECS,
+                force_refresh,
+            ),
             |body| parse_treasury_tga_json(body, now_ts),
         )
         .await?;
@@ -116,7 +122,13 @@ pub async fn fetch_daily_public_debt_with_base(
             db,
             &clients.default_http,
             Some(&clients.cftc_limiter),
-            FetchSpec::new("treasury", cache_key, &url, TTL_TREASURY_SECS, force_refresh),
+            FetchSpec::new(
+                "treasury",
+                cache_key,
+                &url,
+                TTL_TREASURY_SECS,
+                force_refresh,
+            ),
             |body| parse_treasury_debt_json(body, now_ts),
         )
         .await?;
@@ -149,9 +161,9 @@ pub fn parse_treasury_tga_json(
         let low = acct.to_ascii_lowercase();
         let is_tga_closing = low.contains("tga") && low.contains("closing")
             || low.contains("treasury general account") && low.contains("closing");
-        let is_tga_legacy =
-            (low.contains("treasury general account") || low.contains("federal reserve account"))
-                && !low.contains("opening");
+        let is_tga_legacy = (low.contains("treasury general account")
+            || low.contains("federal reserve account"))
+            && !low.contains("opening");
 
         if !is_tga_closing && !is_tga_legacy {
             continue;
@@ -200,8 +212,8 @@ pub fn parse_treasury_debt_json(
         let Ok(date) = NaiveDate::parse_from_str(date_raw.trim(), "%Y-%m-%d") else {
             continue;
         };
-        let Some(usd) =
-            parse_currency_str(row.tot_pub_debt_out_amt.as_deref()).filter(|v| v.is_finite() && *v > 0.0)
+        let Some(usd) = parse_currency_str(row.tot_pub_debt_out_amt.as_deref())
+            .filter(|v| v.is_finite() && *v > 0.0)
         else {
             continue;
         };

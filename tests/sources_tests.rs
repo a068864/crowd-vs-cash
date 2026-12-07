@@ -876,8 +876,14 @@ fn macro_cftc_registry_contains_the_twelve_verified_contracts() {
             "085692", "239742", "209742", "134741",
         ]
     );
-    assert_eq!(cftc::detailed_report_kind("209742"), cftc::CftcDetailedKind::Tff);
-    assert_eq!(cftc::detailed_report_kind("134741"), cftc::CftcDetailedKind::Tff);
+    assert_eq!(
+        cftc::detailed_report_kind("209742"),
+        cftc::CftcDetailedKind::Tff
+    );
+    assert_eq!(
+        cftc::detailed_report_kind("134741"),
+        cftc::CftcDetailedKind::Tff
+    );
     assert!(fred::MACRO_FRED_SERIES.iter().any(|s| s.id == "CCSA"));
     assert!(fred::MACRO_FRED_SERIES.iter().any(|s| s.id == "VIX3M"));
 
@@ -1029,7 +1035,13 @@ async fn cached_get_retries_5xx_and_429_then_serves_cached_body() {
     assert!(!cached);
 
     let (body, cached) = clients
-        .cached_get(&db, &client, None, fetch(false), |body| Ok(body.to_string()))
+        .cached_get(
+            &db,
+            &client,
+            None,
+            fetch(false),
+            |body| Ok(body.to_string()),
+        )
         .await
         .unwrap();
     assert_eq!(body, "[]");
@@ -1391,8 +1403,16 @@ fn form4_amendment_supersedes_share_count_correction_without_dropping_other_tran
         make("acc-amend", 0, "2026-11-14", 1_000.0, 50.0, true),
     ]);
     assert_eq!(deduped.len(), 2);
-    assert!(deduped.iter().any(|t| t.is_amendment && (t.shares - 1_000.0).abs() < 1e-6));
-    assert!(deduped.iter().any(|t| !t.is_amendment && (t.price - 52.0).abs() < 1e-6));
+    assert!(
+        deduped
+            .iter()
+            .any(|t| t.is_amendment && (t.shares - 1_000.0).abs() < 1e-6)
+    );
+    assert!(
+        deduped
+            .iter()
+            .any(|t| !t.is_amendment && (t.price - 52.0).abs() < 1e-6)
+    );
 
     // Single-tranche Form 4: 4/A correcting both shares and price supersedes original cleanly.
     let deduped_both = edgar::dedup_form4_transactions(vec![
@@ -1421,7 +1441,10 @@ fn rss_parser_ignores_namespaced_and_nested_tags_inside_item() {
     let items = crowd_vs_cash::sources::social::parse_rss_feed(xml, "ACME", "yahoo", "yahoo", 10);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].title_or_text, "Acme posts Q4 results");
-    assert_eq!(items[0].url.as_deref(), Some("https://news.example/acme-q4"));
+    assert_eq!(
+        items[0].url.as_deref(),
+        Some("https://news.example/acme-q4")
+    );
 }
 
 #[test]
@@ -1788,8 +1811,8 @@ DATE,OPEN,HIGH,LOW,CLOSE
     let fetched_on_dec_6 = chrono::DateTime::parse_from_rfc3339("2026-12-06T15:00:00Z")
         .unwrap()
         .timestamp();
-    let hy_rows = fred::parse_fred_observations_json(fred_json, "BAMLH0A0HYM2", fetched_on_dec_6)
-        .unwrap();
+    let hy_rows =
+        fred::parse_fred_observations_json(fred_json, "BAMLH0A0HYM2", fetched_on_dec_6).unwrap();
     let hy_spec = fred::MACRO_FRED_SERIES
         .iter()
         .find(|s| s.id == "BAMLH0A0HYM2")
@@ -2059,7 +2082,11 @@ fn finnhub_series_prefers_quarterly_pe_ttm_and_ev_ebitda_ttm_over_annual() {
         .expect("should parse valuation record");
     let series: finnhub::FinnhubMetricSeries =
         serde_json::from_str(rec.series_json.as_deref().unwrap()).unwrap();
-    assert_eq!(series.pe.len(), 6, "should pick quarterly peTTM over annual pe");
+    assert_eq!(
+        series.pe.len(),
+        6,
+        "should pick quarterly peTTM over annual pe"
+    );
     assert_eq!(series.pe[0].0, "2026-09-30");
     assert_eq!(
         series.ev_ebitda.len(),
@@ -2181,7 +2208,8 @@ fn headline_relevance_filter_drops_off_topic_rss_and_handles_brands_and_short_ti
     <pubDate>Sun, 06 Dec 2026 10:00:00 GMT</pubDate>
   </item>
 </channel></rss>"#;
-    let kept = social::parse_rss_feed_filtered(rss, "GOOG", "yahoo", "yahoo_rss", Some("Alphabet"), 1);
+    let kept =
+        social::parse_rss_feed_filtered(rss, "GOOG", "yahoo", "yahoo_rss", Some("Alphabet"), 1);
     assert_eq!(kept.len(), 1);
     assert!(kept[0].title_or_text.contains("Alphabet"));
 }

@@ -7,7 +7,8 @@ use serde::Deserialize;
 use crate::db::Db;
 use crate::error::{CvcError, Result};
 use crate::sources::polymarket::{
-    MACRO_MARKETS_PER_CATEGORY, MarketQuote, MarketSignals, PredictionMarketCandidate, days_to_close,
+    MACRO_MARKETS_PER_CATEGORY, MarketQuote, MarketSignals, PredictionMarketCandidate,
+    days_to_close,
 };
 use crate::sources::{SourceClients, collect_macro_category_markets, parse_source_json};
 
@@ -290,7 +291,11 @@ pub async fn fetch_market_quote(
                     "candlesticks response is missing its candlesticks array",
                 )
             })?;
-            Ok(compute_kalshi_candle_deltas(&candlesticks, delta_ref, now_sec))
+            Ok(compute_kalshi_candle_deltas(
+                &candlesticks,
+                delta_ref,
+                now_sec,
+            ))
         },
     )
     .await
@@ -618,7 +623,11 @@ pub fn parse_kalshi_candle_deltas(
             return (None, None, None);
         }
     };
-    compute_kalshi_candle_deltas(parsed.candlesticks.as_deref().unwrap_or(&[]), current_prob, now_sec)
+    compute_kalshi_candle_deltas(
+        parsed.candlesticks.as_deref().unwrap_or(&[]),
+        current_prob,
+        now_sec,
+    )
 }
 
 fn compute_kalshi_candle_deltas(

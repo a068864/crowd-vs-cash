@@ -212,7 +212,15 @@ where
             continue;
         }
         let matched = clusters.iter_mut().find(|c| {
-            is_duplicate_headline(&c.norm, &c.tokens, &norm, &tokens, jaccard_threshold, 3, None)
+            is_duplicate_headline(
+                &c.norm,
+                &c.tokens,
+                &norm,
+                &tokens,
+                jaccard_threshold,
+                3,
+                None,
+            )
         });
         if let Some(cluster) = matched {
             if ts > cluster.latest_ts {
@@ -1025,9 +1033,11 @@ pub fn headline_matches_ticker(headline: &str, symbol: &str, company_name: Optio
         .filter(|t| !LEGAL_ONLY.contains(t))
         .collect();
     if phrase_tokens.len() >= 2 {
-        return lower_words
-            .windows(phrase_tokens.len())
-            .any(|win| win.iter().map(String::as_str).eq(phrase_tokens.iter().copied()));
+        return lower_words.windows(phrase_tokens.len()).any(|win| {
+            win.iter()
+                .map(String::as_str)
+                .eq(phrase_tokens.iter().copied())
+        });
     }
 
     false

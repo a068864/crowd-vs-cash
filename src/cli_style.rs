@@ -44,9 +44,7 @@ impl Theme {
             return text.to_string();
         }
         // Type-enforced 16-color ANSI constraint: only `AnsiColor` (never 256-color or RGB).
-        let style = Style::new()
-            .fg_color(fg.map(Color::Ansi))
-            .effects(effects);
+        let style = Style::new().fg_color(fg.map(Color::Ansi)).effects(effects);
         format!("{style}{text}{style:#}")
     }
 
@@ -162,7 +160,11 @@ pub fn wrap_plain_text(text: &str, first_width: usize, cont_width: usize) -> Vec
 
     for word in trimmed.split_whitespace() {
         let word_len = word.chars().count();
-        let max_w = if lines.is_empty() { first_max } else { cont_max };
+        let max_w = if lines.is_empty() {
+            first_max
+        } else {
+            cont_max
+        };
         if current.is_empty() {
             current.push_str(word);
             current_len = word_len;
@@ -350,8 +352,14 @@ mod tests {
         ];
 
         for sample in &samples {
-            assert!(!sample.contains("38;5;") && !sample.contains("48;5;"), "unexpected 256-color in {sample:?}");
-            assert!(!sample.contains("38;2;") && !sample.contains("48;2;"), "unexpected truecolor in {sample:?}");
+            assert!(
+                !sample.contains("38;5;") && !sample.contains("48;5;"),
+                "unexpected 256-color in {sample:?}"
+            );
+            assert!(
+                !sample.contains("38;2;") && !sample.contains("48;2;"),
+                "unexpected truecolor in {sample:?}"
+            );
 
             let mut rest = sample.as_str();
             while let Some(idx) = rest.find("\x1b[") {
@@ -360,7 +368,8 @@ mod tests {
                 let params = &after[..end];
                 for code_str in params.split(';').filter(|p| !p.is_empty()) {
                     let code: u16 = code_str.parse().expect("numeric SGR code");
-                    let allowed = matches!(code, 0 | 1 | 2 | 30..=37 | 40..=47 | 90..=97 | 100..=107);
+                    let allowed =
+                        matches!(code, 0 | 1 | 2 | 30..=37 | 40..=47 | 90..=97 | 100..=107);
                     assert!(allowed, "non-16-color SGR code {code} in {sample:?}");
                 }
                 rest = &after[end + 1..];
@@ -380,7 +389,11 @@ mod tests {
         let lines = wrap_styled_items(&items, "; ", "  └─ ", "     ", 100);
         assert!(lines.len() >= 2);
         for line in &lines {
-            assert!(visible_width(line) <= 100, "visible width exceeded: {}", visible_width(line));
+            assert!(
+                visible_width(line) <= 100,
+                "visible width exceeded: {}",
+                visible_width(line)
+            );
             assert_eq!(
                 line.matches("\x1b[0m").count(),
                 line.matches("\x1b[").count() / 2,
@@ -395,9 +408,17 @@ mod tests {
         ];
         let pipe_lines = wrap_styled_items(&pipe_items, "  |  ", "  ", "  ", 48);
         assert_eq!(pipe_lines.len(), 2);
-        assert!(!pipe_lines[0].ends_with('|'), "dangling pipe: {:?}", pipe_lines[0]);
+        assert!(
+            !pipe_lines[0].ends_with('|'),
+            "dangling pipe: {:?}",
+            pipe_lines[0]
+        );
         for line in &pipe_lines {
-            assert!(visible_width(line) <= 48, "pipe line overflow: {}", visible_width(line));
+            assert!(
+                visible_width(line) <= 48,
+                "pipe line overflow: {}",
+                visible_width(line)
+            );
         }
     }
 }

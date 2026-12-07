@@ -543,7 +543,9 @@ fn canonicalize_publisher(raw: &str) -> (String, bool) {
     if words.is_empty() {
         return (String::new(), false);
     }
-    const MINOR_WORDS: &[&str] = &["a", "an", "and", "at", "by", "for", "in", "of", "on", "or", "the", "to"];
+    const MINOR_WORDS: &[&str] = &[
+        "a", "an", "and", "at", "by", "for", "in", "of", "on", "or", "the", "to",
+    ];
     let formatted = words
         .into_iter()
         .enumerate()
@@ -580,8 +582,18 @@ fn canonicalize_publisher(raw: &str) -> (String, bool) {
 
 pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) -> String {
     let mut out = String::new();
-    writeln!(out, "{}", theme.header(&format!("{} ({})", d.name, d.symbol))).unwrap();
-    writeln!(out, "{}", theme.muted(&format!("As of {}", fmt_timestamp(&d.as_of_utc)))).unwrap();
+    writeln!(
+        out,
+        "{}",
+        theme.header(&format!("{} ({})", d.name, d.symbol))
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{}",
+        theme.muted(&format!("As of {}", fmt_timestamp(&d.as_of_utc)))
+    )
+    .unwrap();
     append_data_status(&mut out, &d.source_errors, theme);
     writeln!(out, "{}", theme.divider(78)).unwrap();
 
@@ -592,10 +604,38 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         theme.muted("— factual indicators, not a recommendation")
     )
     .unwrap();
-    kv_line(&mut out, "  ", 18, "Crowd attention", &attention_signal(d, theme), theme);
-    kv_line(&mut out, "  ", 18, "Positioning", &positioning_signal(d, theme), theme);
-    kv_line(&mut out, "  ", 18, "Cash / insiders", &insider_signal(d, theme), theme);
-    kv_line(&mut out, "  ", 18, "Valuation", &valuation_signal(d, theme), theme);
+    kv_line(
+        &mut out,
+        "  ",
+        18,
+        "Crowd attention",
+        &attention_signal(d, theme),
+        theme,
+    );
+    kv_line(
+        &mut out,
+        "  ",
+        18,
+        "Positioning",
+        &positioning_signal(d, theme),
+        theme,
+    );
+    kv_line(
+        &mut out,
+        "  ",
+        18,
+        "Cash / insiders",
+        &insider_signal(d, theme),
+        theme,
+    );
+    kv_line(
+        &mut out,
+        "  ",
+        18,
+        "Valuation",
+        &valuation_signal(d, theme),
+        theme,
+    );
 
     if !d.empirical_flags.is_empty() {
         writeln!(out, "\n{}", theme.header("SIGNAL DETAILS")).unwrap();
@@ -612,13 +652,23 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
     append_market_quote(&mut out, &d.market_context.quote, theme);
 
     let v = &d.market_context.valuation;
-    append_section_header(&mut out, "VALUATION", Some(v.status), v.as_of.as_deref(), theme);
+    append_section_header(
+        &mut out,
+        "VALUATION",
+        Some(v.status),
+        v.as_of.as_deref(),
+        theme,
+    );
     kv_line(
         &mut out,
         "  ",
         18,
         "Market cap",
-        &style_missing_or_plain(&fmt_opt_compact_usd(v.market_cap_usd), v.market_cap_usd.is_none(), theme),
+        &style_missing_or_plain(
+            &fmt_opt_compact_usd(v.market_cap_usd),
+            v.market_cap_usd.is_none(),
+            theme,
+        ),
         theme,
     );
     kv_line(
@@ -626,7 +676,11 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "  ",
         18,
         "Enterprise value",
-        &style_missing_or_plain(&fmt_opt_compact_usd(v.enterprise_value_usd), v.enterprise_value_usd.is_none(), theme),
+        &style_missing_or_plain(
+            &fmt_opt_compact_usd(v.enterprise_value_usd),
+            v.enterprise_value_usd.is_none(),
+            theme,
+        ),
         theme,
     );
     kv_line(
@@ -638,7 +692,11 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             "{} {} {} {} {}",
             style_missing_or_plain(&fmt_opt_f64(v.pe_ttm, 1), v.pe_ttm.is_none(), theme),
             theme.muted("· 5y median"),
-            style_missing_or_plain(&fmt_opt_f64(v.pe_ttm_5y_median, 1), v.pe_ttm_5y_median.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_f64(v.pe_ttm_5y_median, 1),
+                v.pe_ttm_5y_median.is_none(),
+                theme
+            ),
             theme.muted("·"),
             style_valuation_pctl(v.pe_ttm_5y_pctl, &fmt_opt_pctl(v.pe_ttm_5y_pctl), theme)
         ),
@@ -661,7 +719,11 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             "{} {} {} {} {}",
             style_missing_or_plain(&fmt_opt_f64(v.pb, 1), v.pb.is_none(), theme),
             theme.muted("· 5y median"),
-            style_missing_or_plain(&fmt_opt_f64(v.pb_5y_median, 1), v.pb_5y_median.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_f64(v.pb_5y_median, 1),
+                v.pb_5y_median.is_none(),
+                theme
+            ),
             theme.muted("·"),
             style_valuation_pctl(v.pb_5y_pctl, &fmt_opt_pctl(v.pb_5y_pctl), theme)
         ),
@@ -676,9 +738,17 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             "{} {} {} {} {}",
             style_missing_or_plain(&fmt_opt_f64(v.ev_ebitda, 1), v.ev_ebitda.is_none(), theme),
             theme.muted("· 5y median"),
-            style_missing_or_plain(&fmt_opt_f64(v.ev_ebitda_5y_median, 1), v.ev_ebitda_5y_median.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_f64(v.ev_ebitda_5y_median, 1),
+                v.ev_ebitda_5y_median.is_none(),
+                theme
+            ),
             theme.muted("·"),
-            style_valuation_pctl(v.ev_ebitda_5y_pctl, &fmt_opt_pctl(v.ev_ebitda_5y_pctl), theme)
+            style_valuation_pctl(
+                v.ev_ebitda_5y_pctl,
+                &fmt_opt_pctl(v.ev_ebitda_5y_pctl),
+                theme
+            )
         ),
         theme,
     );
@@ -695,7 +765,11 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "  ",
         18,
         "Operating margin",
-        &style_missing_or_plain(&fmt_opt_pct(v.operating_margin_ttm_pct), v.operating_margin_ttm_pct.is_none(), theme),
+        &style_missing_or_plain(
+            &fmt_opt_pct(v.operating_margin_ttm_pct),
+            v.operating_margin_ttm_pct.is_none(),
+            theme,
+        ),
         theme,
     );
     kv_line(
@@ -703,7 +777,11 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "  ",
         18,
         "Net cash / cap",
-        &style_missing_or_plain(&fmt_opt_pct(v.net_cash_pct_mcap), v.net_cash_pct_mcap.is_none(), theme),
+        &style_missing_or_plain(
+            &fmt_opt_pct(v.net_cash_pct_mcap),
+            v.net_cash_pct_mcap.is_none(),
+            theme,
+        ),
         theme,
     );
     kv_line(
@@ -711,7 +789,11 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "  ",
         18,
         "Gross buyback",
-        &style_missing_or_zero(&fmt_opt_pct(v.gross_buyback_yield_pct), v.gross_buyback_yield_pct, theme),
+        &style_missing_or_zero(
+            &fmt_opt_pct(v.gross_buyback_yield_pct),
+            v.gross_buyback_yield_pct,
+            theme,
+        ),
         theme,
     );
     kv_line(
@@ -736,7 +818,12 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         r.as_of.as_deref(),
         theme,
     );
-    writeln!(out, "  {}", theme.muted("Strong buy / buy / hold / sell / strong sell")).unwrap();
+    writeln!(
+        out,
+        "  {}",
+        theme.muted("Strong buy / buy / hold / sell / strong sell")
+    )
+    .unwrap();
     kv_line(
         &mut out,
         "  ",
@@ -769,14 +856,24 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             styled_buy,
             style_missing_or_plain(&fmt_opt_pct(r.sell_pct), r.sell_pct.is_none(), theme),
             theme.muted("· monthly change"),
-            style_missing_or_plain(&fmt_opt_pp(r.buy_pct_delta_1m_pp), r.buy_pct_delta_1m_pp.is_none(), theme)
+            style_missing_or_plain(
+                &fmt_opt_pp(r.buy_pct_delta_1m_pp),
+                r.buy_pct_delta_1m_pp.is_none(),
+                theme
+            )
         ),
         theme,
     );
     append_reason(&mut out, r.reason.as_deref(), theme);
 
     let rev = &d.market_context.eps_revisions;
-    append_section_header(&mut out, "EARNINGS REVISIONS", Some(rev.status), None, theme);
+    append_section_header(
+        &mut out,
+        "EARNINGS REVISIONS",
+        Some(rev.status),
+        None,
+        theme,
+    );
     kv_line(
         &mut out,
         "  ",
@@ -784,11 +881,23 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "EPS estimate",
         &format!(
             "{} {} {} {} {}",
-            style_missing_or_plain(&fmt_opt_usd(rev.eps_current_usd), rev.eps_current_usd.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_usd(rev.eps_current_usd),
+                rev.eps_current_usd.is_none(),
+                theme
+            ),
             theme.muted("· 30d"),
-            style_missing_or_plain(&fmt_opt_signed_pct(rev.rev_30d_pct), rev.rev_30d_pct.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_signed_pct(rev.rev_30d_pct),
+                rev.rev_30d_pct.is_none(),
+                theme
+            ),
             theme.muted("· 90d"),
-            style_missing_or_plain(&fmt_opt_signed_pct(rev.rev_90d_pct), rev.rev_90d_pct.is_none(), theme)
+            style_missing_or_plain(
+                &fmt_opt_signed_pct(rev.rev_90d_pct),
+                rev.rev_90d_pct.is_none(),
+                theme
+            )
         ),
         theme,
     );
@@ -800,8 +909,16 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             out,
             "  {} · EPS estimate {} · revenue estimate {}",
             theme.symbol(&fmt_timestamp(&u.date)),
-            style_missing_or_plain(&fmt_opt_usd(u.eps_estimate_usd), u.eps_estimate_usd.is_none(), theme),
-            style_missing_or_plain(&fmt_opt_compact_usd(u.revenue_estimate_usd), u.revenue_estimate_usd.is_none(), theme)
+            style_missing_or_plain(
+                &fmt_opt_usd(u.eps_estimate_usd),
+                u.eps_estimate_usd.is_none(),
+                theme
+            ),
+            style_missing_or_plain(
+                &fmt_opt_compact_usd(u.revenue_estimate_usd),
+                u.revenue_estimate_usd.is_none(),
+                theme
+            )
         )
         .unwrap();
     }
@@ -845,7 +962,11 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "  ",
         18,
         "Revenue growth",
-        &style_signed_change(f.yoy_revenue_growth_pct, &fmt_opt_signed_pct(f.yoy_revenue_growth_pct), theme),
+        &style_signed_change(
+            f.yoy_revenue_growth_pct,
+            &fmt_opt_signed_pct(f.yoy_revenue_growth_pct),
+            theme,
+        ),
         theme,
     );
     append_reason(&mut out, f.reason.as_deref(), theme);
@@ -865,9 +986,17 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "Views / day",
         &format!(
             "{} {} {} {}",
-            style_missing_or_plain(&fmt_opt_count_f64(w.avg_7d_views_per_day), w.avg_7d_views_per_day.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_count_f64(w.avg_7d_views_per_day),
+                w.avg_7d_views_per_day.is_none(),
+                theme
+            ),
             theme.muted("(7d avg) ·"),
-            style_missing_or_plain(&fmt_opt_count_f64(w.median_90d_views_per_day), w.median_90d_views_per_day.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_count_f64(w.median_90d_views_per_day),
+                w.median_90d_views_per_day.is_none(),
+                theme
+            ),
             theme.muted("(90d median)")
         ),
         theme,
@@ -879,7 +1008,11 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "Comparison",
         &format!(
             "{} · {}",
-            style_missing_or_plain(&fmt_opt_ratio(w.ratio_7d_to_90d_median), w.ratio_7d_to_90d_median.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_ratio(w.ratio_7d_to_90d_median),
+                w.ratio_7d_to_90d_median.is_none(),
+                theme
+            ),
             style_attention_pctl(w.percentile_90d, &fmt_opt_pctl(w.percentile_90d), theme)
         ),
         theme,
@@ -914,9 +1047,17 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "Comparison",
         &format!(
             "{} · {} · catalyst share {}",
-            style_missing_or_plain(&fmt_opt_ratio(nv.ratio_3d_to_90d_median), nv.ratio_3d_to_90d_median.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_ratio(nv.ratio_3d_to_90d_median),
+                nv.ratio_3d_to_90d_median.is_none(),
+                theme
+            ),
             style_attention_pctl(nv.percentile_90d, &fmt_opt_pctl(nv.percentile_90d), theme),
-            style_missing_or_plain(&fmt_opt_pct(nv.catalyst_share_pct), nv.catalyst_share_pct.is_none(), theme)
+            style_missing_or_plain(
+                &fmt_opt_pct(nv.catalyst_share_pct),
+                nv.catalyst_share_pct.is_none(),
+                theme
+            )
         ),
         theme,
     );
@@ -939,7 +1080,11 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             "{} {} {}",
             style_missing_or_plain(&fmt_opt_i64(rc.rank), rc.rank.is_none(), theme),
             theme.muted("· previous"),
-            style_missing_or_plain(&fmt_opt_i64(rc.rank_24h_ago), rc.rank_24h_ago.is_none(), theme)
+            style_missing_or_plain(
+                &fmt_opt_i64(rc.rank_24h_ago),
+                rc.rank_24h_ago.is_none(),
+                theme
+            )
         ),
         theme,
     );
@@ -950,9 +1095,17 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "Mentions",
         &format!(
             "{} {} {} {} {}",
-            style_missing_or_plain(&fmt_opt_i64(rc.mentions_24h), rc.mentions_24h.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_i64(rc.mentions_24h),
+                rc.mentions_24h.is_none(),
+                theme
+            ),
             theme.muted("· previous"),
-            style_missing_or_plain(&fmt_opt_i64(rc.mentions_24h_ago), rc.mentions_24h_ago.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_i64(rc.mentions_24h_ago),
+                rc.mentions_24h_ago.is_none(),
+                theme
+            ),
             theme.muted("·"),
             style_attention_pctl(rc.percentile_90d, &fmt_opt_pctl(rc.percentile_90d), theme)
         ),
@@ -981,11 +1134,23 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "Share",
         &format!(
             "{} {} {} {} {} {}",
-            style_missing_or_plain(&fmt_opt_pct(f.avg_10d_short_pct), f.avg_10d_short_pct.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_pct(f.avg_10d_short_pct),
+                f.avg_10d_short_pct.is_none(),
+                theme
+            ),
             theme.muted("(10d avg) ·"),
-            style_missing_or_plain(&fmt_opt_pct(f.median_90d_short_pct), f.median_90d_short_pct.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_pct(f.median_90d_short_pct),
+                f.median_90d_short_pct.is_none(),
+                theme
+            ),
             theme.muted("(90d median) ·"),
-            style_missing_or_plain(&fmt_opt_pct(f.latest_short_pct), f.latest_short_pct.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_pct(f.latest_short_pct),
+                f.latest_short_pct.is_none(),
+                theme
+            ),
             theme.muted("(latest)")
         ),
         theme,
@@ -997,7 +1162,11 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "Comparison",
         &format!(
             "{} {} {} {}",
-            style_missing_or_plain(&fmt_opt_pp(f.latest_vs_10d_avg_pp), f.latest_vs_10d_avg_pp.is_none(), theme),
+            style_missing_or_plain(
+                &fmt_opt_pp(f.latest_vs_10d_avg_pp),
+                f.latest_vs_10d_avg_pp.is_none(),
+                theme
+            ),
             theme.muted("vs 10d average"),
             theme.muted("·"),
             style_short_pctl(f.percentile_90d, &fmt_opt_pctl(f.percentile_90d), theme)
@@ -1046,16 +1215,33 @@ fn append_market_quote(out: &mut String, q: &MarketQuoteStats, theme: &Theme) {
         "  ",
         18,
         "Previous close",
-        &style_missing_or_plain(&fmt_opt_usd(q.prev_close_usd), q.prev_close_usd.is_none(), theme),
+        &style_missing_or_plain(
+            &fmt_opt_usd(q.prev_close_usd),
+            q.prev_close_usd.is_none(),
+            theme,
+        ),
         theme,
     );
     append_reason(out, q.reason.as_deref(), theme);
 }
 
 fn append_insider_stats(out: &mut String, ins: &InsiderStats, theme: &Theme) {
-    append_section_header(out, "INSIDERS · SEC Form 4, 90 days", Some(ins.status), None, theme);
+    append_section_header(
+        out,
+        "INSIDERS · SEC Form 4, 90 days",
+        Some(ins.status),
+        None,
+        theme,
+    );
     if ins.status == MetricStatus::Missing {
-        kv_line(out, "  ", 19, "Activity", &theme.muted("Not reported"), theme);
+        kv_line(
+            out,
+            "  ",
+            19,
+            "Activity",
+            &theme.muted("Not reported"),
+            theme,
+        );
         append_reason(out, ins.reason.as_deref(), theme);
         return;
     }
@@ -1079,7 +1265,14 @@ fn append_insider_stats(out: &mut String, ins: &InsiderStats, theme: &Theme) {
         fmt_compact_usd(ins.plan_10b5_1_sells.total_usd),
         ins.plan_10b5_1_sells.distinct_insiders
     );
-    kv_line(out, "  ", 19, "10b5-1 sells", &theme.muted(&plan_plain), theme);
+    kv_line(
+        out,
+        "  ",
+        19,
+        "10b5-1 sells",
+        &theme.muted(&plan_plain),
+        theme,
+    );
 
     let other_plain = format!(
         "{} · {} · {} insiders · {} clusters",
@@ -1134,7 +1327,13 @@ fn render_scan_changes(changes: &ScanChanges, theme: &Theme) -> String {
             .map(|flag| style_flag(flag, &human_flag(flag), theme))
             .collect();
         let prefix = format!("  {}", pad_right("New flags", 16, |s| theme.muted(s)));
-        let lines = wrap_styled_items(&styled_flags, ", ", &prefix, "                  ", DEFAULT_MAX_WIDTH);
+        let lines = wrap_styled_items(
+            &styled_flags,
+            ", ",
+            &prefix,
+            "                  ",
+            DEFAULT_MAX_WIDTH,
+        );
         for line in lines {
             writeln!(out, "{line}").unwrap();
         }
@@ -1146,7 +1345,13 @@ fn render_scan_changes(changes: &ScanChanges, theme: &Theme) -> String {
             .map(|flag| theme.muted(&human_flag(flag)))
             .collect();
         let prefix = format!("  {}", pad_right("Cleared flags", 16, |s| theme.muted(s)));
-        let lines = wrap_styled_items(&styled_flags, ", ", &prefix, "                  ", DEFAULT_MAX_WIDTH);
+        let lines = wrap_styled_items(
+            &styled_flags,
+            ", ",
+            &prefix,
+            "                  ",
+            DEFAULT_MAX_WIDTH,
+        );
         for line in lines {
             writeln!(out, "{line}").unwrap();
         }
@@ -1154,12 +1359,7 @@ fn render_scan_changes(changes: &ScanChanges, theme: &Theme) -> String {
     for (metric, delta) in &changes.metric_deltas {
         let formatted_delta = fmt_metric_delta(metric, *delta);
         let styled_delta = style_signed_change(Some(*delta), &formatted_delta, theme);
-        writeln!(
-            out,
-            "  {} {styled_delta}",
-            human_change_metric(metric)
-        )
-        .unwrap();
+        writeln!(out, "  {} {styled_delta}", human_change_metric(metric)).unwrap();
     }
     for (market, delta) in &changes.market_odds_deltas_pp {
         let delta_str = fmt_opt_pp(Some(*delta));
@@ -1280,8 +1480,16 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
                     style_attention_pctl(r.wiki_90d_pctl, s, theme)
                 }
             }),
-            pad_left(&news_raw, 16, |s| style_attention_pctl(r.news_vel_90d_pctl, s, theme)),
-            pad_left(&short_raw, 16, |s| style_short_pctl(r.finra_short_90d_pctl, s, theme)),
+            pad_left(&news_raw, 16, |s| style_attention_pctl(
+                r.news_vel_90d_pctl,
+                s,
+                theme
+            )),
+            pad_left(&short_raw, 16, |s| style_short_pctl(
+                r.finra_short_90d_pctl,
+                s,
+                theme
+            )),
             pad_left(&buys_raw, 13, |s| {
                 match r.insider_discretionary_buys_usd_90d {
                     Some(v) if v > 0.0 => theme.positive(s),
@@ -1317,7 +1525,9 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
                 .map(|f| style_flag(f, &human_flag(f), theme))
                 .collect();
             let prefix = theme.detail_line(2, "");
-            for flag_line in wrap_styled_items(&styled_flags, "; ", &prefix, "     ", DEFAULT_MAX_WIDTH) {
+            for flag_line in
+                wrap_styled_items(&styled_flags, "; ", &prefix, "     ", DEFAULT_MAX_WIDTH)
+            {
                 writeln!(out, "{flag_line}").unwrap();
             }
         }
@@ -1345,7 +1555,12 @@ pub(crate) fn render_markets(
     theme: &Theme,
 ) -> String {
     let mut out = String::new();
-    writeln!(out, "{}", theme.header(&format!("PREDICTION MARKETS — “{query}”"))).unwrap();
+    writeln!(
+        out,
+        "{}",
+        theme.header(&format!("PREDICTION MARKETS — “{query}”"))
+    )
+    .unwrap();
     writeln!(
         out,
         "{}\n",
@@ -1358,7 +1573,12 @@ pub(crate) fn render_markets(
             writeln!(out, "\n{}", theme.header("How to fix:")).unwrap();
             writeln!(out, "  Try fewer words, a company name, or --venue all.").unwrap();
         } else {
-            writeln!(out, "{}", theme.warning("No matches were returned; the search was incomplete.")).unwrap();
+            writeln!(
+                out,
+                "{}",
+                theme.warning("No matches were returned; the search was incomplete.")
+            )
+            .unwrap();
             writeln!(out, "\n{}", theme.header("How to fix:")).unwrap();
             writeln!(out, "  Review the source warnings below, then retry.").unwrap();
         }
@@ -1399,7 +1619,7 @@ pub(crate) fn render_markets(
             pad_left(&vol_str, 13, |s| match m.volume_usd {
                 None => theme.muted(s),
                 Some(v) if v >= 1_000_000.0 => theme.positive(s),
-                Some(v) if v == 0.0 => theme.muted(s),
+                Some(0.0) => theme.muted(s),
                 _ => theme.plain_text(s),
             }),
             pad_right(&end_str, 22, |s| theme.muted(s)),
@@ -1449,11 +1669,17 @@ pub(crate) fn render_markets(
             signals.push(theme.muted(&format!("+{} siblings", m.sibling_count)));
         }
         if !signals.is_empty() {
-            for sig_line in wrap_styled_items(&signals, " · ", "     ", "     ", DEFAULT_MAX_WIDTH) {
+            for sig_line in wrap_styled_items(&signals, " · ", "     ", "     ", DEFAULT_MAX_WIDTH)
+            {
                 writeln!(out, "{sig_line}").unwrap();
             }
         }
-        writeln!(out, "     {}", theme.muted(&format!("Contract ID: {}", m.external_id))).unwrap();
+        writeln!(
+            out,
+            "     {}",
+            theme.muted(&format!("Contract ID: {}", m.external_id))
+        )
+        .unwrap();
         append_url_line(&mut out, "   ", m.url.as_deref(), show_urls, theme);
         if let Some(via) = &m.matched_query {
             writeln!(out, "     {}", theme.muted(&format!("Matched via: {via}"))).unwrap();
@@ -1464,7 +1690,9 @@ pub(crate) fn render_markets(
         writeln!(
             out,
             "\n{}",
-            theme.muted("Link a market (venue: polymarket or kalshi; relation: bullish, bearish, or macro):")
+            theme.muted(
+                "Link a market (venue: polymarket or kalshi; relation: bullish, bearish, or macro):"
+            )
         )
         .unwrap();
         writeln!(
@@ -1490,16 +1718,34 @@ pub(crate) fn render_link(
     )
     .unwrap();
     writeln!(out).unwrap();
-    kv_line(&mut out, "  ", 13, "Market", &theme.symbol(&link.title), theme);
+    kv_line(
+        &mut out,
+        "  ",
+        13,
+        "Market",
+        &theme.symbol(&link.title),
+        theme,
+    );
     kv_line(&mut out, "  ", 13, "Venue", &link.venue, theme);
-    kv_line(&mut out, "  ", 13, "Relationship", &human_flag(&link.relation), theme);
+    kv_line(
+        &mut out,
+        "  ",
+        13,
+        "Relationship",
+        &human_flag(&link.relation),
+        theme,
+    );
     if let Some(snapshot) = snapshot {
         kv_line(
             &mut out,
             "  ",
             13,
             "YES",
-            &style_missing_or_plain(&fmt_opt_pct(snapshot.yes_prob_pct), snapshot.yes_prob_pct.is_none(), theme),
+            &style_missing_or_plain(
+                &fmt_opt_pct(snapshot.yes_prob_pct),
+                snapshot.yes_prob_pct.is_none(),
+                theme,
+            ),
             theme,
         );
         kv_line(
@@ -1507,7 +1753,11 @@ pub(crate) fn render_link(
             "  ",
             13,
             "Volume",
-            &style_missing_or_plain(&fmt_opt_compact_usd(snapshot.volume_usd), snapshot.volume_usd.is_none(), theme),
+            &style_missing_or_plain(
+                &fmt_opt_compact_usd(snapshot.volume_usd),
+                snapshot.volume_usd.is_none(),
+                theme,
+            ),
             theme,
         );
         let updated = snapshot
@@ -1522,7 +1772,10 @@ pub(crate) fn render_link(
             "  ",
             13,
             "Initial quote",
-            &theme.warning(&format!("Not available — retry with cvc analyze {} --refresh", link.symbol)),
+            &theme.warning(&format!(
+                "Not available — retry with cvc analyze {} --refresh",
+                link.symbol
+            )),
             theme,
         );
     }
@@ -1552,7 +1805,14 @@ pub(crate) fn render_watch_added(record: &TickerRecord, theme: &Theme) -> String
         .unwrap();
     }
     writeln!(out).unwrap();
-    kv_line(&mut out, "  ", 14, "Company", &theme.symbol(&record.name), theme);
+    kv_line(
+        &mut out,
+        "  ",
+        14,
+        "Company",
+        &theme.symbol(&record.name),
+        theme,
+    );
     kv_line(
         &mut out,
         "  ",
@@ -1600,11 +1860,16 @@ pub(crate) fn render_watch_added(record: &TickerRecord, theme: &Theme) -> String
 
 pub(crate) fn render_watch_removed(symbol: &str, removed: bool, theme: &Theme) -> String {
     if removed {
-        format!("{}\n", theme.positive(&format!("Removed {symbol} and its local history.")))
+        format!(
+            "{}\n",
+            theme.positive(&format!("Removed {symbol} and its local history."))
+        )
     } else {
         format!(
             "{}\n",
-            theme.warning(&format!("{symbol} is not on your watchlist; nothing was removed."))
+            theme.warning(&format!(
+                "{symbol} is not on your watchlist; nothing was removed."
+            ))
         )
     }
 }
@@ -1686,7 +1951,12 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
                 theme.muted(&added_text),
             );
             writeln!(out, "{row1}").unwrap();
-            writeln!(out, "{}", format_wrapped_detail(theme, 2, &t.name, DEFAULT_MAX_WIDTH)).unwrap();
+            writeln!(
+                out,
+                "{}",
+                format_wrapped_detail(theme, 2, &t.name, DEFAULT_MAX_WIDTH)
+            )
+            .unwrap();
             append_wiki_detail(&mut out, false, t.wiki_slug.as_deref(), theme);
         }
     }
@@ -1700,7 +1970,9 @@ fn append_wiki_detail(out: &mut String, as_branch: bool, wiki_slug: Option<&str>
         format!("     {}", theme.muted("Wikipedia:"))
     };
     match wiki_slug {
-        Some(slug) => append_wrapped_text(out, &format!("{lead} "), "     ", slug, |s| theme.plain_text(s)),
+        Some(slug) => append_wrapped_text(out, &format!("{lead} "), "     ", slug, |s| {
+            theme.plain_text(s)
+        }),
         None => writeln!(out, "{lead} {}", theme.warning("Not linked")).unwrap(),
     }
 }
@@ -1719,7 +1991,12 @@ pub(crate) fn render_macro_with_options(
 ) -> String {
     let mut out = String::new();
     writeln!(out, "{}", theme.header("US MACRO DASHBOARD")).unwrap();
-    writeln!(out, "{}", theme.muted(&format!("As of {}", fmt_timestamp(&r.as_of_utc)))).unwrap();
+    writeln!(
+        out,
+        "{}",
+        theme.muted(&format!("As of {}", fmt_timestamp(&r.as_of_utc)))
+    )
+    .unwrap();
     append_data_status(&mut out, &r.source_errors, theme);
     writeln!(out, "{}", theme.divider(108)).unwrap();
 
@@ -1759,7 +2036,10 @@ pub(crate) fn render_macro_with_options(
             out,
             "\n{} · {}",
             theme.header("HISTORICAL DIFF"),
-            theme.muted(&format!("trailing {} (vs. ~{})", diff.window, diff.target_date))
+            theme.muted(&format!(
+                "trailing {} (vs. ~{})",
+                diff.window, diff.target_date
+            ))
         )
         .unwrap();
         if diff.fred_changes.is_empty() && diff.cot_changes.is_empty() {
@@ -1774,7 +2054,11 @@ pub(crate) fn render_macro_with_options(
                 .fred_changes
                 .iter()
                 .map(|fc| visible_width(&fc.label))
-                .chain(diff.cot_changes.iter().map(|cc| visible_width(&cc.market_name)))
+                .chain(
+                    diff.cot_changes
+                        .iter()
+                        .map(|cc| visible_width(&cc.market_name)),
+                )
                 .max()
                 .unwrap_or(24)
                 .clamp(24, 38);
@@ -1804,7 +2088,13 @@ pub(crate) fn render_macro_with_options(
                     writeln!(
                         out,
                         "{}",
-                        theme.detail_line(2, &format!("{}  {dates}", style_signed_change(Some(fc.delta), &delta_str, theme)))
+                        theme.detail_line(
+                            2,
+                            &format!(
+                                "{}  {dates}",
+                                style_signed_change(Some(fc.delta), &delta_str, theme)
+                            )
+                        )
                     )
                     .unwrap();
                 }
@@ -2020,11 +2310,20 @@ pub(crate) fn render_macro_with_options(
                         s,
                         theme
                     )),
-                    pad_left(&pctl_str, 17, |s| style_macro_pctl(c.percentile_52w, s, theme)),
+                    pad_left(&pctl_str, 17, |s| style_macro_pctl(
+                        c.percentile_52w,
+                        s,
+                        theme
+                    )),
                 );
                 writeln!(out, "{row1}").unwrap();
                 if !market_fit {
-                    writeln!(out, "{}", theme.detail_line(2, &theme.symbol(&c.market_name))).unwrap();
+                    writeln!(
+                        out,
+                        "{}",
+                        theme.detail_line(2, &theme.symbol(&c.market_name))
+                    )
+                    .unwrap();
                 }
 
                 if let (Some(fast_lbl), Some(slow_lbl), Some(fast_pct), Some(slow_pct)) = (
@@ -2076,9 +2375,19 @@ pub(crate) fn render_macro_with_options(
     }
 
     if show_fred {
-        writeln!(out, "\n{}", theme.header("MACRO INDICATORS (FRED + DERIVED)")).unwrap();
+        writeln!(
+            out,
+            "\n{}",
+            theme.header("MACRO INDICATORS (FRED + DERIVED)")
+        )
+        .unwrap();
         if r.fred_macro.is_empty() {
-            writeln!(out, "  {}", theme.muted("Not available — no FRED observations.")).unwrap();
+            writeln!(
+                out,
+                "  {}",
+                theme.muted("Not available — no FRED observations.")
+            )
+            .unwrap();
         } else {
             let ind_w = append_fred_table_header(&mut out, &r.fred_macro, theme);
             let mut category = "";
@@ -2138,7 +2447,12 @@ pub(crate) fn render_macro_with_options(
             }
         }
         if !r.treasury_daily.is_empty() {
-            writeln!(out, "\n{}", theme.header("DAILY TREASURY LIQUIDITY (FISCAL DATA)")).unwrap();
+            writeln!(
+                out,
+                "\n{}",
+                theme.header("DAILY TREASURY LIQUIDITY (FISCAL DATA)")
+            )
+            .unwrap();
             let ind_w = append_fred_table_header(&mut out, &r.treasury_daily, theme);
             for series in &r.treasury_daily {
                 append_fred_series_row(&mut out, series, ind_w, theme);
@@ -2168,7 +2482,12 @@ pub(crate) fn render_macro_with_options(
                     |s| theme.plain_text(s),
                 );
             } else if let Some(reason) = &nv.reason {
-                writeln!(out, "  {}", theme.muted(&format!("Velocity note: {reason}"))).unwrap();
+                writeln!(
+                    out,
+                    "  {}",
+                    theme.muted(&format!("Velocity note: {reason}"))
+                )
+                .unwrap();
             }
         }
         let inputs: Vec<HeadlineInput<'_>> = r
@@ -2191,7 +2510,12 @@ pub(crate) fn render_macro_with_options(
     }
     append_source_errors(&mut out, &r.source_errors, theme);
     if !r.optional_enhancers_inactive.is_empty() {
-        writeln!(out, "\n{}", theme.warning("OPTIONAL SOURCES NOT CONFIGURED")).unwrap();
+        writeln!(
+            out,
+            "\n{}",
+            theme.warning("OPTIONAL SOURCES NOT CONFIGURED")
+        )
+        .unwrap();
         for source in &r.optional_enhancers_inactive {
             writeln!(out, "  - {source}").unwrap();
         }
@@ -2227,7 +2551,12 @@ fn append_fred_table_header(
     ind_w
 }
 
-fn append_fred_series_row(out: &mut String, series: &FredSeriesSummary, ind_w: usize, theme: &Theme) {
+fn append_fred_series_row(
+    out: &mut String,
+    series: &FredSeriesSummary,
+    ind_w: usize,
+    theme: &Theme,
+) {
     let label = format!("{} ({})", series.label, series.unit);
     let latest = format_fred_latest(series);
     let change = format_fred_change(series);
@@ -2240,8 +2569,16 @@ fn append_fred_series_row(out: &mut String, series: &FredSeriesSummary, ind_w: u
             pad_right(&label, ind_w, |s| theme.plain_text(s)),
             pad_left(&latest, 11, |s| theme.plain_text(s)),
             pad_left(&series.observation_date, 11, |s| theme.muted(s)),
-            pad_left(&change, 14, |s| style_signed_change(series.change_4w, s, theme)),
-            pad_left(&pctl, 17, |s| style_macro_pctl(series.percentile_52w, s, theme)),
+            pad_left(&change, 14, |s| style_signed_change(
+                series.change_4w,
+                s,
+                theme
+            )),
+            pad_left(&pctl, 17, |s| style_macro_pctl(
+                series.percentile_52w,
+                s,
+                theme
+            )),
         )
         .unwrap();
     } else {
@@ -2361,7 +2698,12 @@ pub(crate) fn render_sync(r: &SyncStatusReport, theme: &Theme) -> String {
         theme,
     );
     if r.source_errors.is_empty() {
-        writeln!(out, "\n{}", theme.muted("No source warnings were reported.")).unwrap();
+        writeln!(
+            out,
+            "\n{}",
+            theme.muted("No source warnings were reported.")
+        )
+        .unwrap();
     } else {
         writeln!(
             out,
@@ -2379,7 +2721,14 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
     let finnhub = r.active_optional_sources.contains(&"finnhub");
     let fred = r.active_optional_sources.contains(&"fred");
     writeln!(out, "{}", theme.header("LOCAL DATA")).unwrap();
-    kv_line(&mut out, "  ", 22, "Database", &db_path.display().to_string(), theme);
+    kv_line(
+        &mut out,
+        "  ",
+        22,
+        "Database",
+        &db_path.display().to_string(),
+        theme,
+    );
     kv_line(
         &mut out,
         "  ",
@@ -2407,7 +2756,14 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
         theme.muted("· offline status; no source checks performed")
     )
     .unwrap();
-    kv_line(&mut out, "  ", 22, "SEC / Wikipedia", &theme.positive("Available"), theme);
+    kv_line(
+        &mut out,
+        "  ",
+        22,
+        "SEC / Wikipedia",
+        &theme.positive("Available"),
+        theme,
+    );
     kv_line(
         &mut out,
         "  ",
@@ -2432,7 +2788,14 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
         },
         theme,
     );
-    kv_line(&mut out, "  ", 22, "Seeking Alpha", &theme.positive("Available"), theme);
+    kv_line(
+        &mut out,
+        "  ",
+        22,
+        "Seeking Alpha",
+        &theme.positive("Available"),
+        theme,
+    );
     kv_line(
         &mut out,
         "  ",
@@ -2664,7 +3027,10 @@ fn positioning_signal(d: &TickerDossier, theme: &Theme) -> String {
     }
     match (f.percentile_90d, f.avg_10d_short_pct) {
         (Some(p), _) => {
-            let text = format!("FINRA short-volume share: {} of 90-day history", fmt_pctl(p));
+            let text = format!(
+                "FINRA short-volume share: {} of 90-day history",
+                fmt_pctl(p)
+            );
             style_short_pctl(Some(p), &text, theme)
         }
         (None, Some(v)) => format!("FINRA short-volume share: {} (10d avg)", fmt_pct(v)),
@@ -2685,9 +3051,13 @@ fn insider_signal(d: &TickerDossier, theme: &Theme) -> String {
         );
         if i.discretionary_buys.distinct_insiders > 0 && i.other_sells.distinct_insiders == 0 {
             theme.positive(&text)
-        } else if i.discretionary_buys.distinct_insiders == 0 && i.other_sells.distinct_insiders >= 2 {
+        } else if i.discretionary_buys.distinct_insiders == 0
+            && i.other_sells.distinct_insiders >= 2
+        {
             theme.danger(&text)
-        } else if i.discretionary_buys.distinct_insiders == 0 && i.other_sells.distinct_insiders == 0 {
+        } else if i.discretionary_buys.distinct_insiders == 0
+            && i.other_sells.distinct_insiders == 0
+        {
             theme.muted(&text)
         } else {
             text
@@ -2844,7 +3214,7 @@ fn style_missing_or_plain(text: &str, is_missing: bool, theme: &Theme) -> String
 fn style_missing_or_zero(text: &str, value: Option<f64>, theme: &Theme) -> String {
     match value {
         None => theme.muted(text),
-        Some(v) if v == 0.0 => theme.muted(text),
+        Some(0.0) => theme.muted(text),
         Some(v) if v < 0.0 => theme.warning(text),
         Some(_) => text.to_string(),
     }
@@ -3116,7 +3486,9 @@ fn fmt_signed_f64_commas(value: f64, decimals: usize) -> String {
     if !value.is_finite() {
         return "Not available".to_string();
     }
-    let rounded_zero = format!("{:.decimals$}", value.abs()).chars().all(|c| c == '0' || c == '.');
+    let rounded_zero = format!("{:.decimals$}", value.abs())
+        .chars()
+        .all(|c| c == '0' || c == '.');
     if rounded_zero {
         return fmt_f64_commas(0.0, decimals);
     }
@@ -3746,7 +4118,9 @@ mod tests {
             as_of_utc: "2026-12-06T12:00:00Z".into(),
             synthesis: MacroRegimeSynthesis {
                 extreme_flags: vec!["COT E-MINI S&P 500: crowded long (96th 52w pctl)".into()],
-                divergence_flags: vec!["Narrative vs. labor: recession fear vs benign claims".into()],
+                divergence_flags: vec![
+                    "Narrative vs. labor: recession fear vs benign claims".into(),
+                ],
                 banner_lines: vec![
                     "Extremes: COT E-MINI S&P 500 crowded long (96th pctl)".into(),
                     "Divergence: Narrative vs. labor".into(),
@@ -4034,10 +4408,24 @@ mod tests {
         );
 
         let mut dossier_out = String::new();
-        render_filings_and_headlines(&mut dossier_out, &filings, &headlines, false, &Theme::plain());
-        assert!(dossier_out.contains("  - [H01] 2026-12-06 [Yahoo] Nvidia expands sovereign AI deals\n"));
-        assert!(dossier_out.contains("  - [H02] 2026-12-06 [Seeking Alpha] Nvidia: Sovereign AI Tailwinds\n"));
-        assert!(dossier_out.contains("  - [H03] 2026-12-05 [Reuters] Chip supply tightens into 2027\n"));
+        render_filings_and_headlines(
+            &mut dossier_out,
+            &filings,
+            &headlines,
+            false,
+            &Theme::plain(),
+        );
+        assert!(
+            dossier_out
+                .contains("  - [H01] 2026-12-06 [Yahoo] Nvidia expands sovereign AI deals\n")
+        );
+        assert!(
+            dossier_out
+                .contains("  - [H02] 2026-12-06 [Seeking Alpha] Nvidia: Sovereign AI Tailwinds\n")
+        );
+        assert!(
+            dossier_out.contains("  - [H03] 2026-12-05 [Reuters] Chip supply tightens into 2027\n")
+        );
         assert_eq!(dossier_out.matches("[H01]").count(), 1);
         assert!(!dossier_out.contains("[finnhub]"));
         assert!(!dossier_out.contains("[google_news]"));
@@ -4086,9 +4474,16 @@ mod tests {
             false,
             &Theme::plain(),
         );
-        assert!(macro_out.contains("  - [H01] 2026-12-06 [Reuters] Federal Reserve holds benchmark rate steady\n"));
-        assert!(macro_out.contains("  - [H02] 2026-12-06 [Seeking Alpha] Treasury yields climb after payrolls surprise\n"));
-        assert!(!macro_out.contains("[H03]"), "duplicate macro story must be collapsed");
+        assert!(macro_out.contains(
+            "  - [H01] 2026-12-06 [Reuters] Federal Reserve holds benchmark rate steady\n"
+        ));
+        assert!(macro_out.contains(
+            "  - [H02] 2026-12-06 [Seeking Alpha] Treasury yields climb after payrolls surprise\n"
+        ));
+        assert!(
+            !macro_out.contains("[H03]"),
+            "duplicate macro story must be collapsed"
+        );
         assert!(!macro_out.contains("[google_news]"));
     }
 
@@ -4125,7 +4520,8 @@ mod tests {
                 symbol: "NVDA".into(),
                 source: "google_news".into(),
                 published_at: 1_796_558_000,
-                title_or_text: "Nvidia semiconductor capex outlook stays resilient - Reuters".into(),
+                title_or_text: "Nvidia semiconductor capex outlook stays resilient - Reuters"
+                    .into(),
                 url: Some("https://news.google.com/rss/articles/nvda-capex".into()),
             },
             crate::db::repo::TextEvidenceRecord {
@@ -4141,7 +4537,9 @@ mod tests {
                 symbol: "NVDA".into(),
                 source: "yahoo".into(),
                 published_at: 1_796_561_000,
-                title_or_text: "I'm 45 and tired of stock market volatility. Can I park cash in savings?".into(),
+                title_or_text:
+                    "I'm 45 and tired of stock market volatility. Can I park cash in savings?"
+                        .into(),
                 url: Some("https://finance.yahoo.com/news/offtopic".into()),
             },
         ])
@@ -4152,13 +4550,27 @@ mod tests {
         let clients = crate::sources::SourceClients::new(&cfg).unwrap();
         let svc = crate::service::CvcService::from_parts(cfg, db, clients);
         let dossier = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
-        assert!(dossier.narrative.sources.contains(&"seeking_alpha".to_string()));
+        assert!(
+            dossier
+                .narrative
+                .sources
+                .contains(&"seeking_alpha".to_string())
+        );
         let rendered = render_dossier(&dossier, false, &Theme::plain());
         assert!(!rendered.contains("I'm 45 and tired"));
-        assert!(rendered.contains("[H01] 2026-12-06 [Yahoo] Nvidia launches next-gen cloud platform"));
-        assert!(rendered.contains("[H02] 2026-12-06 [Seeking Alpha] Nvidia: Data Center Margin Deep Dive"));
-        assert!(rendered.contains("[H03] 2026-12-06 [Reuters] Nvidia semiconductor capex outlook stays resilient"));
-        assert!(rendered.contains("[H04] 2026-12-06 [CNBC] NVDA AI server shipments beat consensus"));
+        assert!(
+            rendered.contains("[H01] 2026-12-06 [Yahoo] Nvidia launches next-gen cloud platform")
+        );
+        assert!(
+            rendered
+                .contains("[H02] 2026-12-06 [Seeking Alpha] Nvidia: Data Center Margin Deep Dive")
+        );
+        assert!(rendered.contains(
+            "[H03] 2026-12-06 [Reuters] Nvidia semiconductor capex outlook stays resilient"
+        ));
+        assert!(
+            rendered.contains("[H04] 2026-12-06 [CNBC] NVDA AI server shipments beat consensus")
+        );
     }
 
     #[test]
@@ -4194,7 +4606,10 @@ mod tests {
         }
 
         let added_incomplete = render_watch_added(&records[1], &Theme::plain());
-        assert!(added_incomplete.contains("NEW is on your watchlist, but some company details are incomplete."));
+        assert!(
+            added_incomplete
+                .contains("NEW is on your watchlist, but some company details are incomplete.")
+        );
         assert!(added_incomplete.contains("Not found yet"));
         assert!(added_incomplete.contains("How to fix:"));
 
@@ -4380,7 +4795,13 @@ mod tests {
             optional_enhancers_inactive: vec![],
         };
 
-        let colored = render_macro_with_options(&report, false, Some(MacroSection::Cot), false, &Theme::colored());
+        let colored = render_macro_with_options(
+            &report,
+            false,
+            Some(MacroSection::Cot),
+            false,
+            &Theme::colored(),
+        );
         for line in colored.lines() {
             assert!(
                 visible_width(line) <= 120,
@@ -4394,7 +4815,10 @@ mod tests {
             .map(visible_width)
             .collect();
         assert_eq!(cot_widths.len(), 3);
-        assert!(cot_widths.windows(2).all(|w| w[0] == w[1]), "COT rows misaligned: {cot_widths:?}");
+        assert!(
+            cot_widths.windows(2).all(|w| w[0] == w[1]),
+            "COT rows misaligned: {cot_widths:?}"
+        );
     }
 
     #[test]
@@ -4408,7 +4832,10 @@ mod tests {
         assert!(lines.len() >= 2, "expected warning to wrap: {warned}");
         for line in &lines {
             assert!(visible_width(line) <= 120, "warning line overflow: {line}");
-            assert!(line.contains("\x1b[33m"), "warning lost yellow color: {line:?}");
+            assert!(
+                line.contains("\x1b[33m"),
+                "warning lost yellow color: {line:?}"
+            );
             assert!(line.ends_with("\x1b[0m"), "warning missing reset: {line:?}");
         }
 
@@ -4442,7 +4869,8 @@ mod tests {
             },
             FredSeriesSummary {
                 series_id: "OVERSIZED".into(),
-                label: "Extremely Long Federal Reserve Regional Manufacturing Composite Indicator".into(),
+                label: "Extremely Long Federal Reserve Regional Manufacturing Composite Indicator"
+                    .into(),
                 category: "Activity".into(),
                 unit: "index".into(),
                 observation_date: "2026-12-04".into(),
@@ -4458,10 +4886,17 @@ mod tests {
             append_fred_series_row(&mut fred_out, s, ind_w, &theme);
         }
         for line in fred_out.lines() {
-            assert!(visible_width(line) <= DEFAULT_MAX_WIDTH, "FRED line overflow: {line}");
+            assert!(
+                visible_width(line) <= DEFAULT_MAX_WIDTH,
+                "FRED line overflow: {line}"
+            );
         }
         // Normal row stays single-line while oversized row falls back to detail_line.
-        assert!(fred_out.lines().any(|l| l.contains("Spot VIX") && l.contains("21.67")));
+        assert!(
+            fred_out
+                .lines()
+                .any(|l| l.contains("Spot VIX") && l.contains("21.67"))
+        );
         assert!(fred_out.contains("└─"));
     }
 }

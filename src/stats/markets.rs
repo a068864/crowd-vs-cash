@@ -184,7 +184,9 @@ pub struct ImpliedFedMeetingPath {
     pub meeting: String,
     #[schemars(description = "Normalized implied probability of a rate cut (0..100%).")]
     pub cut_prob_pct: f64,
-    #[schemars(description = "Normalized implied probability of holding rates unchanged (0..100%).")]
+    #[schemars(
+        description = "Normalized implied probability of holding rates unchanged (0..100%)."
+    )]
     pub hold_prob_pct: f64,
     #[schemars(description = "Normalized implied probability of a rate hike (0..100%).")]
     pub hike_prob_pct: f64,
@@ -235,7 +237,10 @@ pub fn compute_implied_fed_path_as_of(
     let mut seen_contracts: BTreeSet<(String, String)> = BTreeSet::new();
     let mut meetings: BTreeMap<(i32, u32), MeetingAccum> = BTreeMap::new();
     for m in markets {
-        let Some(prob) = m.yes_prob.filter(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0) else {
+        let Some(prob) = m
+            .yes_prob
+            .filter(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0)
+        else {
             continue;
         };
         if let Some(today) = as_of
@@ -326,7 +331,10 @@ pub fn compute_implied_fed_path_as_of(
             hold_prob_pct: hold_pct,
             hike_prob_pct: hike_pct,
             contract_count: total_contracts,
-            venues: valid_venues.into_iter().map(|(k, _, _)| k.clone()).collect(),
+            venues: valid_venues
+                .into_iter()
+                .map(|(k, _, _)| k.clone())
+                .collect(),
         });
     }
     out
@@ -404,7 +412,10 @@ fn is_fomc_rate_decision_contract(m: &PredictionMarketCandidate) -> bool {
         "between ",
         "bps total",
     ];
-    if NON_MEETING_MARKERS.iter().any(|marker| text.contains(marker)) {
+    if NON_MEETING_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
         return false;
     }
     text.contains("cut")
@@ -551,10 +562,14 @@ fn month_short_name(month: u32) -> &'static str {
 pub struct CrossVenueMacroMarket {
     pub category: String,
     pub title: String,
-    #[schemars(description = "Consensus YES probability (0..100%), volume-weighted across venues when merged.")]
+    #[schemars(
+        description = "Consensus YES probability (0..100%), volume-weighted across venues when merged."
+    )]
     pub consensus_prob_pct: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Absolute cross-venue probability spread in percentage points when matched across Polymarket and Kalshi.")]
+    #[schemars(
+        description = "Absolute cross-venue probability spread in percentage points when matched across Polymarket and Kalshi."
+    )]
     pub spread_pp: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub polymarket_prob_pct: Option<f64>,
@@ -579,7 +594,10 @@ pub fn merge_cross_venue_macro_markets(
     let mut out = Vec::new();
 
     for pm in polymarket {
-        let Some(pm_prob) = pm.yes_prob.filter(|p| p.is_finite() && (0.0..=1.0).contains(p)) else {
+        let Some(pm_prob) = pm
+            .yes_prob
+            .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+        else {
             continue;
         };
         let pm_cat = pm.matched_query.as_deref().unwrap_or("Macro");
@@ -649,7 +667,10 @@ pub fn merge_cross_venue_macro_markets(
                 spread_pp: None,
                 polymarket_prob_pct: Some(round2(pm_prob * 100.0)),
                 kalshi_prob_pct: None,
-                total_volume_usd: pm.volume_usd.filter(|v| v.is_finite() && *v >= 0.0).map(round2),
+                total_volume_usd: pm
+                    .volume_usd
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(round2),
                 end_date: pm.end_date.clone(),
                 venues: vec!["polymarket".to_string()],
                 urls: pm.url.clone().into_iter().collect(),
@@ -661,7 +682,10 @@ pub fn merge_cross_venue_macro_markets(
         if used_kalshi.contains(&idx) {
             continue;
         }
-        let Some(km_prob) = km.yes_prob.filter(|p| p.is_finite() && (0.0..=1.0).contains(p)) else {
+        let Some(km_prob) = km
+            .yes_prob
+            .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+        else {
             continue;
         };
         let km_cat = km.matched_query.as_deref().unwrap_or("Macro");
@@ -672,7 +696,10 @@ pub fn merge_cross_venue_macro_markets(
             spread_pp: None,
             polymarket_prob_pct: None,
             kalshi_prob_pct: Some(round2(km_prob * 100.0)),
-            total_volume_usd: km.volume_usd.filter(|v| v.is_finite() && *v >= 0.0).map(round2),
+            total_volume_usd: km
+                .volume_usd
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(round2),
             end_date: km.end_date.clone(),
             venues: vec!["kalshi".to_string()],
             urls: km.url.clone().into_iter().collect(),

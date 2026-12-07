@@ -81,9 +81,7 @@ impl CvcService {
             },
         };
 
-        let wiki_slug_changed = existing
-            .as_ref()
-            .is_some_and(|t| t.wiki_slug != wiki_slug);
+        let wiki_slug_changed = existing.as_ref().is_some_and(|t| t.wiki_slug != wiki_slug);
         let record = TickerRecord {
             symbol,
             name,

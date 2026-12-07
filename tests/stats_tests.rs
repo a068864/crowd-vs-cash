@@ -15,12 +15,11 @@ use crowd_vs_cash::sources::{SourceClients, apewisdom, edgar, finnhub, finra, wi
 use crowd_vs_cash::stats::{
     DossierSnapshot, EmpiricalFlagInputs, LinkedMarketStats, MetricStatus, WikiSpikeContext,
     apply_insider_sync_meta, apply_wiki_spike_filter, classify_headline_event_type,
-    compute_analyst_rating_stats,
-    compute_cftc_cot_stats, compute_earnings_stats, compute_eps_revision_stats,
-    compute_finra_short_stats, compute_insider_stats, compute_news_velocity_stats,
-    compute_prediction_markets_stats, compute_retail_chatter_stats, compute_scan_changes,
-    compute_valuation_stats, compute_wiki_stats, empirical_percentile, evaluate_empirical_flags,
-    median, poisson_upper_tail, rolling_dated_means, round2, round4,
+    compute_analyst_rating_stats, compute_cftc_cot_stats, compute_earnings_stats,
+    compute_eps_revision_stats, compute_finra_short_stats, compute_insider_stats,
+    compute_news_velocity_stats, compute_prediction_markets_stats, compute_retail_chatter_stats,
+    compute_scan_changes, compute_valuation_stats, compute_wiki_stats, empirical_percentile,
+    evaluate_empirical_flags, median, poisson_upper_tail, rolling_dated_means, round2, round4,
 };
 
 fn synthetic_daily_rows(days: usize) -> Vec<DailyMetricRow> {
@@ -570,7 +569,8 @@ fn untrusted_text_borda_older_multi_publisher_cluster_outranks_newer_single_publ
             symbol: "NVDA".into(),
             source: "google_news".into(),
             published_at: 1_796_390_100,
-            title_or_text: "Nvidia expands Taiwan packaging capacity for Blackwell - Barrons".into(),
+            title_or_text: "Nvidia expands Taiwan packaging capacity for Blackwell - Barrons"
+                .into(),
             url: Some("https://news.google.com/rss/articles/TAIWAN_BARRONS".into()),
         },
     ];
@@ -636,9 +636,15 @@ fn untrusted_text_borda_tie_breaking_is_deterministic() {
     let (tbl_rec, _, _, _) = build_untrusted_text_table(recency_tie_items, "H", 10);
     assert_eq!(tbl_rec.rows.len(), 2);
     assert_eq!(tbl_rec.rows[0][0], "H1");
-    assert_eq!(tbl_rec.rows[0][4].as_str(), Some("https://example.com/contest"));
+    assert_eq!(
+        tbl_rec.rows[0][4].as_str(),
+        Some("https://example.com/contest")
+    );
     assert_eq!(tbl_rec.rows[1][0], "H2");
-    assert_eq!(tbl_rec.rows[1][4].as_str(), Some("https://example.com/q-surge-1"));
+    assert_eq!(
+        tbl_rec.rows[1][4].as_str(),
+        Some("https://example.com/q-surge-1")
+    );
 
     // Part 2: Borda score + latest_published_at ties broken by representative source ASC,
     // then representative article_id ASC.
@@ -675,13 +681,22 @@ fn untrusted_text_borda_tie_breaking_is_deterministic() {
     // seeking_alpha < yahoo, then article_id b1 < b2
     assert_eq!(tbl_tie.rows[0][0], "H1");
     assert_eq!(tbl_tie.rows[0][2], "seeking_alpha");
-    assert_eq!(tbl_tie.rows[0][4].as_str(), Some("https://example.com/sa-z9"));
+    assert_eq!(
+        tbl_tie.rows[0][4].as_str(),
+        Some("https://example.com/sa-z9")
+    );
     assert_eq!(tbl_tie.rows[1][0], "H2");
     assert_eq!(tbl_tie.rows[1][2], "yahoo");
-    assert_eq!(tbl_tie.rows[1][4].as_str(), Some("https://example.com/y-b1"));
+    assert_eq!(
+        tbl_tie.rows[1][4].as_str(),
+        Some("https://example.com/y-b1")
+    );
     assert_eq!(tbl_tie.rows[2][0], "H3");
     assert_eq!(tbl_tie.rows[2][2], "yahoo");
-    assert_eq!(tbl_tie.rows[2][4].as_str(), Some("https://example.com/y-b2"));
+    assert_eq!(
+        tbl_tie.rows[2][4].as_str(),
+        Some("https://example.com/y-b2")
+    );
 
     // Reversed input order produces identical ranking.
     let rev: Vec<TextEvidenceRecord> = source_and_id_tie_items.into_iter().rev().collect();
@@ -699,7 +714,8 @@ fn untrusted_text_prefers_direct_feed_representative_over_google_syndication() {
             symbol: "NVDA".into(),
             source: "google_news".into(),
             published_at: 1_796_400_500,
-            title_or_text: "Nvidia acquires inference startup in billion dollar deal - Reuters".into(),
+            title_or_text: "Nvidia acquires inference startup in billion dollar deal - Reuters"
+                .into(),
             url: Some("https://news.google.com/rss/articles/ACQ_TRACKING".into()),
         },
         TextEvidenceRecord {
@@ -707,7 +723,8 @@ fn untrusted_text_prefers_direct_feed_representative_over_google_syndication() {
             symbol: "NVDA".into(),
             source: "finnhub".into(),
             published_at: 1_796_400_000,
-            title_or_text: "[Reuters] Nvidia acquires inference startup in billion dollar deal".into(),
+            title_or_text: "[Reuters] Nvidia acquires inference startup in billion dollar deal"
+                .into(),
             url: Some("https://finnhub.io/api/news?id=acq-old".into()),
         },
         TextEvidenceRecord {
@@ -2092,8 +2109,15 @@ fn obituary_headlines_share_class_mismatch_and_mixed_valuation_quintiles_are_cau
 
     // 3. Mixed valuation quintiles (cheap P/E <= 20th pctl AND rich P/B >= 80th pctl) emit
     // multiple-specific flags rather than ambiguous generic valuation flags.
-    let vel =
-        compute_news_velocity_stats(&[], "rss_local", "BRK-B", "Berkshire", &[], 1_796_300_000, None);
+    let vel = compute_news_velocity_stats(
+        &[],
+        "rss_local",
+        "BRK-B",
+        "Berkshire",
+        &[],
+        1_796_300_000,
+        None,
+    );
     let chatter = compute_retail_chatter_stats(&[], &[], true);
     let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
         news_velocity: Some(&vel),
@@ -2294,7 +2318,8 @@ fn retail_chatter_zero_day_fill_unbiases_percentile_and_clears_stale_spikes() {
     assert!(st_spike.percentile_90d.unwrap() >= 95.0);
     assert!(st_spike.reason.is_none());
 
-    let vel = compute_news_velocity_stats(&[], "rss_local", "ORCL", "Oracle", &[], 1_796_400_000, None);
+    let vel =
+        compute_news_velocity_stats(&[], "rss_local", "ORCL", "Oracle", &[], 1_796_400_000, None);
     let flags_spike = evaluate_empirical_flags(&EmpiricalFlagInputs {
         news_velocity: Some(&vel),
         retail_chatter: Some(&st_spike),
@@ -2753,7 +2778,10 @@ fn current_news_spike_is_excluded_from_its_own_baseline() {
 
 #[test]
 fn math_helpers_handle_tie_tolerance_nan_and_neg_zero() {
-    assert_eq!(empirical_percentile(&[0.3, 0.4, 0.5], 0.1 + 0.2), Some(16.67));
+    assert_eq!(
+        empirical_percentile(&[0.3, 0.4, 0.5], 0.1 + 0.2),
+        Some(16.67)
+    );
     assert_eq!(
         rolling_dated_means(
             &[
@@ -2810,7 +2838,10 @@ fn news_velocity_30d_guard_catalyst_ties_and_large_lambda_poisson() {
     assert_eq!(stats.sample_days, 30);
     assert!(stats.median_90d_3d_clusters.is_some());
     assert!(stats.poisson_tail_p.is_some());
-    assert_eq!(stats.dominant_event_type.as_deref(), Some("earnings_guidance"));
+    assert_eq!(
+        stats.dominant_event_type.as_deref(),
+        Some("earnings_guidance")
+    );
 
     // Day-1 rss_local fetch containing a 60d-old RSS article must stay Thin.
     let first_day_rows = vec![
@@ -2877,27 +2908,32 @@ fn news_velocity_30d_guard_catalyst_ties_and_large_lambda_poisson() {
 
 #[test]
 fn valuation_rejects_mismatched_ttm_periods_and_negative_ebitda_fallback() {
-    let make_row = |end: &str, fp: &str, opinc: Option<f64>, da: Option<f64>| SecXbrlQuarterRecord {
-        symbol: "MISM".into(),
-        period_end: end.into(),
-        fiscal_period: fp.into(),
-        form: if fp == "FY" { "10-K".into() } else { "10-Q".into() },
-        revenue_usd: Some(1_000_000_000.0),
-        eps_diluted: None,
-        operating_income_usd: opinc,
-        da_usd: da,
-        net_income_usd: Some(100_000_000.0),
-        ocf_usd: None,
-        capex_usd: None,
-        buybacks_usd: None,
-        cash_st_inv_usd: Some(500_000_000.0),
-        total_debt_usd: Some(500_000_000.0),
-        equity_usd: Some(1_000_000_000.0),
-        diluted_shares: Some(100_000_000.0),
-        currency: Some("USD".into()),
-        filed_date: Some("2026-05-01".into()),
-        updated_at: 1_796_300_000,
-    };
+    let make_row =
+        |end: &str, fp: &str, opinc: Option<f64>, da: Option<f64>| SecXbrlQuarterRecord {
+            symbol: "MISM".into(),
+            period_end: end.into(),
+            fiscal_period: fp.into(),
+            form: if fp == "FY" {
+                "10-K".into()
+            } else {
+                "10-Q".into()
+            },
+            revenue_usd: Some(1_000_000_000.0),
+            eps_diluted: None,
+            operating_income_usd: opinc,
+            da_usd: da,
+            net_income_usd: Some(100_000_000.0),
+            ocf_usd: None,
+            capex_usd: None,
+            buybacks_usd: None,
+            cash_st_inv_usd: Some(500_000_000.0),
+            total_debt_usd: Some(500_000_000.0),
+            equity_usd: Some(1_000_000_000.0),
+            diluted_shares: Some(100_000_000.0),
+            currency: Some("USD".into()),
+            filed_date: Some("2026-05-01".into()),
+            updated_at: 1_796_300_000,
+        };
 
     let mismatched_rows = vec![
         make_row("2026-03-31", "Q1", Some(100_000_000.0), None),
@@ -2964,8 +3000,10 @@ fn cftc_analyst_and_earnings_date_and_empty_surprise_guards() {
         .collect();
     // Nearest prior row around -28d is w=22 (-21d is within 28+/-7), so remove w=22 & w=20 too
     // to create a true missing-4w gap (only w=19 = -42d exists before w=23 = -14d).
-    cot_rows.retain(|r| r.report_date != (base + Duration::weeks(22)).format("%Y-%m-%d").to_string());
-    cot_rows.retain(|r| r.report_date != (base + Duration::weeks(20)).format("%Y-%m-%d").to_string());
+    cot_rows
+        .retain(|r| r.report_date != (base + Duration::weeks(22)).format("%Y-%m-%d").to_string());
+    cot_rows
+        .retain(|r| r.report_date != (base + Duration::weeks(20)).format("%Y-%m-%d").to_string());
     let cot = compute_cftc_cot_stats(&cot_rows, "13874+", "E-MINI S&P 500");
     assert_eq!(cot.noncomm_net_4w_change_contracts, None);
 
@@ -3108,8 +3146,12 @@ async fn gapped_history_marks_wiki_and_finra_thin_and_dossier_uses_90d_insider_w
         accession_no: acc.into(),
         line_idx: 0,
         symbol: "WINS".into(),
-        filing_date: (today - Duration::days(days_ago)).format("%Y-%m-%d").to_string(),
-        trade_date: (today - Duration::days(days_ago)).format("%Y-%m-%d").to_string(),
+        filing_date: (today - Duration::days(days_ago))
+            .format("%Y-%m-%d")
+            .to_string(),
+        trade_date: (today - Duration::days(days_ago))
+            .format("%Y-%m-%d")
+            .to_string(),
         insider_name: "CEO".into(),
         insider_title: "Chief Executive Officer".into(),
         tx_code: "P".into(),
@@ -3128,7 +3170,10 @@ async fn gapped_history_marks_wiki_and_finra_thin_and_dossier_uses_90d_insider_w
     db.replace_insider_transactions_for_symbol(
         "WINS",
         "2020-01-01",
-        &[make_tx("acc-old", 92, 500_000.0), make_tx("acc-new", 10, 100_000.0)],
+        &[
+            make_tx("acc-old", 92, 500_000.0),
+            make_tx("acc-new", 10, 100_000.0),
+        ],
     )
     .await
     .unwrap();
@@ -3363,10 +3408,38 @@ fn implied_fed_path_normalizes_cut_hold_hike_and_merges_cross_venue_spreads() {
     };
 
     let rate_contracts = vec![
-        mk("polymarket", "c25", "Fed cuts rates by 25 bps in June 2026?", 0.55, 400_000.0, "Rates"),
-        mk("polymarket", "c50", "Fed cuts rates by 50 bps in June 2026?", 0.15, 200_000.0, "Rates"),
-        mk("polymarket", "hold", "Fed no change in interest rates in June 2026?", 0.25, 350_000.0, "Rates"),
-        mk("polymarket", "hike", "Fed rate hike in June 2026?", 0.05, 100_000.0, "Rates"),
+        mk(
+            "polymarket",
+            "c25",
+            "Fed cuts rates by 25 bps in June 2026?",
+            0.55,
+            400_000.0,
+            "Rates",
+        ),
+        mk(
+            "polymarket",
+            "c50",
+            "Fed cuts rates by 50 bps in June 2026?",
+            0.15,
+            200_000.0,
+            "Rates",
+        ),
+        mk(
+            "polymarket",
+            "hold",
+            "Fed no change in interest rates in June 2026?",
+            0.25,
+            350_000.0,
+            "Rates",
+        ),
+        mk(
+            "polymarket",
+            "hike",
+            "Fed rate hike in June 2026?",
+            0.05,
+            100_000.0,
+            "Rates",
+        ),
     ];
     let path = compute_implied_fed_path(&rate_contracts);
     assert_eq!(path.len(), 1);
@@ -3593,9 +3666,24 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
     );
     assert!(synth.extreme_flags.iter().any(|f| f.contains("10Y-2Y")));
     assert!(synth.extreme_flags.iter().any(|f| f.contains("COPPER")));
-    assert!(synth.divergence_flags.iter().any(|f| f.contains("Narrative vs. labor")));
-    assert!(synth.divergence_flags.iter().any(|f| f.contains("Equities vs. commodities")));
-    assert!(synth.divergence_flags.iter().any(|f| f.contains("Volatility divergence")));
+    assert!(
+        synth
+            .divergence_flags
+            .iter()
+            .any(|f| f.contains("Narrative vs. labor"))
+    );
+    assert!(
+        synth
+            .divergence_flags
+            .iter()
+            .any(|f| f.contains("Equities vs. commodities"))
+    );
+    assert!(
+        synth
+            .divergence_flags
+            .iter()
+            .any(|f| f.contains("Volatility divergence"))
+    );
     assert!((3..=5).contains(&synth.banner_lines.len()));
 }
 
@@ -3634,7 +3722,10 @@ fn macro_historical_diff_and_upcoming_catalyst_calendar() {
     assert!((diff.fred_changes[0].delta - 0.15).abs() < 1e-6);
 
     let mut overrides = BTreeMap::new();
-    overrides.insert("CPI".to_string(), NaiveDate::from_ymd_opt(2026, 12, 10).unwrap());
+    overrides.insert(
+        "CPI".to_string(),
+        NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+    );
     // Even if a daily FRED FOMC release date (Sunday) is present in overrides, FOMC must
     // use the official Federal Reserve Day-2 decision date (2026-12-09).
     overrides.insert("FOMC".to_string(), today);
@@ -3663,11 +3754,21 @@ fn macro_catalyst_fomc_schedule_and_nfp_holiday_shifts() {
     let empty = BTreeMap::new();
 
     // US federal holiday checks (actual + observed Friday/Monday rules).
-    assert!(is_us_federal_holiday(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap())); // New Year's Day (Fri)
-    assert!(is_us_federal_holiday(NaiveDate::from_ymd_opt(2026, 7, 3).unwrap())); // Jul 4 Sat -> observed Fri Jul 3
-    assert!(is_us_federal_holiday(NaiveDate::from_ymd_opt(2025, 7, 4).unwrap())); // Independence Day (Fri)
-    assert!(is_us_federal_holiday(NaiveDate::from_ymd_opt(2027, 12, 31).unwrap())); // Jan 1 2028 Sat -> observed Fri Dec 31 2027
-    assert!(!is_us_federal_holiday(NaiveDate::from_ymd_opt(2027, 1, 8).unwrap()));
+    assert!(is_us_federal_holiday(
+        NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()
+    )); // New Year's Day (Fri)
+    assert!(is_us_federal_holiday(
+        NaiveDate::from_ymd_opt(2026, 7, 3).unwrap()
+    )); // Jul 4 Sat -> observed Fri Jul 3
+    assert!(is_us_federal_holiday(
+        NaiveDate::from_ymd_opt(2025, 7, 4).unwrap()
+    )); // Independence Day (Fri)
+    assert!(is_us_federal_holiday(
+        NaiveDate::from_ymd_opt(2027, 12, 31).unwrap()
+    )); // Jan 1 2028 Sat -> observed Fri Dec 31 2027
+    assert!(!is_us_federal_holiday(
+        NaiveDate::from_ymd_opt(2027, 1, 8).unwrap()
+    ));
 
     // Mid-week after New Year's Day 2027 must still return Jan 8 (not skip to Feb).
     let jan_4_2027 = NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
@@ -3676,29 +3777,34 @@ fn macro_catalyst_fomc_schedule_and_nfp_holiday_shifts() {
     assert_eq!(nfp_jan.date, "2027-01-08");
 
     // July 2025 (Jul 4 is Friday) and July 2026 (Jul 3 is observed Friday) shift to 2nd Friday.
-    let jul_2025 = build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2025, 6, 15).unwrap(), &empty);
+    let jul_2025 =
+        build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2025, 6, 15).unwrap(), &empty);
     assert_eq!(
         jul_2025.iter().find(|c| c.event == "NFP").unwrap().date,
         "2025-07-11"
     );
-    let jul_2026 = build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(), &empty);
+    let jul_2026 =
+        build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(), &empty);
     assert_eq!(
         jul_2026.iter().find(|c| c.event == "NFP").unwrap().date,
         "2026-07-10"
     );
 
     // Official revised 2027 FOMC calendar (June 8-9 -> Jun 9; Nov 16-17 -> Nov 17) + 2028+ fallback.
-    let may_2027 = build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2027, 5, 1).unwrap(), &empty);
+    let may_2027 =
+        build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2027, 5, 1).unwrap(), &empty);
     let fomc_jun = may_2027.iter().find(|c| c.event == "FOMC").unwrap();
     assert_eq!(fomc_jun.date, "2027-06-09");
     assert_eq!(fomc_jun.source, "fomc_schedule");
 
-    let oct_2027 = build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2027, 10, 1).unwrap(), &empty);
+    let oct_2027 =
+        build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2027, 10, 1).unwrap(), &empty);
     let fomc_nov = oct_2027.iter().find(|c| c.event == "FOMC").unwrap();
     assert_eq!(fomc_nov.date, "2027-11-17");
     assert_eq!(fomc_nov.source, "fomc_schedule");
 
-    let feb_2028 = build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2028, 2, 1).unwrap(), &empty);
+    let feb_2028 =
+        build_upcoming_macro_catalysts(NaiveDate::from_ymd_opt(2028, 2, 1).unwrap(), &empty);
     let fomc_extrap = feb_2028.iter().find(|c| c.event == "FOMC").unwrap();
     assert_eq!(fomc_extrap.date, "2028-03-08");
     assert_eq!(fomc_extrap.source, "estimated_schedule");
@@ -3723,7 +3829,8 @@ fn news_velocity_nulls_ratio_on_cold_start_and_truncated_provider_baselines() {
             url: None,
         });
     }
-    let cold = compute_news_velocity_stats(&cold_rows, "finnhub", "NVDA", "Nvidia", &[], now_ts, None);
+    let cold =
+        compute_news_velocity_stats(&cold_rows, "finnhub", "NVDA", "Nvidia", &[], now_ts, None);
     assert_eq!(cold.status, MetricStatus::Thin);
     assert_eq!(cold.ratio_3d_to_90d_median, None);
     assert_eq!(cold.median_90d_3d_clusters, None);
@@ -3732,20 +3839,85 @@ fn news_velocity_nulls_ratio_on_cold_start_and_truncated_provider_baselines() {
     // 2. Truncated 90d baseline (periodic 15-day Finnhub cap gaps: bursts only every 15d, empty in between)
     // must be marked Thin / truncated_baseline with velocity stats nulled and no spike flags.
     let topics = [
-        "earnings", "guidance", "supply", "china", "foundry", "packaging", "memory", "networking",
-        "datacenter", "gaming", "automotive", "robotics", "software", "compiler", "driver",
-        "antitrust", "export", "tariff", "hyperscaler", "inference", "training", "blackwell",
-        "rubin", "spectrum", "cuda",
+        "earnings",
+        "guidance",
+        "supply",
+        "china",
+        "foundry",
+        "packaging",
+        "memory",
+        "networking",
+        "datacenter",
+        "gaming",
+        "automotive",
+        "robotics",
+        "software",
+        "compiler",
+        "driver",
+        "antitrust",
+        "export",
+        "tariff",
+        "hyperscaler",
+        "inference",
+        "training",
+        "blackwell",
+        "rubin",
+        "spectrum",
+        "cuda",
     ];
     let verbs = [
-        "expands", "delays", "accelerates", "revises", "launches", "partners", "audits", "ships",
-        "cuts", "raises", "wins", "loses", "forecasts", "tests", "deploys", "updates", "builds",
-        "scales", "announces", "reviews", "blocks", "approves", "extends", "refines", "unveils",
+        "expands",
+        "delays",
+        "accelerates",
+        "revises",
+        "launches",
+        "partners",
+        "audits",
+        "ships",
+        "cuts",
+        "raises",
+        "wins",
+        "loses",
+        "forecasts",
+        "tests",
+        "deploys",
+        "updates",
+        "builds",
+        "scales",
+        "announces",
+        "reviews",
+        "blocks",
+        "approves",
+        "extends",
+        "refines",
+        "unveils",
     ];
     let subjects = [
-        "taiwan", "arizona", "japan", "europe", "korea", "texas", "california", "oregon", "india",
-        "singapore", "ireland", "israel", "canada", "mexico", "brazil", "sweden", "germany",
-        "france", "london", "tokyo", "seoul", "austin", "seattle", "boston", "zurich",
+        "taiwan",
+        "arizona",
+        "japan",
+        "europe",
+        "korea",
+        "texas",
+        "california",
+        "oregon",
+        "india",
+        "singapore",
+        "ireland",
+        "israel",
+        "canada",
+        "mexico",
+        "brazil",
+        "sweden",
+        "germany",
+        "france",
+        "london",
+        "tokyo",
+        "seoul",
+        "austin",
+        "seattle",
+        "boston",
+        "zurich",
     ];
     let mut trunc_rows = Vec::new();
     for day_offset in [84_i64, 69, 54, 39, 24, 9] {
@@ -3780,13 +3952,20 @@ fn news_velocity_nulls_ratio_on_cold_start_and_truncated_provider_baselines() {
             url: None,
         });
     }
-    let trunc = compute_news_velocity_stats(&trunc_rows, "finnhub", "NVDA", "Nvidia", &[], now_ts, None);
+    let trunc =
+        compute_news_velocity_stats(&trunc_rows, "finnhub", "NVDA", "Nvidia", &[], now_ts, None);
     assert_eq!(trunc.status, MetricStatus::Thin);
     assert_eq!(trunc.confidence_flag.as_deref(), Some("truncated_baseline"));
     assert_eq!(trunc.ratio_3d_to_90d_median, None);
     assert_eq!(trunc.median_90d_3d_clusters, None);
     assert_eq!(trunc.percentile_90d, None);
-    assert!(trunc.reason.as_deref().unwrap_or("").contains("truncation gaps"));
+    assert!(
+        trunc
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("truncation gaps")
+    );
 
     let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
         news_velocity: Some(&trunc),
@@ -3844,7 +4023,8 @@ fn math_percentile_scale_tolerance_and_news_velocity_zero_median_nulls_ratio() {
             url: None,
         });
     }
-    let stats = compute_news_velocity_stats(&rows, "finnhub", "QUIET", "Quiet Corp", &[], now_ts, None);
+    let stats =
+        compute_news_velocity_stats(&rows, "finnhub", "QUIET", "Quiet Corp", &[], now_ts, None);
     assert_eq!(stats.status, MetricStatus::Ok);
     assert_eq!(stats.median_90d_3d_clusters, Some(0.0));
     assert_eq!(
@@ -3869,8 +4049,8 @@ fn earnings_negative_eps_sign_convention_and_newer_fy_balance_sheet_selection() 
             year: Some(2026),
             actual_eps: Some(-0.80),
             estimate_eps: Some(-1.00),
-            surprise: Some(-0.20),      // corrupted upstream sign
-            surprise_pct: Some(-20.0),  // naive (a-e)/e inverted sign
+            surprise: Some(-0.20),     // corrupted upstream sign
+            surprise_pct: Some(-20.0), // naive (a-e)/e inverted sign
             revenue_estimate: None,
             revenue_actual: None,
             hour: None,
@@ -3897,8 +4077,14 @@ fn earnings_negative_eps_sign_convention_and_newer_fy_balance_sheet_selection() 
     assert_eq!(st.beats_count, Some(2));
     assert_eq!(st.misses_count, Some(0));
     let tbl = st.recent_surprises.unwrap();
-    assert_eq!(tbl.cell(&tbl.rows[0], "surprise_usd").unwrap().as_f64(), Some(0.2));
-    assert_eq!(tbl.cell(&tbl.rows[0], "surprise_pct").unwrap().as_f64(), Some(20.0));
+    assert_eq!(
+        tbl.cell(&tbl.rows[0], "surprise_usd").unwrap().as_f64(),
+        Some(0.2)
+    );
+    assert_eq!(
+        tbl.cell(&tbl.rows[0], "surprise_pct").unwrap().as_f64(),
+        Some(20.0)
+    );
     assert!(tbl.cell(&tbl.rows[1], "surprise_pct").unwrap().is_null());
 
     // 2. Newer 10-K FY balance sheet (2026-12-31) must beat stale Q3 (2026-09-30) in valuation,
@@ -4006,7 +4192,13 @@ fn insider_clusters_slide_past_lone_early_trade_and_retail_chatter_guards_all_ze
     let silent = compute_retail_chatter_stats(&[], &dates_120, true);
     assert_eq!(silent.sample_days, 90);
     assert_eq!(silent.percentile_90d, None);
-    assert!(silent.reason.as_deref().unwrap_or("").contains("no appearances"));
+    assert!(
+        silent
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("no appearances")
+    );
 }
 
 #[test]
@@ -4016,7 +4208,8 @@ fn yield_curve_pivot_regimes_net_liquidity_lag_cftc_52w_and_implied_fed_path_edg
     use crowd_vs_cash::sources::polymarket::{MarketSignals, PredictionMarketCandidate};
     use crowd_vs_cash::stats::{
         compute_copper_gold_metric, compute_implied_fed_path_as_of, compute_net_liquidity_series,
-        compute_yield_curve_states, evaluate_macro_regime_synthesis, merge_cross_venue_macro_markets,
+        compute_yield_curve_states, evaluate_macro_regime_synthesis,
+        merge_cross_venue_macro_markets,
     };
 
     // 1. Pivot Bull Steepener: 10Y ticks up +5bps while 2Y collapses -40bps (Δspread = +45bps, Δmid = -17.5bps < 0).
@@ -4075,7 +4268,9 @@ fn yield_curve_pivot_regimes_net_liquidity_lag_cftc_52w_and_implied_fed_path_edg
     let mut cot_100: Vec<CftcCotRecord> = (0..100)
         .map(|w| CftcCotRecord {
             contract_code: "13874A".into(),
-            report_date: (base_cot + Duration::weeks(w)).format("%Y-%m-%d").to_string(),
+            report_date: (base_cot + Duration::weeks(w))
+                .format("%Y-%m-%d")
+                .to_string(),
             market_name: "E-MINI S&P 500".into(),
             open_interest: 1_000_000.0,
             noncomm_long: 500_000.0 + w as f64 * 1_000.0,
@@ -4101,45 +4296,124 @@ fn yield_curve_pivot_regimes_net_liquidity_lag_cftc_52w_and_implied_fed_path_edg
 
     // 4. Implied Fed Path filters expired/past meetings, rejects cumulative annual contracts,
     // normalizes venues independently, and guarantees Cut + Hold + Hike == 100.00 with zero hold.
-    let mk_mkt = |venue: &str, id: &str, title: &str, prob: f64, vol: Option<f64>, end: &str, cat: &str| {
-        PredictionMarketCandidate {
-            venue: venue.into(),
-            external_id: id.into(),
-            title: title.into(),
-            yes_prob: Some(prob),
-            volume_usd: vol,
-            end_date: Some(end.into()),
-            url: None,
-            matched_query: Some(cat.into()),
-            signals: MarketSignals::default(),
-            sibling_count: 0,
-        }
-    };
+    let mk_mkt =
+        |venue: &str, id: &str, title: &str, prob: f64, vol: Option<f64>, end: &str, cat: &str| {
+            PredictionMarketCandidate {
+                venue: venue.into(),
+                external_id: id.into(),
+                title: title.into(),
+                yes_prob: Some(prob),
+                volume_usd: vol,
+                end_date: Some(end.into()),
+                url: None,
+                matched_query: Some(cat.into()),
+                signals: MarketSignals::default(),
+                sibling_count: 0,
+            }
+        };
     let as_of = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(); // Day after Dec 9, 2026 FOMC
     let fed_contracts = vec![
         // Past Dec 2026 FOMC (Dec 9 < Dec 10) -> must be excluded
-        mk_mkt("polymarket", "dec-cut", "Fed cuts rates in December 2026?", 0.80, Some(100_000.0), "2026-12-31T23:59:59Z", "Rates"),
-        mk_mkt("polymarket", "dec-hold", "Fed no change in December 2026?", 0.20, Some(100_000.0), "2026-12-31T23:59:59Z", "Rates"),
+        mk_mkt(
+            "polymarket",
+            "dec-cut",
+            "Fed cuts rates in December 2026?",
+            0.80,
+            Some(100_000.0),
+            "2026-12-31T23:59:59Z",
+            "Rates",
+        ),
+        mk_mkt(
+            "polymarket",
+            "dec-hold",
+            "Fed no change in December 2026?",
+            0.20,
+            Some(100_000.0),
+            "2026-12-31T23:59:59Z",
+            "Rates",
+        ),
         // Cumulative annual contract -> must be rejected
-        mk_mkt("polymarket", "ann-1", "How many Fed rate cuts in 2027?", 0.40, Some(500_000.0), "2027-12-31T23:59:59Z", "Rates"),
+        mk_mkt(
+            "polymarket",
+            "ann-1",
+            "How many Fed rate cuts in 2027?",
+            0.40,
+            Some(500_000.0),
+            "2027-12-31T23:59:59Z",
+            "Rates",
+        ),
         // Upcoming Jan 2027 FOMC: Polymarket complete (sum=1.0), Kalshi single partial contract -> must not distort!
-        mk_mkt("polymarket", "jan-cut", "Fed cuts rates by 25 bps in January 2027?", 0.12345, Some(200_000.0), "2027-01-27T19:00:00Z", "Rates"),
-        mk_mkt("polymarket", "jan-hike", "Fed rate hike in January 2027?", 0.87655, Some(200_000.0), "2027-01-27T19:00:00Z", "Rates"),
+        mk_mkt(
+            "polymarket",
+            "jan-cut",
+            "Fed cuts rates by 25 bps in January 2027?",
+            0.12345,
+            Some(200_000.0),
+            "2027-01-27T19:00:00Z",
+            "Rates",
+        ),
+        mk_mkt(
+            "polymarket",
+            "jan-hike",
+            "Fed rate hike in January 2027?",
+            0.87655,
+            Some(200_000.0),
+            "2027-01-27T19:00:00Z",
+            "Rates",
+        ),
         // Duplicate of jan-cut -> must be deduplicated
-        mk_mkt("polymarket", "jan-cut", "Fed cuts rates by 25 bps in January 2027?", 0.12345, Some(200_000.0), "2027-01-27T19:00:00Z", "Rates"),
+        mk_mkt(
+            "polymarket",
+            "jan-cut",
+            "Fed cuts rates by 25 bps in January 2027?",
+            0.12345,
+            Some(200_000.0),
+            "2027-01-27T19:00:00Z",
+            "Rates",
+        ),
         // Incomplete single-contract venue -> ignored when complete venue exists
-        mk_mkt("kalshi", "KXFEDDECISION-27JAN-C25", "Fed cuts rates in January 2027?", 0.12, Some(100_000.0), "2027-01-27T19:00:00Z", "Rates"),
+        mk_mkt(
+            "kalshi",
+            "KXFEDDECISION-27JAN-C25",
+            "Fed cuts rates in January 2027?",
+            0.12,
+            Some(100_000.0),
+            "2027-01-27T19:00:00Z",
+            "Rates",
+        ),
     ];
     let path = compute_implied_fed_path_as_of(&fed_contracts, Some(as_of));
     assert_eq!(path.len(), 1);
     assert_eq!(path[0].meeting, "Jan 2027");
-    assert_eq!(path[0].hold_prob_pct, 0.0, "zero hold bucket must never absorb rounding dust");
-    assert!(((path[0].cut_prob_pct + path[0].hold_prob_pct + path[0].hike_prob_pct) - 100.0).abs() < 1e-9);
+    assert_eq!(
+        path[0].hold_prob_pct, 0.0,
+        "zero hold bucket must never absorb rounding dust"
+    );
+    assert!(
+        ((path[0].cut_prob_pct + path[0].hold_prob_pct + path[0].hike_prob_pct) - 100.0).abs()
+            < 1e-9
+    );
     assert_eq!(path[0].contract_count, 2);
 
     // 5. Cross-venue merge falls back to 50/50 equal weight when one venue's volume is None.
-    let poly_one = vec![mk_mkt("polymarket", "p1", "US Recession in 2027?", 0.40, Some(1_000_000.0), "2027-12-31T00:00:00Z", "Recession")];
-    let kalshi_one = vec![mk_mkt("kalshi", "KXRECESSION-27", "Will the US enter a recession in 2027?", 0.20, None, "2027-12-31T00:00:00Z", "Recession")];
+    let poly_one = vec![mk_mkt(
+        "polymarket",
+        "p1",
+        "US Recession in 2027?",
+        0.40,
+        Some(1_000_000.0),
+        "2027-12-31T00:00:00Z",
+        "Recession",
+    )];
+    let kalshi_one = vec![mk_mkt(
+        "kalshi",
+        "KXRECESSION-27",
+        "Will the US enter a recession in 2027?",
+        0.20,
+        None,
+        "2027-12-31T00:00:00Z",
+        "Recession",
+    )];
     let merged = merge_cross_venue_macro_markets(&poly_one, &kalshi_one);
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].consensus_prob_pct, 30.0);
@@ -4147,31 +4421,32 @@ fn yield_curve_pivot_regimes_net_liquidity_lag_cftc_52w_and_implied_fed_path_edg
 
     // 6. Synthesis equity-vs-commodity flag formats RTY properly when SPX is absent (no "SPX 0th pctl"),
     // and Copper/Gold returns "balanced" when spread and percentiles contradict.
-    let mk_cot_stat = |code: &str, name: &str, pct: f64, pctl: f64| crowd_vs_cash::stats::CftcCotStats {
-        status: MetricStatus::Ok,
-        reason: None,
-        as_of: Some("2026-12-01".into()),
-        contract_code: code.into(),
-        market_name: name.into(),
-        open_interest_contracts: Some(500_000.0),
-        noncomm_long_contracts: Some(200_000.0),
-        noncomm_short_contracts: Some(100_000.0),
-        noncomm_net_contracts: Some(100_000.0),
-        noncomm_net_pct_oi: Some(pct),
-        noncomm_net_4w_change_contracts: None,
-        percentile_52w: Some(pctl),
-        sample_weeks: 52,
-        report_type: None,
-        fast_money_label: None,
-        slow_money_label: None,
-        fast_money_net_contracts: None,
-        fast_money_net_pct_oi: None,
-        fast_money_percentile_52w: None,
-        slow_money_net_contracts: None,
-        slow_money_net_pct_oi: None,
-        slow_money_percentile_52w: None,
-        fast_vs_slow_divergence_pp: None,
-    };
+    let mk_cot_stat =
+        |code: &str, name: &str, pct: f64, pctl: f64| crowd_vs_cash::stats::CftcCotStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-01".into()),
+            contract_code: code.into(),
+            market_name: name.into(),
+            open_interest_contracts: Some(500_000.0),
+            noncomm_long_contracts: Some(200_000.0),
+            noncomm_short_contracts: Some(100_000.0),
+            noncomm_net_contracts: Some(100_000.0),
+            noncomm_net_pct_oi: Some(pct),
+            noncomm_net_4w_change_contracts: None,
+            percentile_52w: Some(pctl),
+            sample_weeks: 52,
+            report_type: None,
+            fast_money_label: None,
+            slow_money_label: None,
+            fast_money_net_contracts: None,
+            fast_money_net_pct_oi: None,
+            fast_money_percentile_52w: None,
+            slow_money_net_contracts: None,
+            slow_money_net_pct_oi: None,
+            slow_money_percentile_52w: None,
+            fast_vs_slow_divergence_pp: None,
+        };
     let cot_rty = vec![
         mk_cot_stat("239742", "E-MINI RUSSELL 2000", 18.0, 91.0),
         mk_cot_stat("085692", "COPPER", 15.0, 18.0),
@@ -4181,8 +4456,14 @@ fn yield_curve_pivot_regimes_net_liquidity_lag_cftc_52w_and_implied_fed_path_edg
     assert_eq!(cg_conflict.price_ratio, None);
     assert_eq!(cg_conflict.stance, "balanced");
 
-    let synth = evaluate_macro_regime_synthesis(&[], &cot_rty, &[], None, &[], &[], Some(&cg_conflict));
-    assert!(synth.divergence_flags.iter().any(|f| f.contains("RTY 91st") && !f.contains("SPX 0th")));
+    let synth =
+        evaluate_macro_regime_synthesis(&[], &cot_rty, &[], None, &[], &[], Some(&cg_conflict));
+    assert!(
+        synth
+            .divergence_flags
+            .iter()
+            .any(|f| f.contains("RTY 91st") && !f.contains("SPX 0th"))
+    );
 }
 
 #[test]
@@ -4211,8 +4492,22 @@ fn review_regressions_fed_path_venues_utc_expiry_2s10s_sofr_stale_shares_and_cft
 
     // 1. Two single-contract incomplete venues must NOT combine into a fake 100% Cut.
     let partial_only = vec![
-        mk_mkt("polymarket", "p-cut", "Fed cuts rates in June 2027?", 0.20, 100_000.0, "2027-06-09T19:00:00Z"),
-        mk_mkt("kalshi", "KXFEDDECISION-27JUN-C25", "Fed cuts rates in June 2027?", 0.25, 100_000.0, "2027-06-09T19:00:00Z"),
+        mk_mkt(
+            "polymarket",
+            "p-cut",
+            "Fed cuts rates in June 2027?",
+            0.20,
+            100_000.0,
+            "2027-06-09T19:00:00Z",
+        ),
+        mk_mkt(
+            "kalshi",
+            "KXFEDDECISION-27JUN-C25",
+            "Fed cuts rates in June 2027?",
+            0.25,
+            100_000.0,
+            "2027-06-09T19:00:00Z",
+        ),
     ];
     assert!(compute_implied_fed_path_as_of(&partial_only, None).is_empty());
 
@@ -4221,11 +4516,39 @@ fn review_regressions_fed_path_venues_utc_expiry_2s10s_sofr_stale_shares_and_cft
     let as_of = NaiveDate::from_ymd_opt(2027, 3, 17).unwrap();
     let multi_venue = vec![
         // Polymarket: sum = 1.00 (60% cut, 40% hold), volume = 300k
-        mk_mkt("polymarket", "mar-cut", "Fed cuts rates in March 2027?", 0.60, 150_000.0, "2027-03-16T21:00:00-05:00"),
-        mk_mkt("polymarket", "mar-hold", "Fed no change in March 2027?", 0.40, 150_000.0, "2027-03-16T21:00:00-05:00"),
+        mk_mkt(
+            "polymarket",
+            "mar-cut",
+            "Fed cuts rates in March 2027?",
+            0.60,
+            150_000.0,
+            "2027-03-16T21:00:00-05:00",
+        ),
+        mk_mkt(
+            "polymarket",
+            "mar-hold",
+            "Fed no change in March 2027?",
+            0.40,
+            150_000.0,
+            "2027-03-16T21:00:00-05:00",
+        ),
         // Kalshi: overround sum = 1.25 (25% -> 20% cut, 100% -> 80% hold), volume = 100k, month from 27MAR ticker
-        mk_mkt("kalshi", "KXFEDDECISION-27MAR-C25", "Fed cuts rates by 25 bps?", 0.25, 50_000.0, "2027-03-17T19:00:00Z"),
-        mk_mkt("kalshi", "KXFEDDECISION-27MAR-H0", "Fed no change?", 1.00, 50_000.0, "2027-03-17T19:00:00Z"),
+        mk_mkt(
+            "kalshi",
+            "KXFEDDECISION-27MAR-C25",
+            "Fed cuts rates by 25 bps?",
+            0.25,
+            50_000.0,
+            "2027-03-17T19:00:00Z",
+        ),
+        mk_mkt(
+            "kalshi",
+            "KXFEDDECISION-27MAR-H0",
+            "Fed no change?",
+            1.00,
+            50_000.0,
+            "2027-03-17T19:00:00Z",
+        ),
     ];
     let path = compute_implied_fed_path_as_of(&multi_venue, Some(as_of));
     assert_eq!(path.len(), 1);
@@ -4236,7 +4559,14 @@ fn review_regressions_fed_path_venues_utc_expiry_2s10s_sofr_stale_shares_and_cft
     assert_eq!(path[0].hike_prob_pct, 0.0);
 
     // 3. Stale cached `days_to_close` must NOT bypass an expired `end_date`.
-    let mut expired = mk_mkt("polymarket", "exp", "US Fed cuts rates in June 2026?", 0.5, 50_000.0, "2026-06-17T18:00:00Z");
+    let mut expired = mk_mkt(
+        "polymarket",
+        "exp",
+        "US Fed cuts rates in June 2026?",
+        0.5,
+        50_000.0,
+        "2026-06-17T18:00:00Z",
+    );
     expired.signals.days_to_close = Some(5);
     let now_after = chrono::DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z")
         .unwrap()

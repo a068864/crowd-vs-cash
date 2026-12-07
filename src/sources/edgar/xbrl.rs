@@ -523,7 +523,11 @@ fn resolve_flow_series(
         }) {
             out.insert(
                 (y6.end_str.clone(), "Q2".to_string()),
-                (y6.form.clone(), y6.filed.clone(), clean_diff(y6.val - q1.val)),
+                (
+                    y6.form.clone(),
+                    y6.filed.clone(),
+                    clean_diff(y6.val - q1.val),
+                ),
             );
         }
     }
@@ -539,7 +543,11 @@ fn resolve_flow_series(
         }) {
             out.insert(
                 (y9.end_str.clone(), "Q3".to_string()),
-                (y9.form.clone(), y9.filed.clone(), clean_diff(y9.val - y6.val)),
+                (
+                    y9.form.clone(),
+                    y9.filed.clone(),
+                    clean_diff(y9.val - y6.val),
+                ),
             );
         }
     }
@@ -555,7 +563,11 @@ fn resolve_flow_series(
         }) {
             out.insert(
                 (fy.end_str.clone(), "Q4".to_string()),
-                (fy.form.clone(), fy.filed.clone(), clean_diff(fy.val - y9.val)),
+                (
+                    fy.form.clone(),
+                    fy.filed.clone(),
+                    clean_diff(fy.val - y9.val),
+                ),
             );
         }
     }

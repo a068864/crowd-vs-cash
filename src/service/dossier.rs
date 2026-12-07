@@ -255,19 +255,16 @@ impl CvcService {
         } else {
             (
                 self.db
-                    .get_text_evidence_since(
-                        &ticker.symbol,
-                        rss_sources,
-                        since_90d_ts,
-                        1000,
-                    )
+                    .get_text_evidence_since(&ticker.symbol, rss_sources, since_90d_ts, 1000)
                     .await?,
                 "rss_local",
             )
         };
         let vel_rows: Vec<TextEvidenceRecord> = raw_vel_rows
             .into_iter()
-            .filter(|r| headline_matches_ticker(&r.title_or_text, &ticker.symbol, Some(&ticker.name)))
+            .filter(|r| {
+                headline_matches_ticker(&r.title_or_text, &ticker.symbol, Some(&ticker.name))
+            })
             .collect();
         let news_velocity = compute_news_velocity_stats(
             &vel_rows,

@@ -493,15 +493,15 @@ pub fn evaluate_macro_regime_synthesis(
                 s.latest_value
             ));
         }
-        if let Some(pctl) = s.percentile_52w {
-            if pctl >= 90.0 || pctl <= 10.0 {
-                extreme_flags.push(format!(
-                    "{}: {} 52w pctl (latest {})",
-                    s.label,
-                    fmt_ordinal(pctl),
-                    fmt_flag_value(s.latest_value, &s.unit)
-                ));
-            }
+        if let Some(pctl) = s.percentile_52w
+            && (pctl >= 90.0 || pctl <= 10.0)
+        {
+            extreme_flags.push(format!(
+                "{}: {} 52w pctl (latest {})",
+                s.label,
+                fmt_ordinal(pctl),
+                fmt_flag_value(s.latest_value, &s.unit)
+            ));
         }
     }
 
@@ -533,8 +533,8 @@ pub fn evaluate_macro_regime_synthesis(
             c.slow_money_net_pct_oi,
             c.fast_vs_slow_divergence_pp,
         ) {
-            let opposite_sign = (fast_pct > 5.0 && slow_pct < -5.0)
-                || (fast_pct < -5.0 && slow_pct > 5.0);
+            let opposite_sign =
+                (fast_pct > 5.0 && slow_pct < -5.0) || (fast_pct < -5.0 && slow_pct > 5.0);
             let opposite_extreme = match (c.fast_money_percentile_52w, c.slow_money_percentile_52w)
             {
                 (Some(fp), Some(sp)) => (fp >= 80.0 && sp <= 20.0) || (fp <= 20.0 && sp >= 80.0),
@@ -568,9 +568,9 @@ pub fn evaluate_macro_regime_synthesis(
             .iter()
             .any(|s| matches!(s.theme.as_str(), "Recession" | "Rate Hike"))
     });
-    let recession_odds_high = markets.iter().any(|m| {
-        m.category == "Recession" && m.consensus_prob_pct >= 30.0
-    });
+    let recession_odds_high = markets
+        .iter()
+        .any(|m| m.category == "Recession" && m.consensus_prob_pct >= 30.0);
     let low_claims = fred
         .iter()
         .find(|s| s.series_id == "ICSA")
@@ -683,7 +683,10 @@ pub fn evaluate_macro_regime_synthesis(
         };
         banner_lines.push(format!("Extremes: {preview}{suffix}"));
     } else {
-        banner_lines.push("Extremes: No FRED indicators or CFTC contracts at <=10th or >=90th 52w percentile.".to_string());
+        banner_lines.push(
+            "Extremes: No FRED indicators or CFTC contracts at <=10th or >=90th 52w percentile."
+                .to_string(),
+        );
     }
 
     if !divergence_flags.is_empty() {
@@ -691,7 +694,9 @@ pub fn evaluate_macro_regime_synthesis(
             banner_lines.push(format!("Divergence: {div}"));
         }
     } else {
-        banner_lines.push("Divergences: No major cross-source Crowd-vs-Cash divergences triggered.".to_string());
+        banner_lines.push(
+            "Divergences: No major cross-source Crowd-vs-Cash divergences triggered.".to_string(),
+        );
     }
 
     if !curve_states.is_empty() {
@@ -699,7 +704,10 @@ pub fn evaluate_macro_regime_synthesis(
             .iter()
             .map(|c| {
                 let inv = if c.inverted { " [inverted]" } else { "" };
-                format!("{} {:+.2}% ({}){inv}", c.curve, c.latest_spread_pct, c.regime_label)
+                format!(
+                    "{} {:+.2}% ({}){inv}",
+                    c.curve, c.latest_spread_pct, c.regime_label
+                )
             })
             .collect::<Vec<_>>()
             .join(" | ");

@@ -155,22 +155,20 @@ impl CvcService {
             treasury::fetch_daily_tga(&self.clients, &self.db, force_refresh),
             treasury::fetch_daily_public_debt(&self.clients, &self.db, force_refresh),
             async {
-                join_all(
-                    fred::FRED_MACRO_RELEASES
-                        .iter()
-                        .map(|(release_id, event, _)| async move {
-                            let res = fred::fetch_fred_next_release_date(
-                                &self.clients,
-                                &self.db,
-                                *release_id,
-                                self.config.fred_api_key.as_deref(),
-                                today,
-                                force_refresh,
-                            )
-                            .await;
-                            (*event, res)
-                        }),
-                )
+                join_all(fred::FRED_MACRO_RELEASES.iter().map(
+                    |(release_id, event, _)| async move {
+                        let res = fred::fetch_fred_next_release_date(
+                            &self.clients,
+                            &self.db,
+                            *release_id,
+                            self.config.fred_api_key.as_deref(),
+                            today,
+                            force_refresh,
+                        )
+                        .await;
+                        (*event, res)
+                    },
+                ))
                 .await
             }
         );
@@ -215,8 +213,7 @@ impl CvcService {
                 }
             }
         }
-        let cross_venue_markets =
-            merge_cross_venue_macro_markets(&polymarket_macro, &kalshi_macro);
+        let cross_venue_markets = merge_cross_venue_macro_markets(&polymarket_macro, &kalshi_macro);
 
         self.persist_text_items("google_news", gnews_res, &mut errors)
             .await;
@@ -269,7 +266,9 @@ impl CvcService {
 
         // Compute and persist derived FRED indicators (Net Liquidity, HY-IG Spread, SOFR-IORB bps),
         // keeping indicators grouped cleanly by category order.
-        let derived_specs = self.compute_and_summarize_derived_fred(&since, &mut errors).await;
+        let derived_specs = self
+            .compute_and_summarize_derived_fred(&since, &mut errors)
+            .await;
         fred_macro.extend(derived_specs);
         const CATEGORY_ORDER: &[&str] = &[
             "Rates & Credit",

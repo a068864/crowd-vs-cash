@@ -95,8 +95,7 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> rusqlite::Resul
     if version < 6 {
         conn.execute_batch("BEGIN IMMEDIATE;")?;
         let res = (|| -> rusqlite::Result<()> {
-            let version: i64 =
-                conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
             if version < 1 {
                 conn.execute_batch(MIGRATION_0001)?;
                 conn.pragma_update(None, "user_version", 1_i64)?;

@@ -382,7 +382,10 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&d)?);
             } else {
-                print!("{}", output::render_dossier(&d, url_output.show_urls(), &theme));
+                print!(
+                    "{}",
+                    output::render_dossier(&d, url_output.show_urls(), &theme)
+                );
             }
             Ok(())
         }
@@ -473,7 +476,10 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                     }))?
                 );
             } else {
-                print!("{}", output::render_link(&link, snap.as_ref(), &errors, &theme));
+                print!(
+                    "{}",
+                    output::render_link(&link, snap.as_ref(), &errors, &theme)
+                );
             }
             Ok(())
         }
@@ -494,7 +500,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             WatchAction::Remove { symbol, yes, json } => {
                 let interactive = !json && io::stdin().is_terminal() && io::stdout().is_terminal();
                 if interactive && !yes && !confirm_remove(&symbol)? {
-                    print!("Removal cancelled. No local data was changed.\n");
+                    println!("Removal cancelled. No local data was changed.");
                     return Ok(());
                 }
                 let removed = service.remove_ticker(&symbol).await?;
@@ -579,7 +585,10 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
-                print!("{}", output::render_status(&r, &service.config.db_path, &theme));
+                print!(
+                    "{}",
+                    output::render_status(&r, &service.config.db_path, &theme)
+                );
             }
             Ok(())
         }
@@ -767,7 +776,10 @@ mod tests {
             (&["cvc", "analyze", "NVDA", "--no-urls", "--urls"], true),
             (&["cvc", "search-markets", "Fed"], false),
             (&["cvc", "search-markets", "Fed", "--urls"], true),
-            (&["cvc", "search-markets", "Fed", "--urls", "--no-urls"], false),
+            (
+                &["cvc", "search-markets", "Fed", "--urls", "--no-urls"],
+                false,
+            ),
             (&["cvc", "macro"], false),
             (&["cvc", "macro", "--urls"], true),
             (&["cvc", "macro", "--no-urls"], false),

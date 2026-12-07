@@ -222,9 +222,7 @@ pub struct CftcCotStats {
     #[schemars(description = "Fast-money cohort label ('Leveraged Money' or 'Managed Money').")]
     pub fast_money_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(
-        description = "Slow-money cohort label ('Asset Managers' or 'Producer/Merchant')."
-    )]
+    #[schemars(description = "Slow-money cohort label ('Asset Managers' or 'Producer/Merchant').")]
     pub slow_money_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Fast-money (Leveraged/Managed) net positioning (contracts).")]
@@ -238,7 +236,9 @@ pub struct CftcCotStats {
     )]
     pub fast_money_percentile_52w: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Slow-money (Asset Manager/Producer-Merchant) net positioning (contracts).")]
+    #[schemars(
+        description = "Slow-money (Asset Manager/Producer-Merchant) net positioning (contracts)."
+    )]
     pub slow_money_net_contracts: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Slow-money net position as a percentage of total open interest.")]
@@ -280,7 +280,9 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
         .iter()
         .filter_map(|r| {
             let ratio = match (r.finra_short_vol, r.finra_total_vol) {
-                (Some(sv), Some(tv)) if sv.is_finite() && tv.is_finite() && sv >= 0.0 && tv > 0.0 => {
+                (Some(sv), Some(tv))
+                    if sv.is_finite() && tv.is_finite() && sv >= 0.0 && tv > 0.0 =>
+                {
                     Some((sv / tv).clamp(0.0, 1.0))
                 }
                 _ => r
@@ -771,17 +773,30 @@ pub fn compute_cftc_cot_stats(
         };
     };
 
-    if !last.open_interest.is_finite() || last.open_interest <= 0.0 || !last.noncomm_net.is_finite() {
+    if !last.open_interest.is_finite() || last.open_interest <= 0.0 || !last.noncomm_net.is_finite()
+    {
         return CftcCotStats {
             status: MetricStatus::Suspect,
             reason: Some("latest CFTC COT open interest is non-positive".to_string()),
             as_of: Some(last.report_date.clone()),
             contract_code: last.contract_code.clone(),
             market_name: last.market_name.clone(),
-            open_interest_contracts: last.open_interest.is_finite().then(|| round2(last.open_interest)),
-            noncomm_long_contracts: last.noncomm_long.is_finite().then(|| round2(last.noncomm_long)),
-            noncomm_short_contracts: last.noncomm_short.is_finite().then(|| round2(last.noncomm_short)),
-            noncomm_net_contracts: last.noncomm_net.is_finite().then(|| round2(last.noncomm_net)),
+            open_interest_contracts: last
+                .open_interest
+                .is_finite()
+                .then(|| round2(last.open_interest)),
+            noncomm_long_contracts: last
+                .noncomm_long
+                .is_finite()
+                .then(|| round2(last.noncomm_long)),
+            noncomm_short_contracts: last
+                .noncomm_short
+                .is_finite()
+                .then(|| round2(last.noncomm_short)),
+            noncomm_net_contracts: last
+                .noncomm_net
+                .is_finite()
+                .then(|| round2(last.noncomm_net)),
             noncomm_net_pct_oi: None,
             noncomm_net_4w_change_contracts: None,
             percentile_52w: None,
@@ -808,7 +823,9 @@ pub fn compute_cftc_cot_stats(
 
     let pct_series: Vec<f64> = window_52w
         .iter()
-        .filter(|r| r.open_interest.is_finite() && r.open_interest > 0.0 && r.noncomm_net.is_finite())
+        .filter(|r| {
+            r.open_interest.is_finite() && r.open_interest > 0.0 && r.noncomm_net.is_finite()
+        })
         .map(|r| (r.noncomm_net / r.open_interest) * 100.0)
         .collect();
 

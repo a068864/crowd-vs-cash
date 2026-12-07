@@ -37,7 +37,7 @@ if [ ! -e "$PLUGIN_DEST" ]; then
   mkdir -p "$PLUGIN_DEST"
 fi
 if [ -d "$PLUGIN_DEST" ] && [ ! -L "$PLUGIN_DEST" ]; then
-  for item in plugin.json mcp.json .mcp.json .claude-plugin gemini-extension.json rules skills README.md cvc_banner.jpg; do
+  for item in plugin.json mcp.json .mcp.json .claude-plugin gemini-extension.json rules skills README.md README.zh-CN.md README.zh-TW.md cvc_banner.jpg cvc_architecture.png; do
     if [ -e "$REPO_ROOT/$item" ] && [ ! -e "$PLUGIN_DEST/$item" ] && [ ! -L "$PLUGIN_DEST/$item" ]; then
       ln -s "$REPO_ROOT/$item" "$PLUGIN_DEST/$item"
     fi

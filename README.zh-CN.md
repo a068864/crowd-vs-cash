@@ -185,6 +185,9 @@ cvc scan --sort-by flag-count --json
 展示 Polymarket 和 Kalshi 上高成交量的美国宏观事件概率，并列呈现 CFTC 交易员持仓报告（COT）投机仓位（净合约数、占未平仓合约比例、4 周变化及 52 周分位数）、宏观头条（Google News 与 Seeking Alpha 市场新闻）以及宏观状态综述。如果配置了 `FRED_API_KEY`，还会展示 9 项涵盖利率、信用、通胀、就业、金融状况和流动性的指标及其近期变化与 52 周分位数；未配置密钥时会跳过 FRED 并给出非致命警告。
 
 * `--refresh` — 强制拉取最新数据，不读取缓存。
+* `--diff <WINDOW>` — 与先前的快照比较：`7d` 或 `30d`。
+* `--section <SECTION>` — 仅显示一个部分：`odds`、`cot`、`fred`、`news` 或 `flags`。
+* `--compact` — 仅显示 Regime/Divergence Banner 和极端信号。
 * `--urls` / `--no-urls` — 在文本输出中显示或隐藏预测市场 URL（默认隐藏）。
 * `--json` — 以 JSON 格式输出完整宏观报告。
 
@@ -202,7 +205,7 @@ cvc macro --json
 管理保存在本地 SQLite 数据库中的股票代码。
 
 * `cvc watch add <SYMBOL> [--wiki-slug <SLUG>] [--json]` — 添加或更新股票。当公司名称在维基百科上有歧义时，可用 `--wiki-slug` 手动指定词条。
-* `cvc watch remove <SYMBOL> [--yes] [--json]` — 永久删除该股票及其本地指标、档案历史、市场关联和快照。交互式终端会要求确认；传入 `--yes` 可跳过确认，`--json` 模式下绝不弹出提示。
+* `cvc watch remove <SYMBOL> [--yes] [--json]` — 永久删除该股票及其本地指标、散户讨论、EPS 预期快照、档案历史、市场关联和快照。交互式终端会要求确认；传入 `--yes` 可跳过确认，`--json` 模式下绝不弹出提示。
 * `cvc watch list [--json]` — 列出所有已追踪的股票及其 SEC CIK 和维基百科词条。
 
 ```bash
@@ -255,7 +258,7 @@ cvc link NVDA polymarket <ID> "<Title>" --relation bullish
 * `[SYMBOLS...]` — 可选，指定要同步的股票代码列表（省略则同步整个自选股列表）。
 * `--json` — 以 JSON 格式输出同步摘要。
 
-人类可读输出会清晰区分“完全成功”与“带有数据源警告的更新”，发生非致命拉取失败时也会保留原有缓存。`cvc sync` 遵循缓存 TTL；如需强制绕过缓存，请使用 `analyze --refresh` 或 `macro --refresh`。
+人类可读输出会清晰区分“完全成功”与“带有数据源警告的更新”，发生非致命拉取失败时也会保留原有缓存。`cvc sync` 遵循缓存 TTL；如需强制绕过缓存，请使用 `analyze --refresh` 或 `macro --refresh`。它还会清理过期的 HTTP 缓存条目和超过 120 天的 EPS 预期快照。
 
 ```bash
 cvc sync

@@ -447,7 +447,9 @@ pub fn compute_valuation_stats(
 
     let fcf_yield_pct = if !is_currency_mismatch {
         match (ttm_fcf, market_cap_usd) {
-            (Some(fcf), Some(mc)) if fcf.is_finite() && mc > 0.0 => Some(round2((fcf / mc) * 100.0)),
+            (Some(fcf), Some(mc)) if fcf.is_finite() && mc > 0.0 => {
+                Some(round2((fcf / mc) * 100.0))
+            }
             _ => val_cache
                 .and_then(|v| v.ev_to_fcf_ttm)
                 .filter(|v| v.is_finite() && *v > 0.0)
@@ -461,7 +463,9 @@ pub fn compute_valuation_stats(
     };
 
     let operating_margin_ttm_pct = match (&ttm_opinc, &ttm_rev) {
-        (Some((op, ow)), Some((rev, rw))) if ow == rw && op.is_finite() && rev.is_finite() && *rev > 0.0 => {
+        (Some((op, ow)), Some((rev, rw)))
+            if ow == rw && op.is_finite() && rev.is_finite() && *rev > 0.0 =>
+        {
             Some(round2((op / rev) * 100.0))
         }
         _ => val_cache

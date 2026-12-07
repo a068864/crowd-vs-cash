@@ -375,14 +375,12 @@ where
     F: Fn(&'static str) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<polymarket::PredictionMarketCandidate>>>,
 {
-    let results = futures::future::join_all(
-        polymarket::MACRO_MARKET_CATEGORIES
-            .iter()
-            .map(|(category, query)| async {
-                let res = fetch(query).await;
-                (*category, res)
-            }),
-    )
+    let results = futures::future::join_all(polymarket::MACRO_MARKET_CATEGORIES.iter().map(
+        |(category, query)| async {
+            let res = fetch(query).await;
+            (*category, res)
+        },
+    ))
     .await;
 
     let mut out = Vec::new();
@@ -424,9 +422,8 @@ where
     if any_ok {
         Ok(out)
     } else {
-        Err(last_error.unwrap_or_else(|| {
-            CvcError::source(source_name, "all macro category searches failed")
-        }))
+        Err(last_error
+            .unwrap_or_else(|| CvcError::source(source_name, "all macro category searches failed")))
     }
 }
 
