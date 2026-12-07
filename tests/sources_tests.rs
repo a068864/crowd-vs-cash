@@ -864,7 +864,7 @@ fn finnhub_annual_series_is_limited_to_actual_five_year_window() {
 }
 
 #[test]
-fn macro_cftc_registry_contains_the_ten_verified_contracts() {
+fn macro_cftc_registry_contains_the_twelve_verified_contracts() {
     let codes: Vec<_> = cftc::MACRO_COT_CONTRACTS
         .iter()
         .map(|(code, _)| *code)
@@ -873,9 +873,25 @@ fn macro_cftc_registry_contains_the_ten_verified_contracts() {
         codes,
         vec![
             "13874A", "043602", "088691", "067651", "098662", "097741", "042601", "1170E1",
-            "085692", "239742",
+            "085692", "239742", "209742", "134741",
         ]
     );
+    assert_eq!(cftc::detailed_report_kind("209742"), cftc::CftcDetailedKind::Tff);
+    assert_eq!(cftc::detailed_report_kind("134741"), cftc::CftcDetailedKind::Tff);
+    assert!(fred::MACRO_FRED_SERIES.iter().any(|s| s.id == "CCSA"));
+    assert!(fred::MACRO_FRED_SERIES.iter().any(|s| s.id == "VIX3M"));
+
+    let cutoff = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let vix3m_rows = fred::parse_cboe_index_csv(
+        "DATE,OPEN,HIGH,LOW,CLOSE\n12/03/2026,21.11,21.24,20.16,20.31\n12/04/2026,21.30,22.69,20.90,22.54\n",
+        "VIX3M",
+        cutoff,
+        100,
+    )
+    .unwrap();
+    assert_eq!(vix3m_rows.len(), 2);
+    assert_eq!(vix3m_rows[1].series_id, "VIX3M");
+    assert_eq!(vix3m_rows[1].value, 22.54);
 }
 
 #[test]

@@ -34,6 +34,14 @@ pub const DERIVED_SOFR_IORB_SPEC: FredSeriesSpec = FredSeriesSpec {
     scale_divisor: 1.0,
 };
 
+pub const DERIVED_VIX_VIX3M_SPEC: FredSeriesSpec = FredSeriesSpec {
+    id: "DERIVED_VIX_VIX3M_RATIO",
+    label: "VIX / VIX3M Term Structure",
+    category: "Volatility",
+    unit: "ratio",
+    scale_divisor: 1.0,
+};
+
 /// Computes US Net Liquidity (`WALCL - WTREGEN - RRPONTSYD`) in USD bn aligned to weekly `WALCL`
 /// observation dates using the latest same-week `WTREGEN` (<=3d lag) and `RRPONTSYD` (<=5d lag)
 /// values on or before each date.
@@ -106,6 +114,27 @@ pub fn compute_sofr_iorb_spread_series(
         iorb,
         3,
         |s, i| round2((s - i) * 100.0),
+    )
+}
+
+/// Computes the VIX / VIX3M volatility term-structure ratio (`VIXCLS / VIX3M`).
+/// Values >= 1.00 indicate backwardation (acute near-term stress); < 0.90 indicates normal contango.
+pub fn compute_vix_vix3m_ratio_series(
+    vix: &[MacroSeriesObservationRecord],
+    vix3m: &[MacroSeriesObservationRecord],
+) -> Vec<MacroSeriesObservationRecord> {
+    align_pair_observations(
+        DERIVED_VIX_VIX3M_SPEC.id,
+        vix,
+        vix3m,
+        3,
+        |spot, three_m| {
+            if three_m > 0.0 {
+                (spot / three_m * 1000.0).round() / 1000.0
+            } else {
+                f64::NAN
+            }
+        },
     )
 }
 

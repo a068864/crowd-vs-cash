@@ -14,12 +14,12 @@ use crate::sources::{
     kalshi, polymarket, social, treasury, wikipedia,
 };
 use crate::stats::{
-    DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC, DERIVED_SOFR_IORB_SPEC, MetricStatus,
-    build_upcoming_macro_catalysts, compute_cftc_cot_stats, compute_copper_gold_metric,
-    compute_hy_ig_spread_series, compute_implied_fed_path_as_of, compute_macro_historical_diff,
-    compute_macro_news_velocity, compute_net_liquidity_series, compute_sofr_iorb_spread_series,
-    compute_wiki_stats, compute_yield_curve_states, evaluate_macro_regime_synthesis,
-    merge_cross_venue_macro_markets,
+    DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC, DERIVED_SOFR_IORB_SPEC,
+    DERIVED_VIX_VIX3M_SPEC, MetricStatus, build_upcoming_macro_catalysts, compute_cftc_cot_stats,
+    compute_copper_gold_metric, compute_hy_ig_spread_series, compute_implied_fed_path_as_of,
+    compute_macro_historical_diff, compute_macro_news_velocity, compute_net_liquidity_series,
+    compute_sofr_iorb_spread_series, compute_vix_vix3m_ratio_series, compute_wiki_stats,
+    compute_yield_curve_states, evaluate_macro_regime_synthesis, merge_cross_venue_macro_markets,
 };
 
 use super::{
@@ -133,6 +133,11 @@ impl CvcService {
                                 }
                             }
                         }
+                    } else if spec.id == "VIX3M" {
+                        // Zero-key Cboe 3-Month VIX CSV (no FRED series equivalent).
+                        fred::fetch_cboe_vix3m_history(&self.clients, &self.db, force_refresh)
+                            .await
+                            .map(Some)
                     } else {
                         fred::fetch_fred_series(
                             &self.clients,
@@ -354,6 +359,7 @@ impl CvcService {
                     DERIVED_NET_LIQUIDITY_SPEC,
                     DERIVED_HY_IG_SPREAD_SPEC,
                     DERIVED_SOFR_IORB_SPEC,
+                    DERIVED_VIX_VIX3M_SPEC,
                     treasury::TREASURY_DAILY_TGA_SPEC,
                     treasury::TREASURY_PUBLIC_DEBT_SPEC,
                 ])
@@ -458,6 +464,16 @@ impl CvcService {
             .get_macro_series_observations("IORB", since)
             .await
             .unwrap_or_default();
+        let vix = self
+            .db
+            .get_macro_series_observations("VIXCLS", since)
+            .await
+            .unwrap_or_default();
+        let vix3m = self
+            .db
+            .get_macro_series_observations("VIX3M", since)
+            .await
+            .unwrap_or_default();
 
         let derived_sets = [
             (
@@ -471,6 +487,10 @@ impl CvcService {
             (
                 DERIVED_SOFR_IORB_SPEC,
                 compute_sofr_iorb_spread_series(&sofr, &iorb),
+            ),
+            (
+                DERIVED_VIX_VIX3M_SPEC,
+                compute_vix_vix3m_ratio_series(&vix, &vix3m),
             ),
         ];
 

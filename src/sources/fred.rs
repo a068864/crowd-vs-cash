@@ -11,6 +11,8 @@ use crate::sources::{FetchSpec, SourceClients, parse_source_json};
 const FRED_BASE: &str = "https://api.stlouisfed.org/fred";
 const CBOE_VIX_HISTORY_URL: &str =
     "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv";
+const CBOE_VIX3M_HISTORY_URL: &str =
+    "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX3M_History.csv";
 const TTL_FRED_SECS: i64 = 6 * 3_600;
 const FRED_LOOKBACK_DAYS: i64 = 400;
 
@@ -104,8 +106,22 @@ pub const MACRO_FRED_SERIES: &[FredSeriesSpec] = &[
         scale_divisor: 1.0,
     },
     FredSeriesSpec {
+        id: "VIX3M",
+        label: "3-Month VIX (VIX3M)",
+        category: "Volatility",
+        unit: "index",
+        scale_divisor: 1.0,
+    },
+    FredSeriesSpec {
         id: "ICSA",
         label: "Initial Jobless Claims",
+        category: "Labor",
+        unit: "persons",
+        scale_divisor: 1.0,
+    },
+    FredSeriesSpec {
+        id: "CCSA",
+        label: "Continued Jobless Claims",
         category: "Labor",
         unit: "persons",
         scale_divisor: 1.0,
@@ -336,6 +352,52 @@ pub async fn fetch_cboe_vix_history_from_url(
     url: &str,
     force_refresh: bool,
 ) -> Result<Vec<MacroSeriesObservationRecord>> {
+    fetch_cboe_index_history_from_url(
+        clients,
+        db,
+        url,
+        "cboe:vix_history:v1",
+        "VIXCLS",
+        force_refresh,
+    )
+    .await
+}
+
+/// Fetches daily 3-Month VIX (`VIX3M`) closes directly from Cboe's free historical CSV.
+pub async fn fetch_cboe_vix3m_history(
+    clients: &SourceClients,
+    db: &Db,
+    force_refresh: bool,
+) -> Result<Vec<MacroSeriesObservationRecord>> {
+    fetch_cboe_vix3m_history_from_url(clients, db, CBOE_VIX3M_HISTORY_URL, force_refresh).await
+}
+
+#[doc(hidden)]
+pub async fn fetch_cboe_vix3m_history_from_url(
+    clients: &SourceClients,
+    db: &Db,
+    url: &str,
+    force_refresh: bool,
+) -> Result<Vec<MacroSeriesObservationRecord>> {
+    fetch_cboe_index_history_from_url(
+        clients,
+        db,
+        url,
+        "cboe:vix3m_history:v1",
+        "VIX3M",
+        force_refresh,
+    )
+    .await
+}
+
+async fn fetch_cboe_index_history_from_url(
+    clients: &SourceClients,
+    db: &Db,
+    url: &str,
+    cache_key: &str,
+    series_id: &str,
+    force_refresh: bool,
+) -> Result<Vec<MacroSeriesObservationRecord>> {
     let cutoff = Utc::now().date_naive() - Duration::days(FRED_LOOKBACK_DAYS);
     let now_ts = Utc::now().timestamp();
     let (rows, _) = clients
@@ -343,14 +405,8 @@ pub async fn fetch_cboe_vix_history_from_url(
             db,
             &clients.default_http,
             None,
-            FetchSpec::new(
-                "cboe",
-                "cboe:vix_history:v1",
-                url,
-                TTL_FRED_SECS,
-                force_refresh,
-            ),
-            |body| parse_cboe_vix_csv(body, cutoff, now_ts),
+            FetchSpec::new("cboe", cache_key, url, TTL_FRED_SECS, force_refresh),
+            |body| parse_cboe_index_csv(body, series_id, cutoff, now_ts),
         )
         .await?;
     Ok(rows)
@@ -359,6 +415,16 @@ pub async fn fetch_cboe_vix_history_from_url(
 /// Parses Cboe's `DATE,OPEN,HIGH,LOW,CLOSE` VIX CSV into `VIXCLS` observation records >= `cutoff`.
 pub fn parse_cboe_vix_csv(
     body: &str,
+    cutoff: NaiveDate,
+    fetched_at: i64,
+) -> Result<Vec<MacroSeriesObservationRecord>> {
+    parse_cboe_index_csv(body, "VIXCLS", cutoff, fetched_at)
+}
+
+/// Parses a Cboe `DATE,OPEN,HIGH,LOW,CLOSE` volatility index CSV into observation records >= `cutoff`.
+pub fn parse_cboe_index_csv(
+    body: &str,
+    series_id: &str,
     cutoff: NaiveDate,
     fetched_at: i64,
 ) -> Result<Vec<MacroSeriesObservationRecord>> {
@@ -395,7 +461,7 @@ pub fn parse_cboe_vix_csv(
         by_date.insert(
             date_str.clone(),
             MacroSeriesObservationRecord {
-                series_id: "VIXCLS".to_string(),
+                series_id: series_id.to_string(),
                 observation_date: date_str,
                 value: close,
                 fetched_at,
@@ -405,7 +471,7 @@ pub fn parse_cboe_vix_csv(
     if by_date.is_empty() {
         return Err(CvcError::source(
             "cboe",
-            "Cboe VIX CSV contained no valid recent close observations",
+            format!("Cboe {series_id} CSV contained no valid recent close observations"),
         ));
     }
     Ok(by_date.into_values().collect())

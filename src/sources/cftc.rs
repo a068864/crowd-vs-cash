@@ -31,6 +31,8 @@ pub const MACRO_COT_CONTRACTS: &[(&str, &str)] = &[
     ("1170E1", "VIX FUTURES"),
     ("085692", "COPPER"),
     ("239742", "E-MINI RUSSELL 2000"),
+    ("209742", "NASDAQ-100 E-MINI"),
+    ("134741", "3-MONTH SOFR"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

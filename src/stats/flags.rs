@@ -487,6 +487,12 @@ pub fn evaluate_macro_regime_synthesis(
                 s.latest_value
             ));
         }
+        if s.series_id == "DERIVED_VIX_VIX3M_RATIO" && s.latest_value >= 1.00 {
+            extreme_flags.push(format!(
+                "VIX / VIX3M term structure inverted (backwardation: {:.2})",
+                s.latest_value
+            ));
+        }
         if let Some(pctl) = s.percentile_52w {
             if pctl >= 90.0 || pctl <= 10.0 {
                 extreme_flags.push(format!(
@@ -581,6 +587,23 @@ pub fn evaluate_macro_regime_synthesis(
             "Narrative vs. labor: recession/hawkish fear elevated while jobless claims / Sahm Rule remain benign"
                 .to_string(),
         );
+    }
+
+    // 3b. Labor-market freeze: low initial layoffs (ICSA) alongside elevated continued claims (CCSA).
+    let icsa = fred.iter().find(|s| s.series_id == "ICSA");
+    let ccsa = fred.iter().find(|s| s.series_id == "CCSA");
+    if let (Some(init), Some(cont)) = (icsa, ccsa)
+        && let (Some(ip), Some(cp)) = (init.percentile_52w, cont.percentile_52w)
+        && ip <= 35.0
+        && cp >= 75.0
+    {
+        divergence_flags.push(format!(
+            "Labor freeze signal: low initial claims ({}, {} pctl) vs. elevated continued claims ({}, {} pctl)",
+            fmt_flag_value(init.latest_value, &init.unit),
+            fmt_ordinal(ip),
+            fmt_flag_value(cont.latest_value, &cont.unit),
+            fmt_ordinal(cp),
+        ));
     }
 
     // 4. Cross-source divergence: washed-out commodities (Copper/WTI) vs. crowded equities (S&P 500/Russell).

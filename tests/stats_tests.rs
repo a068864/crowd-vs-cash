@@ -4354,3 +4354,86 @@ fn review_regressions_fed_path_venues_utc_expiry_2s10s_sofr_stale_shares_and_cft
     assert_eq!(cot.as_of.as_deref(), Some("2026-12-01"));
     assert_eq!(cot.noncomm_net_contracts, Some(100_000.0));
 }
+
+#[test]
+fn vix_vix3m_ratio_and_labor_freeze_synthesis_flags_trigger_cleanly() {
+    use crowd_vs_cash::db::repo::MacroSeriesObservationRecord;
+    use crowd_vs_cash::service::FredSeriesSummary;
+    use crowd_vs_cash::stats::{
+        DERIVED_VIX_VIX3M_SPEC, compute_vix_vix3m_ratio_series, evaluate_macro_regime_synthesis,
+    };
+
+    let obs = |id: &str, date: &str, val: f64| MacroSeriesObservationRecord {
+        series_id: id.into(),
+        observation_date: date.into(),
+        value: val,
+        fetched_at: 100,
+    };
+    let ratio = compute_vix_vix3m_ratio_series(
+        &[
+            obs("VIXCLS", "2026-12-03", 18.0),
+            obs("VIXCLS", "2026-12-04", 26.0),
+        ],
+        &[
+            obs("VIX3M", "2026-12-03", 20.0),
+            obs("VIX3M", "2026-12-04", 25.0),
+        ],
+    );
+    assert_eq!(ratio.len(), 2);
+    assert_eq!(ratio[0].series_id, DERIVED_VIX_VIX3M_SPEC.id);
+    assert_eq!(ratio[0].value, 0.9);
+    assert_eq!(ratio[1].value, 1.04);
+
+    let fred = vec![
+        FredSeriesSummary {
+            series_id: DERIVED_VIX_VIX3M_SPEC.id.into(),
+            label: DERIVED_VIX_VIX3M_SPEC.label.into(),
+            category: "Volatility".into(),
+            unit: "ratio".into(),
+            observation_date: "2026-12-04".into(),
+            latest_value: 1.04,
+            change_4w: Some(0.14),
+            change_13w: None,
+            percentile_52w: Some(88.0),
+        },
+        FredSeriesSummary {
+            series_id: "ICSA".into(),
+            label: "Initial Jobless Claims".into(),
+            category: "Labor".into(),
+            unit: "persons".into(),
+            observation_date: "2026-11-28".into(),
+            latest_value: 195_000.0,
+            change_4w: Some(-5_000.0),
+            change_13w: None,
+            percentile_52w: Some(15.0),
+        },
+        FredSeriesSummary {
+            series_id: "CCSA".into(),
+            label: "Continued Jobless Claims".into(),
+            category: "Labor".into(),
+            unit: "persons".into(),
+            observation_date: "2026-11-21".into(),
+            latest_value: 1_960_000.0,
+            change_4w: Some(45_000.0),
+            change_13w: None,
+            percentile_52w: Some(85.0),
+        },
+    ];
+    let synth = evaluate_macro_regime_synthesis(&fred, &[], &[], None, &[], &[], None);
+    assert!(
+        synth
+            .extreme_flags
+            .iter()
+            .any(|f| f.contains("VIX / VIX3M term structure inverted (backwardation: 1.04)")),
+        "expected backwardation extreme flag, got {:?}",
+        synth.extreme_flags
+    );
+    assert!(
+        synth
+            .divergence_flags
+            .iter()
+            .any(|f| f.contains("Labor freeze signal")),
+        "expected labor freeze divergence flag, got {:?}",
+        synth.divergence_flags
+    );
+}

@@ -8,6 +8,7 @@ Use these absolute-level anchors to prevent 52-week percentiles from exaggeratin
 | :--- | :--- | :--- | :--- | :--- |
 | **`SAHMREALTIME`** (`pp`) | `< 0.30 pp` | `0.30 – 0.49 pp` | `>= 0.50 pp` | **Empirical regularity, not a law of nature.** In July–Aug 2024 it crossed `0.50` (`0.57` peak) due to labor-supply growth without a recession. Always cross-check with `ICSA` to confirm actual layoffs. |
 | **`ICSA`** (`persons`) | `< 225k` | `225k – 275k` | `> 300k` | `< 200k` is historically tight. Sustained rises above `250k–275k` confirm real layoff pressure rather than single-week seasonal/holiday noise. |
+| **`CCSA`** (`persons`) | `< 1.80M` | `1.80M – 2.00M` | `> 2.00M` | Tracks hiring velocity / re-employment duration. Flat `ICSA` + rising `CCSA` (`<= 35th` vs. `>= 75th` pctl) triggers the `Labor freeze` divergence flag ("low-hire, low-fire" cooling before layoffs spike). |
 
 ## 2. Credit & Financial Conditions
 
@@ -41,5 +42,6 @@ Use these absolute-level anchors to prevent 52-week percentiles from exaggeratin
 | Series / Metric | Complacent / Crowded Long | Neutral | Fearful / Washed Out | Interpretation Note |
 | :--- | :--- | :--- | :--- | :--- |
 | **`VIXCLS`** (Spot VIX, `index`) | `< 15` | `15 – 20` | `> 20` elevated; `> 30` panic | Sourced from Cboe daily CSV (zero-key) with FRED fallback. Compare Spot VIX against `1170E1` VIX Futures COT (`>= 75th` vs. `<= 25th` triggers volatility divergence). |
-| **`cftc_macro_cot`** (`percentile_52w`) | `>= 90th` (Crowded long) | `11th – 89th` | `<= 10th` (Washed-out / short) | **Caveat:** Discount `fast_vs_slow_divergence_pp` on `UST 10Y NOTE` and `UST 2Y NOTE` due to structural cash-futures basis trades. |
+| **`DERIVED_VIX_VIX3M_RATIO`** (`ratio`) | `< 0.85` (Steep contango) | `0.85 – 0.99` (Normal contango) | `>= 1.00` (Backwardation / acute stress) | `VIXCLS / VIX3M` from Cboe daily CSVs (zero-key). Ratios `>= 1.00` trigger an `extreme_flags` backwardation alert, separating acute near-term panic from routine elevated Spot VIX. |
+| **`cftc_macro_cot`** (`percentile_52w`) | `>= 90th` (Crowded long) | `11th – 89th` | `<= 10th` (Washed-out / short) | **Caveat:** Discount `fast_vs_slow_divergence_pp` on `UST 10Y NOTE` and `UST 2Y NOTE` due to structural cash-futures basis trades. Pair `209742` Nasdaq-100 vs. `239742` Russell 2000 for growth-vs.-cyclical crowding, and `134741` 3-Month SOFR against `implied_fed_path`. |
 | **`copper_gold`** (`positioning_spread_pp`) | `>= +10 pp` (`growth_favored`) | `-10 to +10 pp` (`balanced`) | `<= -10 pp` (`fear_favored`; `< -15 pp` strong fear) | Rust `stance` also triggers `growth_favored` when Copper `>= 70th` & Gold `<= 30th` pctl, and `fear_favored` when Copper `<= 30th` & Gold `>= 70th` pctl. Pair with Copper's standalone 52w percentile. |
