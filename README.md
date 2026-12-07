@@ -202,7 +202,7 @@ cvc macro --json
 Manages the tickers stored in your local SQLite database.
 
 * `cvc watch add <SYMBOL> [--wiki-slug <SLUG>] [--json]` — Add or update a ticker. Use `--wiki-slug` to override Wikipedia auto-matching when a company's page title is ambiguous.
-* `cvc watch remove <SYMBOL> [--yes] [--json]` — Permanently remove a ticker along with its local metrics, dossier history, market links, and snapshots. Interactive terminals ask for confirmation; `--yes` skips it, and `--json` never prompts.
+* `cvc watch remove <SYMBOL> [--yes] [--json]` — Permanently remove a ticker along with its local metrics, retail chatter, EPS estimate snapshots, dossier history, market links, and snapshots. Interactive terminals ask for confirmation; `--yes` skips it, and `--json` never prompts.
 * `cvc watch list [--json]` — List all tracked tickers with their SEC CIK and Wikipedia slug.
 
 ```bash
@@ -255,7 +255,7 @@ Batch-refreshes cached data for all tracked watchlist tickers—or only the symb
 * `[SYMBOLS...]` — Optional list of ticker symbols to sync (omit to sync the entire watchlist).
 * `--json` — Output the unchanged sync summary as JSON.
 
-Human output clearly distinguishes a clean update from one with source warnings, and cached values are kept after non-fatal source failures. `cvc sync` respects cache TTLs; use `analyze --refresh` or `macro --refresh` to bypass them.
+Human output clearly distinguishes a clean update from one with source warnings, and cached values are kept after non-fatal source failures. `cvc sync` respects cache TTLs (use `analyze --refresh` or `macro --refresh` to bypass them) and prunes expired HTTP cache entries and EPS estimate snapshots older than 120 days.
 
 ```bash
 cvc sync

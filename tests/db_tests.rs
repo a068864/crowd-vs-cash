@@ -1,9 +1,13 @@
-use chrono::Utc;
+use chrono::{Duration, Utc};
+use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
-    EarningsRecord, InsiderSyncMetaRecord, MacroSeriesObservationRecord, TextEvidenceRecord,
-    TickerRecord, WikiSpikeAuditRecord,
+    EPS_SNAPSHOT_RETENTION_DAYS, EarningsRecord, EpsEstimateSnapshotRecord, InsiderSyncMetaRecord,
+    MacroSeriesObservationRecord, RetailChatterRecord, TextEvidenceRecord, TickerRecord,
+    WikiSpikeAuditRecord,
 };
+use crowd_vs_cash::service::CvcService;
+use crowd_vs_cash::sources::SourceClients;
 
 #[tokio::test]
 async fn fresh_database_matches_squashed_initial_schema() {
@@ -752,4 +756,208 @@ async fn version_five_database_migrates_to_six_normalizing_wtregen_and_adding_de
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[tokio::test]
+async fn delete_ticker_removes_non_fk_chatter_and_eps_rows_alongside_cascaded_tables() {
+    let db = Db::open_in_memory().await.unwrap();
+    let now = Utc::now().timestamp();
+
+    for (symbol, name) in [("NVDA", "Nvidia"), ("AAPL", "Apple")] {
+        db.upsert_ticker(&TickerRecord {
+            symbol: symbol.into(),
+            name: name.into(),
+            cik: None,
+            wiki_slug: None,
+            added_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_wiki_views(symbol, &[("2026-12-01".into(), 10_000)])
+            .await
+            .unwrap();
+        db.upsert_retail_chatter_daily(&[RetailChatterRecord {
+            symbol: symbol.into(),
+            trade_date: "2026-12-01".into(),
+            source: "apewisdom".into(),
+            rank: Some(1),
+            rank_24h_ago: Some(2),
+            mentions_24h: Some(150),
+            mentions_24h_ago: Some(120),
+            upvotes_24h: Some(500),
+            updated_at: now,
+        }])
+        .await
+        .unwrap();
+        db.upsert_eps_estimate_snapshots(&[EpsEstimateSnapshotRecord {
+            symbol: symbol.into(),
+            target_period: "2027Q1".into(),
+            captured_date: "2026-12-01".into(),
+            eps_estimate: 1.50,
+            revenue_est: Some(40_000_000_000.0),
+        }])
+        .await
+        .unwrap();
+    }
+    db.upsert_retail_chatter_daily(&[RetailChatterRecord {
+        symbol: "ORCL".into(),
+        trade_date: "2026-12-01".into(),
+        source: "apewisdom".into(),
+        rank: Some(5),
+        rank_24h_ago: Some(6),
+        mentions_24h: Some(80),
+        mentions_24h_ago: Some(70),
+        upvotes_24h: Some(200),
+        updated_at: now,
+    }])
+    .await
+    .unwrap();
+    db.upsert_eps_estimate_snapshots(&[EpsEstimateSnapshotRecord {
+        symbol: "ORCL".into(),
+        target_period: "2027Q1".into(),
+        captured_date: "2026-12-01".into(),
+        eps_estimate: 2.05,
+        revenue_est: None,
+    }])
+    .await
+    .unwrap();
+    db.cache_put("test:nvda:keep", "{\"ok\":true}", 3600)
+        .await
+        .unwrap();
+
+    assert!(db.delete_ticker("NVDA").await.unwrap());
+    assert!(!db.delete_ticker("NVDA").await.unwrap());
+    assert!(!db.delete_ticker("ORCL").await.unwrap());
+
+    assert!(db.get_ticker("NVDA").await.unwrap().is_none());
+    assert!(
+        db.get_daily_metrics("NVDA", "2020-01-01")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.get_retail_chatter_daily("NVDA", "2020-01-01")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.get_eps_estimate_snapshots("NVDA", "2027Q1")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    assert!(db.get_ticker("AAPL").await.unwrap().is_some());
+    assert_eq!(
+        db.get_daily_metrics("AAPL", "2020-01-01")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        db.get_retail_chatter_daily("AAPL", "2020-01-01")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        db.get_eps_estimate_snapshots("AAPL", "2027Q1")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        db.get_retail_chatter_daily("ORCL", "2020-01-01")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        db.get_eps_estimate_snapshots("ORCL", "2027Q1")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(db.cache_get("test:nvda:keep", false).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn sync_prunes_old_eps_estimate_snapshots_and_handles_empty_prune_safely() {
+    let db = Db::open_in_memory().await.unwrap();
+    let cfg = AppConfig {
+        finnhub_api_key: None,
+        ..AppConfig::default()
+    };
+    let clients = SourceClients::new(&cfg).unwrap();
+    let svc = CvcService::from_parts(cfg, db.clone(), clients);
+
+    let today_dt = Utc::now().date_naive();
+    let today = today_dt.format("%Y-%m-%d").to_string();
+    let stale_date = (today_dt - Duration::days(EPS_SNAPSHOT_RETENTION_DAYS + 30))
+        .format("%Y-%m-%d")
+        .to_string();
+    let recent_date = (today_dt - Duration::days(10))
+        .format("%Y-%m-%d")
+        .to_string();
+
+    // Seed ApeWisdom cache so sync_and_status runs offline without network calls.
+    for page in 1..=2 {
+        db.cache_put(
+            &format!("apewisdom:all-stocks:{today}:p{page}"),
+            r#"{"results":[]}"#,
+            3600,
+        )
+        .await
+        .unwrap();
+    }
+
+    db.upsert_eps_estimate_snapshots(&[
+        EpsEstimateSnapshotRecord {
+            symbol: "NVDA".into(),
+            target_period: "2027Q1".into(),
+            captured_date: stale_date,
+            eps_estimate: 1.10,
+            revenue_est: None,
+        },
+        EpsEstimateSnapshotRecord {
+            symbol: "NVDA".into(),
+            target_period: "2027Q1".into(),
+            captured_date: recent_date.clone(),
+            eps_estimate: 1.35,
+            revenue_est: Some(45_000_000_000.0),
+        },
+    ])
+    .await
+    .unwrap();
+
+    let first = svc.sync_and_status(None, false).await.unwrap();
+    assert!(first.source_errors.is_empty(), "{:?}", first.source_errors);
+    let kept = db
+        .get_eps_estimate_snapshots("NVDA", "2027Q1")
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].captured_date, recent_date);
+
+    // Second sync prunes 0 rows and must succeed cleanly.
+    let second = svc.sync_and_status(None, false).await.unwrap();
+    assert!(
+        second.source_errors.is_empty(),
+        "{:?}",
+        second.source_errors
+    );
+    assert_eq!(
+        db.get_eps_estimate_snapshots("NVDA", "2027Q1")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }

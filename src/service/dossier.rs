@@ -31,9 +31,7 @@ impl CvcService {
         raw_symbol: &str,
         force_refresh: bool,
     ) -> Result<TickerDossier> {
-        if let Err(e) = self.db.prune_expired_cache().await {
-            tracing::warn!(error = %e, "failed pruning expired HTTP cache entries");
-        }
+        self.prune_stale_rows().await;
 
         let symbol = normalize_symbol(raw_symbol)?;
         let mut ticker = match self.db.get_ticker(&symbol).await? {

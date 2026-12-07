@@ -5,4 +5,5 @@ mod markets;
 mod models;
 mod tickers;
 
+pub use fundamentals::EPS_SNAPSHOT_RETENTION_DAYS;
 pub use models::*;

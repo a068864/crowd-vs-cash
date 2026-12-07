@@ -50,12 +50,6 @@ pub struct EarningsCalendarData {
     pub eps_snapshots: Vec<EpsEstimateSnapshotRecord>,
 }
 
-#[derive(Debug, Clone)]
-pub struct MarketEpsCalendarData {
-    pub snapshots: Vec<EpsEstimateSnapshotRecord>,
-    pub prune_before: String,
-}
-
 pub async fn fetch_earnings_surprises(
     clients: &SourceClients,
     db: &Db,
@@ -143,7 +137,7 @@ pub async fn fetch_market_earnings_calendar_snapshots(
     clients: &SourceClients,
     db: &Db,
     force_refresh: bool,
-) -> Result<Option<MarketEpsCalendarData>> {
+) -> Result<Option<Vec<EpsEstimateSnapshotRecord>>> {
     if clients.finnhub_http.is_none() {
         return Ok(None);
     }
@@ -185,13 +179,7 @@ pub async fn fetch_market_earnings_calendar_snapshots(
         return Ok(None);
     }
 
-    let prune_before = (today_dt - Duration::days(120))
-        .format("%Y-%m-%d")
-        .to_string();
-    Ok(Some(MarketEpsCalendarData {
-        snapshots: all_snaps,
-        prune_before,
-    }))
+    Ok(Some(all_snaps))
 }
 
 pub fn parse_earnings_surprises_json(body: &str, symbol: &str) -> Result<Vec<EarningsRecord>> {

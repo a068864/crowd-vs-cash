@@ -12,7 +12,7 @@ use crate::error::SourceErrorRecord;
 use crate::sources::SourceClients;
 
 pub use earnings::{
-    EarningsCalendarData, MarketEpsCalendarData, fetch_earnings_calendar, fetch_earnings_surprises,
+    EarningsCalendarData, fetch_earnings_calendar, fetch_earnings_surprises,
     fetch_market_earnings_calendar_snapshots, parse_earnings_calendar_json,
     parse_earnings_surprises_json, parse_market_earnings_calendar_snapshots,
 };

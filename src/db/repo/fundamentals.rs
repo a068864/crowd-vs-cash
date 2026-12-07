@@ -8,6 +8,8 @@ use super::{
     MarketQuoteRecord, SecXbrlQuarterRecord,
 };
 
+pub const EPS_SNAPSHOT_RETENTION_DAYS: i64 = 120;
+
 impl Db {
     pub async fn upsert_sec_xbrl_quarters(&self, rows: &[SecXbrlQuarterRecord]) -> Result<()> {
         if rows.is_empty() {

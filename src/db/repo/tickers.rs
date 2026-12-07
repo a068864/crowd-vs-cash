@@ -55,8 +55,21 @@ impl Db {
     pub async fn delete_ticker(&self, symbol: &str) -> Result<bool> {
         let symbol = symbol.to_string();
         self.with_conn(move |conn| {
-            let n = conn.execute("DELETE FROM tickers WHERE symbol = ?1", params![symbol])?;
-            Ok(n > 0)
+            let tx = conn.transaction()?;
+            let n = tx.execute("DELETE FROM tickers WHERE symbol = ?1", params![symbol])?;
+            if n == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM retail_chatter_daily WHERE symbol = ?1",
+                params![symbol],
+            )?;
+            tx.execute(
+                "DELETE FROM eps_estimate_snapshots WHERE symbol = ?1",
+                params![symbol],
+            )?;
+            tx.commit()?;
+            Ok(true)
         })
         .await
     }

@@ -5,8 +5,8 @@ use futures::future::join_all;
 
 use crate::config::{DEFAULT_DB_FILENAME, MACRO_REGIME_SYMBOL};
 use crate::db::repo::{
-    CftcCotRecord, MacroSeriesObservationRecord, RetailChatterRecord, TextEvidenceRecord,
-    TickerRecord,
+    CftcCotRecord, EPS_SNAPSHOT_RETENTION_DAYS, MacroSeriesObservationRecord, RetailChatterRecord,
+    TextEvidenceRecord, TickerRecord,
 };
 use crate::error::{Result, SourceErrorRecord};
 use crate::sources::{
@@ -578,19 +578,9 @@ impl CvcService {
             );
             self.persist_apewisdom(ape_res, &mut errors).await;
             match mkt_eps_res {
-                Ok(Some(cal_data)) => {
-                    if let Err(e) = self
-                        .db
-                        .upsert_eps_estimate_snapshots(&cal_data.snapshots)
-                        .await
-                    {
+                Ok(Some(snapshots)) => {
+                    if let Err(e) = self.db.upsert_eps_estimate_snapshots(&snapshots).await {
                         errors.push(SourceErrorRecord::new("finnhub_calendar", e.to_string()));
-                    } else if let Err(e) = self
-                        .db
-                        .prune_old_eps_snapshots(&cal_data.prune_before)
-                        .await
-                    {
-                        tracing::warn!(error = %e, "failed pruning old EPS estimate snapshots");
                     }
                 }
                 Ok(None) => {}
@@ -628,9 +618,7 @@ impl CvcService {
                     synced.push(t.symbol.clone());
                 }
             }
-            if let Err(e) = self.db.prune_expired_cache().await {
-                tracing::warn!(error = %e, "failed pruning expired HTTP cache entries");
-            }
+            self.prune_stale_rows().await;
         }
 
         let tracked_tickers = self.list_watchlist().await?.len();
@@ -669,6 +657,18 @@ impl CvcService {
         );
         if let Err(e) = finra_res {
             errors.push(SourceErrorRecord::new("finra", e.to_string()));
+        }
+    }
+
+    pub(super) async fn prune_stale_rows(&self) {
+        if let Err(e) = self.db.prune_expired_cache().await {
+            tracing::warn!(error = %e, "failed pruning expired HTTP cache entries");
+        }
+        let cutoff = (Utc::now().date_naive() - Duration::days(EPS_SNAPSHOT_RETENTION_DAYS))
+            .format("%Y-%m-%d")
+            .to_string();
+        if let Err(e) = self.db.prune_old_eps_snapshots(&cutoff).await {
+            tracing::warn!(error = %e, "failed pruning old EPS estimate snapshots");
         }
     }
 
