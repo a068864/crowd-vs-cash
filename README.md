@@ -238,14 +238,14 @@ cvc search-markets "Nvidia" --venue polymarket --limit 5
 cvc search-markets "Fed rate cut" --sort price-change-24h --min-volume-24h 5000 --max-spread 0.05
 ```
 
-#### `cvc link <SYMBOL> <VENUE> <EXTERNAL_ID> <TITLE>`
-Links a Polymarket or Kalshi contract to a stock so it appears in future `cvc analyze` reports. The initial quote is fetched before saving; if that fails, nothing is saved and you can retry `cvc link`. Once saved, future refresh failures keep the link and its cached snapshots intact—run `cvc analyze <SYMBOL> --refresh` to retry.
+#### `cvc link <SYMBOL> <CONTRACT_ID>`
+Links a Polymarket or Kalshi contract to a stock so it appears in future `cvc analyze` reports. Venue and market title are resolved automatically from `<CONTRACT_ID>`, and the initial quote is fetched before saving; if that fails, nothing is saved and you can retry `cvc link`. Once saved, future refresh failures keep the link and its cached snapshots intact—run `cvc analyze <SYMBOL> --refresh` to retry.
 
 * `--relation <RELATION>` — How the contract relates to the stock: `bullish`, `bearish`, or `macro` (default: `macro`).
 * `--json` — Output `link`, `initial_snapshot`, and `source_errors`.
 
 ```bash
-cvc link NVDA polymarket <ID> "<Title>" --relation bullish
+cvc link NVDA <CONTRACT_ID> --relation bullish
 ```
 
 ---

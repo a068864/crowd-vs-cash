@@ -48,4 +48,4 @@ Load this reference when handling **Watchlist Triage**, **US Macro Consensus**, 
 
 * **Search:** `search_prediction_markets(query, venue="all", limit=10)`. Supports keyword search and Kalshi series prefixes (`KXFED`, `KXCPI`, `KXGDP`). Remember `yes_prob` is on **`0.0..=1.0`** (`×100` for `%`).
 * **Single-query cap:** During a single-ticker scan, run at most **1** targeted query when `prediction_markets.status == "missing"` and the ticker is a mega-cap (`market_cap_usd >= $25B`) or top-50 ApeWisdom name. If nothing relevant returns, state that and stop.
-* **Link:** Offer `link_prediction_market(symbol, venue, external_id, title, relation)` where `relation` defines the polarity of a `YES` outcome relative to the ticker (`"bullish"`, `"bearish"`, or `"macro"`).
+* **Link:** Offer `link_prediction_market(symbol, contract_id, relation)` (venue and title are resolved automatically from `contract_id`) where `relation` defines the polarity of a `YES` outcome relative to the ticker (`"bullish"`, `"bearish"`, or `"macro"`).

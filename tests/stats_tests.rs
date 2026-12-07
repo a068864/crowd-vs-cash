@@ -1906,7 +1906,12 @@ async fn scan_watchlist_and_dossier_share_flags_prune_cache_and_reject_manifold(
     };
 
     assert!(
-        svc.link_prediction_market("AAPL", "manifold", "slug", "Test", "bullish")
+        svc.link_prediction_market("AAPL", "bad id!", "bullish")
+            .await
+            .is_err()
+    );
+    assert!(
+        svc.link_prediction_market("AAPL", "OAIAGI-26", "neutral")
             .await
             .is_err()
     );

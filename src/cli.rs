@@ -107,16 +107,9 @@ impl Cli {
                     ));
                 }
             }
-            Commands::Link {
-                venue, relation, ..
-            } => {
-                if !matches!(venue.to_lowercase().as_str(), "polymarket" | "kalshi") {
-                    return Err(CvcError::InvalidArg(format!(
-                        "Unsupported venue '{venue}'. Choose polymarket or kalshi."
-                    )));
-                }
+            Commands::Link { relation, .. } => {
                 if !matches!(
-                    relation.to_lowercase().as_str(),
+                    relation.trim().to_lowercase().as_str(),
                     "bullish" | "bearish" | "macro"
                 ) {
                     return Err(CvcError::InvalidArg(format!(
@@ -269,17 +262,13 @@ pub enum Commands {
 
     /// Link a Polymarket or Kalshi contract to a ticker
     #[command(
-        after_help = "Example:\n  cvc link <SYMBOL> <VENUE> <CONTRACT_ID> \"<TITLE>\" --relation <RELATION>\n\nRedirected output remains JSON for compatibility; use --json to request it explicitly."
+        after_help = "Example:\n  cvc link <SYMBOL> <CONTRACT_ID> --relation <RELATION>\n\nRedirected output remains JSON for compatibility; use --json to request it explicitly."
     )]
     Link {
         /// US ticker symbol to associate with the market
         symbol: String,
-        /// Prediction-market venue: polymarket or kalshi
-        venue: String,
         /// Contract ID from cvc search-markets
-        external_id: String,
-        /// Human-readable market title
-        title: String,
+        contract_id: String,
         /// YES-outcome relation to the ticker: bullish, bearish, or macro
         #[arg(long, default_value = "macro", value_name = "RELATION")]
         relation: String,
@@ -457,14 +446,12 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
         }
         Commands::Link {
             symbol,
-            venue,
-            external_id,
-            title,
+            contract_id,
             relation,
             json,
         } => {
             let (link, snap, errors) = service
-                .link_prediction_market(&symbol, &venue, &external_id, &title, &relation)
+                .link_prediction_market(&symbol, &contract_id, &relation)
                 .await?;
             if json || !io::stdout().is_terminal() {
                 println!(
@@ -746,17 +733,7 @@ mod tests {
             vec!["cvc", "search-markets", "Fed", "--max-per-event", "0"],
             vec!["cvc", "search-markets", "Fed", "--min-volume-24h=-1"],
             vec!["cvc", "search-markets", "Fed", "--max-spread", "2"],
-            vec!["cvc", "link", "NVDA", "bogus", "id", "title"],
-            vec![
-                "cvc",
-                "link",
-                "NVDA",
-                "kalshi",
-                "id",
-                "title",
-                "--relation",
-                "bogus",
-            ],
+            vec!["cvc", "link", "NVDA", "id", "--relation", "bogus"],
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
             assert!(cli.validate().is_err());
@@ -829,5 +806,8 @@ mod tests {
             let cli = Cli::try_parse_from(bad).unwrap();
             assert!(cli.validate().is_err());
         }
+        let ok_link =
+            Cli::try_parse_from(["cvc", "link", "NVDA", "mkt-1", "--relation", "bullish"]).unwrap();
+        ok_link.validate().unwrap();
     }
 }

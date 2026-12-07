@@ -238,14 +238,14 @@ cvc search-markets "Nvidia" --venue polymarket --limit 5
 cvc search-markets "Fed rate cut" --sort price-change-24h --min-volume-24h 5000 --max-spread 0.05
 ```
 
-#### `cvc link <SYMBOL> <VENUE> <EXTERNAL_ID> <TITLE>`
-將 Polymarket 或 Kalshi 合約關聯到某檔股票，使其出現在後續的 `cvc analyze` 報告中。儲存前會先抓取一次初始報價；若失敗則不會儲存，你可以直接重試 `cvc link`。一旦儲存成功，後續更新失敗也不會破壞關聯或已快取的快照——執行 `cvc analyze <SYMBOL> --refresh` 即可重試。
+#### `cvc link <SYMBOL> <CONTRACT_ID>`
+將 Polymarket 或 Kalshi 合約關聯到某檔股票，使其出現在後續的 `cvc analyze` 報告中。平台與市場標題會依據 `<CONTRACT_ID>` 自動解析，並在儲存前先抓取一次初始報價；若失敗則不會儲存，你可以直接重試 `cvc link`。一旦儲存成功，後續更新失敗也不會破壞關聯或已快取的快照——執行 `cvc analyze <SYMBOL> --refresh` 即可重試。
 
 * `--relation <RELATION>` — 合約與該股票的關聯方向：`bullish`（看多）、`bearish`（看空）或 `macro`（總經，預設）。
 * `--json` — 輸出 `link`、`initial_snapshot` 與 `source_errors`。
 
 ```bash
-cvc link NVDA polymarket <ID> "<Title>" --relation bullish
+cvc link NVDA <CONTRACT_ID> --relation bullish
 ```
 
 ---

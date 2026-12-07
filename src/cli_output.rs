@@ -1610,7 +1610,7 @@ pub(crate) fn render_markets(
         let row1 = format!(
             "{} {}  {}  {}  {}",
             pad_right(&idx_str, 4, |s| theme.muted(s)),
-            pad_right(&m.venue, 11, |s| theme.plain_text(s)),
+            pad_right(human_venue(&m.venue), 11, |s| theme.plain_text(s)),
             pad_left(&yes_str, 12, |s| match m.yes_prob {
                 None => theme.muted(s),
                 Some(p) if p >= 0.90 || p <= 0.10 => theme.warning(s),
@@ -1686,21 +1686,6 @@ pub(crate) fn render_markets(
         }
     }
     append_source_errors(&mut out, errors, theme);
-    if !markets.is_empty() {
-        writeln!(
-            out,
-            "\n{}",
-            theme.muted(
-                "Link a market (venue: polymarket or kalshi; relation: bullish, bearish, or macro):"
-            )
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "  cvc link <SYMBOL> <VENUE> <CONTRACT_ID> \"<TITLE>\" --relation <RELATION>"
-        )
-        .unwrap();
-    }
     out
 }
 
@@ -1726,7 +1711,7 @@ pub(crate) fn render_link(
         &theme.symbol(&link.title),
         theme,
     );
-    kv_line(&mut out, "  ", 13, "Venue", &link.venue, theme);
+    kv_line(&mut out, "  ", 13, "Venue", human_venue(&link.venue), theme);
     kv_line(
         &mut out,
         "  ",
@@ -2181,16 +2166,22 @@ pub(crate) fn render_macro_with_options(
                             theme.muted(&spread_s)
                         };
                         format!(
-                            "consensus YES {} ({spread_styled} · poly {:.1}% / kalshi {:.1}%) · volume {}",
+                            "consensus YES {} ({spread_styled} · Polymarket {:.1}% / Kalshi {:.1}%) · volume {}",
                             theme.symbol(&format!("{:.1}%", m.consensus_prob_pct)),
                             m.polymarket_prob_pct.unwrap_or(0.0),
                             m.kalshi_prob_pct.unwrap_or(0.0),
                             fmt_opt_compact_usd(m.total_volume_usd)
                         )
                     } else {
+                        let venues = m
+                            .venues
+                            .iter()
+                            .map(|v| human_venue(v))
+                            .collect::<Vec<_>>()
+                            .join("/");
                         format!(
                             "{} · YES {} · volume {}",
-                            theme.muted(&m.venues.join("/")),
+                            theme.muted(&venues),
                             theme.symbol(&format!("{:.1}%", m.consensus_prob_pct)),
                             fmt_opt_compact_usd(m.total_volume_usd)
                         )
@@ -2229,7 +2220,7 @@ pub(crate) fn render_macro_with_options(
                     append_wrapped_text(&mut out, "    ", "    ", &m.title, |s| theme.symbol(s));
                     let detail = format!(
                         "{} · YES {} · volume {}",
-                        theme.muted(&m.venue),
+                        theme.muted(human_venue(&m.venue)),
                         theme.symbol(&fmt_opt_probability(m.yes_prob)),
                         fmt_opt_compact_usd(m.volume_usd)
                     );
@@ -2856,6 +2847,17 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
     out
 }
 
+fn human_venue(venue: &str) -> &str {
+    let trimmed = venue.trim();
+    if trimmed.eq_ignore_ascii_case("polymarket") {
+        "Polymarket"
+    } else if trimmed.eq_ignore_ascii_case("kalshi") {
+        "Kalshi"
+    } else {
+        venue
+    }
+}
+
 fn render_prediction_markets(
     out: &mut String,
     pm: &PredictionMarketsStats,
@@ -2872,7 +2874,7 @@ fn render_prediction_markets(
             writeln!(
                 out,
                 "    {} · {} · YES {} · 7d {}",
-                theme.muted(json_str(tbl.cell(row, "venue"))),
+                theme.muted(human_venue(json_str(tbl.cell(row, "venue")))),
                 human_flag(json_str(tbl.cell(row, "relation"))),
                 theme.symbol(&fmt_opt_pct(json_f64(tbl.cell(row, "yes_prob_pct")))),
                 style_signed_change(delta, &delta_str, theme)
@@ -3890,6 +3892,9 @@ mod tests {
             sibling_count: 2,
         }];
         let hidden = render_markets("Fed", &markets, &[], false, &Theme::plain());
+        assert!(hidden.contains("Polymarket"));
+        assert!(!hidden.contains("1.   polymarket"));
+        assert!(!hidden.contains("cvc link "));
         assert!(hidden.contains("24h volume: $24.00K"));
         assert!(hidden.contains("24h move: -0.3pp"));
         assert!(hidden.contains("wide spread: 20.0pp"));
@@ -3902,33 +3907,40 @@ mod tests {
     }
 
     #[test]
-    fn command_hints_do_not_interpolate_shell_active_provider_fields() {
-        let markets = [PredictionMarketCandidate {
-            venue: "polymarket".to_string(),
-            external_id: "contract-1$(touch BAD)`whoami`".to_string(),
-            title: "Will BTC reach $100,000? $(touch BAD) `whoami`".to_string(),
-            yes_prob: Some(0.5),
-            volume_usd: Some(1_000.0),
-            end_date: None,
-            url: None,
-            matched_query: None,
-            signals: Default::default(),
-            sibling_count: 0,
-        }];
+    fn market_search_omits_link_hint_and_displays_capitalized_venues() {
+        let markets = [
+            PredictionMarketCandidate {
+                venue: "polymarket".to_string(),
+                external_id: "contract-1".to_string(),
+                title: "Will BTC reach $100,000?".to_string(),
+                yes_prob: Some(0.5),
+                volume_usd: Some(1_000.0),
+                end_date: None,
+                url: None,
+                matched_query: None,
+                signals: Default::default(),
+                sibling_count: 0,
+            },
+            PredictionMarketCandidate {
+                venue: "kalshi".to_string(),
+                external_id: "OAIAGI-26".to_string(),
+                title: "Will OpenAI announce AGI?".to_string(),
+                yes_prob: Some(0.03),
+                volume_usd: Some(400_000.0),
+                end_date: None,
+                url: None,
+                matched_query: None,
+                signals: Default::default(),
+                sibling_count: 0,
+            },
+        ];
         let output = render_markets("bitcoin", &markets, &[], false, &Theme::plain());
-        let command = output
-            .lines()
-            .find(|line| line.trim_start().starts_with("cvc link "))
-            .expect("link command hint");
-        assert_eq!(
-            command.trim(),
-            "cvc link <SYMBOL> <VENUE> <CONTRACT_ID> \"<TITLE>\" --relation <RELATION>"
-        );
-        assert!(output.contains("relation: bullish, bearish, or macro"));
-        assert!(!command.contains('$'));
-        assert!(!command.contains('`'));
-        assert!(output.contains("Contract ID: contract-1$(touch BAD)`whoami`"));
-        assert!(output.contains("Will BTC reach $100,000? $(touch BAD) `whoami`"));
+        assert!(output.contains("Polymarket"));
+        assert!(output.contains("Kalshi"));
+        assert!(!output.contains("cvc link "));
+        assert!(!output.contains("Link a market"));
+        assert!(output.contains("Contract ID: contract-1"));
+        assert!(output.contains("Contract ID: OAIAGI-26"));
     }
 
     #[test]
@@ -4006,6 +4018,7 @@ mod tests {
         let stats = crate::stats::compute_prediction_markets_stats(std::slice::from_ref(&market));
         let mut output = String::new();
         render_prediction_markets(&mut output, &stats, false, &Theme::plain());
+        assert!(output.contains("    Kalshi · Macro · YES 50.0%"));
         assert!(!output.contains("URL:"));
 
         output.clear();
