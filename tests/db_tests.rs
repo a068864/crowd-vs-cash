@@ -78,8 +78,9 @@ async fn fresh_database_matches_squashed_initial_schema() {
             "idx_dossier_snapshots_symbol_id",
             "idx_earnings_symbol_period",
             "idx_eps_snap_symbol_period",
+            "idx_eps_snapshots_captured_date",
             "idx_evidence_symbol_time",
-            "idx_insider_symbol_date",
+            "idx_insider_symbol_trade_usd",
             "idx_pred_link_time",
             "idx_raw_http_cache_expires",
             "idx_retail_chatter_source_date",
@@ -274,7 +275,7 @@ async fn version_one_database_migrates_without_losing_text_evidence() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     let has_eps_table: i64 = db
         .with_conn(|conn| {
             conn.query_row(
@@ -330,7 +331,7 @@ async fn version_three_event_links_gain_nullable_urls_without_data_loss() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
 
     let linked = db
         .upsert_event_link(
@@ -704,6 +705,89 @@ async fn concurrent_db_open_runs_migrations_without_errors() {
     let d3 = r3.unwrap();
     let d4 = r4.unwrap();
     drop((d1, d2, d3, d4));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[tokio::test]
+async fn version_six_database_gains_sync_indexes_without_data_loss() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "cvc-sync-index-migration-{}-{unique}.db",
+        std::process::id()
+    ));
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!(
+            "../migrations/0002_text_evidence_symbol_key.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(include_str!("../migrations/0003_performance_indexes.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../migrations/0004_event_link_urls.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!(
+            "../migrations/0005_macro_series_observations.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(include_str!("../migrations/0006_macro_upgrade.sql"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO tickers (symbol, name, added_at) VALUES ('NVDA', 'Nvidia', 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&path).await.unwrap();
+    assert_eq!(db.list_tickers().await.unwrap()[0].symbol, "NVDA");
+    let (version, eps_plan, insider_plan, old_index_exists): (i64, String, String, bool) = db
+        .with_conn(|conn| {
+            let version = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let mut eps = conn.prepare(
+                "EXPLAIN QUERY PLAN DELETE FROM eps_estimate_snapshots WHERE captured_date < '2026-01-01'",
+            )?;
+            let eps_plan = eps
+                .query_map([], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .join("\n");
+            let mut insider = conn.prepare(
+                "EXPLAIN QUERY PLAN SELECT accession_no FROM insider_transactions
+                 WHERE symbol = 'NVDA' AND trade_date >= '2026-01-01'
+                 ORDER BY trade_date DESC, usd_value DESC",
+            )?;
+            let insider_plan = insider
+                .query_map([], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .join("\n");
+            let old_index_exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_insider_symbol_date')",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok((version, eps_plan, insider_plan, old_index_exists))
+        })
+        .await
+        .unwrap();
+    assert_eq!(version, 7);
+    assert!(!old_index_exists);
+    assert!(
+        eps_plan.contains("idx_eps_snapshots_captured_date"),
+        "{eps_plan}"
+    );
+    assert!(
+        insider_plan.contains("idx_insider_symbol_trade_usd"),
+        "{insider_plan}"
+    );
+    assert!(!insider_plan.contains("USE TEMP B-TREE"), "{insider_plan}");
+
+    drop(db);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));

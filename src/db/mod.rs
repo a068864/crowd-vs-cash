@@ -15,6 +15,7 @@ const MIGRATION_0003: &str = include_str!("../../migrations/0003_performance_ind
 const MIGRATION_0004: &str = include_str!("../../migrations/0004_event_link_urls.sql");
 const MIGRATION_0005: &str = include_str!("../../migrations/0005_macro_series_observations.sql");
 const MIGRATION_0006: &str = include_str!("../../migrations/0006_macro_upgrade.sql");
+const MIGRATION_0007: &str = include_str!("../../migrations/0007_sync_indexes.sql");
 
 #[derive(Debug, Clone)]
 pub struct Db {
@@ -92,7 +93,7 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> rusqlite::Resul
     conn.pragma_update(None, "foreign_keys", "ON")?;
 
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version < 6 {
+    if version < 7 {
         conn.execute_batch("BEGIN IMMEDIATE;")?;
         let res = (|| -> rusqlite::Result<()> {
             let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -114,6 +115,9 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> rusqlite::Resul
             }
             if version < 6 {
                 conn.execute_batch(MIGRATION_0006)?;
+            }
+            if version < 7 {
+                conn.execute_batch(MIGRATION_0007)?;
             }
             Ok(())
         })();

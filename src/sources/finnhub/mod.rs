@@ -3,6 +3,8 @@ mod earnings;
 mod fundamentals;
 mod news;
 
+use std::time::Duration;
+
 use crate::db::Db;
 use crate::db::repo::{
     AnalystRecommendationRecord, CompanyValuationRecord, EarningsRecord, MarketQuoteRecord,
@@ -22,6 +24,8 @@ pub use fundamentals::{
     parse_recommendations_json,
 };
 pub use news::{fetch_company_news_90d, parse_company_news_json, parse_company_news_json_filtered};
+
+const FINNHUB_TICKER_DEADLINE: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, Default)]
 pub struct FinnhubTickerData {
@@ -48,16 +52,36 @@ pub async fn fetch_finnhub_for_ticker(
         return FinnhubTickerData::default();
     }
 
+    // Serialize Finnhub across concurrent tickers so 4 tickers don't interleave on the
+    // 25 req/min limiter and starve each other into timeouts; start the deadline after acquiring.
+    let Ok(_permit) = clients.finnhub_sem.acquire().await else {
+        return FinnhubTickerData::default();
+    };
+
     let mut out = FinnhubTickerData::default();
-    let (quote_res, news_res, rec_res, earn_res, cal_res, prof_res, metric_res) = tokio::join!(
-        fetch_quote(clients, db, symbol, force_refresh),
-        fetch_company_news_90d(clients, db, symbol, Some(company_name), force_refresh),
-        fetch_recommendations(clients, db, symbol, force_refresh),
-        fetch_earnings_surprises(clients, db, symbol, force_refresh),
-        fetch_earnings_calendar(clients, db, symbol, force_refresh),
-        fetch_profile2(clients, db, symbol, force_refresh),
-        fetch_basic_financials(clients, db, symbol, force_refresh),
-    );
+    let Ok((quote_res, news_res, rec_res, earn_res, cal_res, prof_res, metric_res)) =
+        tokio::time::timeout(FINNHUB_TICKER_DEADLINE, async {
+            tokio::join!(
+                fetch_quote(clients, db, symbol, force_refresh),
+                fetch_company_news_90d(clients, db, symbol, Some(company_name), force_refresh),
+                fetch_recommendations(clients, db, symbol, force_refresh),
+                fetch_earnings_surprises(clients, db, symbol, force_refresh),
+                fetch_earnings_calendar(clients, db, symbol, force_refresh),
+                fetch_profile2(clients, db, symbol, force_refresh),
+                fetch_basic_financials(clients, db, symbol, force_refresh),
+            )
+        })
+        .await
+    else {
+        out.errors.push(SourceErrorRecord::new(
+            "finnhub",
+            format!(
+                "{symbol}: timed out after {} seconds",
+                FINNHUB_TICKER_DEADLINE.as_secs()
+            ),
+        ));
+        return out;
+    };
 
     match quote_res {
         Ok(q) => out.quote = q,

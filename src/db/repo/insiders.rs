@@ -18,6 +18,19 @@ impl Db {
         let since_filing_date = since_filing_date.to_string();
         let txs = txs.to_vec();
         self.with_conn(move |conn| {
+            if txs.is_empty() {
+                let has_rows: bool = conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM insider_transactions
+                        WHERE symbol = ?1 AND filing_date >= ?2
+                    )",
+                    params![symbol, since_filing_date],
+                    |row| row.get(0),
+                )?;
+                if !has_rows {
+                    return Ok(());
+                }
+            }
             let tx = conn.transaction()?;
             tx.execute(
                 "DELETE FROM insider_transactions WHERE symbol = ?1 AND filing_date >= ?2",

@@ -85,6 +85,7 @@ pub struct SourceClients {
     pub(crate) fred_limiter: Arc<DirectLimiter>,
     pub(crate) finra_limiter: Arc<DirectLimiter>,
     pub(crate) finnhub_limiter: Arc<DirectLimiter>,
+    pub(crate) finnhub_sem: Arc<Semaphore>,
 }
 
 impl SourceClients {
@@ -125,6 +126,7 @@ impl SourceClients {
             fred_limiter: rate_limiter(FRED_RATE_LIMIT_RPS, Quota::per_second)?,
             finra_limiter: rate_limiter(FINRA_RATE_LIMIT_RPS, Quota::per_second)?,
             finnhub_limiter: rate_limiter(FINNHUB_RATE_LIMIT_RPM, Quota::per_minute)?,
+            finnhub_sem: Arc::new(Semaphore::new(1)),
         })
     }
 
