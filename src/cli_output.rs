@@ -6,8 +6,8 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::Value;
 
 use crate::cli_style::{
-    DEFAULT_MAX_WIDTH, Theme, format_wrapped_detail, pad_left, pad_right, visible_width,
-    wrap_plain_text, wrap_styled_items,
+    Theme, format_wrapped_detail, max_width, pad_left, pad_right, visible_width, wrap_plain_text,
+    wrap_styled_items,
 };
 use crate::db::repo::{EventLinkRecord, TickerRecord};
 use crate::error::{SourceErrorRecord, format_source_warning};
@@ -175,8 +175,8 @@ fn append_formatted_headlines(
     for h in &formatted {
         let prefix_plain = format!("[{}] {} [{}]", h.id, h.date, h.publisher);
         let prefix_styled = theme.muted(&prefix_plain);
-        let first_avail = DEFAULT_MAX_WIDTH.saturating_sub(4 + prefix_plain.chars().count() + 1);
-        let cont_avail = DEFAULT_MAX_WIDTH.saturating_sub(4);
+        let first_avail = max_width().saturating_sub(4 + visible_width(&prefix_plain) + 1);
+        let cont_avail = max_width().saturating_sub(4);
         let wrapped = wrap_plain_text(&h.title, first_avail, cont_avail);
         if let Some((first, rest)) = wrapped.split_first() {
             writeln!(out, "  - {prefix_styled} {first}").unwrap();
@@ -1607,9 +1607,7 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
                 .map(|f| style_flag(f, &human_flag(f), theme))
                 .collect();
             let prefix = theme.detail_line(2, "");
-            for flag_line in
-                wrap_styled_items(&styled_flags, "; ", &prefix, "     ", DEFAULT_MAX_WIDTH)
-            {
+            for flag_line in wrap_styled_items(&styled_flags, "; ", &prefix, "     ", max_width()) {
                 writeln!(out, "{flag_line}").unwrap();
             }
         }
@@ -1708,7 +1706,7 @@ pub(crate) fn render_markets(
         );
         writeln!(out, "{row1}").unwrap();
 
-        let title_wrapped = wrap_plain_text(&m.title, DEFAULT_MAX_WIDTH - 5, DEFAULT_MAX_WIDTH - 5);
+        let title_wrapped = wrap_plain_text(&m.title, max_width() - 5, max_width() - 5);
         for (line_idx, part) in title_wrapped.iter().enumerate() {
             if line_idx == 0 {
                 writeln!(out, "{}", theme.detail_line(2, &theme.symbol(part))).unwrap();
@@ -1751,8 +1749,7 @@ pub(crate) fn render_markets(
             signals.push(theme.muted(&format!("+{} siblings", m.sibling_count)));
         }
         if !signals.is_empty() {
-            for sig_line in wrap_styled_items(&signals, " · ", "     ", "     ", DEFAULT_MAX_WIDTH)
-            {
+            for sig_line in wrap_styled_items(&signals, " · ", "     ", "     ", max_width()) {
                 writeln!(out, "{sig_line}").unwrap();
             }
         }
@@ -1965,7 +1962,7 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
         .max()
         .unwrap_or(7)
         .max(7);
-    let company_on_line1 = 8 + 2 + max_company + 2 + 12 + 2 + 22 <= DEFAULT_MAX_WIDTH;
+    let company_on_line1 = 8 + 2 + max_company + 2 + 12 + 2 + 22 <= max_width();
 
     if company_on_line1 {
         let header = format!(
@@ -1975,7 +1972,7 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
             pad_right("SEC company", 12, |s| theme.muted(s)),
             theme.muted("Added"),
         );
-        let width = (8 + 2 + max_company + 2 + 12 + 2 + 22).min(DEFAULT_MAX_WIDTH);
+        let width = (8 + 2 + max_company + 2 + 12 + 2 + 22).min(max_width());
         writeln!(out, "{header}").unwrap();
         writeln!(out, "{}", theme.divider(width)).unwrap();
         for t in list {
@@ -2021,7 +2018,7 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
             writeln!(
                 out,
                 "{}",
-                format_wrapped_detail(theme, 2, &t.name, DEFAULT_MAX_WIDTH)
+                format_wrapped_detail(theme, 2, &t.name, max_width())
             )
             .unwrap();
             append_wiki_detail(&mut out, false, t.wiki_slug.as_deref(), theme);
@@ -2436,13 +2433,13 @@ pub(crate) fn render_macro_with_options(
                 append_reason(&mut out, c.reason.as_deref(), theme);
             }
             if let Some(cg) = &r.copper_gold {
-                writeln!(
-                    out,
-                    "\n  {} {}",
-                    theme.symbol("Copper/Gold (Growth vs. Fear):"),
-                    cg.summary
-                )
-                .unwrap();
+                append_wrapped_text(
+                    &mut out,
+                    &format!("\n  {} ", theme.symbol("Copper/Gold (Growth vs. Fear):")),
+                    "    ",
+                    &cg.summary,
+                    |s| theme.symbol(s),
+                );
             }
         }
     }
@@ -2462,7 +2459,7 @@ pub(crate) fn render_macro_with_options(
             )
             .unwrap();
         } else {
-            let ind_w = append_fred_table_header(&mut out, &r.fred_macro, theme);
+            let ind_w = append_fred_table_header(&mut out, &r.fred_macro, max_width(), theme);
             let mut category = "";
             for series in &r.fred_macro {
                 if series.category != category {
@@ -2526,7 +2523,7 @@ pub(crate) fn render_macro_with_options(
                 theme.header("DAILY TREASURY LIQUIDITY (FISCAL DATA)")
             )
             .unwrap();
-            let ind_w = append_fred_table_header(&mut out, &r.treasury_daily, theme);
+            let ind_w = append_fred_table_header(&mut out, &r.treasury_daily, max_width(), theme);
             for series in &r.treasury_daily {
                 append_fred_series_row(&mut out, series, ind_w, theme);
             }
@@ -2590,7 +2587,7 @@ pub(crate) fn render_macro_with_options(
         )
         .unwrap();
         for source in &r.optional_enhancers_inactive {
-            writeln!(out, "  - {source}").unwrap();
+            append_wrapped_text(&mut out, "  - ", "    ", source, |s| theme.plain_text(s));
         }
     }
     out
@@ -2599,17 +2596,18 @@ pub(crate) fn render_macro_with_options(
 fn append_fred_table_header(
     out: &mut String,
     series: &[FredSeriesSummary],
+    width: usize,
     theme: &Theme,
 ) -> usize {
     const FRED_FIXED_COLS: usize = 2 + 2 + 11 + 2 + 11 + 2 + 14 + 2 + 17;
-    let max_ind_w = DEFAULT_MAX_WIDTH.saturating_sub(FRED_FIXED_COLS);
+    let max_ind_w = width.saturating_sub(FRED_FIXED_COLS);
     let ind_w = series
         .iter()
         .map(|s| visible_width(&format!("{} ({})", s.label, s.unit)))
         .filter(|&w| w <= max_ind_w)
         .max()
         .unwrap_or(42)
-        .clamp(42, max_ind_w);
+        .clamp(max_ind_w.min(42), max_ind_w);
     let table_w = FRED_FIXED_COLS + ind_w;
     let header = format!(
         "  {}  {}  {}  {}  {}",
@@ -2692,7 +2690,7 @@ fn append_catalysts_footer(
             }
         })
         .collect();
-    for line in wrap_styled_items(&items, "  |  ", "  ", "  ", DEFAULT_MAX_WIDTH) {
+    for line in wrap_styled_items(&items, "  |  ", "  ", "  ", max_width()) {
         writeln!(out, "{line}").unwrap();
     }
 }
@@ -2744,7 +2742,7 @@ pub(crate) fn render_sync(r: &SyncStatusReport, theme: &Theme) -> String {
         writeln!(
             out,
             "{}",
-            format_wrapped_detail(theme, 2, &joined, DEFAULT_MAX_WIDTH)
+            format_wrapped_detail(theme, 2, &joined, max_width())
         )
         .unwrap();
     }
@@ -2996,8 +2994,8 @@ fn render_filings_and_headlines(
             let date_w = date.chars().count();
             let wrapped = wrap_plain_text(
                 &summary,
-                DEFAULT_MAX_WIDTH.saturating_sub(4 + date_w + 1),
-                DEFAULT_MAX_WIDTH.saturating_sub(4),
+                max_width().saturating_sub(4 + date_w + 1),
+                max_width().saturating_sub(4),
             );
             if let Some((first, rest)) = wrapped.split_first() {
                 writeln!(out, "  - {} {first}", theme.muted(&date)).unwrap();
@@ -3191,8 +3189,20 @@ fn append_source_errors(out: &mut String, errors: &[SourceErrorRecord], theme: &
         return;
     }
     writeln!(out, "\n{}", theme.warning("SOURCE WARNINGS")).unwrap();
+    // Collapse repeats of the same rendered warning (e.g. one warning recorded per ticker)
+    let mut grouped: Vec<(String, usize)> = Vec::new();
     for error in errors {
         let msg = format_source_warning(&error.source, &error.message);
+        if let Some(entry) = grouped.iter_mut().find(|(m, _)| *m == msg) {
+            entry.1 += 1;
+        } else {
+            grouped.push((msg, 1));
+        }
+    }
+    for (mut msg, count) in grouped {
+        if count > 1 {
+            msg.push_str(&format!(" (×{count})"));
+        }
         append_wrapped_text(out, "  - ", "    ", &msg, |s| theme.warning(s));
     }
 }
@@ -3257,8 +3267,8 @@ fn append_wrapped_bullet(
     text: &str,
     theme: &Theme,
 ) {
-    let first_w = DEFAULT_MAX_WIDTH.saturating_sub(first_prefix.chars().count());
-    let cont_w = DEFAULT_MAX_WIDTH.saturating_sub(cont_prefix.chars().count());
+    let first_w = max_width().saturating_sub(first_prefix.chars().count());
+    let cont_w = max_width().saturating_sub(cont_prefix.chars().count());
     let lines = wrap_plain_text(text, first_w, cont_w);
     for (idx, line) in lines.iter().enumerate() {
         if idx == 0 {
@@ -3276,8 +3286,8 @@ fn append_wrapped_text(
     plain: &str,
     style_fn: impl Fn(&str) -> String,
 ) {
-    let first_w = DEFAULT_MAX_WIDTH.saturating_sub(visible_width(first_prefix));
-    let cont_w = DEFAULT_MAX_WIDTH.saturating_sub(visible_width(cont_prefix));
+    let first_w = max_width().saturating_sub(visible_width(first_prefix));
+    let cont_w = max_width().saturating_sub(visible_width(cont_prefix));
     for (idx, line) in wrap_plain_text(plain, first_w, cont_w).iter().enumerate() {
         let styled = style_fn(line);
         if idx == 0 {
@@ -3768,6 +3778,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_warnings_dedupe_rendered_aliases() {
+        let errors = vec![
+            SourceErrorRecord::new("edgar", "HTTP 500"),
+            SourceErrorRecord::new("edgar_xbrl", "HTTP 500"),
+        ];
+        let mut output = String::new();
+        append_source_errors(&mut output, &errors, &Theme::plain());
+        assert_eq!(output.matches("SEC EDGAR: Refresh failed.").count(), 1);
+        assert!(output.contains("(×2)"));
+    }
+
+    #[test]
     fn formats_finance_values_and_missing_states() {
         assert_eq!(fmt_compact_usd(1_250_000.0), "$1.25M");
         assert_eq!(fmt_compact_usd(-1_250_000.0), "-$1.25M");
@@ -4130,6 +4152,26 @@ mod tests {
     }
 
     #[test]
+    fn cjk_headline_prefix_uses_display_width() {
+        let title = "A developing story with enough detail to require wrapping".repeat(3);
+        let items = [HeadlineInput {
+            date: Some("2026-01-02"),
+            source: Some("路透社"),
+            title: &title,
+            url: None,
+        }];
+        let mut output = String::new();
+        append_formatted_headlines(&mut output, &items, None, false, &Theme::plain());
+        assert!(output.contains("路透社"));
+        assert!(output.lines().count() > 1);
+        assert!(
+            output
+                .lines()
+                .all(|line| visible_width(line) <= max_width())
+        );
+    }
+
+    #[test]
     fn linked_market_section_toggles_url_and_omits_legacy_missing_url() {
         let mut market = LinkedMarketStats {
             venue: "kalshi".into(),
@@ -4253,8 +4295,8 @@ mod tests {
     #[test]
     fn macro_dashboard_formats_bars_signed_deltas_compact_and_diff() {
         use crate::stats::{
-            CftcCotStats, CrossVenueMacroMarket, ImpliedFedMeetingPath, MacroCatalystDate,
-            MacroHistoricalDiff, MacroRegimeSynthesis, MacroSeriesDiff,
+            CftcCotStats, CopperGoldMetric, CrossVenueMacroMarket, ImpliedFedMeetingPath,
+            MacroCatalystDate, MacroHistoricalDiff, MacroRegimeSynthesis, MacroSeriesDiff,
         };
 
         let report = MacroRegimeReport {
@@ -4329,7 +4371,16 @@ mod tests {
             }],
             treasury_daily: vec![],
             yield_curve_states: vec![],
-            copper_gold: None,
+            copper_gold: Some(CopperGoldMetric {
+                copper_net_pct_oi: Some(11.1),
+                gold_net_pct_oi: Some(44.4),
+                positioning_spread_pp: Some(-33.3),
+                copper_percentile_52w: Some(61.0),
+                gold_percentile_52w: Some(88.0),
+                price_ratio: Some(0.24),
+                stance: "fear_favored".into(),
+                summary: "Copper net positioning is near its 52-week midpoint at 61.0 while Gold is stretched into its top decile at 88.0; the 33.3-point spread favors defensive positioning and signals persistent fear across the CFTC speculative book.".into(),
+            }),
             macro_news_velocity: None,
             historical_diff: Some(MacroHistoricalDiff {
                 window: "7d".into(),
@@ -4356,10 +4407,20 @@ mod tests {
             trust_boundary: String::new(),
             macro_headlines: vec![],
             source_errors: vec![],
-            optional_enhancers_inactive: vec![],
+            optional_enhancers_inactive: vec!["finnhub (set FINNHUB_API_KEY for analyst ratings, earnings forecasts/surprises, quotes, valuation ratios/5y multiples, and company news)"],
         };
 
         let full = render_macro_with_options(&report, false, None, false, &Theme::plain());
+        assert!(
+            full.contains("Copper/Gold (Growth vs. Fear):"),
+            "copper/gold footer rendered"
+        );
+        for line in full.lines() {
+            assert!(
+                visible_width(line) <= max_width(),
+                "macro line overflow: {line}"
+            );
+        }
         assert!(full.contains("REGIME & DIVERGENCE BANNER"));
         assert!(full.contains("HISTORICAL DIFF · trailing 7d"));
         assert!(full.contains("Jun 2026: Cut: 65.0% | Hold: 30.0% | Hike: 5.0%"));
@@ -5026,13 +5087,13 @@ mod tests {
             },
         ];
         let mut fred_out = String::new();
-        let ind_w = append_fred_table_header(&mut fred_out, &fred_series, &theme);
+        let ind_w = append_fred_table_header(&mut fred_out, &fred_series, max_width(), &theme);
         for s in &fred_series {
             append_fred_series_row(&mut fred_out, s, ind_w, &theme);
         }
         for line in fred_out.lines() {
             assert!(
-                visible_width(line) <= DEFAULT_MAX_WIDTH,
+                visible_width(line) <= max_width(),
                 "FRED line overflow: {line}"
             );
         }
@@ -5043,5 +5104,14 @@ mod tests {
                 .any(|l| l.contains("Spot VIX") && l.contains("21.67"))
         );
         assert!(fred_out.contains("└─"));
+
+        // An 80-column terminal leaves only 17 indicator columns; the old clamp(42, 17)
+        // panicked before rendering the header.
+        let mut narrow_fred_out = String::new();
+        let narrow_ind_w = append_fred_table_header(&mut narrow_fred_out, &fred_series, 80, &theme);
+        assert_eq!(narrow_ind_w, 17);
+        for line in narrow_fred_out.lines() {
+            assert!(visible_width(line) <= 80, "narrow FRED overflow: {line}");
+        }
     }
 }

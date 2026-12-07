@@ -61,6 +61,39 @@ impl MarketSearchOptions {
     }
 }
 
+fn is_contract_resolution_miss(error: &CvcError) -> bool {
+    let CvcError::Source {
+        source_name: _,
+        message,
+    } = error
+    else {
+        return false;
+    };
+    let lower = message.trim_start().to_ascii_lowercase();
+    lower.starts_with("http 404")
+        || lower.starts_with("no market found")
+        || lower.starts_with("no price fields")
+        || lower.starts_with("unable to resolve price")
+}
+
+fn contract_resolution_error(
+    contract_id: &str,
+    venues: &str,
+    first: CvcError,
+    second: CvcError,
+) -> CvcError {
+    if !is_contract_resolution_miss(&first) {
+        return first;
+    }
+    if !is_contract_resolution_miss(&second) {
+        return second;
+    }
+    CvcError::source(
+        "prediction_markets",
+        format!("unable to resolve contract '{contract_id}' on {venues} ({first}; {second})"),
+    )
+}
+
 impl CvcService {
     pub async fn search_prediction_markets(
         &self,
@@ -476,7 +509,14 @@ impl CvcService {
         }
 
         let raw_title = initial_quote.title.as_deref().unwrap_or(contract_id).trim();
-        let clean_title = clean_snippet(if raw_title.is_empty() { contract_id } else { raw_title }, 220);
+        let clean_title = clean_snippet(
+            if raw_title.is_empty() {
+                contract_id
+            } else {
+                raw_title
+            },
+            220,
+        );
         let link = self
             .db
             .upsert_event_link(
@@ -498,10 +538,13 @@ impl CvcService {
         Ok((link, stats, errors))
     }
 
-    async fn resolve_contract_quote(&self, contract_id: &str) -> Result<(&'static str, MarketQuote)> {
+    async fn resolve_contract_quote(
+        &self,
+        contract_id: &str,
+    ) -> Result<(&'static str, MarketQuote)> {
         if contract_id.chars().all(|c| c.is_ascii_digit()) {
-            let quote = polymarket::fetch_market_quote(&self.clients, &self.db, contract_id, true)
-                .await?;
+            let quote =
+                polymarket::fetch_market_quote(&self.clients, &self.db, contract_id, true).await?;
             return Ok(("polymarket", quote));
         }
 
@@ -514,11 +557,11 @@ impl CvcService {
                         .await
                     {
                         Ok(quote) => Ok(("kalshi", quote)),
-                        Err(kalshi_err) => Err(CvcError::source(
-                            "prediction_markets",
-                            format!(
-                                "unable to resolve contract '{contract_id}' on Polymarket or Kalshi ({poly_err}; {kalshi_err})"
-                            ),
+                        Err(kalshi_err) => Err(contract_resolution_error(
+                            contract_id,
+                            "Polymarket or Kalshi",
+                            poly_err,
+                            kalshi_err,
                         )),
                     }
                 }
@@ -531,11 +574,11 @@ impl CvcService {
                         .await
                     {
                         Ok(quote) => Ok(("polymarket", quote)),
-                        Err(poly_err) => Err(CvcError::source(
-                            "prediction_markets",
-                            format!(
-                                "unable to resolve contract '{contract_id}' on Kalshi or Polymarket ({kalshi_err}; {poly_err})"
-                            ),
+                        Err(poly_err) => Err(contract_resolution_error(
+                            contract_id,
+                            "Kalshi or Polymarket",
+                            kalshi_err,
+                            poly_err,
                         )),
                     }
                 }
@@ -876,10 +919,11 @@ fn market_matches_filters(
 #[cfg(test)]
 mod tests {
     use super::{
-        MarketSearchOptions, find_snapshot_delta_pp, rank_and_dedupe_candidates_by,
-        validate_contract_id,
+        MarketSearchOptions, contract_resolution_error, find_snapshot_delta_pp,
+        rank_and_dedupe_candidates_by, validate_contract_id,
     };
     use crate::db::repo::PredictionSnapshotRecord;
+    use crate::error::CvcError;
     use crate::sources::polymarket::{MarketSignals, PredictionMarketCandidate};
 
     fn candidate(id: &str, event: &str) -> PredictionMarketCandidate {
@@ -929,6 +973,47 @@ mod tests {
             );
         }
         assert!(validate_contract_id(&"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn combined_contract_failures_preserve_provider_errors() {
+        let missing = || CvcError::source("polymarket", "no market found for ABC");
+        let error = contract_resolution_error(
+            "ABC",
+            "Polymarket or Kalshi",
+            missing(),
+            CvcError::source("kalshi", "HTTP 500: database error"),
+        );
+        assert!(matches!(
+            &error,
+            CvcError::Source { source_name, message }
+                if source_name == "kalshi" && message == "HTTP 500: database error"
+        ));
+
+        let error = contract_resolution_error(
+            "ABC",
+            "Polymarket or Kalshi",
+            CvcError::source("polymarket", "HTTP 429"),
+            missing(),
+        );
+        assert!(matches!(
+            &error,
+            CvcError::Source { source_name, message }
+                if source_name == "polymarket" && message == "HTTP 429"
+        ));
+
+        let error = contract_resolution_error(
+            "ABC",
+            "Polymarket or Kalshi",
+            missing(),
+            CvcError::source("kalshi", "no price fields on ABC"),
+        );
+        assert!(matches!(
+            &error,
+            CvcError::Source { source_name, message }
+                if source_name == "prediction_markets"
+                    && message.contains("unable to resolve contract")
+        ));
     }
 
     #[test]

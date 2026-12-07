@@ -362,7 +362,7 @@ pub enum WatchAction {
         /// Optional Wikipedia article slug, such as Nvidia or Apple_Inc.
         #[arg(long, value_name = "SLUG")]
         wiki_slug: Option<String>,
-        /// Print the unchanged structured ticker record
+        /// Print the unchanged structured ticker record (JSON is forced when stdout is redirected)
         #[arg(long)]
         json: bool,
     },
@@ -374,6 +374,7 @@ pub enum WatchAction {
         #[arg(long)]
         yes: bool,
         /// Print the unchanged structured removal result without prompting
+        /// (JSON is forced when stdout is redirected; removal requires --yes there)
         #[arg(long)]
         json: bool,
     },
@@ -548,6 +549,11 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             }
             WatchAction::Remove { symbol, yes, json } => {
                 let interactive = !json && io::stdin().is_terminal() && io::stdout().is_terminal();
+                if !interactive && !yes {
+                    return Err(CvcError::InvalidArg(
+                        "cannot confirm ticker removal outside an interactive terminal; re-run with --yes to confirm".into(),
+                    ).into());
+                }
                 if interactive && !yes && !confirm_remove(&symbol)? {
                     println!("Removal cancelled. No local data was changed.");
                     return Ok(());
@@ -629,6 +635,15 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
                 print!("{}", output::render_sync(&r, &theme));
+            }
+            // Exit non-zero when the local database refused writes so callers see the sync
+            // actually failed instead of reading success-shaped output.
+            if r.source_errors
+                .iter()
+                .any(|e| crate::error::is_storage_error(&e.message))
+            {
+                io::stdout().flush()?;
+                std::process::exit(2);
             }
             Ok(())
         }

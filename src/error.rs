@@ -54,7 +54,11 @@ impl CvcError {
                 let source = source_label(source_name);
                 let status = source_http_status(message);
                 let lower = message.to_lowercase();
-                if is_missing_configuration(source_name, message) {
+                if is_storage_error(message) {
+                    format!(
+                        "{source} could not save to the local database.\n\nHow to fix:\n  Check disk permissions and free space, then retry."
+                    )
+                } else if is_missing_configuration(source_name, message) {
                     format!(
                         "{source} is not configured.\n\nHow to fix:\n  Add the provider credentials to ~/.crowd-vs-cash/.env, then retry.\n  Run cvc status to check optional sources."
                     )
@@ -92,11 +96,25 @@ impl CvcError {
                     format!(
                         "{source} returned an unexpected response format. Cached data is unchanged.\n\nHow to fix:\n  Retry later or update cvc."
                     )
+                } else if is_unresolved_contract(source_name, status, &lower) {
+                    format!(
+                        "{source} could not find or price the requested market.\n\nHow to fix:\n  Check the contract ID, then retry."
+                    )
                 } else {
                     format!(
                         "Could not refresh {source}. Available cached data is unchanged.\n\nHow to fix:\n  Check your internet or proxy connection, then retry.\n  Run cvc status to review local data and optional sources."
                     )
                 }
+            }
+            Self::Db(error)
+                if {
+                    let lower = error.to_string().to_ascii_lowercase();
+                    lower.contains("not a database")
+                        || lower.contains("malformed")
+                        || lower.contains("corrupt")
+                } =>
+            {
+                "The local database file appears to be corrupted.\n\nHow to fix:\n  Rename or move the file at the path set by --db or CVC_DB_PATH;\n  cvc recreates it on the next run, which discards the damaged data.".to_string()
             }
             Self::Db(error) if error.to_string().to_lowercase().contains("locked") => {
                 "The local database is in use.\n\nHow to fix:\n  Close other running cvc commands, then retry.".to_string()
@@ -162,11 +180,26 @@ pub fn format_source_warning(source: &str, message: &str) -> String {
         format!(
             "{label}: Unexpected response format. Retry later or update cvc; cached data is unchanged."
         )
+    } else if is_storage_error(&message) {
+        format!(
+            "{label}: Could not save to the local database. Check disk permissions and free space, then retry."
+        )
+    } else if is_unresolved_contract(source, status, &lower) {
+        format!(
+            "{label}: Could not find or price the requested market. Check the contract ID, then retry."
+        )
     } else {
         format!(
             "{label}: Refresh failed. Check the connection and retry; cached data is unchanged."
         )
     }
+}
+
+/// True when a source-error message indicates the local database/file could not be written.
+pub fn is_storage_error(message: &str) -> bool {
+    let lower = message.trim_start().to_ascii_lowercase();
+    lower.starts_with("database error:")
+        || (lower.starts_with("io error:") && lower.contains("disk"))
 }
 
 pub(crate) fn source_http_status(message: &str) -> Option<u16> {
@@ -183,6 +216,13 @@ fn is_missing_configuration(source: &str, message: &str) -> bool {
     source_uses_api_key(source)
         && (lower.starts_with("finnhub_api_key not configured")
             || lower.starts_with("fred_api_key not configured"))
+}
+
+fn is_unresolved_contract(source: &str, status: Option<u16>, lower_message: &str) -> bool {
+    status.is_none()
+        && (source_uses_contract_id(source) || source.eq_ignore_ascii_case("prediction_markets"))
+        && (lower_message.starts_with("unable to resolve price")
+            || lower_message.starts_with("unable to resolve contract"))
 }
 
 fn source_uses_contract_id(source: &str) -> bool {
@@ -358,6 +398,44 @@ mod tests {
         let warning = format_source_warning("wikipedia", "HTTP 500: rate limit exceeded");
         assert!(warning.starts_with("Wikipedia: Refresh failed."));
         assert!(!warning.contains("Rate limit reached"));
+
+        let warning = format_source_warning("sec", "HTTP 500: database error");
+        assert!(warning.starts_with("SEC EDGAR: Refresh failed."));
+        assert!(!warning.contains("local database"));
+        assert!(!is_storage_error("HTTP 500: database error"));
+        assert!(is_storage_error(
+            "database error: attempt to write a readonly database"
+        ));
+        assert!(is_storage_error(
+            "io error: There is not enough space on the disk"
+        ));
+
+        let error = cli_message(CvcError::source(
+            "polymarket",
+            "HTTP 500: unable to resolve upstream request",
+        ));
+        assert!(error.contains("Could not refresh Polymarket"));
+        assert!(!error.contains("contract ID"));
+
+        let error = cli_message(CvcError::source(
+            "polymarket",
+            "request failed: unable to resolve host",
+        ));
+        assert!(!error.contains("contract ID"));
+        assert!(
+            cli_message(CvcError::source(
+                "polymarket",
+                "unable to resolve price for garbage-id"
+            ))
+            .contains("contract ID")
+        );
+        assert!(
+            cli_message(CvcError::source(
+                "prediction_markets",
+                "unable to resolve contract 'ABC' on Polymarket and Kalshi"
+            ))
+            .contains("contract ID")
+        );
     }
 
     #[test]
@@ -394,6 +472,17 @@ mod tests {
         assert!(error.contains("Retry later"));
         assert!(!error.contains("CVC_ENABLE_SEEKING_ALPHA"));
         assert!(!error.contains("contract ID"));
+    }
+
+    #[test]
+    fn corrupt_database_guidance_does_not_require_opening_the_database() {
+        let output = cli_message(CvcError::Db(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some("database disk image is malformed".into()),
+        )));
+        assert!(output.contains("--db"));
+        assert!(output.contains("CVC_DB_PATH"));
+        assert!(!output.contains("cvc status"));
     }
 
     #[test]
