@@ -741,6 +741,8 @@ impl CvcService {
                     errors.push(SourceErrorRecord::new("finra", e.to_string()));
                 }
 
+                let shared = self.load_shared_ticker_state().await.ok();
+                let shared_ref = shared.as_ref();
                 let total = targets.len();
                 let mut outcomes = stream::iter(targets.into_iter().enumerate().map(
                     |(index, mut ticker)| async move {
@@ -752,6 +754,17 @@ impl CvcService {
                             &mut ticker_errors,
                         )
                         .await;
+                        if let Err(e) = self
+                            .capture_synced_ticker_snapshot(
+                                &ticker,
+                                true,
+                                &mut ticker_errors,
+                                shared_ref,
+                            )
+                            .await
+                        {
+                            ticker_errors.push(SourceErrorRecord::new("snapshot", e.to_string()));
+                        }
                         (index, ticker.symbol, ticker_errors)
                     },
                 ))
@@ -1558,6 +1571,24 @@ mod tests {
         assert_eq!(daily.len(), 1);
         assert_eq!(daily[0].finra_short_vol, Some(400.0));
         assert_eq!(daily[0].finra_total_vol, Some(1000.0));
+
+        // 4. capture_synced_ticker_snapshot records today's compact snapshot from synced rows
+        let ticker = db.get_ticker("ACME").await.unwrap().unwrap();
+        let shared = svc.load_shared_ticker_state().await.ok();
+        let mut snap_errors = Vec::new();
+        svc.capture_synced_ticker_snapshot(&ticker, false, &mut snap_errors, shared.as_ref())
+            .await
+            .unwrap();
+        let stored = crate::service::TickerSnapshot::from_record(
+            db.get_latest_snapshot("ACME").await.unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored.metrics.pe_ttm, Some(22.5));
+        assert_eq!(
+            stored.metrics.latest_form4_accession.as_deref(),
+            None,
+            "cleared Form 4 window is reflected in snapshot"
+        );
     }
 
     #[tokio::test]

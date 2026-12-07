@@ -132,14 +132,7 @@ impl CvcService {
         let tickers = self.list_watchlist().await?;
         let mut rows = Vec::with_capacity(tickers.len());
         let mut scratch_errors = Vec::new();
-        let since_date = (Utc::now() - Duration::days(95))
-            .format("%Y-%m-%d")
-            .to_string();
-        let (chatter_sync_dates, ape_synced) = self.load_apewisdom_sync_state(&since_date).await?;
-        let shared = SharedTickerState {
-            chatter_sync_dates,
-            ape_synced,
-        };
+        let shared = self.load_shared_ticker_state().await?;
 
         for t in tickers {
             let st = self
@@ -432,6 +425,33 @@ impl CvcService {
             .map(|previous| diff_snapshots(previous, &current));
         self.db.upsert_snapshot(&current.to_record()).await?;
         Ok(diff)
+    }
+
+    pub(super) async fn load_shared_ticker_state(&self) -> Result<SharedTickerState> {
+        let since_date = (Utc::now() - Duration::days(95))
+            .format("%Y-%m-%d")
+            .to_string();
+        let (chatter_sync_dates, ape_synced) = self.load_apewisdom_sync_state(&since_date).await?;
+        Ok(SharedTickerState {
+            chatter_sync_dates,
+            ape_synced,
+        })
+    }
+
+    pub(super) async fn capture_synced_ticker_snapshot(
+        &self,
+        ticker: &TickerRecord,
+        refresh_links: bool,
+        errors: &mut Vec<SourceErrorRecord>,
+        shared: Option<&SharedTickerState>,
+    ) -> Result<()> {
+        let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let state = self
+            .compute_cached_ticker_state(ticker, refresh_links, false, errors, shared)
+            .await?;
+        self.capture_ticker_snapshot(ticker, &state, &as_of_utc)
+            .await?;
+        Ok(())
     }
 
     pub async fn build_ticker_dossier(
@@ -959,7 +979,7 @@ fn competition_ranks_desc<T: Ord>(values: &[T]) -> Vec<usize> {
     ranks
 }
 
-struct SharedTickerState {
+pub(super) struct SharedTickerState {
     chatter_sync_dates: Vec<String>,
     ape_synced: bool,
 }

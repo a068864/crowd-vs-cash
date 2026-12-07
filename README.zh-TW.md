@@ -269,7 +269,7 @@ cvc link NVDA polymarket <ID> "<Title>" --relation bullish
 ### 維護與整合
 
 #### `cvc sync [SYMBOLS...]`
-批次更新所有自選股（或僅限你指定的代號）的快取資料，適合搭配 cron 或排程任務使用。注意：傳入尚未追蹤的股票代號會將其永久加入自選股；若只是臨時更新一次，事後請執行 `cvc watch remove <SYMBOL>`。
+批次更新所有自選股（或僅限你指定的代號）的快取資料，並寫入當日快照（含關聯預測市場報價），非常適合搭配每日 cron 或排程任務為 `cvc diff` 與 `cvc scan --diff` 累積歷史基準線。注意：傳入尚未追蹤的股票代號會將其永久加入自選股；若只是臨時更新一次，事後請執行 `cvc watch remove <SYMBOL>`。
 
 * `[SYMBOLS...]` — 可選，指定要同步的股票代號清單（省略則同步整份自選股）。
 * `--json` — 以 JSON 格式輸出同步摘要。

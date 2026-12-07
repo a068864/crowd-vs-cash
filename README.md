@@ -269,7 +269,7 @@ cvc link NVDA polymarket <ID> "<Title>" --relation bullish
 ### Maintenance & Integration
 
 #### `cvc sync [SYMBOLS...]`
-Batch-refreshes cached data for all tracked watchlist tickers—or only the symbols you specify—making it useful for cron jobs or scheduled updates. Note that passing an untracked symbol permanently adds it to your watchlist; run `cvc watch remove <SYMBOL>` afterwards if you only wanted a one-off refresh.
+Batch-refreshes cached data and captures today's daily snapshot (including linked prediction-market quotes) for all tracked watchlist tickers—or only the symbols you specify—making it ideal for daily cron jobs feeding `cvc diff` and `cvc scan --diff`. Note that passing an untracked symbol permanently adds it to your watchlist; run `cvc watch remove <SYMBOL>` afterwards if you only wanted a one-off refresh.
 
 * `[SYMBOLS...]` — Optional list of ticker symbols to sync (omit to sync the entire watchlist).
 * `--json` — Output the unchanged sync summary as JSON.
