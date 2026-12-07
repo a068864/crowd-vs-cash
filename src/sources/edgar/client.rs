@@ -20,10 +20,10 @@ use super::filings::{
 use super::form4::{dedup_form4_transactions, normalize_cik_10, parse_form4_xml_strict};
 use super::xbrl::parse_xbrl_company_facts_json;
 use super::{
-    FilingIndexEntry, LARGE_FORM4_XML_BYTES, MAX_8K_SUMMARIES_PER_SYNC, MAX_EX99_1_SLICE_BYTES,
-    MAX_FORM4_XML_FETCHES, MAX_ISSUER_FORM4_FILINGS, MAX_OVERFLOW_SUBMISSION_FILES, RecentFilings,
-    SEC_TICKERS_URL, SubmissionsResp, TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_SUBMISSIONS_SECS,
-    TTL_TICKERS_SECS, TTL_XBRL_SECS, flatten_recent_filings, sec_path_filename,
+    FilingIndexEntry, MAX_8K_SUMMARIES_PER_SYNC, MAX_EX99_1_SLICE_BYTES, MAX_FORM4_XML_FETCHES,
+    MAX_ISSUER_FORM4_FILINGS, MAX_OVERFLOW_SUBMISSION_FILES, RecentFilings, SEC_TICKERS_URL,
+    SubmissionsResp, TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_SUBMISSIONS_SECS, TTL_TICKERS_SECS,
+    TTL_XBRL_SECS, flatten_recent_filings, sec_path_filename,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -151,46 +151,6 @@ fn form4_xml_candidates(
     )
 }
 
-async fn parse_form4_document(
-    xml: &str,
-    accession: &str,
-    symbol: &str,
-    target_cik: Option<&str>,
-    filing_date: &str,
-    is_amendment: bool,
-) -> Result<super::form4::Form4ParseResult> {
-    if xml.len() < LARGE_FORM4_XML_BYTES {
-        return Ok(parse_form4_xml_strict(
-            xml,
-            accession,
-            symbol,
-            target_cik,
-            filing_date,
-            is_amendment,
-        ));
-    }
-
-    let xml = xml.to_string();
-    let accession = accession.to_string();
-    let symbol = symbol.to_string();
-    let target_cik = target_cik.map(str::to_string);
-    let filing_date = filing_date.to_string();
-    tokio::task::spawn_blocking(move || {
-        parse_form4_xml_strict(
-            &xml,
-            &accession,
-            &symbol,
-            target_cik.as_deref(),
-            &filing_date,
-            is_amendment,
-        )
-    })
-    .await
-    .map_err(|e| {
-        crate::error::CvcError::source("edgar_form4", format!("Form 4 parser task failed: {e}"))
-    })
-}
-
 pub async fn fetch_form4_transactions(
     clients: &SourceClients,
     db: &Db,
@@ -299,15 +259,14 @@ pub async fn fetch_form4_transactions(
     while let Some((idx, acc, filing_date, is_amendment, result)) = responses.next().await {
         match result {
             Ok((xml, _)) => {
-                let res = parse_form4_document(
+                let res = parse_form4_xml_strict(
                     &xml,
                     &acc,
                     symbol,
                     target_cik.as_deref(),
                     &filing_date,
                     is_amendment,
-                )
-                .await?;
+                );
                 if res.issuer_matches {
                     matched_issuer_filings += 1;
                     parsed_all.extend(res.transactions);
@@ -540,26 +499,5 @@ mod ticker_lookup_tests {
         assert_eq!(candidates.len(), MAX_FORM4_XML_FETCHES);
         assert!(truncated);
         assert!(candidates.iter().all(|entry| !entry.3));
-    }
-
-    #[tokio::test]
-    async fn large_form4_documents_use_the_blocking_parse_path() {
-        let mut xml =
-            "<ownershipDocument><issuer><issuerCik>0000000123</issuerCik></issuer>".to_string();
-        xml.push_str(&" ".repeat(super::LARGE_FORM4_XML_BYTES));
-        xml.push_str("</ownershipDocument>");
-
-        let parsed = super::parse_form4_document(
-            &xml,
-            "0000000123-26-000001",
-            "TEST",
-            Some("0000000123"),
-            "2026-01-01",
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(parsed.issuer_matches);
-        assert!(parsed.transactions.is_empty());
     }
 }

@@ -32,7 +32,6 @@ const MAX_OVERFLOW_SUBMISSION_FILES: usize = 3;
 const MAX_MATERIAL_FILINGS_PER_SYNC: usize = 10;
 const MAX_8K_SUMMARIES_PER_SYNC: usize = 4;
 const MAX_EX99_1_SLICE_BYTES: usize = 65_536;
-const LARGE_FORM4_XML_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct SubmissionsResp {

@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -31,17 +32,34 @@ use super::{
 };
 
 const SYNC_TICKER_CONCURRENCY: usize = 4;
-const TICKER_FETCH_DEADLINE: StdDuration = StdDuration::from_secs(90);
+const SOURCE_FETCH_DEADLINE: StdDuration = StdDuration::from_secs(90);
 
-struct TickerSourceResults {
-    wiki: Option<Result<usize>>,
-    edgar: Option<Result<edgar::Form4SyncData>>,
-    xbrl: Option<Result<Vec<crate::db::repo::SecXbrlQuarterRecord>>>,
-    gnews: Result<Vec<TextEvidenceRecord>>,
-    yahoo: Result<Vec<TextEvidenceRecord>>,
-    seeking_alpha: Result<Vec<TextEvidenceRecord>>,
-    apewisdom: Option<Result<Vec<RetailChatterRecord>>>,
-    finnhub: finnhub::FinnhubTickerData,
+async fn with_source_deadline<T>(
+    deadline: StdDuration,
+    source: &'static str,
+    symbol: &str,
+    fut: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(deadline, fut)
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::error::CvcError::source(
+                source,
+                format!("{symbol}: timed out after {} seconds", deadline.as_secs()),
+            ))
+        })
+}
+
+fn normalize_unique_symbols(list: Vec<String>) -> Result<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut wanted = Vec::new();
+    for raw in list {
+        let sym = normalize_symbol(&raw)?;
+        if seen.insert(sym.clone()) {
+            wanted.push(sym);
+        }
+    }
+    Ok(wanted)
 }
 
 impl CvcService {
@@ -604,10 +622,7 @@ impl CvcService {
 
             let targets: Vec<TickerRecord> = match symbols {
                 Some(list) if !list.is_empty() => {
-                    let wanted: Vec<String> = list
-                        .into_iter()
-                        .map(|s| normalize_symbol(&s))
-                        .collect::<Result<Vec<_>>>()?;
+                    let wanted = normalize_unique_symbols(list)?;
                     let mut out = Vec::new();
                     for sym in wanted {
                         if let Some(t) = self.db.get_ticker(&sym).await? {
@@ -762,34 +777,6 @@ impl CvcService {
             }
         }
 
-        let results = match tokio::time::timeout(
-            TICKER_FETCH_DEADLINE,
-            self.fetch_ticker_source_results(ticker, force_refresh, sync_apewisdom),
-        )
-        .await
-        {
-            Ok(results) => results,
-            Err(_) => {
-                errors.push(SourceErrorRecord::new(
-                    "ticker_deadline",
-                    format!(
-                        "source fetching exceeded {} seconds; final persistence was skipped",
-                        TICKER_FETCH_DEADLINE.as_secs()
-                    ),
-                ));
-                return;
-            }
-        };
-        self.persist_ticker_source_results(ticker, results, errors)
-            .await;
-    }
-
-    async fn fetch_ticker_source_results(
-        &self,
-        ticker: &TickerRecord,
-        force_refresh: bool,
-        sync_apewisdom: bool,
-    ) -> TickerSourceResults {
         let gnews_query = if ticker.name != ticker.symbol {
             if ticker.symbol.len() < 3 {
                 format!(
@@ -808,70 +795,69 @@ impl CvcService {
                 let Some(slug) = &ticker.wiki_slug else {
                     return None;
                 };
-                let pv_res =
-                    wikipedia::fetch_wiki_pageviews(&self.clients, &self.db, slug, force_refresh)
-                        .await;
-                if let Ok(ref points) = pv_res {
-                    if let Err(e) = self.db.upsert_wiki_views(&ticker.symbol, points).await {
-                        return Some(Err(e));
-                    }
-                    // Conditional single-call MediaWiki audit only when pageviews are elevated
-                    let since = (Utc::now() - Duration::days(95))
-                        .format("%Y-%m-%d")
-                        .to_string();
-                    if let Ok(daily) = self.db.get_daily_metrics(&ticker.symbol, &since).await {
-                        let st = compute_wiki_stats(
-                            &daily,
-                            Some(slug.clone()),
-                            &ticker.symbol,
-                            &ticker.name,
-                        );
-                        let spiking = st.status == MetricStatus::Ok
-                            && (st.percentile_90d.unwrap_or(0.0) >= 90.0
-                                || st.ratio_7d_to_90d_median.unwrap_or(0.0) >= 1.75);
-                        if spiking {
-                            match wikipedia::fetch_wiki_spike_audit(
+                Some(
+                    with_source_deadline(
+                        SOURCE_FETCH_DEADLINE,
+                        "wikipedia",
+                        &ticker.symbol,
+                        async {
+                            let points = wikipedia::fetch_wiki_pageviews(
                                 &self.clients,
                                 &self.db,
-                                &ticker.symbol,
                                 slug,
                                 force_refresh,
                             )
-                            .await
+                            .await?;
+                            self.db.upsert_wiki_views(&ticker.symbol, &points).await?;
+                            // Conditional single-call MediaWiki audit only when pageviews are elevated
+                            let since = (Utc::now() - Duration::days(95))
+                                .format("%Y-%m-%d")
+                                .to_string();
+                            if let Ok(daily) =
+                                self.db.get_daily_metrics(&ticker.symbol, &since).await
                             {
-                                Ok(rec) => {
-                                    if let Err(e) = self.db.upsert_wiki_spike_audit(&rec).await {
-                                        tracing::warn!(
-                                            symbol = %ticker.symbol,
-                                            error = %e,
-                                            "failed persisting Wikipedia spike audit"
-                                        );
+                                let st = compute_wiki_stats(
+                                    &daily,
+                                    Some(slug.clone()),
+                                    &ticker.symbol,
+                                    &ticker.name,
+                                );
+                                let spiking = st.status == MetricStatus::Ok
+                                    && (st.percentile_90d.unwrap_or(0.0) >= 90.0
+                                        || st.ratio_7d_to_90d_median.unwrap_or(0.0) >= 1.75);
+                                if spiking {
+                                    match wikipedia::fetch_wiki_spike_audit(
+                                        &self.clients,
+                                        &self.db,
+                                        &ticker.symbol,
+                                        slug,
+                                        force_refresh,
+                                    )
+                                    .await
+                                    {
+                                        Ok(rec) => {
+                                            if let Err(e) =
+                                                self.db.upsert_wiki_spike_audit(&rec).await
+                                            {
+                                                tracing::warn!(
+                                                    symbol = %ticker.symbol,
+                                                    error = %e,
+                                                    "failed persisting Wikipedia spike audit"
+                                                );
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                symbol = %ticker.symbol,
+                                                error = %e,
+                                                "failed fetching Wikipedia spike audit"
+                                            );
+                                        }
                                     }
                                 }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        symbol = %ticker.symbol,
-                                        error = %e,
-                                        "failed fetching Wikipedia spike audit"
-                                    );
-                                }
                             }
-                        }
-                    }
-                }
-                Some(pv_res.map(|pts| pts.len()))
-            },
-            async {
-                let Some(cik) = &ticker.cik else {
-                    return None;
-                };
-                Some(
-                    edgar::fetch_form4_transactions(
-                        &self.clients,
-                        &self.db,
-                        &ticker.symbol,
-                        cik,
-                        force_refresh,
+                            Ok(points.len())
+                        },
                     )
                     .await,
                 )
@@ -881,45 +867,90 @@ impl CvcService {
                     return None;
                 };
                 Some(
-                    edgar::fetch_xbrl_company_facts(
-                        &self.clients,
-                        &self.db,
+                    with_source_deadline(
+                        SOURCE_FETCH_DEADLINE,
+                        "edgar",
                         &ticker.symbol,
-                        cik,
-                        force_refresh,
+                        edgar::fetch_form4_transactions(
+                            &self.clients,
+                            &self.db,
+                            &ticker.symbol,
+                            cik,
+                            force_refresh,
+                        ),
                     )
                     .await,
                 )
             },
-            social::fetch_google_news_rss(
-                &self.clients,
-                &self.db,
+            async {
+                let Some(cik) = &ticker.cik else {
+                    return None;
+                };
+                Some(
+                    with_source_deadline(
+                        SOURCE_FETCH_DEADLINE,
+                        "edgar_xbrl",
+                        &ticker.symbol,
+                        edgar::fetch_xbrl_company_facts(
+                            &self.clients,
+                            &self.db,
+                            &ticker.symbol,
+                            cik,
+                            force_refresh,
+                        ),
+                    )
+                    .await,
+                )
+            },
+            with_source_deadline(
+                SOURCE_FETCH_DEADLINE,
+                "google_news",
                 &ticker.symbol,
-                &gnews_query,
-                Some(&ticker.name),
-                force_refresh,
+                social::fetch_google_news_rss(
+                    &self.clients,
+                    &self.db,
+                    &ticker.symbol,
+                    &gnews_query,
+                    Some(&ticker.name),
+                    force_refresh,
+                ),
             ),
-            social::fetch_yahoo_finance_rss(
-                &self.clients,
-                &self.db,
+            with_source_deadline(
+                SOURCE_FETCH_DEADLINE,
+                "yahoo",
                 &ticker.symbol,
-                Some(&ticker.name),
-                force_refresh,
+                social::fetch_yahoo_finance_rss(
+                    &self.clients,
+                    &self.db,
+                    &ticker.symbol,
+                    Some(&ticker.name),
+                    force_refresh,
+                ),
             ),
-            social::fetch_seeking_alpha_rss(
-                &self.clients,
-                &self.db,
+            with_source_deadline(
+                SOURCE_FETCH_DEADLINE,
+                "seeking_alpha",
                 &ticker.symbol,
-                Some(&ticker.name),
-                force_refresh,
+                social::fetch_seeking_alpha_rss(
+                    &self.clients,
+                    &self.db,
+                    &ticker.symbol,
+                    Some(&ticker.name),
+                    force_refresh,
+                ),
             ),
             async {
                 if sync_apewisdom {
                     Some(
-                        apewisdom::fetch_apewisdom_retail_chatter(
-                            &self.clients,
-                            &self.db,
-                            force_refresh,
+                        with_source_deadline(
+                            SOURCE_FETCH_DEADLINE,
+                            "apewisdom",
+                            &ticker.symbol,
+                            apewisdom::fetch_apewisdom_retail_chatter(
+                                &self.clients,
+                                &self.db,
+                                force_refresh,
+                            ),
                         )
                         .await,
                     )
@@ -935,34 +966,6 @@ impl CvcService {
                 force_refresh,
             )
         );
-        TickerSourceResults {
-            wiki: wiki_res,
-            edgar: edgar_res,
-            xbrl: xbrl_res,
-            gnews: gnews_res,
-            yahoo: yahoo_res,
-            seeking_alpha: sa_res,
-            apewisdom: ape_res,
-            finnhub: finnhub_data,
-        }
-    }
-
-    async fn persist_ticker_source_results(
-        &self,
-        ticker: &mut TickerRecord,
-        results: TickerSourceResults,
-        errors: &mut Vec<SourceErrorRecord>,
-    ) {
-        let TickerSourceResults {
-            wiki: wiki_res,
-            edgar: edgar_res,
-            xbrl: xbrl_res,
-            gnews: gnews_res,
-            yahoo: yahoo_res,
-            seeking_alpha: sa_res,
-            apewisdom: ape_res,
-            finnhub: finnhub_data,
-        } = results;
 
         if let Some(Err(e)) = wiki_res {
             errors.push(SourceErrorRecord::new("wikipedia", e.to_string()));
@@ -1014,20 +1017,9 @@ impl CvcService {
     }
 
     async fn persist_form4_data(&self, symbol: &str, data: edgar::Form4SyncData) -> Result<()> {
-        if !data.transactions.is_empty()
-            || self
-                .db
-                .has_insider_transactions_since_filing(symbol, &data.cutoff_date)
-                .await?
-        {
-            self.db
-                .replace_insider_transactions_for_symbol(
-                    symbol,
-                    &data.cutoff_date,
-                    &data.transactions,
-                )
-                .await?;
-        }
+        self.db
+            .replace_insider_transactions_for_symbol(symbol, &data.cutoff_date, &data.transactions)
+            .await?;
         self.db.upsert_insider_sync_meta(&data.sync_meta).await?;
         if !data.material_filings.is_empty() {
             self.db.upsert_text_evidence(&data.material_filings).await?;
@@ -1275,6 +1267,13 @@ mod tests {
                 .is_empty(),
             "truncated cached results must retain replacement semantics"
         );
+        assert!(
+            db.get_insider_sync_meta("ACME")
+                .await
+                .unwrap()
+                .unwrap()
+                .truncated_by_fetch_cap
+        );
 
         // 2. persist_finnhub_data writes quote, news, ratings, surprises, replaces stale upcoming earnings, and merges profile2 + metrics
         db.replace_upcoming_earnings_records(
@@ -1455,5 +1454,34 @@ mod tests {
         assert_eq!(daily.len(), 1);
         assert_eq!(daily[0].finra_short_vol, Some(400.0));
         assert_eq!(daily[0].finra_total_vol, Some(1000.0));
+    }
+
+    #[tokio::test]
+    async fn source_deadline_isolates_slow_source_and_reports_symbol() {
+        let (slow, fast) = tokio::join!(
+            with_source_deadline(StdDuration::from_millis(20), "edgar", "NVDA", async {
+                tokio::time::sleep(StdDuration::from_millis(200)).await;
+                Ok::<usize, crate::error::CvcError>(1)
+            }),
+            with_source_deadline(StdDuration::from_millis(200), "yahoo", "NVDA", async {
+                Ok::<usize, crate::error::CvcError>(42)
+            }),
+        );
+        let err = slow.unwrap_err().to_string();
+        assert!(err.contains("edgar") && err.contains("NVDA"), "{err}");
+        assert_eq!(fast.unwrap(), 42);
+    }
+
+    #[test]
+    fn normalize_unique_symbols_dedups_preserving_order() {
+        let out = normalize_unique_symbols(vec![
+            "nvda".into(),
+            "AAPL".into(),
+            "NVDA".into(),
+            "aapl".into(),
+            "msft".into(),
+        ])
+        .unwrap();
+        assert_eq!(out, vec!["NVDA", "AAPL", "MSFT"]);
     }
 }

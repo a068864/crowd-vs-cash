@@ -109,19 +109,18 @@ The final report is emitted only after the complete loop. ApeWisdom errors are a
 
 ### Implemented
 
-- **Finnhub news:** `src/sources/finnhub/news.rs` now tries one trailing-90-day request. It enters the existing bounded half-month/recent-window fallback only when the full-range response reaches the 200-item truncation cap. A truncated full response is discarded before fallback so its rows are not duplicated. The ten-call news budget and 90-day coverage target remain.
-- **Ticker pipeline:** `src/service/sync.rs` uses `buffer_unordered(4)` across tickers while retaining shared provider clients and limiters. Each task owns its error list; outcomes are sorted by watchlist index before constructing the existing report. Structured tracing emits actual completion order with `completed`, `total`, and `symbol`, without changing CLI or MCP result schemas.
-- **Failure deadline:** Source fetching has a 90-second per-ticker deadline. Expiry adds a `ticker_deadline` error and skips final domain persistence for that ticker. This does not cancel or roll back SQLite work already started inside source operations, and HTTP-cache writes are not domain-persistence transactions.
+- **Finnhub news:** `src/sources/finnhub/news.rs` tries one trailing-90-day request on cold/uncached tickers and falls back to bounded half-month/recent-window windows only when truncated at 200 items (discarding the truncated full response). Warm syncs skip the 90-day probe when closed historical half-month buckets are already cached, and recent-window bisection counts remaining queued baseline windows so total calls stay within the ten-call budget.
+- **Ticker pipeline:** `src/service/sync.rs` deduplicates explicit symbols and uses `buffer_unordered(4)` across tickers while retaining shared provider clients and limiters. Finnhub per-ticker fetches serialize through a single-permit semaphore so four concurrent tickers do not interleave on the 25 req/min limiter; each task owns its error list and outcomes are sorted by watchlist index before building the report. Structured tracing emits completion order with `completed`, `total`, and `symbol`, without changing CLI or MCP result schemas.
+- **Failure deadline:** Each source fetch has an isolated 90-second deadline (Finnhub starts its deadline after acquiring its concurrency permit) so a slow or rate-limited source records a symbol-scoped timeout error without discarding completed results from the other sources.
 - **EDGAR Form 4:** Independent XML requests use ordered `buffered(4)` retrieval under the existing SEC limiter. Strict issuer matching, original response-processing order, the 120-document request cap, and the 80 matched-issuer-filing circuit breaker remain. No unsupported accession-checkpoint schema was added.
-- **Warm insider writes:** Delete/reinsert is skipped only when the parsed transaction list is empty and SQLite confirms the filing window is already empty. Nonempty results or stale rows still use the replacement transaction; sync metadata is still upserted.
-- **Large parsing:** Form 4 documents of at least 256 KiB are parsed with `tokio::task::spawn_blocking`; smaller documents remain inline. Parser behavior and issuer checks are shared by both paths.
-- **SQLite:** Migration `0007_sync_indexes.sql` adds `eps_estimate_snapshots(captured_date)` and `insider_transactions(symbol, trade_date DESC, usd_value DESC)`. The upgrade test confirms both query plans and removal of the insider query's temporary B-tree. The single SQLite writer and existing transaction design remain unchanged.
-- **Not changed:** ApeWisdom failures already propagated through persistence and required no fix. No database pool, background-job system, configuration framework, new provider dependency, or broad warm-write abstraction was added.
+- **Warm insider writes:** `replace_insider_transactions_for_symbol` skips opening a write transaction when `txs` is empty and SQLite confirms the filing window is already empty in the same lock acquisition. Nonempty results or stale rows still run the replacement transaction; sync metadata is still upserted.
+- **SQLite:** Migration `0007_sync_indexes.sql` adds `eps_estimate_snapshots(captured_date)` and `insider_transactions(symbol, trade_date DESC, usd_value DESC)`, and drops the superseded `idx_insider_symbol_date` prefix index. The upgrade test confirms both query plans, removal of the temporary B-tree, and removal of the redundant index. The single SQLite writer and existing transaction design remain unchanged.
+- **Not changed:** ApeWisdom failures already propagated through persistence and required no fix. No Form-4-only `spawn_blocking` wrapper, database pool, background-job system, configuration framework, new provider dependency, or broad warm-write abstraction was added.
 
 ### Verification
 
-- Focused Finnhub truncation, Form 4 candidate, insider persistence, migration/query-plan, and large-document parsing tests passed.
-- `cargo test --locked`: **215 passed, 0 failed**.
+- Focused Finnhub truncation/call-cap/warm-cache, source-deadline, symbol-dedup, Form 4 candidate, insider persistence, and migration/query-plan tests passed.
+- `cargo test --locked`: **217 passed, 0 failed**.
 - `cargo fmt --all -- --check`: passed.
 - Clippy: passed with **0 warnings** after fixing the two warnings introduced during remediation.
 - Locked development library build: passed.

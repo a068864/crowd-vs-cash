@@ -80,7 +80,6 @@ async fn fresh_database_matches_squashed_initial_schema() {
             "idx_eps_snap_symbol_period",
             "idx_eps_snapshots_captured_date",
             "idx_evidence_symbol_time",
-            "idx_insider_symbol_date",
             "idx_insider_symbol_trade_usd",
             "idx_pred_link_time",
             "idx_raw_http_cache_expires",
@@ -748,7 +747,7 @@ async fn version_six_database_gains_sync_indexes_without_data_loss() {
 
     let db = Db::open(&path).await.unwrap();
     assert_eq!(db.list_tickers().await.unwrap()[0].symbol, "NVDA");
-    let (version, eps_plan, insider_plan): (i64, String, String) = db
+    let (version, eps_plan, insider_plan, old_index_exists): (i64, String, String, bool) = db
         .with_conn(|conn| {
             let version = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
             let mut eps = conn.prepare(
@@ -767,11 +766,17 @@ async fn version_six_database_gains_sync_indexes_without_data_loss() {
                 .query_map([], |row| row.get::<_, String>(3))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
                 .join("\n");
-            Ok((version, eps_plan, insider_plan))
+            let old_index_exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_insider_symbol_date')",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok((version, eps_plan, insider_plan, old_index_exists))
         })
         .await
         .unwrap();
     assert_eq!(version, 7);
+    assert!(!old_index_exists);
     assert!(
         eps_plan.contains("idx_eps_snapshots_captured_date"),
         "{eps_plan}"

@@ -66,12 +66,58 @@ pub async fn fetch_company_news_90d(
     company_name: Option<&str>,
     force_refresh: bool,
 ) -> Result<Vec<TextEvidenceRecord>> {
+    fetch_company_news_90d_with_base(
+        clients,
+        db,
+        FINNHUB_BASE,
+        symbol,
+        company_name,
+        force_refresh,
+        Utc::now().date_naive(),
+    )
+    .await
+}
+
+async fn fetch_company_news_90d_with_base(
+    clients: &SourceClients,
+    db: &Db,
+    base_url: &str,
+    symbol: &str,
+    company_name: Option<&str>,
+    force_refresh: bool,
+    today: NaiveDate,
+) -> Result<Vec<TextEvidenceRecord>> {
     let sym = symbol.trim().to_uppercase();
-    let today = Utc::now().date_naive();
     let earliest = today - Duration::days(FINNHUB_NEWS_LOOKBACK_DAYS);
+    let windows = build_news_windows(today);
+
+    // If closed historical half-month buckets are already cached, this ticker previously
+    // truncated the 90-day probe—skip repeating the wasted probe on warm syncs.
+    let mut use_half_month_windows = false;
+    for &(start, end, is_current) in &windows {
+        if !is_current {
+            let key = format!(
+                "finnhub:news:{sym}:{}:{}",
+                start.format("%Y-%m-%d"),
+                end.format("%Y-%m-%d")
+            );
+            if clients.cache_get(db, &key, false).await?.is_some() {
+                use_half_month_windows = true;
+                break;
+            }
+        }
+    }
 
     let mut all_items: Vec<TextEvidenceRecord> = Vec::new();
-    let mut queue = vec![(earliest, today, true, 0)];
+    let mut queue: Vec<(NaiveDate, NaiveDate, bool, u8)> = if use_half_month_windows {
+        windows
+            .into_iter()
+            .rev()
+            .map(|(s, e, cur)| (s, e, cur, 0))
+            .collect()
+    } else {
+        vec![(earliest, today, true, 0)]
+    };
     let mut calls = 0usize;
 
     while let Some((start, end, is_current, depth)) = queue.pop() {
@@ -81,8 +127,7 @@ pub async fn fetch_company_news_90d(
         let from_str = start.format("%Y-%m-%d").to_string();
         let to_str = end.format("%Y-%m-%d").to_string();
         let encoded = urlencoding::encode(&sym);
-        let url =
-            format!("{FINNHUB_BASE}/company-news?symbol={encoded}&from={from_str}&to={to_str}");
+        let url = format!("{base_url}/company-news?symbol={encoded}&from={from_str}&to={to_str}");
         let cache_key = format!("finnhub:news:{sym}:{from_str}:{to_str}");
         let ttl = if is_current {
             TTL_NEWS_RECENT_SECS
@@ -107,11 +152,11 @@ pub async fn fetch_company_news_90d(
             continue;
         }
 
-        // Only bisect recent windows (within 30d) when both halves fit in the call budget
+        // Only bisect recent windows (within 30d) when both halves plus remaining baseline windows fit in budget
         let span_days = (end - start).num_days();
         let is_recent_win = (today - end).num_days() <= 30;
         if is_recent_win
-            && calls + 2 <= MAX_NEWS_CALLS_PER_SYNC
+            && calls + queue.len() + 2 <= MAX_NEWS_CALLS_PER_SYNC
             && raw_api_count >= FINNHUB_NEWS_TRUNCATION_CAP
             && span_days >= 3
             && depth < 1
@@ -239,5 +284,120 @@ mod tests {
             today,
             200
         ));
+    }
+
+    #[tokio::test]
+    async fn truncated_news_respects_call_cap_and_warm_sync_skips_probe() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::num::NonZeroU32;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use governor::{Quota, RateLimiter};
+
+        use crate::config::AppConfig;
+
+        let truncated_body: String = format!(
+            "[{}]",
+            (0..FINNHUB_NEWS_TRUNCATION_CAP)
+                .map(|i| format!(
+                    r#"{{"id":{i},"datetime":1700000000,"headline":"ACME headline {i}","source":"Reuters","url":"https://example.com/{i}"}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paths_srv = Arc::clone(&paths);
+        let body_srv = truncated_body.clone();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0_u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                paths_srv.lock().unwrap().push(path);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_srv}",
+                    body_srv.len()
+                );
+            }
+        });
+
+        let mut clients = SourceClients::new(&AppConfig::default()).unwrap();
+        clients.finnhub_http = Some(reqwest::Client::builder().no_proxy().build().unwrap());
+        clients.finnhub_limiter = Arc::new(RateLimiter::direct(Quota::per_second(
+            NonZeroU32::new(1000).unwrap(),
+        )));
+        let db = Db::open_in_memory().await.unwrap();
+        let base_url = format!("http://{addr}");
+
+        // 1. Cold truncated ticker: 1 probe + 7 baseline windows + 1 bisection = 10 calls max.
+        let day1 = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let items = fetch_company_news_90d_with_base(
+            &clients,
+            &db,
+            &base_url,
+            "ACME",
+            Some("Acme Corp"),
+            false,
+            day1,
+        )
+        .await
+        .unwrap();
+        assert!(!items.is_empty());
+        let cold_paths = std::mem::take(&mut *paths.lock().unwrap());
+        assert_eq!(cold_paths.len(), MAX_NEWS_CALLS_PER_SYNC, "{cold_paths:?}");
+        assert!(cold_paths[0].contains("from=2026-09-07&to=2026-12-06"));
+        assert!(
+            cold_paths
+                .iter()
+                .any(|p| p.contains("from=2026-09-01&to=2026-09-15")),
+            "oldest baseline window must still be covered: {cold_paths:?}"
+        );
+
+        // 2. Warm next-day sync: closed historical buckets are cached, so skip the wasted 90d probe.
+        let day2 = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let _ = fetch_company_news_90d_with_base(
+            &clients,
+            &db,
+            &base_url,
+            "ACME",
+            Some("Acme Corp"),
+            false,
+            day2,
+        )
+        .await
+        .unwrap();
+        let warm_paths = std::mem::take(&mut *paths.lock().unwrap());
+        assert!(
+            !warm_paths
+                .iter()
+                .any(|p| p.contains("from=2026-09-08&to=2026-12-07")),
+            "warm active ticker should skip the 90-day probe: {warm_paths:?}"
+        );
+        assert!(
+            warm_paths[0].contains("from=2026-12-01&to=2026-12-07"),
+            "warm sync should start with the current half-month window: {warm_paths:?}"
+        );
+        assert!(warm_paths.len() <= 3, "{warm_paths:?}");
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        handle.join().unwrap();
     }
 }
