@@ -17,6 +17,7 @@ path = "src/main.rs"
 # MCP stdio server & CLI dual-mode
 rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
 clap = { version = "4.5", features = ["derive"] }
+anstyle = "1.0"
 
 # Async runtime, HTTP, rate limiting & XML parsing
 tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "time", "sync"] }

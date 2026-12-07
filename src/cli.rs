@@ -3,6 +3,7 @@ use std::io::{self, IsTerminal, Write as _};
 use clap::{Args, Parser, Subcommand};
 
 use crate::cli_output as output;
+use crate::cli_style::Theme;
 use crate::error::CvcError;
 use crate::service::{CvcService, MacroRegimeOptions, MacroSection, MarketSearchOptions};
 use crate::stats::MacroDiffWindow;
@@ -368,6 +369,7 @@ pub enum WatchAction {
 
 pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
     cli.validate()?;
+    let theme = Theme::detect();
     match cli.command {
         Commands::Mcp => crate::mcp::run_stdio_server(service).await,
         Commands::Analyze {
@@ -380,7 +382,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&d)?);
             } else {
-                print_human(&output::render_dossier(&d, url_output.show_urls()));
+                print!("{}", output::render_dossier(&d, url_output.show_urls(), &theme));
             }
             Ok(())
         }
@@ -394,7 +396,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
             } else {
-                print_human(&output::render_scan(&rows, &sort_by));
+                print!("{}", output::render_scan(&rows, &sort_by, &theme));
             }
             Ok(())
         }
@@ -437,12 +439,16 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                     }))?
                 );
             } else {
-                print_human(&output::render_markets(
-                    &query,
-                    &markets,
-                    &errors,
-                    url_output.show_urls(),
-                ));
+                print!(
+                    "{}",
+                    output::render_markets(
+                        &query,
+                        &markets,
+                        &errors,
+                        url_output.show_urls(),
+                        &theme,
+                    )
+                );
             }
             Ok(())
         }
@@ -467,7 +473,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                     }))?
                 );
             } else {
-                print_human(&output::render_link(&link, snap.as_ref(), &errors));
+                print!("{}", output::render_link(&link, snap.as_ref(), &errors, &theme));
             }
             Ok(())
         }
@@ -481,14 +487,14 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                 if json || !io::stdout().is_terminal() {
                     println!("{}", serde_json::to_string_pretty(&rec)?);
                 } else {
-                    print_human(&output::render_watch_added(&rec));
+                    print!("{}", output::render_watch_added(&rec, &theme));
                 }
                 Ok(())
             }
             WatchAction::Remove { symbol, yes, json } => {
                 let interactive = !json && io::stdin().is_terminal() && io::stdout().is_terminal();
                 if interactive && !yes && !confirm_remove(&symbol)? {
-                    print_human("Removal cancelled. No local data was changed.\n");
+                    print!("Removal cancelled. No local data was changed.\n");
                     return Ok(());
                 }
                 let removed = service.remove_ticker(&symbol).await?;
@@ -502,7 +508,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                     );
                 } else {
                     let symbol = symbol.trim().trim_start_matches('$').to_uppercase();
-                    print_human(&output::render_watch_removed(&symbol, removed));
+                    print!("{}", output::render_watch_removed(&symbol, removed, &theme));
                 }
                 Ok(())
             }
@@ -511,7 +517,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&list)?);
                 } else {
-                    print_human(&output::render_watchlist(&list));
+                    print!("{}", output::render_watchlist(&list, &theme));
                 }
                 Ok(())
             }
@@ -537,12 +543,16 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
-                print_human(&output::render_macro_with_options(
-                    &r,
-                    url_output.show_urls(),
-                    parsed_section,
-                    compact,
-                ));
+                print!(
+                    "{}",
+                    output::render_macro_with_options(
+                        &r,
+                        url_output.show_urls(),
+                        parsed_section,
+                        compact,
+                        &theme,
+                    )
+                );
             }
             Ok(())
         }
@@ -560,7 +570,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
-                print_human(&output::render_sync(&r));
+                print!("{}", output::render_sync(&r, &theme));
             }
             Ok(())
         }
@@ -569,7 +579,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
-                print_human(&output::render_status(&r, &service.config.db_path));
+                print!("{}", output::render_status(&r, &service.config.db_path, &theme));
             }
             Ok(())
         }
@@ -585,27 +595,6 @@ fn confirm_remove(symbol: &str) -> io::Result<bool> {
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
-}
-
-fn print_human(text: &str) {
-    let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    if !color {
-        print!("{text}");
-        return;
-    }
-    for line in text.split_inclusive('\n') {
-        if line.starts_with("Data status: READY") || line.starts_with("WATCHLIST UPDATE — COMPLETE")
-        {
-            print!("\x1b[32m{line}\x1b[0m");
-        } else if line.starts_with("Data status: PARTIAL")
-            || line.starts_with("WATCHLIST UPDATE — COMPLETED WITH WARNINGS")
-            || line.starts_with("SOURCE WARNINGS")
-        {
-            print!("\x1b[33m{line}\x1b[0m");
-        } else {
-            print!("{line}");
-        }
-    }
 }
 
 #[cfg(test)]
