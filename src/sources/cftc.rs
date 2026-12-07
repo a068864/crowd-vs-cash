@@ -231,7 +231,7 @@ pub fn parse_cftc_cot_json(body: &str) -> Result<Vec<CftcCotRecord>> {
         let Some(raw_date) = r.report_date_as_yyyy_mm_dd else {
             continue;
         };
-        let report_date = if raw_date.len() >= 10 {
+        let report_date = if raw_date.is_ascii() && raw_date.len() >= 10 {
             raw_date[..10].to_string()
         } else {
             continue;
@@ -293,7 +293,7 @@ pub fn parse_cftc_tff_json(body: &str) -> Result<Vec<CftcCotRecord>> {
         let Some(raw_date) = r.report_date_as_yyyy_mm_dd else {
             continue;
         };
-        let report_date = if raw_date.len() >= 10 {
+        let report_date = if raw_date.is_ascii() && raw_date.len() >= 10 {
             raw_date[..10].to_string()
         } else {
             continue;
@@ -366,7 +366,7 @@ pub fn parse_cftc_disaggregated_json(body: &str) -> Result<Vec<CftcCotRecord>> {
         let Some(raw_date) = r.report_date_as_yyyy_mm_dd else {
             continue;
         };
-        let report_date = if raw_date.len() >= 10 {
+        let report_date = if raw_date.is_ascii() && raw_date.len() >= 10 {
             raw_date[..10].to_string()
         } else {
             continue;

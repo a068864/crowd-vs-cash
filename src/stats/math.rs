@@ -85,3 +85,15 @@ pub fn round4(v: f64) -> f64 {
     let r = (v * 10000.0).round() / 10000.0;
     if r == 0.0 { 0.0 } else { r }
 }
+
+pub fn log_mad_z(series: &[f64], value: f64) -> Option<f64> {
+    let logged: Vec<f64> = series.iter().map(|v| v.ln_1p()).collect();
+    let med = median(&logged)?;
+    let deviations: Vec<f64> = logged.iter().map(|v| (v - med).abs()).collect();
+    let mad = median(&deviations)?;
+    if !mad.is_finite() || mad <= 0.0 {
+        None
+    } else {
+        Some(0.6745 * (value.ln_1p() - med) / mad)
+    }
+}

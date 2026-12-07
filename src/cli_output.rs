@@ -17,12 +17,12 @@ use crate::service::{
 };
 use crate::sources::polymarket::{MACRO_MARKET_CATEGORIES, PredictionMarketCandidate};
 use crate::sources::{
-    canonicalize_news_url, decode_html_entities, is_duplicate_headline, normalize_headline_tokens,
-    strip_html_tags,
+    canonicalize_news_url, clean_snippet, is_duplicate_headline, normalize_headline_tokens,
 };
 use crate::stats::{
-    CompactTable, InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricStatus,
-    PredictionMarketsStats, RecentFilingsStats, ScanChanges,
+    CompactTable, DiffSeverity, InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricMove,
+    MetricMoveKind, MetricStatus, PredictionMarketsStats, RecentFilingsStats, SnapshotDiff,
+    SnapshotDiffReport, SnapshotDiffStatus,
 };
 
 const MISSING: &str = "Not reported";
@@ -227,11 +227,8 @@ fn normalize_headline_date(raw: Option<&str>) -> String {
 }
 
 fn clean_headline_text(raw: &str) -> String {
-    let decoded = decode_html_entities(&strip_html_tags(raw));
-    let no_tags = strip_html_tags(&decoded);
-
-    let mut normalized = String::with_capacity(no_tags.len());
-    for ch in no_tags.chars() {
+    let mut normalized = String::with_capacity(raw.len());
+    for ch in raw.chars() {
         match ch {
             '\u{2018}' | '\u{2019}' => normalized.push('\''),
             '\u{201c}' | '\u{201d}' => normalized.push('"'),
@@ -241,24 +238,7 @@ fn clean_headline_text(raw: &str) -> String {
             c => normalized.push(c),
         }
     }
-
-    normalized
-        .split_whitespace()
-        .filter(|tok| {
-            let trimmed = tok
-                .trim_matches(|c: char| {
-                    matches!(
-                        c,
-                        '(' | ')' | '[' | ']' | '"' | '\'' | '<' | '>' | ',' | '.'
-                    )
-                })
-                .to_ascii_lowercase();
-            !trimmed.starts_with("http://")
-                && !trimmed.starts_with("https://")
-                && !trimmed.starts_with("www.")
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    clean_snippet(&normalized, usize::MAX)
 }
 
 fn extract_publisher_and_title(cleaned: &str, raw_source: Option<&str>) -> (String, bool, String) {
@@ -646,7 +626,7 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
     }
 
     if let Some(changes) = &d.changes_since_last_scan {
-        out.push_str(&render_scan_changes(changes, theme));
+        out.push_str(&render_snapshot_diff(changes, theme));
     }
 
     append_market_quote(&mut out, &d.market_context.quote, theme);
@@ -1302,110 +1282,212 @@ fn append_insider_stats(out: &mut String, ins: &InsiderStats, theme: &Theme) {
     append_reason(out, ins.reason.as_deref(), theme);
 }
 
-fn render_scan_changes(changes: &ScanChanges, theme: &Theme) -> String {
-    let mut out = String::new();
-    writeln!(
-        out,
-        "\n{} · {}",
+pub(crate) fn render_snapshot_diff_report(report: &SnapshotDiffReport, theme: &Theme) -> String {
+    match (&report.status, &report.diff) {
+        (SnapshotDiffStatus::Ready, Some(diff)) => render_snapshot_diff(diff, theme),
+        (SnapshotDiffStatus::NoSnapshots, _) => format!(
+            "{}\n  {}\n",
+            theme.header(&format!("SNAPSHOT DIFF · {}", report.symbol)),
+            theme.muted("No snapshots yet. Run `cvc analyze <SYMBOL>` first.")
+        ),
+        _ => format!(
+            "{}\n  {}\n",
+            theme.header(&format!("SNAPSHOT DIFF · {}", report.symbol)),
+            theme.muted(&format!(
+                "Snapshot {} captured; no baseline is available for --since {}.",
+                report.current_snapshot_date.as_deref().unwrap_or("unknown"),
+                report.since
+            ))
+        ),
+    }
+}
+
+pub(crate) fn render_watchlist_diff(reports: &[SnapshotDiffReport], theme: &Theme) -> String {
+    let mut out = format!("{}\n", theme.header("SNAPSHOT DIFF TRIAGE"));
+    let mut quiet = 0usize;
+    let mut no_baseline = 0usize;
+    for report in reports {
+        match (&report.status, &report.diff) {
+            (SnapshotDiffStatus::Ready, Some(diff))
+                if diff.severity == DiffSeverity::Actionable =>
+            {
+                writeln!(
+                    out,
+                    "{} · {} · {} → {}",
+                    theme.symbol(&report.symbol),
+                    theme.warning("Actionable"),
+                    diff.previous_snapshot_date,
+                    diff.current_snapshot_date
+                )
+                .unwrap();
+                for line in snapshot_diff_lines(diff) {
+                    writeln!(out, "  • {line}").unwrap();
+                }
+            }
+            (SnapshotDiffStatus::Ready, Some(_)) => quiet += 1,
+            _ => no_baseline += 1,
+        }
+    }
+    if quiet > 0 {
+        writeln!(out, "{quiet} tickers: no material change").unwrap();
+    }
+    if no_baseline > 0 {
+        writeln!(
+            out,
+            "{no_baseline} tickers: no comparison baseline (analyze again on a later date)"
+        )
+        .unwrap();
+    }
+    if reports.is_empty() {
+        writeln!(out, "{}", theme.muted("No watchlist snapshots.")).unwrap();
+    }
+    writeln!(out).unwrap();
+    out
+}
+
+fn render_snapshot_diff(diff: &SnapshotDiff, theme: &Theme) -> String {
+    let severity = match diff.severity {
+        DiffSeverity::Actionable => theme.warning("Actionable"),
+        DiffSeverity::Minor => theme.muted("Minor"),
+        DiffSeverity::Unchanged => theme.muted("Unchanged"),
+    };
+    let mut out = format!(
+        "\n{} · {} → {} · {}\n",
         theme.header("SINCE LAST SCAN"),
-        theme.muted(&fmt_timestamp(&changes.previous_scan_utc))
-    )
-    .unwrap();
-    if changes.unchanged {
+        diff.previous_snapshot_date,
+        diff.current_snapshot_date,
+        severity
+    );
+    if diff.severity == DiffSeverity::Unchanged {
+        writeln!(out, "  {}", theme.muted("No material change.")).unwrap();
+        return out;
+    }
+    if diff.severity == DiffSeverity::Minor {
         writeln!(
             out,
             "  {}",
-            theme.muted("No recorded flags, metrics, or linked-market odds changed.")
+            theme.muted("Only below-threshold snapshot changes.")
         )
         .unwrap();
         return out;
     }
-    if !changes.flags_added.is_empty() {
-        let styled_flags: Vec<String> = changes
-            .flags_added
-            .iter()
-            .map(|flag| style_flag(flag, &human_flag(flag), theme))
-            .collect();
-        let prefix = format!("  {}", pad_right("New flags", 16, |s| theme.muted(s)));
-        let lines = wrap_styled_items(
-            &styled_flags,
-            ", ",
-            &prefix,
-            "                  ",
-            DEFAULT_MAX_WIDTH,
-        );
-        for line in lines {
-            writeln!(out, "{line}").unwrap();
-        }
-    }
-    if !changes.flags_removed.is_empty() {
-        let styled_flags: Vec<String> = changes
-            .flags_removed
-            .iter()
-            .map(|flag| theme.muted(&human_flag(flag)))
-            .collect();
-        let prefix = format!("  {}", pad_right("Cleared flags", 16, |s| theme.muted(s)));
-        let lines = wrap_styled_items(
-            &styled_flags,
-            ", ",
-            &prefix,
-            "                  ",
-            DEFAULT_MAX_WIDTH,
-        );
-        for line in lines {
-            writeln!(out, "{line}").unwrap();
-        }
-    }
-    for (metric, delta) in &changes.metric_deltas {
-        let formatted_delta = fmt_metric_delta(metric, *delta);
-        let styled_delta = style_signed_change(Some(*delta), &formatted_delta, theme);
-        writeln!(out, "  {} {styled_delta}", human_change_metric(metric)).unwrap();
-    }
-    for (market, delta) in &changes.market_odds_deltas_pp {
-        let delta_str = fmt_opt_pp(Some(*delta));
-        writeln!(
-            out,
-            "  {market} YES {}",
-            style_signed_change(Some(*delta), &delta_str, theme)
-        )
-        .unwrap();
+    for line in snapshot_diff_lines(diff) {
+        writeln!(out, "  • {line}").unwrap();
     }
     out
 }
 
-fn human_change_metric(metric: &str) -> &str {
-    match metric {
-        "quote_price_usd" => "Price",
-        "wiki_percentile_90d" => "Wikipedia 90d percentile",
-        "wiki_ratio_7d_to_90d_median" => "Wikipedia 7d / 90d ratio",
-        "finra_short_percentile_90d" => "FINRA short-volume 90d percentile",
-        "finra_short_10d_avg_pct" => "FINRA short-volume 10d average",
-        "insider_discretionary_buys_usd" => "Discretionary insider buys",
-        "insider_discretionary_buyers" => "Discretionary insider buyers",
-        "insider_other_sells_usd" => "Other insider sells",
-        "insider_plan_10b5_1_sells_usd" => "10b5-1 insider sells",
-        "analyst_buy_pct" => "Analyst buy share",
-        "news_velocity_pctl_90d" => "News velocity 90d percentile",
-        "pe_ttm" => "Trailing P/E",
-        "fcf_yield_pct" => "FCF yield",
-        "retail_chatter_rank" => "Retail chatter rank",
-        _ => metric,
+fn snapshot_diff_lines(diff: &SnapshotDiff) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !diff.added_flags.is_empty() {
+        lines.push(format!(
+            "New flags: {}",
+            diff.added_flags
+                .iter()
+                .map(|flag| human_flag(flag))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !diff.removed_flags.is_empty() {
+        lines.push(format!(
+            "Cleared flags: {}",
+            diff.removed_flags
+                .iter()
+                .map(|flag| human_flag(flag))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for event in &diff.new_primary_events {
+        lines.push(format!(
+            "{}: {} → {}",
+            event.event,
+            event
+                .previous_identifier
+                .as_deref()
+                .unwrap_or("not reported"),
+            event
+                .current_identifier
+                .as_deref()
+                .unwrap_or("not reported")
+        ));
+    }
+    lines.extend(diff.material_metric_moves.iter().map(format_metric_move));
+    lines
+}
+
+fn format_metric_move(change: &MetricMove) -> String {
+    let metric = human_change_metric(&change.metric);
+    match change.kind {
+        MetricMoveKind::NewlyAvailable => format!(
+            "{metric}: newly available ({})",
+            fmt_snapshot_value(&change.metric, change.current_value)
+        ),
+        MetricMoveKind::Unavailable => format!(
+            "{metric}: unavailable (was {})",
+            fmt_snapshot_value(&change.metric, change.previous_value)
+        ),
+        MetricMoveKind::Relative => format!(
+            "{metric}: {} → {} ({:+.1}%)",
+            fmt_snapshot_value(&change.metric, change.previous_value),
+            fmt_snapshot_value(&change.metric, change.current_value),
+            change.relative_change_pct.unwrap_or(0.0)
+        ),
+        MetricMoveKind::Absolute => {
+            let delta = change.delta.unwrap_or(0.0);
+            let delta_text = if change.metric.ends_with("_usd") {
+                let compact = fmt_compact_usd(delta);
+                if delta > 0.0 {
+                    format!("+{compact}")
+                } else {
+                    compact
+                }
+            } else if change.metric.starts_with("prediction_probability:") {
+                format!("{delta:+.1} pp")
+            } else {
+                format!("Δ {delta:+.2}")
+            };
+            format!(
+                "{metric}: {} → {} ({delta_text})",
+                fmt_snapshot_value(&change.metric, change.previous_value),
+                fmt_snapshot_value(&change.metric, change.current_value),
+            )
+        }
     }
 }
 
-fn fmt_metric_delta(metric: &str, delta: f64) -> String {
-    if metric.ends_with("_usd") {
-        fmt_opt_signed_usd(Some(delta))
-    } else if metric.ends_with("_pct") {
-        fmt_opt_pp(Some(delta))
-    } else if metric.contains("percentile") || metric.contains("pctl") {
-        format!("{delta:+.1} percentile points")
-    } else if metric.ends_with("buyers") || metric.ends_with("rank") {
-        format!("{delta:+.0}")
-    } else if metric == "pe_ttm" || metric.contains("ratio") {
-        format!("{delta:+.2}x")
-    } else {
-        format!("{delta:+.2}")
+fn fmt_snapshot_value(metric: &str, value: Option<f64>) -> String {
+    match value {
+        Some(value) if metric.ends_with("_usd") => fmt_compact_usd(value),
+        Some(value)
+            if metric.ends_with("_pct")
+                || metric == "net_cash_pct_mcap"
+                || metric.starts_with("prediction_probability:") =>
+        {
+            format!("{value:.1}%")
+        }
+        Some(value) => format!("{value:.2}"),
+        None => MISSING.to_string(),
+    }
+}
+
+fn human_change_metric(metric: &str) -> &str {
+    if let Some(market) = metric.strip_prefix("prediction_probability:") {
+        return market;
+    }
+    match metric {
+        "pe_ttm" => "Trailing P/E",
+        "ev_ebitda" => "EV / EBITDA",
+        "fcf_yield_pct" => "FCF yield",
+        "operating_margin_ttm_pct" => "Operating margin",
+        "net_cash_pct_mcap" => "Net cash / market cap",
+        "yoy_revenue_growth_pct" => "Revenue growth YoY",
+        "insider_net_30d_usd" => "Insider net activity (30d)",
+        "attention_z_score" => "Wikipedia attention z-score",
+        "retail_chatter_z_score" => "Retail chatter z-score",
+        "news_velocity_z_score" => "News velocity z-score",
+        _ => metric,
     }
 }
 
@@ -2827,20 +2909,21 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
             )
             .unwrap();
         }
+        let env_path = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join(".env").display().to_string())
+            .unwrap_or_else(|| "~/.crowd-vs-cash/.env".to_string());
         writeln!(out, "\n{}", theme.header("How to fix:")).unwrap();
         if !finnhub {
             writeln!(
                 out,
-                "  Add FINNHUB_API_KEY to ~/.crowd-vs-cash/.env, then run cvc sync."
+                "  Add FINNHUB_API_KEY to {env_path}, then run cvc sync."
             )
             .unwrap();
         }
         if !fred {
-            writeln!(
-                out,
-                "  Add FRED_API_KEY to ~/.crowd-vs-cash/.env, then run cvc macro."
-            )
-            .unwrap();
+            writeln!(out, "  Add FRED_API_KEY to {env_path}, then run cvc macro.").unwrap();
         }
     }
     append_source_errors(&mut out, &r.source_errors, theme);
@@ -3826,29 +3909,74 @@ mod tests {
     }
 
     #[test]
-    fn scan_changes_are_formatted_without_raw_metric_names() {
-        let changes = ScanChanges {
-            previous_scan_utc: "2026-02-14T15:30:00Z".to_string(),
-            unchanged: false,
-            flags_added: vec!["wiki_attention_spike".to_string()],
-            flags_removed: vec![],
-            metric_deltas: std::collections::BTreeMap::from([
-                ("quote_price_usd".to_string(), -2.29),
-                ("wiki_percentile_90d".to_string(), 5.0),
-            ]),
-            market_odds_deltas_pp: std::collections::BTreeMap::from([(
-                "polymarket:contract".to_string(),
-                2.4,
-            )]),
+    fn snapshot_changes_are_formatted_without_raw_metric_names() {
+        let changes = SnapshotDiff {
+            symbol: "NVDA".into(),
+            previous_snapshot_date: "2026-02-13".into(),
+            current_snapshot_date: "2026-02-14".into(),
+            severity: DiffSeverity::Actionable,
+            added_flags: vec!["wiki_attention_spike".into()],
+            removed_flags: vec![],
+            new_primary_events: vec![crate::stats::PrimaryEventChange {
+                event: "10q".into(),
+                previous_identifier: Some("old-filing".into()),
+                current_identifier: Some("new-filing".into()),
+            }],
+            material_metric_moves: vec![
+                MetricMove {
+                    metric: "pe_ttm".into(),
+                    kind: MetricMoveKind::Relative,
+                    previous_value: Some(20.0),
+                    current_value: Some(22.0),
+                    delta: Some(2.0),
+                    relative_change_pct: Some(10.0),
+                },
+                MetricMove {
+                    metric: "attention_z_score".into(),
+                    kind: MetricMoveKind::Absolute,
+                    previous_value: Some(1.0),
+                    current_value: Some(2.0),
+                    delta: Some(1.0),
+                    relative_change_pct: None,
+                },
+                MetricMove {
+                    metric: "net_cash_pct_mcap".into(),
+                    kind: MetricMoveKind::Relative,
+                    previous_value: Some(12.5),
+                    current_value: Some(15.0),
+                    delta: Some(2.5),
+                    relative_change_pct: Some(20.0),
+                },
+                MetricMove {
+                    metric: "insider_net_30d_usd".into(),
+                    kind: MetricMoveKind::Absolute,
+                    previous_value: Some(0.0),
+                    current_value: Some(5_000_000.0),
+                    delta: Some(5_000_000.0),
+                    relative_change_pct: None,
+                },
+                MetricMove {
+                    metric: "prediction_probability:kalshi:KX1".into(),
+                    kind: MetricMoveKind::Absolute,
+                    previous_value: Some(50.0),
+                    current_value: Some(58.0),
+                    delta: Some(8.0),
+                    relative_change_pct: None,
+                },
+            ],
         };
-        let output = render_scan_changes(&changes, &Theme::plain());
-        assert!(output.contains("SINCE LAST SCAN · 14 Feb 2026, 15:30 UTC"));
+        let output = render_snapshot_diff(&changes, &Theme::plain());
+        assert!(output.contains("SINCE LAST SCAN · 2026-02-13 → 2026-02-14 · Actionable"));
         assert!(output.contains("Wikipedia attention spike"));
-        assert!(output.contains("Price -$2.29"));
-        assert!(output.contains("Wikipedia 90d percentile +5.0 percentile points"));
-        assert!(output.contains("polymarket:contract YES +2.40 pp"));
+        assert!(output.contains("10q: old-filing → new-filing"));
+        assert!(output.contains("Trailing P/E: 20.00 → 22.00 (+10.0%)"));
+        assert!(output.contains("Wikipedia attention z-score: 1.00 → 2.00 (Δ +1.00)"));
+        assert!(output.contains("Net cash / market cap: 12.5% → 15.0% (+20.0%)"));
+        assert!(output.contains("Insider net activity (30d): $0 → $5.00M (+$5.00M)"));
+        assert!(output.contains("kalshi:KX1: 50.0% → 58.0% (+8.0 pp)"));
         assert!(!output.contains("wiki_attention_spike"));
-        assert!(!output.contains("quote_price_usd"));
+        assert!(!output.contains("pe_ttm"));
+        assert!(!output.contains("prediction_probability:"));
     }
 
     #[test]
@@ -3949,6 +4077,8 @@ mod tests {
             status: MetricStatus::Ok,
             reason: None,
             as_of: None,
+            latest_10q_accession: None,
+            latest_10k_accession: None,
             items: Some(CompactTable::new(
                 &["date", "summary", "url"],
                 vec![vec![
@@ -4390,6 +4520,8 @@ mod tests {
             status: MetricStatus::Missing,
             reason: None,
             as_of: None,
+            latest_10q_accession: None,
+            latest_10k_accession: None,
             items: None,
         };
         // Simulate merged rows that both arrived with duplicate "H1" IDs and stacked/suffix tags.

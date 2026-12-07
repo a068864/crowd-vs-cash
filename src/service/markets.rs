@@ -489,9 +489,13 @@ impl CvcService {
             )
             .await?;
 
-        let stats = Some(self.persist_quote_snapshot(&link, initial_quote).await);
+        let mut errors = Vec::new();
+        let stats = Some(
+            self.persist_quote_snapshot(&link, initial_quote, &mut errors)
+                .await,
+        );
 
-        Ok((link, stats, Vec::new()))
+        Ok((link, stats, errors))
     }
 
     async fn resolve_contract_quote(&self, contract_id: &str) -> Result<(&'static str, MarketQuote)> {
@@ -543,6 +547,7 @@ impl CvcService {
         &self,
         link: &EventLinkRecord,
         q: MarketQuote,
+        errors: &mut Vec<SourceErrorRecord>,
     ) -> LinkedMarketStats {
         let now = Utc::now().timestamp();
         let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -566,6 +571,10 @@ impl CvcService {
                 error = %e,
                 "failed persisting prediction market source URL"
             );
+            errors.push(SourceErrorRecord::new(
+                format!("{}:{}", link.venue, link.external_id),
+                format!("failed persisting source URL: {e}"),
+            ));
         }
         if let Err(e) = self
             .db
@@ -578,6 +587,10 @@ impl CvcService {
                 error = %e,
                 "failed persisting prediction market snapshot"
             );
+            errors.push(SourceErrorRecord::new(
+                format!("{}:{}", link.venue, link.external_id),
+                format!("failed persisting snapshot: {e}"),
+            ));
         }
         LinkedMarketStats {
             venue: link.venue.clone(),
@@ -627,7 +640,7 @@ impl CvcService {
         };
 
         match quote_res {
-            Ok(q) => Some(self.persist_quote_snapshot(link, q).await),
+            Ok(q) => Some(self.persist_quote_snapshot(link, q, errors).await),
             Err(e) => {
                 errors.push(SourceErrorRecord::new(
                     format!("{}:{}", link.venue, link.external_id),

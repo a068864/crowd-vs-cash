@@ -21,6 +21,20 @@ pub(crate) struct AnalyzeTickerArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct GetTickerDiffArgs {
+    /// US ticker symbol
+    pub symbol: String,
+    /// Baseline: last (default), 7d, 30d, or YYYY-MM-DD
+    pub since: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct GetWatchlistDiffArgs {
+    /// Baseline: last (default), 7d, 30d, or YYYY-MM-DD
+    pub since: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct ScanWatchlistArgs {
     /// Sort criterion: flag_count (default), wiki_pct_desc, news_vel_desc, short_pct_desc, insider_buys_desc, odds_move_desc, analyst_buy_desc, analyst_buy_asc, pe_asc, fcf_yield_desc
     #[serde(default = "default_sort")]
@@ -138,6 +152,38 @@ impl CvcMcpServer {
     }
 
     #[tool(
+        name = "get_ticker_diff",
+        description = "Compare a ticker's latest stored daily snapshot with the prior trading day or a 7d/30d/explicit-date baseline; read-only, no network I/O."
+    )]
+    async fn get_ticker_diff(
+        &self,
+        Parameters(args): Parameters<GetTickerDiffArgs>,
+    ) -> Result<String, String> {
+        let report = self
+            .service
+            .get_ticker_diff(&args.symbol, args.since.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&report).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "get_watchlist_diff",
+        description = "Return compact stored-snapshot diffs for every watchlist ticker; read-only, no network I/O."
+    )]
+    async fn get_watchlist_diff(
+        &self,
+        Parameters(args): Parameters<GetWatchlistDiffArgs>,
+    ) -> Result<String, String> {
+        let reports = self
+            .service
+            .get_watchlist_diff(args.since.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&reports).map_err(|e| e.to_string())
+    }
+
+    #[tool(
         name = "scan_watchlist",
         description = "Scan cached watchlist tickers and return ranked rows with empirical flags, guarded 90d Wikipedia/FINRA/news_velocity percentiles (0..100), ApeWisdom rank, 90d Form 4 buy/sell USD totals, analyst buy %, P/E, FCF yield %, and 7d prediction-market shifts (pp)."
     )]
@@ -234,8 +280,9 @@ impl CvcMcpServer {
                     .remove_ticker(sym)
                     .await
                     .map_err(|e| e.to_string())?;
+                let normalized_sym = sym.trim().trim_start_matches('$').to_uppercase();
                 serde_json::to_string(&serde_json::json!({
-                    "symbol": sym.to_uppercase(),
+                    "symbol": normalized_sym,
                     "removed": deleted
                 }))
                 .map_err(|e| e.to_string())
@@ -331,6 +378,8 @@ mod tests {
             names,
             [
                 "analyze_ticker",
+                "get_ticker_diff",
+                "get_watchlist_diff",
                 "link_prediction_market",
                 "macro_regime",
                 "manage_watchlist",
@@ -353,6 +402,25 @@ mod tests {
             serde_json::json!(["symbol"])
         );
         assert!(analyze["inputSchema"]["properties"]["refresh"].is_object());
+
+        let ticker_diff = serialized
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "get_ticker_diff")
+            .unwrap();
+        assert_eq!(
+            ticker_diff["inputSchema"]["required"],
+            serde_json::json!(["symbol"])
+        );
+        assert!(ticker_diff["inputSchema"]["properties"]["since"].is_object());
+        let watchlist_diff = serialized
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "get_watchlist_diff")
+            .unwrap();
+        assert!(watchlist_diff["inputSchema"]["properties"]["since"].is_object());
     }
 
     #[tokio::test]
@@ -488,5 +556,18 @@ mod tests {
             .await
             .unwrap_err();
         assert!(bad_section.contains("unsupported section"));
+
+        // manage_watchlist remove normalizes whitespace and leading '$' in its JSON echo
+        let removed_json = server
+            .manage_watchlist(Parameters(ManageWatchlistArgs {
+                action: "remove".into(),
+                symbol: Some(" $aapl ".into()),
+                wiki_slug: None,
+            }))
+            .await
+            .unwrap();
+        let removed_val: serde_json::Value = serde_json::from_str(&removed_json).unwrap();
+        assert_eq!(removed_val["symbol"], "AAPL");
+        assert_eq!(removed_val["removed"], false);
     }
 }

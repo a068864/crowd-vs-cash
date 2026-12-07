@@ -6,7 +6,7 @@ use crowd_vs_cash::db::repo::{
     MacroSeriesObservationRecord, RetailChatterRecord, TextEvidenceRecord, TickerRecord,
     WikiSpikeAuditRecord,
 };
-use crowd_vs_cash::service::CvcService;
+use crowd_vs_cash::service::{CvcService, SnapshotMetrics, TickerSnapshot};
 use crowd_vs_cash::sources::SourceClients;
 
 #[tokio::test]
@@ -50,6 +50,7 @@ async fn fresh_database_matches_squashed_initial_schema() {
             "sec_xbrl_quarters",
             "text_evidence",
             "ticker_event_links",
+            "ticker_snapshots",
             "tickers",
             "wiki_spike_audits",
         ]
@@ -86,6 +87,7 @@ async fn fresh_database_matches_squashed_initial_schema() {
             "idx_retail_chatter_source_date",
             "idx_retail_chatter_symbol_date",
             "idx_sec_xbrl_symbol_end",
+            "idx_ticker_snapshots_symbol_date",
         ]
     );
 
@@ -151,6 +153,88 @@ async fn fresh_database_matches_squashed_initial_schema() {
         .unwrap();
     assert_eq!(url_type, "TEXT");
     assert_eq!(url_not_null, 0);
+}
+
+#[tokio::test]
+async fn ticker_snapshots_upsert_daily_rows_query_baselines_and_retain_long_history() {
+    let db = Db::open_in_memory().await.unwrap();
+    for day in 1..=25 {
+        let date = format!("2026-01-{day:02}");
+        let snapshot = TickerSnapshot::new(
+            "ACME".into(),
+            date.clone(),
+            format!("{date}T12:00:00Z"),
+            Default::default(),
+            SnapshotMetrics {
+                pe_ttm: Some(f64::from(day)),
+                ..SnapshotMetrics::default()
+            },
+        );
+        db.upsert_snapshot(&snapshot.to_record()).await.unwrap();
+    }
+
+    let latest = db.get_latest_snapshot("ACME").await.unwrap().unwrap();
+    assert_eq!(latest.snapshot_date, "2026-01-25");
+    let previous = db
+        .get_previous_snapshot("ACME", "2026-01-25")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(previous.snapshot_date, "2026-01-24");
+    let baseline = db
+        .get_snapshot_on_or_before("ACME", "2026-01-10")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(baseline.snapshot_date, "2026-01-10");
+
+    let replacement = TickerSnapshot::new(
+        "ACME".into(),
+        "2026-01-25".into(),
+        "2026-01-25T18:00:00Z".into(),
+        Default::default(),
+        SnapshotMetrics {
+            pe_ttm: Some(99.0),
+            ..SnapshotMetrics::default()
+        },
+    );
+    db.upsert_snapshot(&replacement.to_record()).await.unwrap();
+    let latest =
+        TickerSnapshot::from_record(db.get_latest_snapshot("ACME").await.unwrap().unwrap())
+            .unwrap();
+    assert_eq!(latest.metrics.pe_ttm, Some(99.0));
+    assert_eq!(latest.captured_at, "2026-01-25T18:00:00Z");
+    let count: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM ticker_snapshots WHERE symbol = 'ACME'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 25,
+        "daily history must not use the legacy 20-row prune"
+    );
+
+    for date in ["2026-01-02", "2026-01-05"] {
+        let snapshot = TickerSnapshot::new(
+            "WEEK".into(),
+            date.to_string(),
+            format!("{date}T12:00:00Z"),
+            Default::default(),
+            SnapshotMetrics::default(),
+        );
+        db.upsert_snapshot(&snapshot.to_record()).await.unwrap();
+    }
+    let monday_baseline = db
+        .get_previous_snapshot("WEEK", "2026-01-05")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(monday_baseline.snapshot_date, "2026-01-02");
 }
 
 #[tokio::test]
@@ -262,6 +346,12 @@ async fn version_one_database_migrates_without_losing_text_evidence() {
             [],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_snapshots (symbol, scanned_at_utc, schema_version, snapshot_json)
+             VALUES ('NVDA', '2026-01-01T00:00:00Z', '1', '{\"legacy\":true}')",
+            [],
+        )
+        .unwrap();
     }
 
     let db = Db::open(&path).await.unwrap();
@@ -275,7 +365,7 @@ async fn version_one_database_migrates_without_losing_text_evidence() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     let has_eps_table: i64 = db
         .with_conn(|conn| {
             conn.query_row(
@@ -287,6 +377,75 @@ async fn version_one_database_migrates_without_losing_text_evidence() {
         .await
         .unwrap();
     assert_eq!(has_eps_table, 1);
+    let legacy_snapshot: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT snapshot_json FROM dossier_snapshots WHERE symbol = 'NVDA'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(legacy_snapshot, "{\"legacy\":true}");
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[tokio::test]
+async fn version_seven_database_gains_ticker_snapshots_without_losing_legacy_rows() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "cvc-snapshot-migration-{}-{unique}.db",
+        std::process::id()
+    ));
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_text_evidence_symbol_key.sql"),
+            include_str!("../migrations/0003_performance_indexes.sql"),
+            include_str!("../migrations/0004_event_link_urls.sql"),
+            include_str!("../migrations/0005_macro_series_observations.sql"),
+            include_str!("../migrations/0006_macro_upgrade.sql"),
+            include_str!("../migrations/0007_sync_indexes.sql"),
+        ] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO tickers (symbol, name, added_at) VALUES ('NVDA', 'Nvidia', 1);
+             INSERT INTO dossier_snapshots (symbol, scanned_at_utc, schema_version, snapshot_json)
+             VALUES ('NVDA', '2026-01-01T00:00:00Z', '1', '{\"legacy\":true}');",
+        )
+        .unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 7);
+    }
+
+    let db = Db::open(&path).await.unwrap();
+    let (version, legacy_snapshot): (i64, String) = db
+        .with_conn(|conn| {
+            let version = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let legacy_snapshot = conn.query_row(
+                "SELECT snapshot_json FROM dossier_snapshots WHERE symbol = 'NVDA'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok((version, legacy_snapshot))
+        })
+        .await
+        .unwrap();
+    assert_eq!(version, 8);
+    assert_eq!(legacy_snapshot, "{\"legacy\":true}");
+    assert!(db.get_latest_snapshot("NVDA").await.unwrap().is_none());
+
     drop(db);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
@@ -331,7 +490,7 @@ async fn version_three_event_links_gain_nullable_urls_without_data_loss() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 
     let linked = db
         .upsert_event_link(
@@ -775,7 +934,7 @@ async fn version_six_database_gains_sync_indexes_without_data_loss() {
         })
         .await
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     assert!(!old_index_exists);
     assert!(
         eps_plan.contains("idx_eps_snapshots_captured_date"),
@@ -882,6 +1041,14 @@ async fn delete_ticker_removes_non_fk_chatter_and_eps_rows_alongside_cascaded_ta
         }])
         .await
         .unwrap();
+        let snap = TickerSnapshot::new(
+            symbol.into(),
+            "2026-12-01".into(),
+            "2026-12-01T12:00:00Z".into(),
+            Default::default(),
+            SnapshotMetrics::default(),
+        );
+        db.upsert_snapshot(&snap.to_record()).await.unwrap();
     }
     db.upsert_retail_chatter_daily(&[RetailChatterRecord {
         symbol: "ORCL".into(),
@@ -932,8 +1099,10 @@ async fn delete_ticker_removes_non_fk_chatter_and_eps_rows_alongside_cascaded_ta
             .unwrap()
             .is_empty()
     );
+    assert!(db.get_latest_snapshot("NVDA").await.unwrap().is_none());
 
     assert!(db.get_ticker("AAPL").await.unwrap().is_some());
+    assert!(db.get_latest_snapshot("AAPL").await.unwrap().is_some());
     assert_eq!(
         db.get_daily_metrics("AAPL", "2020-01-01")
             .await

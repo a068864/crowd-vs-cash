@@ -136,7 +136,7 @@ struct StoryCluster {
     published_at: i64,
     latest_article_at: i64,
     day: String,
-    canonical_url: Option<String>,
+    canonical_urls: BTreeSet<String>,
     norm_text: String,
     tokens: BTreeSet<String>,
     raw_text: String,
@@ -186,7 +186,12 @@ pub fn compute_news_velocity_stats(
     if filtered.is_empty() {
         filtered = rows.iter().collect();
     }
-    filtered.sort_by_key(|a| a.published_at);
+    filtered.sort_by(|a, b| {
+        a.published_at
+            .cmp(&b.published_at)
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let sym_low = symbol.trim().to_lowercase();
     let company_tokens: BTreeSet<String> = company_name
@@ -199,13 +204,18 @@ pub fn compute_news_velocity_stats(
     // Stage 1-4: ±48h story clustering with canonical URL + wire stripping + containment/Jaccard
     let mut clusters: Vec<StoryCluster> = Vec::new();
     for r in &filtered {
+        let stripped = crate::sources::clean_snippet(&r.title_or_text, usize::MAX);
+        let cleaned = crate::sources::clean_snippet(&r.title_or_text, 220);
+        if cleaned.is_empty() {
+            continue;
+        }
         let canon_url = r
             .url
             .as_deref()
             .and_then(crate::sources::canonicalize_news_url);
-        let pub_name = extract_publisher_name(&r.title_or_text, &r.source);
+        let pub_name = extract_publisher_name(&stripped, &r.source);
         let (norm_text, tokens) = crate::sources::normalize_headline_tokens(
-            &r.title_or_text,
+            &cleaned,
             Some(&sym_low),
             Some(&company_tokens),
             true,
@@ -221,8 +231,8 @@ pub fn compute_news_velocity_stats(
             if (r.published_at - c.latest_article_at).abs() > STORY_CLUSTER_WINDOW_SECS {
                 return false;
             }
-            if let (Some(u1), Some(u2)) = (&canon_url, &c.canonical_url)
-                && u1 == u2
+            if let Some(u) = canon_url.as_deref()
+                && c.canonical_urls.contains(u)
             {
                 return true;
             }
@@ -240,19 +250,26 @@ pub fn compute_news_velocity_stats(
         if let Some(idx) = matched_idx {
             let c = &mut clusters[idx];
             c.raw_count += 1;
-            c.latest_article_at = r.published_at;
+            c.latest_article_at = c.latest_article_at.max(r.published_at);
             c.publishers.insert(pub_name);
+            if let Some(u) = canon_url {
+                c.canonical_urls.insert(u);
+            }
         } else {
             let mut pubs = BTreeSet::new();
             pubs.insert(pub_name);
+            let mut canonical_urls = BTreeSet::new();
+            if let Some(u) = canon_url {
+                canonical_urls.insert(u);
+            }
             clusters.push(StoryCluster {
                 published_at: r.published_at,
                 latest_article_at: r.published_at,
                 day,
-                canonical_url: canon_url,
+                canonical_urls,
                 norm_text,
                 tokens,
-                raw_text: r.title_or_text.clone(),
+                raw_text: cleaned,
                 publishers: pubs,
                 raw_count: 1,
             });
@@ -904,13 +921,21 @@ pub fn compute_macro_news_velocity(
     if filtered.is_empty() {
         filtered = rows.iter().collect();
     }
-    filtered.sort_by_key(|r| r.published_at);
+    filtered.sort_by(|a, b| {
+        a.published_at
+            .cmp(&b.published_at)
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     // Deduplicate into story clusters within ±48h.
     let mut clusters: Vec<(i64, String, BTreeSet<String>, String)> = Vec::new();
     for r in &filtered {
-        let (norm, tokens) =
-            crate::sources::normalize_headline_tokens(&r.title_or_text, None, None, true);
+        let cleaned = crate::sources::clean_snippet(&r.title_or_text, 220);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let (norm, tokens) = crate::sources::normalize_headline_tokens(&cleaned, None, None, true);
         if norm.is_empty() {
             continue;
         }
@@ -927,7 +952,7 @@ pub fn compute_macro_news_velocity(
                 )
         });
         if !is_dup {
-            clusters.push((r.published_at, norm, tokens, r.title_or_text.to_lowercase()));
+            clusters.push((r.published_at, norm, tokens, cleaned.to_lowercase()));
         }
     }
 

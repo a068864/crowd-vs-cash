@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 
 use chrono::Utc;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 use crate::db::Db;
 use crate::error::Result;
 
-use super::{DossierSnapshotRecord, TextEvidenceRecord};
+use super::TextEvidenceRecord;
 
 impl Db {
     pub async fn upsert_text_evidence(&self, items: &[TextEvidenceRecord]) -> Result<()> {
@@ -122,76 +122,6 @@ impl Db {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
-        })
-        .await
-    }
-
-    pub async fn get_latest_dossier_snapshot(
-        &self,
-        symbol: &str,
-    ) -> Result<Option<DossierSnapshotRecord>> {
-        let symbol = symbol.to_string();
-        self.with_conn(move |conn| {
-            conn.query_row(
-                r#"
-                SELECT id, symbol, scanned_at_utc, schema_version, snapshot_json
-                FROM dossier_snapshots
-                WHERE symbol = ?1
-                ORDER BY id DESC
-                LIMIT 1
-                "#,
-                params![symbol],
-                |r| {
-                    Ok(DossierSnapshotRecord {
-                        id: r.get(0)?,
-                        symbol: r.get(1)?,
-                        scanned_at_utc: r.get(2)?,
-                        schema_version: r.get(3)?,
-                        snapshot_json: r.get(4)?,
-                    })
-                },
-            )
-            .optional()
-        })
-        .await
-    }
-
-    pub async fn insert_dossier_snapshot(
-        &self,
-        symbol: &str,
-        scanned_at_utc: &str,
-        schema_version: &str,
-        snapshot_json: &str,
-    ) -> Result<()> {
-        let symbol = symbol.to_string();
-        let scanned_at_utc = scanned_at_utc.to_string();
-        let schema_version = schema_version.to_string();
-        let snapshot_json = snapshot_json.to_string();
-        self.with_conn(move |conn| {
-            let tx = conn.transaction()?;
-            tx.execute(
-                r#"
-                INSERT INTO dossier_snapshots (symbol, scanned_at_utc, schema_version, snapshot_json)
-                VALUES (?1, ?2, ?3, ?4)
-                "#,
-                params![symbol, scanned_at_utc, schema_version, snapshot_json],
-            )?;
-            // Retain only the 20 most recent snapshots per symbol
-            tx.execute(
-                r#"
-                DELETE FROM dossier_snapshots
-                WHERE symbol = ?1
-                  AND id NOT IN (
-                      SELECT id FROM dossier_snapshots
-                      WHERE symbol = ?1
-                      ORDER BY id DESC
-                      LIMIT 20
-                  )
-                "#,
-                params![symbol],
-            )?;
-            tx.commit()?;
-            Ok(())
         })
         .await
     }

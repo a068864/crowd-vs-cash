@@ -195,6 +195,12 @@ pub struct RecentFilingsStats {
     )]
     pub as_of: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Stable identifier of the latest cached 10-Q or 10-Q/A filing.")]
+    pub latest_10q_accession: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Stable identifier of the latest cached 10-K or 10-K/A filing.")]
+    pub latest_10k_accession: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
         description = "Compact table of recent material SEC filings (`date`, `summary`, `url`) with nullable original EDGAR document URLs."
     )]

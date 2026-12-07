@@ -87,7 +87,7 @@ impl CvcService {
                 symbol: macro_symbol.to_string(),
                 name: "US Macro Regime".to_string(),
                 cik: None,
-                wiki_slug: Some("Recession".to_string()),
+                wiki_slug: None,
                 added_at: now_ts,
             };
             self.db.upsert_ticker(&rec).await?;
@@ -104,21 +104,41 @@ impl CvcService {
             debt_res,
             release_results,
         ) = tokio::join!(
-            polymarket::search_macro_markets(&self.clients, &self.db, force_refresh),
-            kalshi::search_macro_markets(&self.clients, &self.db, force_refresh),
-            social::fetch_google_news_rss(
-                &self.clients,
-                &self.db,
-                macro_symbol,
-                "Federal Reserve OR US recession OR inflation",
-                None,
-                force_refresh,
+            with_source_deadline(
+                SOURCE_FETCH_DEADLINE,
+                "polymarket",
+                "macro",
+                polymarket::search_macro_markets(&self.clients, &self.db, force_refresh),
             ),
-            social::fetch_seeking_alpha_market_news_rss(
-                &self.clients,
-                &self.db,
-                macro_symbol,
-                force_refresh,
+            with_source_deadline(
+                SOURCE_FETCH_DEADLINE,
+                "kalshi",
+                "macro",
+                kalshi::search_macro_markets(&self.clients, &self.db, force_refresh),
+            ),
+            with_source_deadline(
+                SOURCE_FETCH_DEADLINE,
+                "google_news",
+                "macro",
+                social::fetch_google_news_rss(
+                    &self.clients,
+                    &self.db,
+                    macro_symbol,
+                    "Federal Reserve OR US recession OR inflation",
+                    None,
+                    force_refresh,
+                ),
+            ),
+            with_source_deadline(
+                SOURCE_FETCH_DEADLINE,
+                "seeking_alpha",
+                "macro",
+                social::fetch_seeking_alpha_market_news_rss(
+                    &self.clients,
+                    &self.db,
+                    macro_symbol,
+                    force_refresh,
+                ),
             ),
             async {
                 join_all(
@@ -126,12 +146,27 @@ impl CvcService {
                         .iter()
                         .map(|(code, name)| async move {
                             let (legacy, detailed) = tokio::join!(
-                                cftc::fetch_cftc_cot(&self.clients, &self.db, code, force_refresh),
-                                cftc::fetch_cftc_detailed_cot(
-                                    &self.clients,
-                                    &self.db,
+                                with_source_deadline(
+                                    SOURCE_FETCH_DEADLINE,
+                                    "cftc_cot",
                                     code,
-                                    force_refresh
+                                    cftc::fetch_cftc_cot(
+                                        &self.clients,
+                                        &self.db,
+                                        code,
+                                        force_refresh
+                                    ),
+                                ),
+                                with_source_deadline(
+                                    SOURCE_FETCH_DEADLINE,
+                                    "cftc_detailed",
+                                    code,
+                                    cftc::fetch_cftc_detailed_cot(
+                                        &self.clients,
+                                        &self.db,
+                                        code,
+                                        force_refresh
+                                    ),
                                 ),
                             );
                             (*code, *name, legacy, detailed)
@@ -141,18 +176,49 @@ impl CvcService {
             },
             async {
                 join_all(fred::MACRO_FRED_SERIES.iter().map(|spec| async move {
-                    let result = if spec.id == "VIXCLS" {
-                        // Prefer Cboe's free daily VIX CSV (no 1-day FRED lag); fall back to FRED VIXCLS.
-                        match fred::fetch_cboe_vix_history(&self.clients, &self.db, force_refresh)
-                            .await
-                        {
-                            Ok(rows) => Ok(Some(rows)),
-                            Err(cboe_err) => {
-                                tracing::warn!(
-                                    error = %cboe_err,
-                                    "Cboe VIX fetch failed; falling back to FRED VIXCLS"
-                                );
-                                match fred::fetch_fred_series(
+                    let result =
+                        with_source_deadline(SOURCE_FETCH_DEADLINE, "fred", spec.id, async {
+                            if spec.id == "VIXCLS" {
+                                // Prefer Cboe's free daily VIX CSV (no 1-day FRED lag); fall back to FRED VIXCLS.
+                                match fred::fetch_cboe_vix_history(
+                                    &self.clients,
+                                    &self.db,
+                                    force_refresh,
+                                )
+                                .await
+                                {
+                                    Ok(rows) => Ok(Some(rows)),
+                                    Err(cboe_err) => {
+                                        tracing::warn!(
+                                            error = %cboe_err,
+                                            "Cboe VIX fetch failed; falling back to FRED VIXCLS"
+                                        );
+                                        match fred::fetch_fred_series(
+                                            &self.clients,
+                                            &self.db,
+                                            spec.id,
+                                            self.config.fred_api_key.as_deref(),
+                                            force_refresh,
+                                        )
+                                        .await
+                                        {
+                                            Ok(Some(rows)) => Ok(Some(rows)),
+                                            Ok(None) => Err(cboe_err),
+                                            Err(fred_err) => Err(fred_err),
+                                        }
+                                    }
+                                }
+                            } else if spec.id == "VIX3M" {
+                                // Zero-key Cboe 3-Month VIX CSV (no FRED series equivalent).
+                                fred::fetch_cboe_vix3m_history(
+                                    &self.clients,
+                                    &self.db,
+                                    force_refresh,
+                                )
+                                .await
+                                .map(Some)
+                            } else {
+                                fred::fetch_fred_series(
                                     &self.clients,
                                     &self.db,
                                     spec.id,
@@ -160,44 +226,40 @@ impl CvcService {
                                     force_refresh,
                                 )
                                 .await
-                                {
-                                    Ok(Some(rows)) => Ok(Some(rows)),
-                                    Ok(None) => Err(cboe_err),
-                                    Err(fred_err) => Err(fred_err),
-                                }
                             }
-                        }
-                    } else if spec.id == "VIX3M" {
-                        // Zero-key Cboe 3-Month VIX CSV (no FRED series equivalent).
-                        fred::fetch_cboe_vix3m_history(&self.clients, &self.db, force_refresh)
-                            .await
-                            .map(Some)
-                    } else {
-                        fred::fetch_fred_series(
-                            &self.clients,
-                            &self.db,
-                            spec.id,
-                            self.config.fred_api_key.as_deref(),
-                            force_refresh,
-                        )
-                        .await
-                    };
+                        })
+                        .await;
                     (spec, result)
                 }))
                 .await
             },
-            treasury::fetch_daily_tga(&self.clients, &self.db, force_refresh),
-            treasury::fetch_daily_public_debt(&self.clients, &self.db, force_refresh),
+            with_source_deadline(
+                SOURCE_FETCH_DEADLINE,
+                "treasury",
+                "tga",
+                treasury::fetch_daily_tga(&self.clients, &self.db, force_refresh),
+            ),
+            with_source_deadline(
+                SOURCE_FETCH_DEADLINE,
+                "treasury",
+                "debt",
+                treasury::fetch_daily_public_debt(&self.clients, &self.db, force_refresh),
+            ),
             async {
                 join_all(fred::FRED_MACRO_RELEASES.iter().map(
                     |(release_id, event, _)| async move {
-                        let res = fred::fetch_fred_next_release_date(
-                            &self.clients,
-                            &self.db,
-                            *release_id,
-                            self.config.fred_api_key.as_deref(),
-                            today,
-                            force_refresh,
+                        let res = with_source_deadline(
+                            SOURCE_FETCH_DEADLINE,
+                            "fred",
+                            event,
+                            fred::fetch_fred_next_release_date(
+                                &self.clients,
+                                &self.db,
+                                *release_id,
+                                self.config.fred_api_key.as_deref(),
+                                today,
+                                force_refresh,
+                            ),
                         )
                         .await;
                         (*event, res)
@@ -283,13 +345,18 @@ impl CvcService {
                     format!("{name}: {e}"),
                 ));
             }
-            if let Ok(rows) = self.db.get_cftc_cot_reports(code, 52).await
-                && !rows.is_empty()
-            {
-                cftc_macro_cot.push(compute_cftc_cot_stats(&rows, code, name));
-                if options.diff.is_some() {
-                    cot_histories.push((code, name, rows));
+            match self.db.get_cftc_cot_reports(code, 52).await {
+                Ok(rows) if !rows.is_empty() => {
+                    cftc_macro_cot.push(compute_cftc_cot_stats(&rows, code, name));
+                    if options.diff.is_some() {
+                        cot_histories.push((code, name, rows));
+                    }
                 }
+                Ok(_) => {}
+                Err(e) => errors.push(SourceErrorRecord::new(
+                    format!("cftc_cot:{code}"),
+                    format!("failed reading cached reports: {e}"),
+                )),
             }
         }
 
@@ -343,10 +410,16 @@ impl CvcService {
                     errors.push(SourceErrorRecord::new(source_tag, e.to_string()));
                 }
             }
-            if let Ok(rows) = self.db.get_macro_series_observations(spec.id, &since).await
-                && let Some(summary) = summarize_fred_series(&spec, &rows)
-            {
-                treasury_daily.push(summary);
+            match self.db.get_macro_series_observations(spec.id, &since).await {
+                Ok(rows) => {
+                    if let Some(summary) = summarize_fred_series(&spec, &rows) {
+                        treasury_daily.push(summary);
+                    }
+                }
+                Err(e) => errors.push(SourceErrorRecord::new(
+                    source_tag,
+                    format!("failed reading cached observations: {e}"),
+                )),
             }
         }
 
@@ -398,10 +471,15 @@ impl CvcService {
                 ])
                 .collect();
             for spec in all_specs {
-                if let Ok(rows) = self.db.get_macro_series_observations(spec.id, &since).await
-                    && !rows.is_empty()
-                {
-                    series_histories.push((spec, rows));
+                match self.db.get_macro_series_observations(spec.id, &since).await {
+                    Ok(rows) if !rows.is_empty() => {
+                        series_histories.push((spec, rows));
+                    }
+                    Ok(_) => {}
+                    Err(e) => errors.push(SourceErrorRecord::new(
+                        format!("macro_diff:{}", spec.id),
+                        format!("failed reading cached observations: {e}"),
+                    )),
                 }
             }
             Some(compute_macro_historical_diff(
@@ -557,7 +635,7 @@ impl CvcService {
         if self.config.fred_api_key.is_none() {
             errors.push(SourceErrorRecord::new(
                 "fred",
-                "FRED_API_KEY not configured; FRED indicators skipped",
+                "FRED_API_KEY not configured; FRED API series skipped (zero-key Cboe VIX still fetched)",
             ));
         }
         let since = (Utc::now().date_naive() - Duration::days(400))
@@ -606,8 +684,22 @@ impl CvcService {
             // Always refresh market-wide daily snapshots (ApeWisdom top-200 + Finnhub earnings calendar)
             // even when the local watchlist is empty, so ad-hoc tickers accumulate history automatically.
             let (ape_res, mkt_eps_res) = tokio::join!(
-                apewisdom::fetch_apewisdom_retail_chatter(&self.clients, &self.db, false),
-                finnhub::fetch_market_earnings_calendar_snapshots(&self.clients, &self.db, false),
+                with_source_deadline(
+                    SOURCE_FETCH_DEADLINE,
+                    "apewisdom",
+                    "market",
+                    apewisdom::fetch_apewisdom_retail_chatter(&self.clients, &self.db, false),
+                ),
+                with_source_deadline(
+                    SOURCE_FETCH_DEADLINE,
+                    "finnhub_calendar",
+                    "market",
+                    finnhub::fetch_market_earnings_calendar_snapshots(
+                        &self.clients,
+                        &self.db,
+                        false
+                    ),
+                ),
             );
             self.persist_apewisdom(ape_res, &mut errors).await;
             match mkt_eps_res {
@@ -638,10 +730,19 @@ impl CvcService {
 
             if !targets.is_empty() {
                 let sym_names: Vec<String> = targets.iter().map(|t| t.symbol.clone()).collect();
-                if let Err(e) = self.sync_and_persist_finra(&sym_names, false).await {
+                if let Err(e) = with_source_deadline(
+                    SOURCE_FETCH_DEADLINE,
+                    "finra",
+                    "watchlist",
+                    self.sync_and_persist_finra(&sym_names, false),
+                )
+                .await
+                {
                     errors.push(SourceErrorRecord::new("finra", e.to_string()));
                 }
 
+                let shared = self.load_shared_ticker_state().await.ok();
+                let shared_ref = shared.as_ref();
                 let total = targets.len();
                 let mut outcomes = stream::iter(targets.into_iter().enumerate().map(
                     |(index, mut ticker)| async move {
@@ -653,6 +754,17 @@ impl CvcService {
                             &mut ticker_errors,
                         )
                         .await;
+                        if let Err(e) = self
+                            .capture_synced_ticker_snapshot(
+                                &ticker,
+                                true,
+                                &mut ticker_errors,
+                                shared_ref,
+                            )
+                            .await
+                        {
+                            ticker_errors.push(SourceErrorRecord::new("snapshot", e.to_string()));
+                        }
                         (index, ticker.symbol, ticker_errors)
                     },
                 ))
@@ -761,11 +873,16 @@ impl CvcService {
         // -> `Apple_Inc.`, `Alphabet` writing system -> `Alphabet_Inc.`).
         if let Some(cur_slug) = ticker.wiki_slug.as_deref()
             && ticker.cik.is_some()
-            && let Ok(Some(better_slug)) = wikipedia::repair_non_company_wiki_slug(
-                &self.clients,
-                &self.db,
-                cur_slug,
-                &ticker.name,
+            && let Ok(Some(better_slug)) = with_source_deadline(
+                SOURCE_FETCH_DEADLINE,
+                "wikipedia",
+                &ticker.symbol,
+                wikipedia::repair_non_company_wiki_slug(
+                    &self.clients,
+                    &self.db,
+                    cur_slug,
+                    &ticker.name,
+                ),
             )
             .await
         {
@@ -1454,6 +1571,24 @@ mod tests {
         assert_eq!(daily.len(), 1);
         assert_eq!(daily[0].finra_short_vol, Some(400.0));
         assert_eq!(daily[0].finra_total_vol, Some(1000.0));
+
+        // 4. capture_synced_ticker_snapshot records today's compact snapshot from synced rows
+        let ticker = db.get_ticker("ACME").await.unwrap().unwrap();
+        let shared = svc.load_shared_ticker_state().await.ok();
+        let mut snap_errors = Vec::new();
+        svc.capture_synced_ticker_snapshot(&ticker, false, &mut snap_errors, shared.as_ref())
+            .await
+            .unwrap();
+        let stored = crate::service::TickerSnapshot::from_record(
+            db.get_latest_snapshot("ACME").await.unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored.metrics.pe_ttm, Some(22.5));
+        assert_eq!(
+            stored.metrics.latest_form4_accession.as_deref(),
+            None,
+            "cleared Form 4 window is reflected in snapshot"
+        );
     }
 
     #[tokio::test]

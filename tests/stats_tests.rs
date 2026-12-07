@@ -9,17 +9,19 @@ use crowd_vs_cash::db::repo::{
     MarketQuoteRecord, SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord,
 };
 use crowd_vs_cash::service::{
-    CvcService, TICKER_DOSSIER_SCHEMA, TickerDossier, build_untrusted_text_table,
+    CvcService, SnapshotMetrics, TICKER_DOSSIER_SCHEMA, TickerDossier, TickerSnapshot,
+    build_untrusted_text_table,
 };
 use crowd_vs_cash::sources::{SourceClients, apewisdom, edgar, finnhub, finra, wikipedia};
 use crowd_vs_cash::stats::{
-    DossierSnapshot, EmpiricalFlagInputs, LinkedMarketStats, MetricStatus, WikiSpikeContext,
-    apply_insider_sync_meta, apply_wiki_spike_filter, classify_headline_event_type,
-    compute_analyst_rating_stats, compute_cftc_cot_stats, compute_earnings_stats,
-    compute_eps_revision_stats, compute_finra_short_stats, compute_insider_stats,
-    compute_news_velocity_stats, compute_prediction_markets_stats, compute_retail_chatter_stats,
-    compute_scan_changes, compute_valuation_stats, compute_wiki_stats, empirical_percentile,
-    evaluate_empirical_flags, median, poisson_upper_tail, rolling_dated_means, round2, round4,
+    DiffSeverity, EmpiricalFlagInputs, LinkedMarketStats, MetricMoveKind, MetricStatus,
+    SnapshotDiffStatus, WikiSpikeContext, apply_insider_sync_meta, apply_wiki_spike_filter,
+    classify_headline_event_type, compute_analyst_rating_stats, compute_cftc_cot_stats,
+    compute_earnings_stats, compute_eps_revision_stats, compute_finra_short_stats,
+    compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
+    compute_retail_chatter_stats, compute_valuation_stats, compute_wiki_stats, diff_snapshots,
+    empirical_percentile, evaluate_empirical_flags, median, poisson_upper_tail,
+    rolling_dated_means, round2, round4,
 };
 
 fn synthetic_daily_rows(days: usize) -> Vec<DailyMetricRow> {
@@ -888,62 +890,211 @@ fn untrusted_text_borda_edge_cases_empty_single_and_uniform_publishers() {
 }
 
 #[test]
-fn scan_changes_diffs_flags_metrics_and_market_odds() {
-    let mut prev_mkts = BTreeMap::new();
-    prev_mkts.insert("kalshi:KX1".into(), 42.0);
-    let prev = DossierSnapshot {
-        scanned_at_utc: "2026-12-03T08:00:00Z".into(),
-        empirical_flags: vec!["wiki_attention_spike".into()],
-        quote_price_usd: Some(150.0),
-        wiki_percentile_90d: Some(92.0),
-        wiki_ratio_7d_to_90d_median: Some(2.5),
-        finra_short_percentile_90d: Some(35.0),
-        finra_short_10d_avg_pct: Some(34.0),
-        insider_discretionary_buys_usd: Some(0.0),
-        insider_discretionary_buyers: Some(0),
-        insider_other_sells_usd: Some(100_000.0),
-        insider_plan_10b5_1_sells_usd: Some(50_000.0),
-        analyst_buy_pct: Some(80.0),
-        news_velocity_pctl_90d: None,
-        pe_ttm: None,
-        fcf_yield_pct: None,
-        retail_chatter_rank: None,
-        linked_market_yes_prob_pct: prev_mkts,
-    };
-
-    let mut curr_mkts = BTreeMap::new();
-    curr_mkts.insert("kalshi:KX1".into(), 55.5);
-    let curr = DossierSnapshot {
-        scanned_at_utc: "2026-12-04T08:00:00Z".into(),
-        empirical_flags: vec!["odds_sharp_move".into()],
-        quote_price_usd: Some(154.25),
-        wiki_percentile_90d: Some(80.0),
-        wiki_ratio_7d_to_90d_median: Some(2.5),
-        finra_short_percentile_90d: Some(35.0),
-        finra_short_10d_avg_pct: Some(34.0),
-        insider_discretionary_buys_usd: Some(250_000.0),
-        insider_discretionary_buyers: Some(1),
-        insider_other_sells_usd: Some(100_000.0),
-        insider_plan_10b5_1_sells_usd: Some(50_000.0),
-        analyst_buy_pct: Some(80.0),
-        news_velocity_pctl_90d: None,
-        pe_ttm: None,
-        fcf_yield_pct: None,
-        retail_chatter_rank: None,
-        linked_market_yes_prob_pct: curr_mkts,
-    };
-
-    let diff = compute_scan_changes(&prev, &curr);
-    assert!(!diff.unchanged);
-    assert_eq!(diff.flags_added, vec!["odds_sharp_move"]);
-    assert_eq!(diff.flags_removed, vec!["wiki_attention_spike"]);
-    assert_eq!(diff.metric_deltas.get("quote_price_usd"), Some(&4.25));
-    assert_eq!(diff.metric_deltas.get("wiki_percentile_90d"), Some(&-12.0));
-    assert_eq!(
-        diff.metric_deltas.get("insider_discretionary_buys_usd"),
-        Some(&250_000.0)
+fn snapshot_diff_applies_flag_event_and_metric_thresholds() {
+    let previous = TickerSnapshot::new(
+        "NVDA".into(),
+        "2026-12-03".into(),
+        "2026-12-03T08:00:00Z".into(),
+        ["wiki_attention_spike".to_string()].into_iter().collect(),
+        SnapshotMetrics {
+            pe_ttm: Some(20.0),
+            attention_z_score: Some(1.0),
+            prediction_probabilities: BTreeMap::from([("kalshi:KX1".into(), 50.0)]),
+            latest_10q_accession: Some("old-10q".into()),
+            ..SnapshotMetrics::default()
+        },
     );
-    assert_eq!(diff.market_odds_deltas_pp.get("kalshi:KX1"), Some(&13.5));
+    let current = TickerSnapshot::new(
+        "NVDA".into(),
+        "2026-12-04".into(),
+        "2026-12-04T08:00:00Z".into(),
+        ["odds_sharp_move".to_string()].into_iter().collect(),
+        SnapshotMetrics {
+            pe_ttm: Some(21.04),
+            attention_z_score: Some(1.75),
+            prediction_probabilities: BTreeMap::from([("kalshi:KX1".into(), 58.0)]),
+            latest_10q_accession: Some("new-10q".into()),
+            ..SnapshotMetrics::default()
+        },
+    );
+
+    let diff = diff_snapshots(&previous, &current);
+    assert_eq!(diff.severity, DiffSeverity::Actionable);
+    assert_eq!(diff.added_flags, vec!["odds_sharp_move"]);
+    assert_eq!(diff.removed_flags, vec!["wiki_attention_spike"]);
+    assert_eq!(diff.new_primary_events[0].event, "10q");
+    assert_eq!(diff.material_metric_moves.len(), 3);
+    assert_eq!(diff.material_metric_moves[0].metric, "pe_ttm");
+    assert_eq!(diff.material_metric_moves[0].kind, MetricMoveKind::Relative);
+    assert_eq!(diff.material_metric_moves[1].metric, "attention_z_score");
+    assert_eq!(diff.material_metric_moves[1].delta, Some(0.75));
+    assert_eq!(
+        diff.material_metric_moves[2].metric,
+        "prediction_probability:kalshi:KX1"
+    );
+    assert_eq!(diff.material_metric_moves[2].delta, Some(8.0));
+}
+
+#[test]
+fn snapshot_diff_handles_availability_zero_baselines_and_minor_changes() {
+    let previous = TickerSnapshot::new(
+        "ACME".into(),
+        "2026-12-03".into(),
+        "2026-12-03T08:00:00Z".into(),
+        Default::default(),
+        SnapshotMetrics {
+            pe_ttm: Some(0.0),
+            ev_ebitda: Some(10.0),
+            ..SnapshotMetrics::default()
+        },
+    );
+    let current = TickerSnapshot::new(
+        "ACME".into(),
+        "2026-12-04".into(),
+        "2026-12-04T08:00:00Z".into(),
+        Default::default(),
+        SnapshotMetrics {
+            pe_ttm: Some(100.0),
+            fcf_yield_pct: Some(3.0),
+            attention_z_score: Some(0.5),
+            ..SnapshotMetrics::default()
+        },
+    );
+    let diff = diff_snapshots(&previous, &current);
+    assert!(
+        diff.material_metric_moves
+            .iter()
+            .all(|change| change.metric != "pe_ttm"),
+        "a zero valuation baseline must not produce an infinite relative move"
+    );
+    assert!(diff.material_metric_moves.iter().any(|change| {
+        change.metric == "ev_ebitda" && change.kind == MetricMoveKind::Unavailable
+    }));
+    assert!(diff.material_metric_moves.iter().any(|change| {
+        change.metric == "fcf_yield_pct" && change.kind == MetricMoveKind::NewlyAvailable
+    }));
+
+    let unchanged = diff_snapshots(&previous, &previous);
+    assert_eq!(unchanged.severity, DiffSeverity::Unchanged);
+
+    let mut minor = previous.clone();
+    minor.snapshot_date = "2026-12-04".into();
+    minor.metrics.pe_ttm = Some(0.01);
+    minor.metrics.ev_ebitda = Some(10.1);
+    minor.fingerprint = TickerSnapshot::new(
+        minor.symbol.clone(),
+        minor.snapshot_date.clone(),
+        minor.captured_at.clone(),
+        minor.active_flags.clone(),
+        minor.metrics.clone(),
+    )
+    .fingerprint;
+    let minor = diff_snapshots(&previous, &minor);
+    assert_eq!(minor.severity, DiffSeverity::Minor);
+    assert!(minor.material_metric_moves.is_empty());
+
+    // Zero-baseline insider buy is actionable; tiny near-zero dollar noise and aging-out filings are not.
+    let quiet_insider = TickerSnapshot::new(
+        "ACME".into(),
+        "2026-12-03".into(),
+        "2026-12-03T08:00:00Z".into(),
+        Default::default(),
+        SnapshotMetrics {
+            insider_net_30d_usd: Some(0.0),
+            latest_form4_accession: Some("old-form4".into()),
+            latest_10k_accession: Some("old-10k".into()),
+            ..SnapshotMetrics::default()
+        },
+    );
+    let active_insider = TickerSnapshot::new(
+        "ACME".into(),
+        "2026-12-04".into(),
+        "2026-12-04T08:00:00Z".into(),
+        Default::default(),
+        SnapshotMetrics {
+            insider_net_30d_usd: Some(5_000_000.0),
+            latest_form4_accession: None,
+            latest_10k_accession: None,
+            ..SnapshotMetrics::default()
+        },
+    );
+    let insider_diff = diff_snapshots(&quiet_insider, &active_insider);
+    assert_eq!(insider_diff.severity, DiffSeverity::Actionable);
+    assert!(
+        insider_diff.new_primary_events.is_empty(),
+        "filings aging out to None must not trigger new_primary_events"
+    );
+    assert!(insider_diff.material_metric_moves.iter().any(|change| {
+        change.metric == "insider_net_30d_usd"
+            && change.kind == MetricMoveKind::Absolute
+            && change.delta == Some(5_000_000.0)
+    }));
+
+    let small_prev = TickerSnapshot::new(
+        "ACME".into(),
+        "2026-12-03".into(),
+        "2026-12-03T08:00:00Z".into(),
+        Default::default(),
+        SnapshotMetrics {
+            insider_net_30d_usd: Some(100.0),
+            ..SnapshotMetrics::default()
+        },
+    );
+    let small_curr = TickerSnapshot::new(
+        "ACME".into(),
+        "2026-12-04".into(),
+        "2026-12-04T08:00:00Z".into(),
+        Default::default(),
+        SnapshotMetrics {
+            insider_net_30d_usd: Some(110.0),
+            ..SnapshotMetrics::default()
+        },
+    );
+    let small_diff = diff_snapshots(&small_prev, &small_curr);
+    assert_eq!(small_diff.severity, DiffSeverity::Minor);
+    assert!(small_diff.material_metric_moves.is_empty());
+}
+
+#[test]
+fn snapshot_fingerprint_is_canonical_and_independent_of_capture_time() {
+    let metrics = SnapshotMetrics {
+        pe_ttm: Some(0.0),
+        ev_ebitda: Some(f64::NAN),
+        prediction_probabilities: BTreeMap::from([
+            ("kalshi:B".into(), 60.0),
+            ("polymarket:A".into(), 40.0),
+        ]),
+        ..SnapshotMetrics::default()
+    };
+    let first = TickerSnapshot::new(
+        "NVDA".into(),
+        "2026-12-04".into(),
+        "2026-12-04T08:00:00Z".into(),
+        ["z_flag".to_string(), "a_flag".to_string()]
+            .into_iter()
+            .collect(),
+        metrics.clone(),
+    );
+    let mut later_metrics = metrics;
+    later_metrics.pe_ttm = Some(-0.0);
+    let later = TickerSnapshot::new(
+        "NVDA".into(),
+        "2026-12-04".into(),
+        "2026-12-04T18:00:00Z".into(),
+        ["a_flag".to_string(), "z_flag".to_string()]
+            .into_iter()
+            .collect(),
+        later_metrics,
+    );
+    assert_eq!(first.fingerprint, later.fingerprint);
+    assert_eq!(
+        first.to_record().active_flags_json,
+        "[\"a_flag\",\"z_flag\"]"
+    );
+    assert_eq!(
+        first.to_record().metrics_json,
+        later.to_record().metrics_json
+    );
 }
 
 #[test]
@@ -992,7 +1143,7 @@ async fn sqlite_migrations_snapshot_diff_and_untrusted_text_last_work() {
     let hit = db.cache_get("k1", false).await.unwrap().unwrap();
     assert_eq!(hit.body_text, "{\"ok\":true}");
 
-    // End-to-end dossier build: first scan has null diff, second scan diffs against SQLite snapshot,
+    // End-to-end dossier build: same-day scans have no strictly-previous baseline,
     // no linked markets -> status=missing, and `untrusted_text` is the LAST JSON key.
     let cfg = AppConfig::default();
     let clients = SourceClients::new(&cfg).unwrap();
@@ -1013,10 +1164,269 @@ async fn sqlite_migrations_snapshot_diff_and_untrusted_text_last_work() {
     );
 
     let d2 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
-    let diff = d2
-        .changes_since_last_scan
-        .expect("second scan must emit diff");
-    assert!(diff.unchanged);
+    assert!(
+        d2.changes_since_last_scan.is_none(),
+        "a same-day rerun must not diff against itself"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_diff_services_support_baselines_statuses_and_watchlists_without_writes() {
+    let db = Db::open_in_memory().await.unwrap();
+    for symbol in ["NVDA", "AMD"] {
+        db.upsert_ticker(&TickerRecord {
+            symbol: symbol.into(),
+            name: symbol.into(),
+            cik: None,
+            wiki_slug: None,
+            added_at: 1,
+        })
+        .await
+        .unwrap();
+    }
+    let cfg = AppConfig::default();
+    let clients = SourceClients::new(&cfg).unwrap();
+    let svc = CvcService::from_parts(cfg, db.clone(), clients);
+
+    let empty = svc.get_ticker_diff("nvda", None).await.unwrap();
+    assert_eq!(empty.status, SnapshotDiffStatus::NoSnapshots);
+
+    for (symbol, date, pe) in [
+        ("NVDA", "2026-01-01", 10.0),
+        ("NVDA", "2026-01-24", 11.0),
+        ("NVDA", "2026-01-30", 12.0),
+        ("NVDA", "2026-01-31", 13.0),
+        ("AMD", "2026-01-31", 20.0),
+    ] {
+        let snapshot = TickerSnapshot::new(
+            symbol.into(),
+            date.into(),
+            format!("{date}T12:00:00Z"),
+            Default::default(),
+            SnapshotMetrics {
+                pe_ttm: Some(pe),
+                ..SnapshotMetrics::default()
+            },
+        );
+        db.upsert_snapshot(&snapshot.to_record()).await.unwrap();
+    }
+
+    for (since, expected) in [
+        ("last", "2026-01-30"),
+        ("7d", "2026-01-24"),
+        ("30d", "2026-01-01"),
+        ("2026-01-20", "2026-01-01"),
+    ] {
+        let report = svc.get_ticker_diff("NVDA", Some(since)).await.unwrap();
+        assert_eq!(report.status, SnapshotDiffStatus::Ready);
+        assert_eq!(report.baseline_snapshot_date.as_deref(), Some(expected));
+        assert_eq!(report.current_snapshot_date.as_deref(), Some("2026-01-31"));
+        assert!(report.diff.is_some());
+    }
+
+    let no_baseline = svc.get_ticker_diff("AMD", None).await.unwrap();
+    assert_eq!(no_baseline.status, SnapshotDiffStatus::NoBaseline);
+    assert!(no_baseline.diff.is_none());
+    assert!(svc.get_ticker_diff("NVDA", Some("0d")).await.is_err());
+
+    // Large lookback and explicit dates on/after the latest snapshot return NoBaseline without panicking.
+    for since in ["999999999999d", "2026-01-31", "2026-02-10"] {
+        let report = svc.get_ticker_diff("NVDA", Some(since)).await.unwrap();
+        assert_eq!(report.status, SnapshotDiffStatus::NoBaseline);
+        assert!(report.diff.is_none());
+    }
+
+    // Read-only scan_watchlist must not fabricate new snapshots for watched tickers.
+    svc.scan_watchlist("flag_count", 20).await.unwrap();
+    let nvda_after_scan = db.get_latest_snapshot("NVDA").await.unwrap().unwrap();
+    assert_eq!(nvda_after_scan.snapshot_date, "2026-01-31");
+    let amd_after_scan = db.get_latest_snapshot("AMD").await.unwrap().unwrap();
+    assert_eq!(amd_after_scan.snapshot_date, "2026-01-31");
+
+    // Empty watchlist still validates invalid `since`.
+    let empty_db = Db::open_in_memory().await.unwrap();
+    let empty_svc = CvcService::from_parts(
+        AppConfig::default(),
+        empty_db,
+        SourceClients::new(&AppConfig::default()).unwrap(),
+    );
+    assert!(empty_svc.get_watchlist_diff(Some("bad")).await.is_err());
+
+    let watchlist = svc.get_watchlist_diff(Some("7d")).await.unwrap();
+    assert_eq!(watchlist.len(), 2);
+    assert!(
+        watchlist.iter().any(|report| {
+            report.symbol == "NVDA" && report.status == SnapshotDiffStatus::Ready
+        })
+    );
+    assert!(watchlist.iter().any(|report| {
+        report.symbol == "AMD" && report.status == SnapshotDiffStatus::NoBaseline
+    }));
+
+    let latest = db.get_latest_snapshot("NVDA").await.unwrap().unwrap();
+    assert_eq!(latest.captured_at, "2026-01-31T12:00:00Z");
+    assert_eq!(
+        latest.metrics_json,
+        TickerSnapshot::new(
+            "NVDA".into(),
+            "2026-01-31".into(),
+            "2026-01-31T12:00:00Z".into(),
+            Default::default(),
+            SnapshotMetrics {
+                pe_ttm: Some(13.0),
+                ..SnapshotMetrics::default()
+            },
+        )
+        .to_record()
+        .metrics_json
+    );
+}
+
+#[tokio::test]
+async fn snapshot_metric_extractors_compute_insider_filings_and_log_mad_z() {
+    let empty_insiders = compute_insider_stats(&[], true, 30);
+    assert_eq!(empty_insiders.net_30d_usd, Some(0.0));
+    assert_eq!(empty_insiders.latest_accession_no, None);
+
+    let txs = vec![
+        InsiderTxRecord {
+            accession_no: "0001-26-000001".into(),
+            line_idx: 0,
+            symbol: "ACME".into(),
+            filing_date: "2026-01-05".into(),
+            trade_date: "2026-01-01".into(),
+            insider_name: "Old Buyer".into(),
+            insider_title: "CEO".into(),
+            tx_code: "P".into(),
+            shares: 1000.0,
+            price: 10.0,
+            usd_value: 10_000.0,
+            is_10b5_1: false,
+            is_corporate_insider: true,
+            is_ten_pct_owner: false,
+            ownership_type: "D".into(),
+            nature_of_ownership: None,
+            post_tx_shares: Some(5000.0),
+            rpt_owner_cik: None,
+            is_amendment: false,
+        },
+        InsiderTxRecord {
+            accession_no: "0001-26-000002".into(),
+            line_idx: 0,
+            symbol: "ACME".into(),
+            filing_date: "2026-02-12".into(),
+            trade_date: "2026-02-10".into(),
+            insider_name: "Recent Buyer".into(),
+            insider_title: "CFO".into(),
+            tx_code: "P".into(),
+            shares: 5000.0,
+            price: 100.0,
+            usd_value: 500_000.0,
+            is_10b5_1: false,
+            is_corporate_insider: true,
+            is_ten_pct_owner: false,
+            ownership_type: "D".into(),
+            nature_of_ownership: None,
+            post_tx_shares: Some(10_000.0),
+            rpt_owner_cik: None,
+            is_amendment: false,
+        },
+        InsiderTxRecord {
+            accession_no: "0001-26-000003".into(),
+            line_idx: 0,
+            symbol: "ACME".into(),
+            filing_date: "2026-02-13".into(),
+            trade_date: "2026-02-11".into(),
+            insider_name: "Recent Seller".into(),
+            insider_title: "COO".into(),
+            tx_code: "S".into(),
+            shares: 1000.0,
+            price: 100.0,
+            usd_value: 100_000.0,
+            is_10b5_1: false,
+            is_corporate_insider: true,
+            is_ten_pct_owner: false,
+            ownership_type: "D".into(),
+            nature_of_ownership: None,
+            post_tx_shares: Some(9000.0),
+            rpt_owner_cik: None,
+            is_amendment: false,
+        },
+    ];
+    let insiders = compute_insider_stats(&txs, true, 30);
+    assert_eq!(insiders.net_30d_usd, Some(400_000.0));
+    assert_eq!(insiders.latest_accession_no.as_deref(), Some("0001-26-000003"));
+
+    let wiki = compute_wiki_stats(&synthetic_daily_rows(60), Some("Nvidia".into()), "NVDA", "Nvidia");
+    assert!(wiki.log_mad_z.is_some_and(|z| z > 0.0));
+
+    let flat_rows: Vec<DailyMetricRow> = (0..40)
+        .map(|i| DailyMetricRow {
+            symbol: "FLAT".into(),
+            trade_date: (NaiveDate::from_ymd_opt(2026, 12, 4).unwrap() - Duration::days(39 - i))
+                .format("%Y-%m-%d")
+                .to_string(),
+            wiki_views: Some(500),
+            finra_short_vol: None,
+            finra_total_vol: None,
+            finra_short_ratio: None,
+            updated_at: 1,
+        })
+        .collect();
+    let flat_wiki = compute_wiki_stats(&flat_rows, Some("Flat_Corp".into()), "FLAT", "Flat Corp");
+    assert_eq!(flat_wiki.log_mad_z, None);
+
+    let db = Db::open_in_memory().await.unwrap();
+    let rec = TickerRecord {
+        symbol: "ACME".into(),
+        name: "Acme Corp".into(),
+        cik: Some("0000000001".into()),
+        wiki_slug: None,
+        added_at: 1,
+    };
+    db.upsert_ticker(&rec).await.unwrap();
+    let now = Utc::now().timestamp();
+    db.upsert_text_evidence(&[
+        TextEvidenceRecord {
+            id: "sec_filing:acc-10q".into(),
+            symbol: "ACME".into(),
+            source: "sec_filing".into(),
+            published_at: now - 86_400,
+            title_or_text: "10-Q: Quarterly Financial Report".into(),
+            url: None,
+        },
+        TextEvidenceRecord {
+            id: "sec_filing:acc-10k".into(),
+            symbol: "ACME".into(),
+            source: "sec_filing".into(),
+            published_at: now - 172_800,
+            title_or_text: "10-K: Annual Financial Report".into(),
+            url: None,
+        },
+    ])
+    .await
+    .unwrap();
+    let cfg = AppConfig::default();
+    let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
+    let dossier = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+    assert_eq!(
+        dossier.market_context.recent_filings.latest_10q_accession.as_deref(),
+        Some("sec_filing:acc-10q")
+    );
+    assert_eq!(
+        dossier.market_context.recent_filings.latest_10k_accession.as_deref(),
+        Some("sec_filing:acc-10k")
+    );
+    let stored = TickerSnapshot::from_record(db.get_latest_snapshot("ACME").await.unwrap().unwrap())
+        .unwrap();
+    assert_eq!(
+        stored.metrics.latest_10q_accession.as_deref(),
+        Some("sec_filing:acc-10q")
+    );
+    assert_eq!(
+        stored.metrics.latest_10k_accession.as_deref(),
+        Some("sec_filing:acc-10k")
+    );
 }
 
 #[test]
@@ -2137,7 +2547,7 @@ fn obituary_headlines_share_class_mismatch_and_mixed_valuation_quintiles_are_cau
 }
 
 #[tokio::test]
-async fn dossier_omits_none_fields_roundtrips_and_skips_unchanged_snapshot_inserts() {
+async fn dossier_same_day_reruns_upsert_one_row_and_use_a_strictly_previous_baseline() {
     let db = Db::open_in_memory().await.unwrap();
     let rec = TickerRecord {
         symbol: "ACME".into(),
@@ -2160,11 +2570,11 @@ async fn dossier_omits_none_fields_roundtrips_and_skips_unchanged_snapshot_inser
     assert_eq!(parsed.symbol, "ACME");
 
     let d2 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
-    assert!(d2.changes_since_last_scan.as_ref().unwrap().unchanged);
+    assert!(d2.changes_since_last_scan.is_none());
     let snap_count: i64 = db
         .with_conn(|c| {
             c.query_row(
-                "SELECT COUNT(*) FROM dossier_snapshots WHERE symbol = 'ACME'",
+                "SELECT COUNT(*) FROM ticker_snapshots WHERE symbol = 'ACME'",
                 [],
                 |r| r.get(0),
             )
@@ -2173,47 +2583,48 @@ async fn dossier_omits_none_fields_roundtrips_and_skips_unchanged_snapshot_inser
         .unwrap();
     assert_eq!(
         snap_count, 1,
-        "unchanged repeat scan must not append duplicate snapshot rows"
+        "same-day reruns must upsert rather than append duplicate daily rows"
     );
 
-    // Appearing quote after missing baseline must persist a new snapshot so future moves diff.
-    db.upsert_market_quote(&crowd_vs_cash::db::repo::MarketQuoteRecord {
-        symbol: "ACME".into(),
-        source: "finnhub".into(),
-        price: 100.0,
-        change: None,
-        change_pct: None,
-        high: None,
-        low: None,
-        open: None,
-        prev_close: None,
-        quote_ts: Some(1_796_000_100),
-        updated_at: 1_796_000_100,
-    })
-    .await
-    .unwrap();
-    let d3 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
-    assert!(d3.changes_since_last_scan.as_ref().unwrap().unchanged);
+    let current_record = db.get_latest_snapshot("ACME").await.unwrap().unwrap();
+    let current = TickerSnapshot::from_record(current_record).unwrap();
+    let previous_date = (NaiveDate::parse_from_str(&current.snapshot_date, "%Y-%m-%d").unwrap()
+        - Duration::days(1))
+    .format("%Y-%m-%d")
+    .to_string();
+    let previous = TickerSnapshot::new(
+        "ACME".into(),
+        previous_date,
+        "2026-01-01T00:00:00Z".into(),
+        Default::default(),
+        SnapshotMetrics::default(),
+    );
+    db.upsert_snapshot(&previous.to_record()).await.unwrap();
 
-    db.upsert_market_quote(&crowd_vs_cash::db::repo::MarketQuoteRecord {
-        symbol: "ACME".into(),
-        source: "finnhub".into(),
-        price: 105.0,
-        change: None,
-        change_pct: None,
-        high: None,
-        low: None,
-        open: None,
-        prev_close: None,
-        quote_ts: Some(1_796_000_200),
-        updated_at: 1_796_000_200,
-    })
-    .await
-    .unwrap();
+    let d3 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+    assert_eq!(
+        d3.changes_since_last_scan.as_ref().unwrap().severity,
+        DiffSeverity::Unchanged
+    );
     let d4 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
-    let diff4 = d4.changes_since_last_scan.as_ref().unwrap();
-    assert!(!diff4.unchanged);
-    assert_eq!(diff4.metric_deltas.get("quote_price_usd"), Some(&5.0));
+    assert_eq!(
+        d4.changes_since_last_scan
+            .as_ref()
+            .unwrap()
+            .previous_snapshot_date,
+        previous.snapshot_date
+    );
+    let snap_count: i64 = db
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM ticker_snapshots WHERE symbol = 'ACME'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(snap_count, 2);
 }
 
 #[test]
@@ -2408,7 +2819,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 7);
+    assert_eq!(user_ver, 8);
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[

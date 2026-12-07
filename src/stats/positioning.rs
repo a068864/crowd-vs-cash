@@ -121,6 +121,13 @@ pub struct InsiderStats {
         description = "Latest ISO trade date (YYYY-MM-DD) among cached Form 4 open-market transactions, if any."
     )]
     pub as_of: Option<String>,
+    #[schemars(
+        description = "Net open-market purchases minus sales over the latest cached 30-calendar-day Form 4 window (USD)."
+    )]
+    pub net_30d_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Accession number of the latest cached Form 4 filing.")]
+    pub latest_accession_no: Option<String>,
     #[schemars(description = "Lookback window in calendar days (90).")]
     pub window_days: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -436,6 +443,8 @@ pub fn compute_insider_stats(
             status: MetricStatus::Missing,
             reason: Some("SEC CIK unresolved".to_string()),
             as_of: None,
+            net_30d_usd: None,
+            latest_accession_no: None,
             window_days: 90,
             confidence_flag: None,
             skipped_non_issuer_filings: None,
@@ -569,6 +578,43 @@ pub fn compute_insider_stats(
         .map(|t| t.trade_date.as_str())
         .max()
         .map(String::from);
+    let latest_accession_no = txs
+        .iter()
+        .max_by(|a, b| {
+            a.filing_date
+                .cmp(&b.filing_date)
+                .then_with(|| a.accession_no.cmp(&b.accession_no))
+                .then_with(|| a.line_idx.cmp(&b.line_idx))
+        })
+        .map(|tx| tx.accession_no.clone());
+    let net_30d_usd = if has_cik {
+        let latest_trade_date = txs
+            .iter()
+            .filter_map(|tx| NaiveDate::parse_from_str(&tx.trade_date, "%Y-%m-%d").ok())
+            .max();
+        let net = latest_trade_date
+            .map(|latest| {
+                let start = latest - chrono::Duration::days(29);
+                txs.iter()
+                    .filter(|tx| {
+                        NaiveDate::parse_from_str(&tx.trade_date, "%Y-%m-%d")
+                            .ok()
+                            .is_some_and(|date| date >= start && date <= latest)
+                    })
+                    .map(|tx| {
+                        if tx.tx_code == "P" {
+                            tx.usd_value
+                        } else {
+                            -tx.usd_value
+                        }
+                    })
+                    .sum::<f64>()
+            })
+            .unwrap_or(0.0);
+        Some(round2(net))
+    } else {
+        None
+    };
 
     let (status, reason, confidence_flag) = if corp_txs.is_empty()
         && ten_pct_only_txs.is_empty()
@@ -609,6 +655,8 @@ pub fn compute_insider_stats(
         status,
         reason,
         as_of,
+        net_30d_usd,
+        latest_accession_no,
         window_days: 90,
         confidence_flag,
         skipped_non_issuer_filings: None,

@@ -150,24 +150,41 @@ pub fn html_to_clean_lines(html: &str) -> Vec<String> {
 }
 
 fn strip_html_blocks(input: &str, tag_names: &[&str]) -> String {
-    let mut out = input.to_string();
+    let mut cur = input.to_string();
     for tag in tag_names {
-        let open_pat = format!("<{}", tag);
-        let close_pat = format!("</{}>", tag);
-        loop {
-            let low = out.to_ascii_lowercase();
-            let Some(start) = low.find(&open_pat) else {
-                break;
-            };
-            if let Some(rel_end) = low[start..].find(&close_pat) {
-                let end = start + rel_end + close_pat.len();
-                out.replace_range(start..end, " ");
+        let low = cur.to_ascii_lowercase();
+        let open_pat = format!("<{tag}");
+        let close_pat = format!("</{tag}>");
+        let bytes = low.as_bytes();
+        let mut out = String::with_capacity(cur.len());
+        let mut pos = 0;
+        let mut changed = false;
+        while let Some(rel) = low[pos..].find(&open_pat) {
+            let start = pos + rel;
+            let after = start + open_pat.len();
+            let valid_boundary = bytes
+                .get(after)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>');
+            if !valid_boundary {
+                out.push_str(&cur[pos..after]);
+                pos = after;
+                continue;
+            }
+            if let Some(rel_end) = low[after..].find(&close_pat) {
+                out.push_str(&cur[pos..start]);
+                out.push(' ');
+                pos = after + rel_end + close_pat.len();
+                changed = true;
             } else {
                 break;
             }
         }
+        if changed {
+            out.push_str(&cur[pos..]);
+            cur = out;
+        }
     }
-    out
+    cur
 }
 
 fn is_8k_boilerplate(line: &str) -> bool {
@@ -402,5 +419,21 @@ fn format_material_filing_label(form: &str, items: &[String], desc: &str) -> Str
         "NT 20-F" => "NT 20-F: Notification of Late Annual Filing (20-F)".to_string(),
         _ if !desc.is_empty() && !desc.eq_ignore_ascii_case(form) => format!("{form}: {desc}"),
         _ => format!("{form} SEC Filing"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_html_blocks_preserves_header_tags_and_removes_head_and_script() {
+        let html = "<html><HEAD><title>Drop</title></head><body><header>Keep header</header><script type=\"text/javascript\">bad()</script><p>Body</p><script>more()</script></body></html>";
+        let stripped = strip_html_blocks(html, &["head", "script"]);
+        assert!(!stripped.contains("Drop"));
+        assert!(!stripped.contains("bad()"));
+        assert!(!stripped.contains("more()"));
+        assert!(stripped.contains("<header>Keep header</header>"));
+        assert!(stripped.contains("<p>Body</p>"));
     }
 }

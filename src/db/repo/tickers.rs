@@ -68,6 +68,10 @@ impl Db {
                 "DELETE FROM eps_estimate_snapshots WHERE symbol = ?1",
                 params![symbol],
             )?;
+            tx.execute(
+                "DELETE FROM ticker_snapshots WHERE symbol = ?1",
+                params![symbol],
+            )?;
             tx.commit()?;
             Ok(true)
         })

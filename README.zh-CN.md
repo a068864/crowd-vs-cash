@@ -49,7 +49,7 @@
 * **`suspect`** — 数据看着不太对劲（比如维基百科链接失效，或 IPO 当天的内部人卖出）；会直接说明原因。
 * **`missing`** — 暂无数据或未配置（比如未能解析 SEC CIK，或尚未关联预测市场）。
 
-当你之后再次查看同一只股票时，`cvc` 会自动标出**自上次扫描以来发生了哪些变化**。
+当你改天再次查看同一只股票时，`cvc` 会自动标出**自上次扫描以来发生了哪些变化**——你也可以随时通过 `cvc diff` 或 `cvc scan --diff` 离线查询每日快照变动。
 
 ---
 
@@ -129,7 +129,8 @@ CLI 新闻区块（`analyze` 与 `macro`）统一采用去重后的标准格式�
 | 命令 | 用途 |
 |---|---|
 | `cvc analyze <SYMBOL>` | 获取并展示某只美股的完整逆向研究档案 |
-| `cvc scan` | 按客观指标对本地缓存的自选股进行排序 |
+| `cvc scan` | 按客观指标对本地缓存的自选股进行排序（可选 `--diff` 快照变动分诊） |
+| `cvc diff <SYMBOL>` | 离线对比个股最新每日快照与历史基线的变动 |
 | `cvc macro` | 查看美国宏观预测市场赔率、CFTC COT 持仓、FRED 指标及宏观头条 |
 | `cvc watch <add\|remove\|list>` | 管理本地 SQLite 自选股列表 |
 | `cvc search-markets <QUERY>` | 搜索 Polymarket 和 Kalshi 上的实时预测市场 |
@@ -173,12 +174,27 @@ cvc analyze NVDA --json
 
 * `--sort-by <METRIC>` — 排序方式（默认：`flag_count`；别名 `flag-count`）。还支持：`wiki_pct_desc`、`news_vel_desc`、`short_pct_desc`、`insider_buys_desc`、`odds_move_desc`、`analyst_buy_desc`、`analyst_buy_asc`、`pe_asc`、`fcf_yield_desc`。
 * `--limit <N>` — 最大返回行数，范围 1 到 100（默认：`25`）。
-* `--json` — 以 JSON 格式输出排序结果。
+* `--diff` — 在扫描表格前输出本地每日快照的变动分诊（配合 `--json` 时输出 `{"scan": [...], "diff": [...]}`）。
+* `--since <BASELINE>` — `--diff` 的对比基线：`last`（默认）、`7d`、`30d`（或任意 `<N>d`）或 `YYYY-MM-DD`。需配合 `--diff` 使用。
+* `--json` — 以 JSON 格式输出排序结果（启用 `--diff` 时输出 `{scan, diff}`）。
 
 ```bash
 cvc scan
+cvc scan --diff --since 7d
 cvc scan --sort-by insider_buys_desc --limit 10
 cvc scan --sort-by flag-count --json
+```
+
+#### `cvc diff <SYMBOL>`
+完全离线、只读地将某只股票的最新每日快照与历史基线做对比（不发起网络请求），展示新增或消除的经验标记、最新 Form 4 / 10-Q / 10-K 公告，以及达到阈值的估值、内部人净额、关注度 z-score 与预测市场赔率变动（`actionable`、`minor` 或 `unchanged`）。
+
+* `--since <BASELINE>` — 对比基线：`last`（默认）、`7d`、`30d`（或任意 `<N>d`）或 `YYYY-MM-DD`。
+* `--json` — 以 JSON 格式输出结构化快照对比报告。
+
+```bash
+cvc diff NVDA
+cvc diff NVDA --since 7d
+cvc diff NVDA --since 2026-01-01 --json
 ```
 
 #### `cvc macro`
@@ -253,7 +269,7 @@ cvc link NVDA <CONTRACT_ID> --relation bullish
 ### 维护与集成
 
 #### `cvc sync [SYMBOLS...]`
-批量刷新所有自选股（或仅限你指定的股票）的缓存数据，适合配合 cron 或定时任务使用。注意：传入尚未追踪的股票代码会将其永久加入自选股；如果只是临时刷新一次，事后请运行 `cvc watch remove <SYMBOL>`。
+批量刷新所有自选股（或仅限你指定的股票）的缓存数据，并记录当日快照（含关联预测市场报价），非常适合配合每日 cron 或定时任务为 `cvc diff` 与 `cvc scan --diff` 积累历史基线。注意：传入尚未追踪的股票代码会将其永久加入自选股；如果只是临时刷新一次，事后请运行 `cvc watch remove <SYMBOL>`。
 
 * `[SYMBOLS...]` — 可选，指定要同步的股票代码列表（省略则同步整个自选股列表）。
 * `--json` — 以 JSON 格式输出同步摘要。
@@ -290,8 +306,8 @@ cvc mcp
 
 ![Crowd vs. Cash architecture](cvc_architecture.png)
 
-* **单一确定性 Rust 二进制文件（`cvc`）：** 同时作为 CLI（`clap`）和 stdio MCP 服务端（`rmcp`，提供 7 个工具，日志走 `stderr`）。
-* **本地 SQLite WAL 数据库：** 位于 `~/.crowd-vs-cash/data.db`，采用 `STRICT` 表、带 TTL 的 HTTP 缓存（包含 FINRA 节假日负缓存）、Finnhub API 配额账本，以及用于纵向对比（`changes_since_last_scan`）的 `dossier_snapshots`。
+* **单一确定性 Rust 二进制文件（`cvc`）：** 同时作为 CLI（`clap`）和 stdio MCP 服务端（`rmcp`，提供 9 个工具，包含 `get_ticker_diff` 与 `get_watchlist_diff`，日志走 `stderr`）。
+* **本地 SQLite WAL 数据库：** 位于 `~/.crowd-vs-cash/data.db`，采用 `STRICT` 表、带 TTL 的 HTTP 缓存（包含 FINRA 节假日负缓存）、Finnhub API 配额账本，以及基于内容哈希的每日快照表 `ticker_snapshots`（支撑 `changes_since_last_scan`、`cvc diff` 与 `cvc scan --diff`）。
 * **对 LLM 友好的 Schema（`cvc.ticker_dossier`）：** 每个字段均带有 `#[schemars(description = ...)]` 说明；统一 `0..100` 标度且受样本量保护的可空分位数；估值倍数与 5 年分位数；90 天去重新闻增速；ApeWisdom 散户讨论；经发行人校验的 Form 4 分类（独立拆出 `10%-owner` 与 `10b5-1`）；列式 `CompactTable` 数组（`columns` + `rows`）；以及末尾去除 HTML 和 URL、带 `H#` 编号的 `untrusted_text` 区块。
 * **Agent 指导文件：** `skills/contrarian-scan/SKILL.md`（分析工作流）与 `rules/AGENTS.md`（数据完整性护栏）。
 
