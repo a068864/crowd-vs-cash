@@ -5,7 +5,9 @@ use clap::{Args, Parser, Subcommand};
 use crate::cli_output as output;
 use crate::cli_style::Theme;
 use crate::error::CvcError;
-use crate::service::{CvcService, MacroRegimeOptions, MacroSection, MarketSearchOptions};
+use crate::service::{
+    CvcService, MacroRegimeOptions, MacroSection, MarketSearchOptions, validate_snapshot_since,
+};
 use crate::stats::MacroDiffWindow;
 
 const SORT_FIELDS: &[&str] = &[
@@ -37,7 +39,13 @@ impl Cli {
     /// Validate values before opening the database or making network requests.
     pub fn validate(&self) -> crate::error::Result<()> {
         match &self.command {
-            Commands::Scan { sort_by, limit, .. } => {
+            Commands::Scan {
+                sort_by,
+                limit,
+                diff,
+                since,
+                ..
+            } => {
                 let sort_by = normalize_sort(sort_by);
                 if !SORT_FIELDS.contains(&sort_by.as_str()) {
                     return Err(CvcError::InvalidArg(format!(
@@ -46,6 +54,12 @@ impl Cli {
                     )));
                 }
                 validate_limit("scan", *limit, 100)?;
+                if *diff {
+                    validate_snapshot_since(Some(since))?;
+                }
+            }
+            Commands::Diff { since, .. } => {
+                validate_snapshot_since(Some(since))?;
             }
             Commands::SearchMarkets {
                 venue,
@@ -219,6 +233,21 @@ pub enum Commands {
         #[arg(long, default_value_t = 25, value_name = "N")]
         limit: usize,
         /// Print structured rows for scripts
+        #[arg(long)]
+        json: bool,
+        /// Print stored snapshot changes before the scan table
+        #[arg(long)]
+        diff: bool,
+        /// Baseline for --diff: last, 7d, 30d, or YYYY-MM-DD
+        #[arg(long, default_value = "last", requires = "diff")]
+        since: String,
+    },
+
+    /// Compare the latest stored snapshot with a prior trading day or lookback baseline
+    Diff {
+        symbol: String,
+        #[arg(long, default_value = "last")]
+        since: String,
         #[arg(long)]
         json: bool,
     },
@@ -396,13 +425,46 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             sort_by,
             limit,
             json,
+            diff,
+            since,
         } => {
             let sort_by = normalize_sort(&sort_by);
             let rows = service.scan_watchlist(&sort_by, limit).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&rows)?);
+            let diff_reports = if diff {
+                Some(service.get_watchlist_diff(Some(&since)).await?)
             } else {
+                None
+            };
+            if json {
+                if let Some(reports) = diff_reports {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "scan": rows,
+                            "diff": reports,
+                        }))?
+                    );
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                }
+            } else {
+                if let Some(reports) = &diff_reports {
+                    print!("{}", output::render_watchlist_diff(reports, &theme));
+                }
                 print!("{}", output::render_scan(&rows, &sort_by, &theme));
+            }
+            Ok(())
+        }
+        Commands::Diff {
+            symbol,
+            since,
+            json,
+        } => {
+            let report = service.get_ticker_diff(&symbol, Some(&since)).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", output::render_snapshot_diff_report(&report, &theme));
             }
             Ok(())
         }
@@ -640,6 +702,9 @@ mod tests {
             "--limit",
             "7",
             "--json",
+            "--diff",
+            "--since",
+            "7d",
         ])
         .unwrap();
         cli.validate().unwrap();
@@ -648,13 +713,41 @@ mod tests {
                 sort_by,
                 limit,
                 json,
+                diff,
+                since,
             } => {
                 assert_eq!(sort_by, "analyst_buy_asc");
                 assert_eq!(limit, 7);
                 assert!(json);
+                assert!(diff);
+                assert_eq!(since, "7d");
             }
             _ => panic!("expected scan command"),
         }
+    }
+
+    #[test]
+    fn parses_single_ticker_snapshot_diff() {
+        let cli = Cli::try_parse_from(["cvc", "diff", "nvda", "--since", "2026-01-01", "--json"])
+            .unwrap();
+        cli.validate().unwrap();
+        match cli.command {
+            Commands::Diff {
+                symbol,
+                since,
+                json,
+            } => {
+                assert_eq!(symbol, "nvda");
+                assert_eq!(since, "2026-01-01");
+                assert!(json);
+            }
+            _ => panic!("expected diff command"),
+        }
+
+        let bad_diff = Cli::try_parse_from(["cvc", "diff", "nvda", "--since", "bad"]).unwrap();
+        assert!(bad_diff.validate().is_err());
+        let bad_scan = Cli::try_parse_from(["cvc", "scan", "--diff", "--since", "0d"]).unwrap();
+        assert!(bad_scan.validate().is_err());
     }
 
     #[test]

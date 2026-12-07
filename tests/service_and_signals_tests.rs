@@ -667,6 +667,7 @@ fn append_empirical_flags_covers_news_chatter_valuation_and_eps_matrix() {
         mentions_24h_ago: Some(20),
         upvotes_24h: Some(200),
         percentile_90d: Some(70.0),
+        mentions_log_mad_z: Some(1.5),
     };
 
     let rich_val = ValuationStats {
@@ -1026,6 +1027,7 @@ fn fred_52w_percentile_enforces_calendar_span_and_flags_prevent_contradictions()
         mentions_24h_ago: Some(0),
         upvotes_24h: Some(2),
         percentile_90d: Some(98.33),
+        mentions_log_mad_z: None,
     };
     let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
         valuation: Some(&val),

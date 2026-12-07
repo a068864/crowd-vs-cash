@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::repo::RetailChatterRecord;
 
-use super::{MetricStatus, RETAIL_CHATTER_MIN_SAMPLE_DAYS, empirical_percentile};
+use super::{
+    MetricStatus, RETAIL_CHATTER_MIN_SAMPLE_DAYS, empirical_percentile, log_mad_z, round2,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
@@ -54,6 +56,11 @@ pub struct RetailChatterStats {
         description = "Guarded 90-day empirical percentile (0..100) of mentions_24h; null when sample_days < 30."
     )]
     pub percentile_90d: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Robust log1p median-absolute-deviation z-score of the latest 24h mentions against the trailing 90-day window."
+    )]
+    pub mentions_log_mad_z: Option<f64>,
 }
 
 /// Computes ApeWisdom retail chatter statistics with guarded 90-day empirical percentile.
@@ -93,6 +100,7 @@ pub fn compute_retail_chatter_stats(
                 mentions_24h_ago: None,
                 upvotes_24h: None,
                 percentile_90d: None,
+                mentions_log_mad_z: None,
             }
         } else {
             RetailChatterStats {
@@ -107,6 +115,7 @@ pub fn compute_retail_chatter_stats(
                 mentions_24h_ago: None,
                 upvotes_24h: None,
                 percentile_90d: None,
+                mentions_log_mad_z: None,
             }
         };
     };
@@ -129,6 +138,16 @@ pub fn compute_retail_chatter_stats(
         })
         .collect();
     let has_any_mentions = mentions_series.iter().any(|&m| m > 0.0);
+    let latest_mentions = by_date
+        .get(&latest_date)
+        .and_then(|row| row.mentions_24h)
+        .unwrap_or(0)
+        .max(0) as f64;
+    let mentions_log_mad_z = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_any_mentions {
+        log_mad_z(&mentions_series, latest_mentions).map(round2)
+    } else {
+        None
+    };
 
     if let Some(latest) = by_date.get(&latest_date) {
         let percentile_90d = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_any_mentions {
@@ -161,6 +180,7 @@ pub fn compute_retail_chatter_stats(
             mentions_24h_ago: latest.mentions_24h_ago,
             upvotes_24h: latest.upvotes_24h,
             percentile_90d,
+            mentions_log_mad_z,
         }
     } else {
         let percentile_90d = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_any_mentions {
@@ -193,6 +213,7 @@ pub fn compute_retail_chatter_stats(
             mentions_24h_ago: None,
             upvotes_24h: None,
             percentile_90d,
+            mentions_log_mad_z,
         }
     }
 }

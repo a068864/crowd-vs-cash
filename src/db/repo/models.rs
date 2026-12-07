@@ -246,10 +246,13 @@ pub struct TextEvidenceRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DossierSnapshotRecord {
+pub struct TickerSnapshotRecord {
     pub id: i64,
     pub symbol: String,
-    pub scanned_at_utc: String,
-    pub schema_version: String,
-    pub snapshot_json: String,
+    pub snapshot_date: String,
+    pub captured_at: String,
+    pub schema_version: i64,
+    pub active_flags_json: String,
+    pub metrics_json: String,
+    pub fingerprint: String,
 }

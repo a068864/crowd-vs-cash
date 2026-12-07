@@ -1,4 +1,5 @@
 mod attention;
+mod diff;
 mod eps_revisions;
 mod flags;
 mod fundamentals;
@@ -18,10 +19,14 @@ pub use attention::{
     WikiSpikeContext, WikiStats, apply_wiki_spike_filter, compute_wiki_stats,
     detect_financial_co_movement, verify_wiki_slug,
 };
+pub use diff::{
+    DiffSeverity, DiffThresholds, MetricMove, MetricMoveKind, PrimaryEventChange, SnapshotDiff,
+    SnapshotDiffReport, SnapshotDiffStatus, diff_snapshots, diff_snapshots_with_thresholds,
+};
 pub use eps_revisions::{EpsRevisionStats, compute_eps_revision_stats};
 pub use flags::{
-    DossierSnapshot, EmpiricalFlagInputs, MacroRegimeSynthesis, ScanChanges, compute_scan_changes,
-    diff_snapshots, evaluate_empirical_flags, evaluate_macro_regime_synthesis,
+    EmpiricalFlagInputs, MacroRegimeSynthesis, evaluate_empirical_flags,
+    evaluate_macro_regime_synthesis,
 };
 pub use fundamentals::{
     AnalystRatingStats, EarningsStats, MarketQuoteStats, RecentFilingsStats, SecFundamentalsStats,
@@ -42,7 +47,9 @@ pub use markets::{
     compute_implied_fed_path, compute_implied_fed_path_as_of, compute_prediction_markets_stats,
     merge_cross_venue_macro_markets,
 };
-pub use math::{empirical_percentile, mean, median, rolling_dated_means, round2, round4};
+pub use math::{
+    empirical_percentile, log_mad_z, mean, median, rolling_dated_means, round2, round4,
+};
 pub use news_velocity::{
     EventBreakdown3d, MacroNarrativeSurge, MacroNewsVelocityStats, NewsVelocityStats,
     classify_headline_event_type, compute_macro_news_velocity, compute_news_velocity_stats,

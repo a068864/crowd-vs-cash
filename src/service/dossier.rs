@@ -1,28 +1,30 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
 use serde_json::json;
 
 use crate::db::repo::{TextEvidenceRecord, TickerRecord};
 use crate::error::{CvcError, Result, SourceErrorRecord};
 use crate::sources::{clean_snippet, headline_matches_ticker};
 use crate::stats::{
-    AnalystRatingStats, CompactTable, DossierSnapshot, EarningsStats, EmpiricalFlagInputs,
-    EpsRevisionStats, FinraShortStats, InsiderStats, LinkedMarketStats, MarketQuoteStats,
-    MetricStatus, NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats,
-    RetailChatterStats, STORY_CLUSTER_CONTAINMENT_THRESHOLD, STORY_CLUSTER_JACCARD_THRESHOLD,
-    STORY_CLUSTER_MIN_TOKENS, STORY_CLUSTER_WINDOW_SECS, SecFundamentalsStats, ValuationStats,
-    WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter, compute_analyst_rating_stats,
-    compute_earnings_stats, compute_eps_revision_stats, compute_finra_short_stats,
-    compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
-    compute_quote_stats, compute_retail_chatter_stats, compute_sec_fundamentals_stats,
-    compute_valuation_stats, compute_wiki_stats, detect_financial_co_movement, diff_snapshots,
-    evaluate_empirical_flags, extract_publisher_name,
+    AnalystRatingStats, CompactTable, EarningsStats, EmpiricalFlagInputs, EpsRevisionStats,
+    FinraShortStats, InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricStatus,
+    NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats, RetailChatterStats,
+    STORY_CLUSTER_CONTAINMENT_THRESHOLD, STORY_CLUSTER_JACCARD_THRESHOLD, STORY_CLUSTER_MIN_TOKENS,
+    STORY_CLUSTER_WINDOW_SECS, SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport,
+    SnapshotDiffStatus, ValuationStats, WikiStats, apply_insider_sync_meta,
+    apply_wiki_spike_filter, compute_analyst_rating_stats, compute_earnings_stats,
+    compute_eps_revision_stats, compute_finra_short_stats, compute_insider_stats,
+    compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
+    compute_retail_chatter_stats, compute_sec_fundamentals_stats, compute_valuation_stats,
+    compute_wiki_stats, detect_financial_co_movement, diff_snapshots, evaluate_empirical_flags,
+    extract_publisher_name,
 };
 
 use super::{
-    AttentionDimension, CvcService, MarketContext, NarrativeDimension, TICKER_DOSSIER_SCHEMA,
-    TickerDossier, UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistScanRow, normalize_symbol,
+    AttentionDimension, CvcService, MarketContext, NarrativeDimension, SnapshotMetrics,
+    TICKER_DOSSIER_SCHEMA, TickerDossier, TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY,
+    UntrustedTextBlock, WatchlistScanRow, normalize_symbol,
 };
 
 impl CvcService {
@@ -47,6 +49,79 @@ impl CvcService {
 
         self.build_ticker_dossier_with_links(&ticker, true, force_refresh, errors)
             .await
+    }
+
+    pub async fn get_ticker_diff(
+        &self,
+        raw_symbol: &str,
+        since: Option<&str>,
+    ) -> Result<SnapshotDiffReport> {
+        let symbol = normalize_symbol(raw_symbol)?;
+        let (since, baseline) = parse_snapshot_since(since)?;
+        let Some(current_record) = self.db.get_latest_snapshot(&symbol).await? else {
+            return Ok(SnapshotDiffReport {
+                symbol,
+                since,
+                status: SnapshotDiffStatus::NoSnapshots,
+                current_snapshot_date: None,
+                baseline_snapshot_date: None,
+                diff: None,
+            });
+        };
+        let current = TickerSnapshot::from_record(current_record)?;
+        let current_date = NaiveDate::parse_from_str(&current.snapshot_date, "%Y-%m-%d")
+            .map_err(|_| CvcError::InvalidArg("stored snapshot has an invalid date".to_string()))?;
+        let previous_record = match baseline {
+            SnapshotSince::Last => {
+                self.db
+                    .get_previous_snapshot(&symbol, &current.snapshot_date)
+                    .await?
+            }
+            SnapshotSince::Days(days) => {
+                if let Some(target_date) = current_date.checked_sub_days(Days::new(days)) {
+                    let target = target_date.format("%Y-%m-%d").to_string();
+                    self.db.get_snapshot_on_or_before(&symbol, &target).await?
+                } else {
+                    None
+                }
+            }
+            SnapshotSince::Date(date) if date >= current_date => None,
+            SnapshotSince::Date(date) => {
+                let target = date.format("%Y-%m-%d").to_string();
+                self.db.get_snapshot_on_or_before(&symbol, &target).await?
+            }
+        };
+        let Some(previous_record) = previous_record else {
+            return Ok(SnapshotDiffReport {
+                symbol,
+                since,
+                status: SnapshotDiffStatus::NoBaseline,
+                current_snapshot_date: Some(current.snapshot_date),
+                baseline_snapshot_date: None,
+                diff: None,
+            });
+        };
+        let previous = TickerSnapshot::from_record(previous_record)?;
+        let baseline_snapshot_date = previous.snapshot_date.clone();
+        let diff = diff_snapshots(&previous, &current);
+        Ok(SnapshotDiffReport {
+            symbol,
+            since,
+            status: SnapshotDiffStatus::Ready,
+            current_snapshot_date: Some(current.snapshot_date),
+            baseline_snapshot_date: Some(baseline_snapshot_date),
+            diff: Some(diff),
+        })
+    }
+
+    pub async fn get_watchlist_diff(&self, since: Option<&str>) -> Result<Vec<SnapshotDiffReport>> {
+        parse_snapshot_since(since)?;
+        let tickers = self.list_watchlist().await?;
+        let mut reports = Vec::with_capacity(tickers.len());
+        for ticker in tickers {
+            reports.push(self.get_ticker_diff(&ticker.symbol, since).await?);
+        }
+        Ok(reports)
     }
 
     pub async fn scan_watchlist(
@@ -332,6 +407,33 @@ impl CvcService {
         })
     }
 
+    async fn capture_ticker_snapshot(
+        &self,
+        ticker: &TickerRecord,
+        state: &ComputedTickerState,
+        captured_at: &str,
+    ) -> Result<Option<SnapshotDiff>> {
+        let snapshot_date = captured_at.get(..10).unwrap_or(captured_at).to_string();
+        let current = TickerSnapshot::new(
+            ticker.symbol.clone(),
+            snapshot_date,
+            captured_at.to_string(),
+            state.empirical_flags.iter().cloned().collect(),
+            build_snapshot_metrics(state),
+        );
+        let previous = self
+            .db
+            .get_previous_snapshot(&ticker.symbol, &current.snapshot_date)
+            .await?
+            .map(TickerSnapshot::from_record)
+            .transpose()?;
+        let diff = previous
+            .as_ref()
+            .map(|previous| diff_snapshots(previous, &current));
+        self.db.upsert_snapshot(&current.to_record()).await?;
+        Ok(diff)
+    }
+
     pub async fn build_ticker_dossier(
         &self,
         ticker: &TickerRecord,
@@ -358,6 +460,9 @@ impl CvcService {
                 &mut errors,
                 None,
             )
+            .await?;
+        let changes_since_last_scan = self
+            .capture_ticker_snapshot(ticker, &st, &as_of_utc)
             .await?;
 
         // Dimension 2 (metadata) + Untrusted Text block (placed last)
@@ -404,62 +509,6 @@ impl CvcService {
             headlines: headlines_table,
         };
 
-        let mut linked_prob_map = BTreeMap::new();
-        for m in &st.linked_market_rows {
-            if let Some(p) = m.yes_prob_pct {
-                linked_prob_map.insert(format!("{}:{}", m.venue, m.external_id), p);
-            }
-        }
-        let curr_snapshot = DossierSnapshot {
-            scanned_at_utc: as_of_utc.clone(),
-            empirical_flags: st.empirical_flags.clone(),
-            quote_price_usd: st.quote.price_usd,
-            wiki_percentile_90d: st.wiki.percentile_90d,
-            wiki_ratio_7d_to_90d_median: st.wiki.ratio_7d_to_90d_median,
-            finra_short_percentile_90d: st.short_volume.percentile_90d,
-            finra_short_10d_avg_pct: st.short_volume.avg_10d_short_pct,
-            insider_discretionary_buys_usd: Some(st.insiders.discretionary_buys.total_usd),
-            insider_discretionary_buyers: Some(st.insiders.discretionary_buys.distinct_insiders),
-            insider_other_sells_usd: Some(st.insiders.other_sells.total_usd),
-            insider_plan_10b5_1_sells_usd: Some(st.insiders.plan_10b5_1_sells.total_usd),
-            analyst_buy_pct: st.analyst_ratings.buy_pct,
-            news_velocity_pctl_90d: st.news_velocity.percentile_90d,
-            pe_ttm: st.valuation.pe_ttm,
-            fcf_yield_pct: st.valuation.fcf_yield_pct,
-            retail_chatter_rank: st.retail_chatter.rank,
-            linked_market_yes_prob_pct: linked_prob_map,
-        };
-
-        let (changes_since_last_scan, should_persist) =
-            match self.db.get_latest_dossier_snapshot(&ticker.symbol).await? {
-                Some(prev_rec) => {
-                    match serde_json::from_str::<DossierSnapshot>(&prev_rec.snapshot_json).ok() {
-                        Some(prev_snap) => {
-                            let (diff, baseline_changed) =
-                                diff_snapshots(&prev_snap, &curr_snapshot);
-                            let persist = !diff.unchanged || baseline_changed;
-                            (Some(diff), persist)
-                        }
-                        None => (None, true),
-                    }
-                }
-                None => (None, true),
-            };
-        if should_persist
-            && let Ok(snap_json) = serde_json::to_string(&curr_snapshot)
-            && let Err(e) = self
-                .db
-                .insert_dossier_snapshot(
-                    &ticker.symbol,
-                    &as_of_utc,
-                    TICKER_DOSSIER_SCHEMA,
-                    &snap_json,
-                )
-                .await
-        {
-            tracing::warn!(symbol = %ticker.symbol, error = %e, "failed persisting dossier snapshot");
-        }
-
         Ok(TickerDossier {
             schema: TICKER_DOSSIER_SCHEMA.to_string(),
             symbol: ticker.symbol.clone(),
@@ -492,16 +541,89 @@ impl CvcService {
     }
 }
 
+enum SnapshotSince {
+    Last,
+    Days(u64),
+    Date(NaiveDate),
+}
+
+pub fn validate_snapshot_since(raw: Option<&str>) -> Result<()> {
+    parse_snapshot_since(raw).map(|_| ())
+}
+
+fn parse_snapshot_since(raw: Option<&str>) -> Result<(String, SnapshotSince)> {
+    let raw = raw.unwrap_or("last").trim();
+    if raw.eq_ignore_ascii_case("last") {
+        return Ok(("last".to_string(), SnapshotSince::Last));
+    }
+    if let Some(days) = raw.strip_suffix('d').or_else(|| raw.strip_suffix('D')) {
+        let days = days
+            .parse::<u64>()
+            .ok()
+            .filter(|days| *days > 0)
+            .ok_or_else(|| {
+                CvcError::InvalidArg(format!(
+                    "invalid since '{raw}'; expected last, 7d, 30d, or YYYY-MM-DD"
+                ))
+            })?;
+        return Ok((format!("{days}d"), SnapshotSince::Days(days)));
+    }
+    let date = NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
+        CvcError::InvalidArg(format!(
+            "invalid since '{raw}'; expected last, 7d, 30d, or YYYY-MM-DD"
+        ))
+    })?;
+    Ok((raw.to_string(), SnapshotSince::Date(date)))
+}
+
+fn build_snapshot_metrics(state: &ComputedTickerState) -> SnapshotMetrics {
+    let prediction_probabilities = state
+        .linked_market_rows
+        .iter()
+        .filter_map(|market| {
+            market
+                .yes_prob_pct
+                .filter(|value| value.is_finite())
+                .map(|value| {
+                    (
+                        format!("{}:{}", market.venue, market.external_id),
+                        if value == 0.0 { 0.0 } else { value },
+                    )
+                })
+        })
+        .collect();
+    SnapshotMetrics {
+        pe_ttm: state.valuation.pe_ttm,
+        ev_ebitda: state.valuation.ev_ebitda,
+        fcf_yield_pct: state.valuation.fcf_yield_pct,
+        operating_margin_ttm_pct: state.valuation.operating_margin_ttm_pct,
+        net_cash_pct_mcap: state.valuation.net_cash_pct_mcap,
+        yoy_revenue_growth_pct: state.sec_fundamentals.yoy_revenue_growth_pct,
+        insider_net_30d_usd: state.insiders.net_30d_usd,
+        latest_form4_accession: state.insiders.latest_accession_no.clone(),
+        latest_10q_accession: state.recent_filings.latest_10q_accession.clone(),
+        latest_10k_accession: state.recent_filings.latest_10k_accession.clone(),
+        attention_z_score: state.wiki.log_mad_z,
+        retail_chatter_z_score: state.retail_chatter.mentions_log_mad_z,
+        news_velocity_z_score: state.news_velocity.log_mad_z,
+        prediction_probabilities,
+    }
+}
+
 fn build_recent_filings_stats(rows: Vec<TextEvidenceRecord>) -> RecentFilingsStats {
     if rows.is_empty() {
         return RecentFilingsStats {
             status: MetricStatus::Missing,
             reason: Some("no recent material SEC filings cached".to_string()),
             as_of: None,
+            latest_10q_accession: None,
+            latest_10k_accession: None,
             items: None,
         };
     }
 
+    let latest_10q_accession = latest_filing_identifier(&rows, "10-Q");
+    let latest_10k_accession = latest_filing_identifier(&rows, "10-K");
     let mut table_rows = Vec::with_capacity(rows.len());
     let mut latest_date: Option<String> = None;
     for r in rows {
@@ -522,8 +644,21 @@ fn build_recent_filings_stats(rows: Vec<TextEvidenceRecord>) -> RecentFilingsSta
         status: MetricStatus::Ok,
         reason: None,
         as_of: latest_date,
+        latest_10q_accession,
+        latest_10k_accession,
         items: Some(CompactTable::new(&["date", "summary", "url"], table_rows)),
     }
+}
+
+fn latest_filing_identifier(rows: &[TextEvidenceRecord], form: &str) -> Option<String> {
+    rows.iter()
+        .filter(|row| row.source == "sec_filing")
+        .find(|row| {
+            row.title_or_text
+                .get(..form.len())
+                .is_some_and(|prefix| prefix == form)
+        })
+        .map(|row| row.id.clone())
 }
 
 /// Deterministically strips HTML and inline URLs from text, groups retained articles into story

@@ -1,8 +1,10 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use chrono::{Duration, NaiveDate};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::db::repo::MacroSeriesObservationRecord;
+use crate::db::repo::{MacroSeriesObservationRecord, TickerSnapshotRecord};
 use crate::error::SourceErrorRecord;
 use crate::sources::fred::FredSeriesSpec;
 use crate::sources::polymarket::PredictionMarketCandidate;
@@ -11,8 +13,8 @@ use crate::stats::{
     EarningsStats, EpsRevisionStats, FinraShortStats, ImpliedFedMeetingPath, InsiderStats,
     MacroCatalystDate, MacroDiffWindow, MacroHistoricalDiff, MacroNewsVelocityStats,
     MacroRegimeSynthesis, MarketQuoteStats, MetricStatus, NewsVelocityStats,
-    PredictionMarketsStats, RecentFilingsStats, RetailChatterStats, ScanChanges,
-    SecFundamentalsStats, ValuationStats, WikiStats, YieldCurveState, empirical_percentile, round4,
+    PredictionMarketsStats, RecentFilingsStats, RetailChatterStats, SecFundamentalsStats,
+    SnapshotDiff, ValuationStats, WikiStats, YieldCurveState, empirical_percentile, round4,
 };
 
 pub const TICKER_DOSSIER_SCHEMA: &str = "cvc.ticker_dossier";
@@ -147,7 +149,7 @@ pub struct TickerDossier {
     #[schemars(
         description = "Longitudinal diff against the previous SQLite snapshot for this ticker; omitted on the first scan."
     )]
-    pub changes_since_last_scan: Option<ScanChanges>,
+    pub changes_since_last_scan: Option<SnapshotDiff>,
     #[schemars(
         description = "Dimension 1: Retail and news attention velocity (Wikipedia, news_velocity, retail_chatter)."
     )]
@@ -178,6 +180,131 @@ pub struct TickerDossier {
         description = "ALWAYS LAST: Clearly labeled untrusted external text (headlines H1..), HTML and inline URLs stripped from text, deduplicated, with separate optional source URLs."
     )]
     pub untrusted_text: UntrustedTextBlock,
+}
+
+pub const TICKER_SNAPSHOT_SCHEMA_VERSION: i64 = 1;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SnapshotMetrics {
+    pub pe_ttm: Option<f64>,
+    pub ev_ebitda: Option<f64>,
+    pub fcf_yield_pct: Option<f64>,
+    pub operating_margin_ttm_pct: Option<f64>,
+    pub net_cash_pct_mcap: Option<f64>,
+    pub yoy_revenue_growth_pct: Option<f64>,
+    pub insider_net_30d_usd: Option<f64>,
+    pub latest_form4_accession: Option<String>,
+    pub latest_10q_accession: Option<String>,
+    pub latest_10k_accession: Option<String>,
+    pub attention_z_score: Option<f64>,
+    pub retail_chatter_z_score: Option<f64>,
+    pub news_velocity_z_score: Option<f64>,
+    pub prediction_probabilities: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TickerSnapshot {
+    pub symbol: String,
+    pub snapshot_date: String,
+    pub captured_at: String,
+    pub schema_version: i64,
+    pub active_flags: BTreeSet<String>,
+    pub metrics: SnapshotMetrics,
+    pub fingerprint: String,
+}
+
+impl TickerSnapshot {
+    pub fn new(
+        symbol: String,
+        snapshot_date: String,
+        captured_at: String,
+        active_flags: BTreeSet<String>,
+        metrics: SnapshotMetrics,
+    ) -> Self {
+        let mut snapshot = Self {
+            symbol,
+            snapshot_date,
+            captured_at,
+            schema_version: TICKER_SNAPSHOT_SCHEMA_VERSION,
+            active_flags,
+            metrics,
+            fingerprint: String::new(),
+        };
+        let (_, _, fingerprint) = snapshot.canonical_parts();
+        snapshot.fingerprint = fingerprint;
+        snapshot
+    }
+
+    pub fn to_record(&self) -> TickerSnapshotRecord {
+        let (active_flags_json, metrics_json, fingerprint) = self.canonical_parts();
+        TickerSnapshotRecord {
+            id: 0,
+            symbol: self.symbol.clone(),
+            snapshot_date: self.snapshot_date.clone(),
+            captured_at: self.captured_at.clone(),
+            schema_version: self.schema_version,
+            active_flags_json,
+            metrics_json,
+            fingerprint,
+        }
+    }
+
+    pub fn from_record(record: TickerSnapshotRecord) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            symbol: record.symbol,
+            snapshot_date: record.snapshot_date,
+            captured_at: record.captured_at,
+            schema_version: record.schema_version,
+            active_flags: serde_json::from_str(&record.active_flags_json)?,
+            metrics: serde_json::from_str(&record.metrics_json)?,
+            fingerprint: record.fingerprint,
+        })
+    }
+
+    pub fn canonical_parts(&self) -> (String, String, String) {
+        let metrics = self.metrics.normalized();
+        let active_flags_json = serde_json::to_string(&self.active_flags)
+            .expect("serializing a string set cannot fail");
+        let metrics_json = serde_json::to_string(&metrics)
+            .expect("serializing normalized snapshot metrics cannot fail");
+        let canonical =
+            format!("{{\"active_flags\":{active_flags_json},\"metrics\":{metrics_json}}}");
+        let fingerprint = blake3::hash(canonical.as_bytes()).to_hex().to_string();
+        (active_flags_json, metrics_json, fingerprint)
+    }
+}
+
+impl SnapshotMetrics {
+    fn normalized(&self) -> Self {
+        Self {
+            pe_ttm: normalize_float(self.pe_ttm),
+            ev_ebitda: normalize_float(self.ev_ebitda),
+            fcf_yield_pct: normalize_float(self.fcf_yield_pct),
+            operating_margin_ttm_pct: normalize_float(self.operating_margin_ttm_pct),
+            net_cash_pct_mcap: normalize_float(self.net_cash_pct_mcap),
+            yoy_revenue_growth_pct: normalize_float(self.yoy_revenue_growth_pct),
+            insider_net_30d_usd: normalize_float(self.insider_net_30d_usd),
+            latest_form4_accession: self.latest_form4_accession.clone(),
+            latest_10q_accession: self.latest_10q_accession.clone(),
+            latest_10k_accession: self.latest_10k_accession.clone(),
+            attention_z_score: normalize_float(self.attention_z_score),
+            retail_chatter_z_score: normalize_float(self.retail_chatter_z_score),
+            news_velocity_z_score: normalize_float(self.news_velocity_z_score),
+            prediction_probabilities: self
+                .prediction_probabilities
+                .iter()
+                .filter_map(|(key, value)| {
+                    normalize_float(Some(*value)).map(|value| (key.clone(), value))
+                })
+                .collect(),
+        }
+    }
+}
+
+fn normalize_float(value: Option<f64>) -> Option<f64> {
+    value
+        .filter(|value| value.is_finite())
+        .map(|value| if value == 0.0 { 0.0 } else { value })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

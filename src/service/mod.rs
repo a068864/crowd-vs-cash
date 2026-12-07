@@ -11,16 +11,16 @@ use crate::db::repo::TickerRecord;
 use crate::error::{CvcError, Result};
 use crate::sources::{SourceClients, edgar, wikipedia};
 
-pub use dossier::build_untrusted_text_table;
+pub use dossier::{build_untrusted_text_table, validate_snapshot_since};
 pub use markets::{
     MarketSearchOptions, filter_macro_market_candidates, rank_and_dedupe_candidates,
     rank_and_dedupe_candidates_by,
 };
 pub use models::{
     AttentionDimension, EvidenceItem, FredSeriesSummary, MacroRegimeOptions, MacroRegimeReport,
-    MacroSection, MarketContext, NarrativeDimension, SyncStatusReport, TICKER_DOSSIER_SCHEMA,
-    TickerDossier, UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistScanRow,
-    summarize_fred_series,
+    MacroSection, MarketContext, NarrativeDimension, SnapshotMetrics, SyncStatusReport,
+    TICKER_DOSSIER_SCHEMA, TickerDossier, TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY,
+    UntrustedTextBlock, WatchlistScanRow, summarize_fred_series,
 };
 
 #[derive(Clone)]

@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::db::repo::{DailyMetricRow, MarketQuoteRecord, WikiSpikeAuditRecord};
 
 use super::{
-    MetricStatus, NewsVelocityStats, WIKI_MIN_SAMPLE_DAYS, empirical_percentile, mean, median,
-    rolling_dated_means, round2,
+    MetricStatus, NewsVelocityStats, WIKI_MIN_SAMPLE_DAYS, empirical_percentile, log_mad_z, mean,
+    median, rolling_dated_means, round2,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -68,6 +68,11 @@ pub struct WikiStats {
         description = "Empirical 90-day mid-rank percentile (0..100 scale) of trailing 7-day average views; null when sample_days < 30 or slug_verified is false."
     )]
     pub percentile_90d: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Robust log1p median-absolute-deviation z-score of the latest 7-day average against trailing 7-day windows."
+    )]
+    pub log_mad_z: Option<f64>,
     #[schemars(description = "Number of daily Wikipedia observations in the 90-day window.")]
     pub sample_days: usize,
 }
@@ -225,6 +230,7 @@ pub fn compute_wiki_stats(
             median_90d_views_per_day: None,
             ratio_7d_to_90d_median: None,
             percentile_90d: None,
+            log_mad_z: None,
             sample_days: 0,
         };
     }
@@ -281,9 +287,13 @@ pub fn compute_wiki_stats(
         (MetricStatus::Ok, None)
     };
 
-    let (ratio_7d_to_90d_median, percentile_90d) = match (status, latest_7d_avg) {
-        (MetricStatus::Ok, Some(avg)) => (ratio, empirical_percentile(&rolling_7d, avg)),
-        _ => (None, None),
+    let (ratio_7d_to_90d_median, percentile_90d, log_mad_z) = match (status, latest_7d_avg) {
+        (MetricStatus::Ok, Some(avg)) => (
+            ratio,
+            empirical_percentile(&rolling_7d, avg),
+            log_mad_z(&rolling_7d, avg).map(round2),
+        ),
+        _ => (None, None, None),
     };
 
     WikiStats {
@@ -297,6 +307,7 @@ pub fn compute_wiki_stats(
         median_90d_views_per_day: Some(round2(baseline_90d_median)),
         ratio_7d_to_90d_median,
         percentile_90d,
+        log_mad_z,
         sample_days,
     }
 }
