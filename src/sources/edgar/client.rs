@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use chrono::{Duration, Utc};
+use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 
 use crate::db::Db;
@@ -19,10 +20,10 @@ use super::filings::{
 use super::form4::{dedup_form4_transactions, normalize_cik_10, parse_form4_xml_strict};
 use super::xbrl::parse_xbrl_company_facts_json;
 use super::{
-    FilingIndexEntry, MAX_8K_SUMMARIES_PER_SYNC, MAX_EX99_1_SLICE_BYTES, MAX_FORM4_XML_FETCHES,
-    MAX_ISSUER_FORM4_FILINGS, MAX_OVERFLOW_SUBMISSION_FILES, RecentFilings, SEC_TICKERS_URL,
-    SubmissionsResp, TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_SUBMISSIONS_SECS, TTL_TICKERS_SECS,
-    TTL_XBRL_SECS, flatten_recent_filings, sec_path_filename,
+    FilingIndexEntry, LARGE_FORM4_XML_BYTES, MAX_8K_SUMMARIES_PER_SYNC, MAX_EX99_1_SLICE_BYTES,
+    MAX_FORM4_XML_FETCHES, MAX_ISSUER_FORM4_FILINGS, MAX_OVERFLOW_SUBMISSION_FILES, RecentFilings,
+    SEC_TICKERS_URL, SubmissionsResp, TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_SUBMISSIONS_SECS,
+    TTL_TICKERS_SECS, TTL_XBRL_SECS, flatten_recent_filings, sec_path_filename,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -119,6 +120,77 @@ pub struct Form4SyncData {
 /// Fetches and parses Form 4 open-market insider transactions (`P` and `S` codes) from the last 90 days
 /// with strict `<issuerCik>` gating, `filings.files` overflow pagination, per-transaction
 /// `10b5-1` footnote & negation guards, 10%-owner separation, and deterministic 8-K summaries.
+type Form4XmlCandidate = (usize, String, String, bool, String);
+
+fn form4_xml_candidates(
+    entries: &[FilingIndexEntry],
+    cutoff: &str,
+) -> (Vec<Form4XmlCandidate>, bool) {
+    let candidates: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| matches!(entry.form.as_str(), "4" | "4/A"))
+        .take_while(|(_, entry)| entry.filing_date.as_str() >= cutoff)
+        .filter_map(|(idx, entry)| {
+            let document = sec_path_filename(&entry.primary_document)?;
+            document.to_lowercase().ends_with(".xml").then(|| {
+                (
+                    idx,
+                    entry.accession_number.clone(),
+                    entry.filing_date.clone(),
+                    entry.form == "4/A",
+                    document.to_string(),
+                )
+            })
+        })
+        .collect();
+    let truncated = candidates.len() > MAX_FORM4_XML_FETCHES;
+    (
+        candidates.into_iter().take(MAX_FORM4_XML_FETCHES).collect(),
+        truncated,
+    )
+}
+
+async fn parse_form4_document(
+    xml: &str,
+    accession: &str,
+    symbol: &str,
+    target_cik: Option<&str>,
+    filing_date: &str,
+    is_amendment: bool,
+) -> Result<super::form4::Form4ParseResult> {
+    if xml.len() < LARGE_FORM4_XML_BYTES {
+        return Ok(parse_form4_xml_strict(
+            xml,
+            accession,
+            symbol,
+            target_cik,
+            filing_date,
+            is_amendment,
+        ));
+    }
+
+    let xml = xml.to_string();
+    let accession = accession.to_string();
+    let symbol = symbol.to_string();
+    let target_cik = target_cik.map(str::to_string);
+    let filing_date = filing_date.to_string();
+    tokio::task::spawn_blocking(move || {
+        parse_form4_xml_strict(
+            &xml,
+            &accession,
+            &symbol,
+            target_cik.as_deref(),
+            &filing_date,
+            is_amendment,
+        )
+    })
+    .await
+    .map_err(|e| {
+        crate::error::CvcError::source("edgar_form4", format!("Form 4 parser task failed: {e}"))
+    })
+}
+
 pub async fn fetch_form4_transactions(
     clients: &SourceClients,
     db: &Db,
@@ -192,65 +264,50 @@ pub async fn fetch_form4_transactions(
     }
 
     let mut parsed_all: Vec<InsiderTxRecord> = Vec::new();
-    let mut xml_fetches = 0usize;
     let mut matched_issuer_filings = 0usize;
     let mut skipped_non_issuer_filings = 0i64;
-    let mut truncated_by_fetch_cap = false;
-
-    for (idx, entry) in entries.iter().enumerate() {
-        let form = entry.form.as_str();
-        if form != "4" && form != "4/A" {
-            continue;
-        }
-        if entry.filing_date.as_str() < cutoff.as_str() {
-            break;
-        }
-        if matched_issuer_filings >= MAX_ISSUER_FORM4_FILINGS
-            || xml_fetches >= MAX_FORM4_XML_FETCHES
-        {
-            // Check whether additional Form 4s remain within the 95-day window
-            let has_more_in_window = entries[idx..].iter().any(|e| {
-                (e.form == "4" || e.form == "4/A") && e.filing_date.as_str() >= cutoff.as_str()
-            });
-            if has_more_in_window {
-                truncated_by_fetch_cap = true;
+    let (xml_entries, mut truncated_by_fetch_cap) = form4_xml_candidates(&entries, &cutoff);
+    let requests = stream::iter(xml_entries.into_iter().map(
+        |(idx, acc, filing_date, is_amendment, xml_doc)| {
+            let acc_nodashes = acc.replace('-', "");
+            let doc_url = format!(
+                "https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{xml_doc}"
+            );
+            let doc_cache_key = format!("sec:form4:{acc}");
+            async move {
+                let result = clients
+                    .cached_get(
+                        db,
+                        &clients.sec_http,
+                        Some(&clients.sec_limiter),
+                        FetchSpec::new(
+                            "edgar",
+                            &doc_cache_key,
+                            &doc_url,
+                            TTL_FORM4_XML_SECS,
+                            false,
+                        ),
+                        |body| Ok(body.to_string()),
+                    )
+                    .await;
+                (idx, acc, filing_date, is_amendment, result)
             }
-            break;
-        }
+        },
+    ));
+    let mut responses = requests.buffered(4);
 
-        let acc = entry.accession_number.as_str();
-        let acc_nodashes = acc.replace('-', "");
-        let Some(xml_doc) = sec_path_filename(&entry.primary_document) else {
-            continue;
-        };
-        if !xml_doc.to_lowercase().ends_with(".xml") {
-            continue;
-        }
-
-        let doc_url =
-            format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{xml_doc}");
-        let doc_cache_key = format!("sec:form4:{acc}");
-        xml_fetches += 1;
-
-        match clients
-            .cached_get(
-                db,
-                &clients.sec_http,
-                Some(&clients.sec_limiter),
-                FetchSpec::new("edgar", &doc_cache_key, &doc_url, TTL_FORM4_XML_SECS, false),
-                |body| Ok(body.to_string()),
-            )
-            .await
-        {
+    while let Some((idx, acc, filing_date, is_amendment, result)) = responses.next().await {
+        match result {
             Ok((xml, _)) => {
-                let res = parse_form4_xml_strict(
+                let res = parse_form4_document(
                     &xml,
-                    acc,
+                    &acc,
                     symbol,
                     target_cik.as_deref(),
-                    &entry.filing_date,
-                    form == "4/A",
-                );
+                    &filing_date,
+                    is_amendment,
+                )
+                .await?;
                 if res.issuer_matches {
                     matched_issuer_filings += 1;
                     parsed_all.extend(res.transactions);
@@ -259,8 +316,15 @@ pub async fn fetch_form4_transactions(
                 }
             }
             Err(e) => {
-                tracing::warn!(symbol, accession = acc, error = %e, "skipping unreadable Form 4 XML");
+                tracing::warn!(symbol, accession = %acc, error = %e, "skipping unreadable Form 4 XML");
             }
+        }
+        if matched_issuer_filings >= MAX_ISSUER_FORM4_FILINGS {
+            truncated_by_fetch_cap |= entries[idx + 1..].iter().any(|entry| {
+                matches!(entry.form.as_str(), "4" | "4/A")
+                    && entry.filing_date.as_str() >= cutoff.as_str()
+            });
+            break;
         }
     }
 
@@ -435,7 +499,7 @@ pub async fn fetch_xbrl_company_facts(
 mod ticker_lookup_tests {
     use std::collections::HashMap;
 
-    use super::lookup_sec_ticker;
+    use super::{FilingIndexEntry, MAX_FORM4_XML_FETCHES, form4_xml_candidates, lookup_sec_ticker};
 
     #[test]
     fn sec_lookup_supports_dot_and_dash_share_classes() {
@@ -456,5 +520,46 @@ mod ticker_lookup_tests {
             );
         }
         assert_eq!(lookup_sec_ticker(&entries, "MISSING"), None);
+    }
+
+    #[test]
+    fn form4_candidates_stop_at_cutoff_and_request_cap() {
+        let entry = |date: &str, form: &str| FilingIndexEntry {
+            accession_number: "0001-26-000001".to_string(),
+            filing_date: date.to_string(),
+            form: form.to_string(),
+            primary_document: "form4.xml".to_string(),
+            items: Vec::new(),
+            primary_doc_description: String::new(),
+        };
+        let mut entries = vec![entry("2026-01-01", "8-K")];
+        entries.extend((0..=MAX_FORM4_XML_FETCHES).map(|_| entry("2025-12-01", "4")));
+        entries.push(entry("2025-09-01", "4"));
+
+        let (candidates, truncated) = form4_xml_candidates(&entries, "2025-10-01");
+        assert_eq!(candidates.len(), MAX_FORM4_XML_FETCHES);
+        assert!(truncated);
+        assert!(candidates.iter().all(|entry| !entry.3));
+    }
+
+    #[tokio::test]
+    async fn large_form4_documents_use_the_blocking_parse_path() {
+        let mut xml =
+            "<ownershipDocument><issuer><issuerCik>0000000123</issuerCik></issuer>".to_string();
+        xml.push_str(&" ".repeat(super::LARGE_FORM4_XML_BYTES));
+        xml.push_str("</ownershipDocument>");
+
+        let parsed = super::parse_form4_document(
+            &xml,
+            "0000000123-26-000001",
+            "TEST",
+            Some("0000000123"),
+            "2026-01-01",
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(parsed.issuer_matches);
+        assert!(parsed.transactions.is_empty());
     }
 }

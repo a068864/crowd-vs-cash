@@ -22,6 +22,17 @@ fn half_month_start(d: NaiveDate) -> NaiveDate {
     NaiveDate::from_ymd_opt(d.year(), d.month(), start_day).unwrap_or(d)
 }
 
+fn full_range_was_truncated(
+    today: NaiveDate,
+    start: NaiveDate,
+    end: NaiveDate,
+    raw_api_count: usize,
+) -> bool {
+    raw_api_count >= FINNHUB_NEWS_TRUNCATION_CAP
+        && start == today - Duration::days(FINNHUB_NEWS_LOOKBACK_DAYS)
+        && end == today
+}
+
 fn build_news_windows(today: NaiveDate) -> Vec<(NaiveDate, NaiveDate, bool)> {
     let earliest = today - Duration::days(FINNHUB_NEWS_LOOKBACK_DAYS);
     let mut windows = Vec::new();
@@ -46,8 +57,8 @@ struct FinnhubNewsEntry {
     url: Option<String>,
 }
 
-/// Fetches trailing 90 days of Finnhub company news in 15-day chunks (caching closed
-/// historical windows for 30 days) with capped bisection on recent windows and company-name filtering.
+/// Fetches trailing 90 days in one request, falling back to cached half-month windows
+/// and capped recent-window bisection when the full response is truncated.
 pub async fn fetch_company_news_90d(
     clients: &SourceClients,
     db: &Db,
@@ -57,14 +68,10 @@ pub async fn fetch_company_news_90d(
 ) -> Result<Vec<TextEvidenceRecord>> {
     let sym = symbol.trim().to_uppercase();
     let today = Utc::now().date_naive();
-    let windows = build_news_windows(today);
+    let earliest = today - Duration::days(FINNHUB_NEWS_LOOKBACK_DAYS);
 
     let mut all_items: Vec<TextEvidenceRecord> = Vec::new();
-    let mut queue: Vec<(NaiveDate, NaiveDate, bool, u8)> = windows
-        .into_iter()
-        .rev()
-        .map(|(s, e, cur)| (s, e, cur, 0))
-        .collect();
+    let mut queue = vec![(earliest, today, true, 0)];
     let mut calls = 0usize;
 
     while let Some((start, end, is_current, depth)) = queue.pop() {
@@ -90,6 +97,15 @@ pub async fn fetch_company_news_90d(
                 parse_company_news_with_raw_len(body, &sym, company_name, 500)
             })
             .await?;
+
+        if full_range_was_truncated(today, start, end, raw_api_count) {
+            queue = build_news_windows(today)
+                .into_iter()
+                .rev()
+                .map(|(s, e, cur)| (s, e, cur, 0))
+                .collect();
+            continue;
+        }
 
         // Only bisect recent windows (within 30d) when both halves fit in the call budget
         let span_days = (end - start).num_days();
@@ -208,5 +224,20 @@ mod tests {
         // Closed historical buckets remain identical across consecutive days.
         assert_eq!(&w1[1..], &w2[1..]);
         assert!(!w1[1].2);
+    }
+
+    #[test]
+    fn full_range_news_only_falls_back_when_truncated() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let earliest = today - Duration::days(FINNHUB_NEWS_LOOKBACK_DAYS);
+
+        assert!(!full_range_was_truncated(today, earliest, today, 199));
+        assert!(full_range_was_truncated(today, earliest, today, 200));
+        assert!(!full_range_was_truncated(
+            today,
+            half_month_start(today),
+            today,
+            200
+        ));
     }
 }

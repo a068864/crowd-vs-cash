@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
+use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use futures::future::join_all;
+use futures::stream::{self, StreamExt};
 
 use crate::config::{DEFAULT_DB_FILENAME, MACRO_REGIME_SYMBOL};
 use crate::db::repo::{
@@ -27,6 +29,20 @@ use super::{
     SyncStatusReport, UNTRUSTED_TEXT_BOUNDARY, filter_macro_market_candidates, normalize_symbol,
     rank_and_dedupe_candidates, summarize_fred_series,
 };
+
+const SYNC_TICKER_CONCURRENCY: usize = 4;
+const TICKER_FETCH_DEADLINE: StdDuration = StdDuration::from_secs(90);
+
+struct TickerSourceResults {
+    wiki: Option<Result<usize>>,
+    edgar: Option<Result<edgar::Form4SyncData>>,
+    xbrl: Option<Result<Vec<crate::db::repo::SecXbrlQuarterRecord>>>,
+    gnews: Result<Vec<TextEvidenceRecord>>,
+    yahoo: Result<Vec<TextEvidenceRecord>>,
+    seeking_alpha: Result<Vec<TextEvidenceRecord>>,
+    apewisdom: Option<Result<Vec<RetailChatterRecord>>>,
+    finnhub: finnhub::FinnhubTickerData,
+}
 
 impl CvcService {
     pub async fn macro_regime(&self, force_refresh: bool) -> Result<MacroRegimeReport> {
@@ -586,7 +602,7 @@ impl CvcService {
                 Err(e) => errors.push(SourceErrorRecord::new("finnhub_calendar", e.to_string())),
             }
 
-            let mut targets: Vec<TickerRecord> = match symbols {
+            let targets: Vec<TickerRecord> = match symbols {
                 Some(list) if !list.is_empty() => {
                     let wanted: Vec<String> = list
                         .into_iter()
@@ -611,10 +627,37 @@ impl CvcService {
                     errors.push(SourceErrorRecord::new("finra", e.to_string()));
                 }
 
-                for t in &mut targets {
-                    self.sync_ticker_sources_with_apewisdom(t, false, false, &mut errors)
+                let total = targets.len();
+                let mut outcomes = stream::iter(targets.into_iter().enumerate().map(
+                    |(index, mut ticker)| async move {
+                        let mut ticker_errors = Vec::new();
+                        self.sync_ticker_sources_with_apewisdom(
+                            &mut ticker,
+                            false,
+                            false,
+                            &mut ticker_errors,
+                        )
                         .await;
-                    synced.push(t.symbol.clone());
+                        (index, ticker.symbol, ticker_errors)
+                    },
+                ))
+                .buffer_unordered(SYNC_TICKER_CONCURRENCY);
+                let mut ordered = Vec::with_capacity(total);
+                let mut completed = 0usize;
+                while let Some(outcome) = outcomes.next().await {
+                    completed += 1;
+                    tracing::info!(
+                        completed,
+                        total,
+                        symbol = %outcome.1,
+                        "ticker sync completed"
+                    );
+                    ordered.push(outcome);
+                }
+                ordered.sort_by_key(|outcome| outcome.0);
+                for (_, symbol, ticker_errors) in ordered {
+                    synced.push(symbol);
+                    errors.extend(ticker_errors);
                 }
             }
             self.prune_stale_rows().await;
@@ -719,6 +762,34 @@ impl CvcService {
             }
         }
 
+        let results = match tokio::time::timeout(
+            TICKER_FETCH_DEADLINE,
+            self.fetch_ticker_source_results(ticker, force_refresh, sync_apewisdom),
+        )
+        .await
+        {
+            Ok(results) => results,
+            Err(_) => {
+                errors.push(SourceErrorRecord::new(
+                    "ticker_deadline",
+                    format!(
+                        "source fetching exceeded {} seconds; final persistence was skipped",
+                        TICKER_FETCH_DEADLINE.as_secs()
+                    ),
+                ));
+                return;
+            }
+        };
+        self.persist_ticker_source_results(ticker, results, errors)
+            .await;
+    }
+
+    async fn fetch_ticker_source_results(
+        &self,
+        ticker: &TickerRecord,
+        force_refresh: bool,
+        sync_apewisdom: bool,
+    ) -> TickerSourceResults {
         let gnews_query = if ticker.name != ticker.symbol {
             if ticker.symbol.len() < 3 {
                 format!(
@@ -864,6 +935,34 @@ impl CvcService {
                 force_refresh,
             )
         );
+        TickerSourceResults {
+            wiki: wiki_res,
+            edgar: edgar_res,
+            xbrl: xbrl_res,
+            gnews: gnews_res,
+            yahoo: yahoo_res,
+            seeking_alpha: sa_res,
+            apewisdom: ape_res,
+            finnhub: finnhub_data,
+        }
+    }
+
+    async fn persist_ticker_source_results(
+        &self,
+        ticker: &mut TickerRecord,
+        results: TickerSourceResults,
+        errors: &mut Vec<SourceErrorRecord>,
+    ) {
+        let TickerSourceResults {
+            wiki: wiki_res,
+            edgar: edgar_res,
+            xbrl: xbrl_res,
+            gnews: gnews_res,
+            yahoo: yahoo_res,
+            seeking_alpha: sa_res,
+            apewisdom: ape_res,
+            finnhub: finnhub_data,
+        } = results;
 
         if let Some(Err(e)) = wiki_res {
             errors.push(SourceErrorRecord::new("wikipedia", e.to_string()));
@@ -915,9 +1014,20 @@ impl CvcService {
     }
 
     async fn persist_form4_data(&self, symbol: &str, data: edgar::Form4SyncData) -> Result<()> {
-        self.db
-            .replace_insider_transactions_for_symbol(symbol, &data.cutoff_date, &data.transactions)
-            .await?;
+        if !data.transactions.is_empty()
+            || self
+                .db
+                .has_insider_transactions_since_filing(symbol, &data.cutoff_date)
+                .await?
+        {
+            self.db
+                .replace_insider_transactions_for_symbol(
+                    symbol,
+                    &data.cutoff_date,
+                    &data.transactions,
+                )
+                .await?;
+        }
         self.db.upsert_insider_sync_meta(&data.sync_meta).await?;
         if !data.material_filings.is_empty() {
             self.db.upsert_text_evidence(&data.material_filings).await?;
@@ -1103,6 +1213,30 @@ mod tests {
                 .len(),
             1
         );
+        svc.persist_form4_data(
+            "ACME",
+            Form4SyncData {
+                cutoff_date: "2026-01-01".into(),
+                transactions: Vec::new(),
+                sync_meta: InsiderSyncMetaRecord {
+                    symbol: "ACME".into(),
+                    skipped_non_issuer_filings: 2,
+                    truncated_by_fetch_cap: false,
+                    updated_at: now,
+                },
+                material_filings: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_insider_transactions("ACME", "2026-01-01")
+                .await
+                .unwrap()
+                .len(),
+            0,
+            "empty Form 4 results must still remove stale rows from the filing window"
+        );
         assert_eq!(
             db.get_insider_sync_meta("ACME")
                 .await
@@ -1117,6 +1251,29 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+        svc.persist_form4_data(
+            "ACME",
+            Form4SyncData {
+                cutoff_date: "2026-01-01".into(),
+                transactions: Vec::new(),
+                sync_meta: InsiderSyncMetaRecord {
+                    symbol: "ACME".into(),
+                    skipped_non_issuer_filings: 0,
+                    truncated_by_fetch_cap: true,
+                    updated_at: now,
+                },
+                material_filings: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            db.get_insider_transactions("ACME", "2026-01-01")
+                .await
+                .unwrap()
+                .is_empty(),
+            "truncated cached results must retain replacement semantics"
         );
 
         // 2. persist_finnhub_data writes quote, news, ratings, surprises, replaces stale upcoming earnings, and merges profile2 + metrics
