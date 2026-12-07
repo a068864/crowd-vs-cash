@@ -25,7 +25,8 @@ pub fn empirical_percentile(series: &[f64], target: f64) -> Option<f64> {
     let mut less = 0usize;
     let mut equal = 0usize;
     for v in &clean {
-        if (*v - target).abs() <= 1e-12 {
+        let tol = 1e-12_f64.max(1e-12 * target.abs().max(v.abs()));
+        if (*v - target).abs() <= tol {
             equal += 1;
         } else if *v < target {
             less += 1;

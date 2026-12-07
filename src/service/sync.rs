@@ -16,7 +16,7 @@ use crate::sources::{
 use crate::stats::{
     DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC, DERIVED_SOFR_IORB_SPEC, MetricStatus,
     build_upcoming_macro_catalysts, compute_cftc_cot_stats, compute_copper_gold_metric,
-    compute_hy_ig_spread_series, compute_implied_fed_path, compute_macro_historical_diff,
+    compute_hy_ig_spread_series, compute_implied_fed_path_as_of, compute_macro_historical_diff,
     compute_macro_news_velocity, compute_net_liquidity_series, compute_sofr_iorb_spread_series,
     compute_wiki_stats, compute_yield_curve_states, evaluate_macro_regime_synthesis,
     merge_cross_venue_macro_markets,
@@ -189,9 +189,9 @@ impl CvcService {
             .chain(kalshi_macro.drain(..))
             .collect::<Vec<_>>();
 
-        // Compute normalized Implied Fed Path across all filtered rate-decision contracts before
-        // deduplicating per event for the display table.
-        let implied_fed_path = compute_implied_fed_path(&combined);
+        // Compute normalized Implied Fed Path across all filtered upcoming rate-decision contracts
+        // before deduplicating per event for the display table.
+        let implied_fed_path = compute_implied_fed_path_as_of(&combined, Some(today));
 
         for (category, _) in polymarket::MACRO_MARKET_CATEGORIES {
             let candidates = combined

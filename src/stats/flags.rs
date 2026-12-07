@@ -161,7 +161,10 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
     if let Some(chatter) = inputs.retail_chatter
         && chatter.status == MetricStatus::Ok
     {
-        let pctl_spike = chatter.percentile_90d.map(|p| p >= 90.0).unwrap_or(false);
+        // Require a minimum mention floor (>=5) on percentile triggers so a single mention
+        // after 29 zero-mention days cannot fire a false retail chatter spike.
+        let pctl_spike = chatter.percentile_90d.map(|p| p >= 90.0).unwrap_or(false)
+            && chatter.mentions_24h.unwrap_or(0) >= 5;
         let rank_surge = match (chatter.rank, chatter.mentions_24h, chatter.mentions_24h_ago) {
             (Some(r), Some(m), Some(prev)) => r <= 25 && m >= (prev.max(10) * 2),
             _ => false,
@@ -209,8 +212,10 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
             && rev.status == MetricStatus::Ok
         {
             let rising = rev.rev_30d_pct.map(|r| r >= 2.0).unwrap_or(false);
-            let falling = rev.rev_30d_pct.map(|r| r <= -3.0).unwrap_or(false)
-                || rev.rev_90d_pct.map(|r| r <= -5.0).unwrap_or(false);
+            // Do not fire falling-estimate flags when 30d revisions have actively turned positive.
+            let falling = !rising
+                && (rev.rev_30d_pct.map(|r| r <= -3.0).unwrap_or(false)
+                    || rev.rev_90d_pct.map(|r| r <= -5.0).unwrap_or(false));
             if cheap_multiple && rising {
                 flags.push("valuation_dislocation_positive_revisions".to_string());
             } else if cheap_multiple && falling {
@@ -418,7 +423,12 @@ pub struct MacroRegimeSynthesis {
 }
 
 fn fmt_ordinal(value: f64) -> String {
-    let rounded = value.round() as i64;
+    let clamped = if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let rounded = clamped.round() as i64;
     let abs = rounded.abs();
     let suffix = if (11..=13).contains(&(abs % 100)) {
         "th"
@@ -584,9 +594,14 @@ pub fn evaluate_macro_regime_synthesis(
     let commodity_washed =
         copper_pctl.is_some_and(|p| p <= 20.0) || wti_pctl.is_some_and(|p| p <= 20.0);
     if equity_crowded && commodity_washed {
+        let equity_detail = match (spx_pctl, rty_pctl) {
+            (Some(s), Some(r)) => format!("SPX {} / RTY {}", fmt_ordinal(s), fmt_ordinal(r)),
+            (Some(s), None) => format!("SPX {} pctl", fmt_ordinal(s)),
+            (None, Some(r)) => format!("RTY {} pctl", fmt_ordinal(r)),
+            (None, None) => "n/a".to_string(),
+        };
         divergence_flags.push(format!(
-            "Equities vs. commodities: crowded equity longs (SPX {} pctl) vs. washed-out cyclicals (Copper {} / WTI {})",
-            fmt_ordinal(spx_pctl.unwrap_or(0.0)),
+            "Equities vs. commodities: crowded equity longs ({equity_detail}) vs. washed-out cyclicals (Copper {} / WTI {})",
             copper_pctl.map(fmt_ordinal).unwrap_or_else(|| "n/a".into()),
             wti_pctl.map(fmt_ordinal).unwrap_or_else(|| "n/a".into()),
         ));

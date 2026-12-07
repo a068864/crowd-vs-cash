@@ -314,10 +314,11 @@ pub fn compute_news_velocity_stats(
     }
 
     // Trailing 72h exact cluster subset for publisher/syndication/catalyst metrics
+    // (preserve the same +24h clock-skew allowance used when filtering inputs above).
     let cutoff_3d = now_ts - window_secs;
     let recent_clusters: Vec<&StoryCluster> = clusters
         .iter()
-        .filter(|c| c.published_at >= cutoff_3d && c.published_at <= now_ts)
+        .filter(|c| c.published_at >= cutoff_3d && c.published_at <= now_ts + 86_400)
         .collect();
     let unique_clusters_3d = recent_clusters.len();
     let raw_articles_3d: usize = recent_clusters.iter().map(|c| c.raw_count).sum();
@@ -419,7 +420,9 @@ pub fn compute_news_velocity_stats(
             None,
         )
     } else {
-        let ratio_3d = round2(unique_clusters_3d as f64 / median_90d.max(1.0));
+        // Never substitute a synthetic `median = 1.0` floor when the 90d median is zero;
+        // null the ratio instead while retaining percentile, log-MAD z, and Poisson p-value.
+        let ratio_3d = (median_90d > 0.0).then(|| round2(unique_clusters_3d as f64 / median_90d));
         let pctl = empirical_percentile(&baseline_3d, unique_clusters_3d as f64);
 
         // Variance-stabilized log-MAD z-score with Iglewicz-Hoaglin zero-MAD fallback
@@ -450,7 +453,7 @@ pub fn compute_news_velocity_stats(
             None,
             Some(conf.to_string()),
             Some(round2(median_90d)),
-            Some(ratio_3d),
+            ratio_3d,
             pctl,
             Some(z),
             Some(p_pois),
@@ -923,6 +926,16 @@ pub fn compute_macro_news_velocity(
         if !is_dup {
             clusters.push((r.published_at, norm, tokens, r.title_or_text.to_lowercase()));
         }
+    }
+
+    if clusters.is_empty() {
+        return MacroNewsVelocityStats {
+            status: MetricStatus::Missing,
+            reason: Some("no valid macro headlines after normalization".to_string()),
+            sample_days: 0,
+            total_clusters_3d: 0,
+            theme_surges: Vec::new(),
+        };
     }
 
     let earliest_ts = clusters.first().map(|c| c.0).unwrap_or(now_ts);

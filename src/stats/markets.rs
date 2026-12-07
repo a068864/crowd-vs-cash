@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::DateTime;
+use chrono::{DateTime, Datelike, NaiveDate};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -8,7 +8,8 @@ use serde_json::json;
 use crate::sources::polymarket::PredictionMarketCandidate;
 
 use super::{
-    CompactTable, MetricStatus, PREDICTION_MAX_SPREAD_PP, PREDICTION_MIN_LIQUIDITY_USD, round2,
+    CompactTable, MetricStatus, PREDICTION_MAX_SPREAD_PP, PREDICTION_MIN_LIQUIDITY_USD,
+    fomc_decision_date_for_month, round2,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -205,18 +206,45 @@ enum FedActionBucket {
 pub fn compute_implied_fed_path(
     markets: &[PredictionMarketCandidate],
 ) -> Vec<ImpliedFedMeetingPath> {
+    compute_implied_fed_path_as_of(markets, None)
+}
+
+/// Groups upcoming FOMC rate-decision contracts by meeting date (filtering out expired contracts
+/// and past FOMC meetings relative to `as_of`, when provided), normalizes each venue independently
+/// before volume-/equal-weighting across venues, and applies largest-remainder rounding so
+/// `Cut + Hold + Hike == 100.00%` without assigning dust to zero-probability buckets.
+pub fn compute_implied_fed_path_as_of(
+    markets: &[PredictionMarketCandidate],
+    as_of: Option<NaiveDate>,
+) -> Vec<ImpliedFedMeetingPath> {
     #[derive(Default)]
-    struct MeetingAccum {
-        // venue -> (cut_sum, hold_sum, hike_sum)
-        by_venue: BTreeMap<String, (f64, f64, f64)>,
+    struct VenueAccum {
+        cut_sum: f64,
+        hold_sum: f64,
+        hike_sum: f64,
         contract_count: usize,
+        volume_usd: f64,
+        has_volume: bool,
     }
 
+    #[derive(Default)]
+    struct MeetingAccum {
+        by_venue: BTreeMap<String, VenueAccum>,
+    }
+
+    let mut seen_contracts: BTreeSet<(String, String)> = BTreeSet::new();
     let mut meetings: BTreeMap<(i32, u32), MeetingAccum> = BTreeMap::new();
     for m in markets {
         let Some(prob) = m.yes_prob.filter(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0) else {
             continue;
         };
+        if let Some(today) = as_of
+            && let Some(end_date) = m.end_date.as_deref()
+            && let Ok(dt) = DateTime::parse_from_rfc3339(end_date)
+            && dt.naive_utc().date() < today
+        {
+            continue;
+        }
         if !is_fomc_rate_decision_contract(m) {
             continue;
         }
@@ -226,42 +254,123 @@ pub fn compute_implied_fed_path(
         let Some(ym) = extract_meeting_year_month(m) else {
             continue;
         };
+        if let Some(today) = as_of
+            && is_past_fomc_meeting(ym.0, ym.1, today)
+        {
+            continue;
+        }
+        let dedup_key = (
+            m.venue.to_ascii_lowercase(),
+            m.external_id.to_ascii_lowercase(),
+        );
+        if !seen_contracts.insert(dedup_key) {
+            continue;
+        }
+
         let acc = meetings.entry(ym).or_default();
         let venue_entry = acc.by_venue.entry(m.venue.clone()).or_default();
         match bucket {
-            FedActionBucket::Cut => venue_entry.0 += prob,
-            FedActionBucket::Hold => venue_entry.1 += prob,
-            FedActionBucket::Hike => venue_entry.2 += prob,
+            FedActionBucket::Cut => venue_entry.cut_sum += prob,
+            FedActionBucket::Hold => venue_entry.hold_sum += prob,
+            FedActionBucket::Hike => venue_entry.hike_sum += prob,
         }
-        acc.contract_count += 1;
+        venue_entry.contract_count += 1;
+        if let Some(v) = m.volume_usd.filter(|v| v.is_finite() && *v > 0.0) {
+            venue_entry.volume_usd += v;
+            venue_entry.has_volume = true;
+        }
     }
 
     let mut out = Vec::new();
     for ((year, month), acc) in meetings {
-        if acc.contract_count < 2 || acc.by_venue.is_empty() {
+        let valid_venues: Vec<(&String, &VenueAccum, f64)> = acc
+            .by_venue
+            .iter()
+            .filter_map(|(name, v)| {
+                let total = v.cut_sum + v.hold_sum + v.hike_sum;
+                (v.contract_count >= 2 && total >= 0.50).then_some((name, v, total))
+            })
+            .collect();
+
+        let total_contracts: usize = valid_venues.iter().map(|(_, v, _)| v.contract_count).sum();
+        if valid_venues.is_empty() {
             continue;
         }
-        let venue_count = acc.by_venue.len() as f64;
-        let avg_cut: f64 = acc.by_venue.values().map(|v| v.0).sum::<f64>() / venue_count;
-        let avg_hold: f64 = acc.by_venue.values().map(|v| v.1).sum::<f64>() / venue_count;
-        let avg_hike: f64 = acc.by_venue.values().map(|v| v.2).sum::<f64>() / venue_count;
-        let total = avg_cut + avg_hold + avg_hike;
-        if total <= 0.05 {
+
+        let all_have_volume = valid_venues
+            .iter()
+            .all(|(_, v, _)| v.has_volume && v.volume_usd > 0.0);
+        let mut weight_sum = 0.0;
+        let mut norm_cut = 0.0;
+        let mut norm_hold = 0.0;
+        let mut norm_hike = 0.0;
+        for (_, v, v_total) in &valid_venues {
+            let w = if all_have_volume { v.volume_usd } else { 1.0 };
+            weight_sum += w;
+            norm_cut += w * (v.cut_sum / v_total);
+            norm_hold += w * (v.hold_sum / v_total);
+            norm_hike += w * (v.hike_sum / v_total);
+        }
+        if weight_sum <= 0.0 {
             continue;
         }
-        let cut_pct = round2((avg_cut / total) * 100.0);
-        let hike_pct = round2((avg_hike / total) * 100.0);
-        let hold_pct = round2((100.0 - cut_pct - hike_pct).clamp(0.0, 100.0));
+        let shares = [
+            norm_cut / weight_sum,
+            norm_hold / weight_sum,
+            norm_hike / weight_sum,
+        ];
+        let [cut_pct, hold_pct, hike_pct] = round_shares_to_100_pct(shares);
         out.push(ImpliedFedMeetingPath {
             meeting: format!("{} {year}", month_short_name(month)),
             cut_prob_pct: cut_pct,
             hold_prob_pct: hold_pct,
             hike_prob_pct: hike_pct,
-            contract_count: acc.contract_count,
-            venues: acc.by_venue.keys().cloned().collect(),
+            contract_count: total_contracts,
+            venues: valid_venues.into_iter().map(|(k, _, _)| k.clone()).collect(),
         });
     }
     out
+}
+
+fn is_past_fomc_meeting(year: i32, month: u32, today: NaiveDate) -> bool {
+    let cur_ym = (today.year(), today.month());
+    if (year, month) < cur_ym {
+        return true;
+    }
+    if (year, month) == cur_ym
+        && let Some(decision_date) = fomc_decision_date_for_month(year, month)
+    {
+        return decision_date < today;
+    }
+    false
+}
+
+/// Rounds three non-negative probability shares summing to 1.0 into two-decimal percentages
+/// summing to exactly 100.00 using Hamilton's largest-remainder method.
+fn round_shares_to_100_pct(shares: [f64; 3]) -> [f64; 3] {
+    let sum: f64 = shares.iter().map(|s| s.max(0.0)).sum();
+    if sum <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let scaled: [f64; 3] = shares.map(|s| (s.max(0.0) / sum) * 10_000.0);
+    let mut bp: [i64; 3] = scaled.map(|v| v.floor() as i64);
+    let mut rem = 10_000_i64 - (bp[0] + bp[1] + bp[2]);
+    let mut order: Vec<usize> = (0..3).filter(|&i| scaled[i] > 0.0).collect();
+    order.sort_by(|&a, &b| {
+        let frac_a = scaled[a] - bp[a] as f64;
+        let frac_b = scaled[b] - bp[b] as f64;
+        frac_b
+            .total_cmp(&frac_a)
+            .then_with(|| scaled[b].total_cmp(&scaled[a]))
+    });
+    for idx in order {
+        if rem <= 0 {
+            break;
+        }
+        bp[idx] += 1;
+        rem -= 1;
+    }
+    bp.map(|v| round2(v as f64 / 100.0))
 }
 
 fn is_fomc_rate_decision_contract(m: &PredictionMarketCandidate) -> bool {
@@ -270,16 +379,43 @@ fn is_fomc_rate_decision_contract(m: &PredictionMarketCandidate) -> bool {
         || text.contains("fomc")
         || text.contains("interest rate")
         || text.contains("kxfed");
-    mentions_fed
-        && (text.contains("cut")
-            || text.contains("hike")
-            || text.contains("decrease")
-            || text.contains("increase")
-            || text.contains("no change")
-            || text.contains("unchanged")
-            || text.contains("hold")
-            || text.contains("pause")
-            || text.contains("bps"))
+    if !mentions_fed {
+        return false;
+    }
+    // Reject cumulative annual count, range/level, or non-meeting contracts so they cannot
+    // pollute a single FOMC meeting's normalized Cut / Hold / Hike distribution.
+    const NON_MEETING_MARKERS: &[&str] = &[
+        "how many",
+        "times",
+        "total cuts",
+        "total hikes",
+        "by end of",
+        "by the end of",
+        "before ",
+        "terminal rate",
+        "emergency",
+        "target range",
+        "upper bound",
+        "lower bound",
+        "rate above",
+        "rate below",
+        "above ",
+        "below ",
+        "between ",
+        "bps total",
+    ];
+    if NON_MEETING_MARKERS.iter().any(|marker| text.contains(marker)) {
+        return false;
+    }
+    text.contains("cut")
+        || text.contains("hike")
+        || text.contains("decrease")
+        || text.contains("increase")
+        || text.contains("no change")
+        || text.contains("unchanged")
+        || text.contains("hold")
+        || text.contains("pause")
+        || text.contains("bps")
 }
 
 fn classify_fed_action(title: &str, external_id: &str) -> Option<FedActionBucket> {
@@ -289,6 +425,8 @@ fn classify_fed_action(title: &str, external_id: &str) -> Option<FedActionBucket
         || low.starts_with("0 bps")
         || low.starts_with("0bps");
     if low.contains("no change")
+        || low.contains("no cut")
+        || low.contains("0 cut")
         || low.contains("unchanged")
         || low.contains("hold rates")
         || low.contains("hold interest")
@@ -365,11 +503,25 @@ fn extract_meeting_year_month(m: &PredictionMarketCandidate) -> Option<(i32, u32
         return Some((y, mo));
     }
 
-    if let Some(end_date) = m.end_date.as_deref()
+    // Parse Kalshi-style meeting codes in `external_id` (e.g., `KXFEDDECISION-26JUN-C25`).
+    let id_lower = m.external_id.to_ascii_lowercase();
+    for seg in id_lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if seg.len() == 5
+            && let Ok(yy) = seg[..2].parse::<i32>()
+            && (24..=35).contains(&yy)
+            && let Some(&(_, mo)) = MONTHS.iter().find(|&&(name, _)| name == &seg[2..])
+        {
+            return Some((2000 + yy, mo));
+        }
+    }
+
+    // Only use `end_date` to supply a missing year when an explicit meeting month was named;
+    // never invent a meeting month from a year-end `end_date`.
+    if let Some(mo) = title_month
+        && let Some(end_date) = m.end_date.as_deref()
         && let Ok(dt) = DateTime::parse_from_rfc3339(end_date)
     {
-        use chrono::Datelike;
-        return Some((title_year.unwrap_or(dt.year()), title_month.unwrap_or(dt.month())));
+        return Some((title_year.unwrap_or(dt.year()), mo));
     }
     None
 }
@@ -427,7 +579,7 @@ pub fn merge_cross_venue_macro_markets(
     let mut out = Vec::new();
 
     for pm in polymarket {
-        let Some(pm_prob) = pm.yes_prob.filter(|p| p.is_finite()) else {
+        let Some(pm_prob) = pm.yes_prob.filter(|p| p.is_finite() && (0.0..=1.0).contains(p)) else {
             continue;
         };
         let pm_cat = pm.matched_query.as_deref().unwrap_or("Macro");
@@ -438,7 +590,9 @@ pub fn merge_cross_venue_macro_markets(
             .enumerate()
             .filter(|(idx, km)| {
                 !used_kalshi.contains(idx)
-                    && km.yes_prob.is_some_and(f64::is_finite)
+                    && km
+                        .yes_prob
+                        .is_some_and(|p| p.is_finite() && (0.0..=1.0).contains(&p))
                     && km.matched_query.as_deref().unwrap_or("Macro") == pm_cat
             })
             .filter_map(|(idx, km)| {
@@ -451,13 +605,21 @@ pub fn merge_cross_venue_macro_markets(
         if let Some((idx, _, km)) = best_match {
             used_kalshi.insert(idx);
             let km_prob = km.yes_prob.unwrap();
-            let w_pm = pm.volume_usd.filter(|v| *v > 0.0).unwrap_or(1.0);
-            let w_km = km.volume_usd.filter(|v| *v > 0.0).unwrap_or(1.0);
-            let consensus = ((pm_prob * w_pm) + (km_prob * w_km)) / (w_pm + w_km);
+            let pm_vol = pm.volume_usd.filter(|v| v.is_finite() && *v > 0.0);
+            let km_vol = km.volume_usd.filter(|v| v.is_finite() && *v > 0.0);
+            // Volume-weight only when both venues report positive volume; otherwise equal-weight
+            // so a missing volume on one venue does not collapse its weight to 1/(vol+1).
+            let consensus = match (pm_vol, km_vol) {
+                (Some(w_pm), Some(w_km)) => ((pm_prob * w_pm) + (km_prob * w_km)) / (w_pm + w_km),
+                _ => (pm_prob + km_prob) / 2.0,
+            };
             let spread_pp = round2((pm_prob - km_prob).abs() * 100.0);
-            let total_vol = match (pm.volume_usd, km.volume_usd) {
-                (Some(a), Some(b)) => Some(a + b),
-                (Some(a), None) | (None, Some(a)) => Some(a),
+            let total_vol = match (
+                pm.volume_usd.filter(|v| v.is_finite() && *v >= 0.0),
+                km.volume_usd.filter(|v| v.is_finite() && *v >= 0.0),
+            ) {
+                (Some(a), Some(b)) => Some(round2(a + b)),
+                (Some(a), None) | (None, Some(a)) => Some(round2(a)),
                 (None, None) => None,
             };
             let mut urls = Vec::new();
@@ -487,7 +649,7 @@ pub fn merge_cross_venue_macro_markets(
                 spread_pp: None,
                 polymarket_prob_pct: Some(round2(pm_prob * 100.0)),
                 kalshi_prob_pct: None,
-                total_volume_usd: pm.volume_usd,
+                total_volume_usd: pm.volume_usd.filter(|v| v.is_finite() && *v >= 0.0).map(round2),
                 end_date: pm.end_date.clone(),
                 venues: vec!["polymarket".to_string()],
                 urls: pm.url.clone().into_iter().collect(),
@@ -499,7 +661,7 @@ pub fn merge_cross_venue_macro_markets(
         if used_kalshi.contains(&idx) {
             continue;
         }
-        let Some(km_prob) = km.yes_prob.filter(|p| p.is_finite()) else {
+        let Some(km_prob) = km.yes_prob.filter(|p| p.is_finite() && (0.0..=1.0).contains(p)) else {
             continue;
         };
         let km_cat = km.matched_query.as_deref().unwrap_or("Macro");
@@ -510,7 +672,7 @@ pub fn merge_cross_venue_macro_markets(
             spread_pp: None,
             polymarket_prob_pct: None,
             kalshi_prob_pct: Some(round2(km_prob * 100.0)),
-            total_volume_usd: km.volume_usd,
+            total_volume_usd: km.volume_usd.filter(|v| v.is_finite() && *v >= 0.0).map(round2),
             end_date: km.end_date.clone(),
             venues: vec!["kalshi".to_string()],
             urls: km.url.clone().into_iter().collect(),

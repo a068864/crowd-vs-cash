@@ -240,7 +240,9 @@ pub fn compute_quote_stats(rec: Option<&MarketQuoteRecord>) -> MarketQuoteStats 
 }
 
 pub fn compute_analyst_rating_stats(rows: &[AnalystRecommendationRecord]) -> AnalystRatingStats {
-    let Some(latest) = rows.first() else {
+    let mut ordered: Vec<&AnalystRecommendationRecord> = rows.iter().collect();
+    ordered.sort_by(|a, b| b.period.cmp(&a.period));
+    let Some(latest) = ordered.first().copied() else {
         return AnalystRatingStats {
             status: MetricStatus::Missing,
             reason: Some("no Finnhub analyst recommendations cached".to_string()),
@@ -279,7 +281,7 @@ pub fn compute_analyst_rating_stats(rows: &[AnalystRecommendationRecord]) -> Ana
 
     let buy_pct = ((latest.strong_buy + latest.buy) as f64 / total as f64) * 100.0;
     let sell_pct = ((latest.sell + latest.strong_sell) as f64 / total as f64) * 100.0;
-    let buy_pct_delta_1m_pp = rows.get(1).and_then(|prev| {
+    let buy_pct_delta_1m_pp = ordered.get(1).and_then(|prev| {
         let cur_dt = NaiveDate::parse_from_str(&latest.period, "%Y-%m-%d").ok()?;
         let prev_dt = NaiveDate::parse_from_str(&prev.period, "%Y-%m-%d").ok()?;
         if !(20..=45).contains(&(cur_dt - prev_dt).num_days()) {
@@ -366,9 +368,20 @@ pub fn compute_earnings_stats(rows: &[EarningsRecord]) -> EarningsStats {
     let surprise_rows: Vec<Vec<Value>> = surprises
         .iter()
         .map(|r| {
-            let derived_surprise = r
-                .surprise
-                .or_else(|| r.actual_eps.zip(r.estimate_eps).map(|(a, e)| a - e));
+            let actual = r.actual_eps.filter(|v| v.is_finite());
+            let estimate = r.estimate_eps.filter(|v| v.is_finite());
+            // Prefer authoritative `actual - estimate` whenever both legs exist so sign & beat/miss
+            // counts always agree with reported actual/estimate EPS.
+            let derived_surprise = actual
+                .zip(estimate)
+                .map(|(a, e)| a - e)
+                .or_else(|| r.surprise.filter(|v| v.is_finite()));
+            // Institutional convention: `(actual - estimate) / |estimate| * 100` so beats on
+            // negative EPS estimates remain positive; null when |estimate| < $0.01.
+            let derived_surprise_pct = match (actual, estimate) {
+                (Some(a), Some(e)) => (e.abs() >= 0.01).then(|| ((a - e) / e.abs()) * 100.0),
+                _ => r.surprise_pct.filter(|v| v.is_finite()),
+            };
             if let Some(s) = derived_surprise {
                 scored_surprises += 1;
                 if s > 1e-6 {
@@ -381,10 +394,10 @@ pub fn compute_earnings_stats(rows: &[EarningsRecord]) -> EarningsStats {
                 json!(r.period),
                 json!(r.quarter),
                 json!(r.year),
-                json!(r.actual_eps.map(round4)),
-                json!(r.estimate_eps.map(round4)),
+                json!(actual.map(round4)),
+                json!(estimate.map(round4)),
                 json!(derived_surprise.map(round4)),
-                json!(r.surprise_pct.map(round2)),
+                json!(derived_surprise_pct.map(round2)),
             ]
         })
         .collect();
@@ -469,19 +482,25 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
         };
     }
 
-    let quarterly: Vec<&SecXbrlQuarterRecord> =
+    let mut quarterly: Vec<&SecXbrlQuarterRecord> =
         rows.iter().filter(|r| r.fiscal_period != "FY").collect();
-    let annual: Vec<&SecXbrlQuarterRecord> =
+    quarterly.sort_by(|a, b| b.period_end.cmp(&a.period_end));
+    let mut annual: Vec<&SecXbrlQuarterRecord> =
         rows.iter().filter(|r| r.fiscal_period == "FY").collect();
+    annual.sort_by(|a, b| b.period_end.cmp(&a.period_end));
 
     let latest_q = quarterly.first().copied();
-    let latest_quarterly_revenue_usd = latest_q.and_then(|q| q.revenue_usd).map(round2);
-    let latest_quarterly_eps_diluted_usd = latest_q.and_then(|q| q.eps_diluted).map(round4);
+    let latest_quarterly_revenue_usd = latest_q
+        .and_then(|q| q.revenue_usd.filter(|v| v.is_finite()))
+        .map(round2);
+    let latest_quarterly_eps_diluted_usd = latest_q
+        .and_then(|q| q.eps_diluted.filter(|v| v.is_finite()))
+        .map(round4);
 
     let yoy_revenue_growth_pct = latest_q.and_then(|cur| {
-        let cur_rev = cur.revenue_usd.filter(|v| *v > 0.0)?;
+        let cur_rev = cur.revenue_usd.filter(|v| v.is_finite() && *v >= 0.0)?;
         let prior = find_prior_year_period(cur, quarterly.iter().skip(1).copied())?;
-        let prev_rev = prior.revenue_usd.filter(|v| *v > 0.0)?;
+        let prev_rev = prior.revenue_usd.filter(|v| v.is_finite() && *v > 0.0)?;
         Some(round2(((cur_rev - prev_rev) / prev_rev) * 100.0))
     });
 

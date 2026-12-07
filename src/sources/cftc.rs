@@ -10,11 +10,13 @@ use crate::sources::{FetchSpec, SourceClients, parse_json_f64, parse_source_json
 
 /// CFTC Legacy Combined (Futures + Options) Socrata Open Data endpoint (zero-key public API).
 const CFTC_LEGACY_COMBINED_URL: &str = "https://publicreporting.cftc.gov/resource/jun7-fc8e.json";
-/// CFTC Traders in Financial Futures (TFF) — Futures Only Socrata endpoint (zero-key public API).
-const CFTC_TFF_FUTURES_URL: &str = "https://publicreporting.cftc.gov/resource/gpe5-46if.json";
-/// CFTC Disaggregated Commitments of Traders — Futures Only Socrata endpoint (zero-key public API).
-const CFTC_DISAGGREGATED_FUTURES_URL: &str =
-    "https://publicreporting.cftc.gov/resource/72hh-3qpy.json";
+/// CFTC Traders in Financial Futures (TFF) — Futures & Options Combined Socrata endpoint.
+/// Matches Legacy Combined OI basis so `% OI` numerators and denominators align.
+const CFTC_TFF_COMBINED_URL: &str = "https://publicreporting.cftc.gov/resource/yw9f-hn96.json";
+/// CFTC Disaggregated Commitments of Traders — Futures & Options Combined Socrata endpoint.
+/// Matches Legacy Combined OI basis so `% OI` numerators and denominators align.
+const CFTC_DISAGGREGATED_COMBINED_URL: &str =
+    "https://publicreporting.cftc.gov/resource/kh3c-gbw2.json";
 const TTL_CFTC_SECS: i64 = 24 * 3_600;
 
 /// Core macro futures contracts tracked in `macro_regime`.
@@ -33,9 +35,9 @@ pub const MACRO_COT_CONTRACTS: &[(&str, &str)] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CftcDetailedKind {
-    /// Traders in Financial Futures (`gpe5-46if`): Leveraged Money vs. Asset Managers.
+    /// Traders in Financial Futures Combined (`yw9f-hn96`): Leveraged Money vs. Asset Managers.
     Tff,
-    /// Disaggregated Commodities (`72hh-3qpy`): Managed Money vs. Producer/Merchant.
+    /// Disaggregated Commodities Combined (`kh3c-gbw2`): Managed Money vs. Producer/Merchant.
     Disaggregated,
 }
 
@@ -156,8 +158,8 @@ pub async fn fetch_cftc_detailed_cot(
     let code = contract_code.trim();
     let kind = detailed_report_kind(code);
     let base_url = match kind {
-        CftcDetailedKind::Tff => CFTC_TFF_FUTURES_URL,
-        CftcDetailedKind::Disaggregated => CFTC_DISAGGREGATED_FUTURES_URL,
+        CftcDetailedKind::Tff => CFTC_TFF_COMBINED_URL,
+        CftcDetailedKind::Disaggregated => CFTC_DISAGGREGATED_COMBINED_URL,
     };
     let where_raw = format!("cftc_contract_market_code='{code}'");
     let where_clause = urlencoding::encode(&where_raw);
@@ -165,7 +167,7 @@ pub async fn fetch_cftc_detailed_cot(
         "{base_url}?$where={where_clause}&$order=report_date_as_yyyy_mm_dd%20DESC&$limit=60"
     );
     let kind_str = kind.as_str();
-    let cache_key = format!("cftc:{kind_str}:{code}");
+    let cache_key = format!("cftc:{kind_str}_comb:{code}");
 
     let (rows, _) = clients
         .cached_get(

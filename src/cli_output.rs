@@ -2275,7 +2275,7 @@ fn fmt_pctl(value: f64) -> String {
     if !value.is_finite() {
         return "Not available".to_string();
     }
-    let rounded = value.round() as i64;
+    let rounded = value.clamp(0.0, 100.0).round() as i64;
     let suffix = if (11..=13).contains(&(rounded % 100)) {
         "th"
     } else {

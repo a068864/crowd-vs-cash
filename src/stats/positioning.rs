@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{Datelike, NaiveDate};
 use schemars::JsonSchema;
@@ -279,8 +279,16 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
     let dated_ratios: Vec<(&str, f64)> = series
         .iter()
         .filter_map(|r| {
-            r.finra_short_ratio
-                .map(|ratio| (r.trade_date.as_str(), ratio))
+            let ratio = match (r.finra_short_vol, r.finra_total_vol) {
+                (Some(sv), Some(tv)) if sv.is_finite() && tv.is_finite() && sv >= 0.0 && tv > 0.0 => {
+                    Some((sv / tv).clamp(0.0, 1.0))
+                }
+                _ => r
+                    .finra_short_ratio
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 1.0)),
+            }?;
+            Some((r.trade_date.as_str(), ratio))
         })
         .collect();
     let ratios: Vec<f64> = dated_ratios.iter().map(|(_, ratio)| *ratio).collect();
@@ -380,25 +388,23 @@ pub fn count_14d_clusters(txs: &[&InsiderTxRecord]) -> usize {
     dated.sort_by_key(|(day, _)| *day);
 
     let mut clusters = 0usize;
-    let mut win_start = dated[0].0;
-    let mut insiders: HashSet<&str> = HashSet::new();
-    insiders.insert(dated[0].1.as_str());
-
-    for (day, name) in dated.iter().skip(1) {
-        // Non-overlapping windows anchored to the cluster's first trade date
-        if *day - win_start <= 14 {
-            insiders.insert(name.as_str());
-        } else {
-            if insiders.len() >= 2 {
-                clusters += 1;
-            }
-            win_start = *day;
-            insiders.clear();
-            insiders.insert(name.as_str());
+    let mut start_idx = 0usize;
+    while start_idx < dated.len() {
+        let win_start = dated[start_idx].0;
+        let mut insiders: HashSet<&str> = HashSet::new();
+        let mut end_idx = start_idx;
+        while end_idx < dated.len() && dated[end_idx].0 - win_start <= 14 {
+            insiders.insert(dated[end_idx].1.as_str());
+            end_idx += 1;
         }
-    }
-    if insiders.len() >= 2 {
-        clusters += 1;
+        if insiders.len() >= 2 {
+            // Non-overlapping cluster anchored to the cluster's first trade date.
+            clusters += 1;
+            start_idx = end_idx;
+        } else {
+            // Single-insider trade does not anchor a cluster; slide forward so later trades can pair.
+            start_idx += 1;
+        }
     }
     clusters
 }
@@ -726,7 +732,18 @@ pub fn compute_cftc_cot_stats(
     fallback_code: &str,
     fallback_name: &str,
 ) -> CftcCotStats {
-    let Some(last) = rows.last() else {
+    // Sort chronologically by parsed report date, keeping the last row per date.
+    let by_date: BTreeMap<NaiveDate, &CftcCotRecord> = rows
+        .iter()
+        .filter_map(|r| {
+            NaiveDate::parse_from_str(&r.report_date, "%Y-%m-%d")
+                .ok()
+                .map(|d| (d, r))
+        })
+        .collect();
+    let deduped: Vec<(NaiveDate, &CftcCotRecord)> = by_date.into_iter().collect();
+
+    let Some(&(latest_dt, last)) = deduped.last() else {
         return CftcCotStats {
             status: MetricStatus::Missing,
             reason: Some("no CFTC COT weekly reports cached".to_string()),
@@ -754,17 +771,17 @@ pub fn compute_cftc_cot_stats(
         };
     };
 
-    if last.open_interest <= 0.0 {
+    if !last.open_interest.is_finite() || last.open_interest <= 0.0 || !last.noncomm_net.is_finite() {
         return CftcCotStats {
             status: MetricStatus::Suspect,
             reason: Some("latest CFTC COT open interest is non-positive".to_string()),
             as_of: Some(last.report_date.clone()),
             contract_code: last.contract_code.clone(),
             market_name: last.market_name.clone(),
-            open_interest_contracts: Some(round2(last.open_interest)),
-            noncomm_long_contracts: Some(round2(last.noncomm_long)),
-            noncomm_short_contracts: Some(round2(last.noncomm_short)),
-            noncomm_net_contracts: Some(round2(last.noncomm_net)),
+            open_interest_contracts: last.open_interest.is_finite().then(|| round2(last.open_interest)),
+            noncomm_long_contracts: last.noncomm_long.is_finite().then(|| round2(last.noncomm_long)),
+            noncomm_short_contracts: last.noncomm_short.is_finite().then(|| round2(last.noncomm_short)),
+            noncomm_net_contracts: last.noncomm_net.is_finite().then(|| round2(last.noncomm_net)),
             noncomm_net_pct_oi: None,
             noncomm_net_4w_change_contracts: None,
             percentile_52w: None,
@@ -772,19 +789,26 @@ pub fn compute_cftc_cot_stats(
             report_type: last.report_type.clone(),
             fast_money_label: None,
             slow_money_label: None,
-            fast_money_net_contracts: last.fast_money_net.map(round2),
+            fast_money_net_contracts: last.fast_money_net.filter(|v| v.is_finite()).map(round2),
             fast_money_net_pct_oi: None,
             fast_money_percentile_52w: None,
-            slow_money_net_contracts: last.slow_money_net.map(round2),
+            slow_money_net_contracts: last.slow_money_net.filter(|v| v.is_finite()).map(round2),
             slow_money_net_pct_oi: None,
             slow_money_percentile_52w: None,
             fast_vs_slow_divergence_pp: None,
         };
     }
 
-    let pct_series: Vec<f64> = rows
+    let cutoff_52w = latest_dt - chrono::Duration::days(364);
+    let window_52w: Vec<&CftcCotRecord> = deduped
         .iter()
-        .filter(|r| r.open_interest > 0.0)
+        .filter(|(dt, _)| *dt >= cutoff_52w)
+        .map(|(_, r)| *r)
+        .collect();
+
+    let pct_series: Vec<f64> = window_52w
+        .iter()
+        .filter(|r| r.open_interest.is_finite() && r.open_interest > 0.0 && r.noncomm_net.is_finite())
         .map(|r| (r.noncomm_net / r.open_interest) * 100.0)
         .collect();
 
@@ -808,21 +832,19 @@ pub fn compute_cftc_cot_stats(
         None
     };
 
-    let noncomm_net_4w_change_contracts =
-        NaiveDate::parse_from_str(&last.report_date, "%Y-%m-%d")
-            .ok()
-            .and_then(|latest_dt| {
-                let target = latest_dt - chrono::Duration::days(28);
-                rows.iter()
-                    .take(rows.len().saturating_sub(1))
-                    .filter_map(|r| {
-                        let d = NaiveDate::parse_from_str(&r.report_date, "%Y-%m-%d").ok()?;
-                        let diff = (d - target).num_days().abs();
-                        (diff <= 7).then_some((diff, r.noncomm_net))
-                    })
-                    .min_by_key(|(diff, _)| *diff)
-                    .map(|(_, prev_net)| round2(last.noncomm_net - prev_net))
-            });
+    let target_4w = latest_dt - chrono::Duration::days(28);
+    let noncomm_net_4w_change_contracts = deduped
+        .iter()
+        .take(deduped.len().saturating_sub(1))
+        .filter_map(|(d, r)| {
+            if !r.noncomm_net.is_finite() || *d >= latest_dt {
+                return None;
+            }
+            let diff = (*d - target_4w).num_days().abs();
+            (diff <= 7).then_some((diff, r.noncomm_net))
+        })
+        .min_by_key(|(diff, _)| *diff)
+        .map(|(_, prev_net)| round2(last.noncomm_net - prev_net));
 
     let report_type = last.report_type.clone();
     let (fast_money_label, slow_money_label) = match report_type.as_deref() {
@@ -837,22 +859,32 @@ pub fn compute_cftc_cot_stats(
         _ => (None, None),
     };
 
-    let fast_pct_series: Vec<f64> = rows
+    let fast_pct_series: Vec<f64> = window_52w
         .iter()
-        .filter(|r| r.open_interest > 0.0)
-        .filter_map(|r| r.fast_money_net.map(|net| (net / r.open_interest) * 100.0))
+        .filter(|r| r.open_interest.is_finite() && r.open_interest > 0.0)
+        .filter_map(|r| {
+            r.fast_money_net
+                .filter(|v| v.is_finite())
+                .map(|net| (net / r.open_interest) * 100.0)
+        })
         .collect();
-    let slow_pct_series: Vec<f64> = rows
+    let slow_pct_series: Vec<f64> = window_52w
         .iter()
-        .filter(|r| r.open_interest > 0.0)
-        .filter_map(|r| r.slow_money_net.map(|net| (net / r.open_interest) * 100.0))
+        .filter(|r| r.open_interest.is_finite() && r.open_interest > 0.0)
+        .filter_map(|r| {
+            r.slow_money_net
+                .filter(|v| v.is_finite())
+                .map(|net| (net / r.open_interest) * 100.0)
+        })
         .collect();
 
     let fast_money_net_pct_oi = last
         .fast_money_net
+        .filter(|v| v.is_finite())
         .map(|net| (net / last.open_interest) * 100.0);
     let slow_money_net_pct_oi = last
         .slow_money_net
+        .filter(|v| v.is_finite())
         .map(|net| (net / last.open_interest) * 100.0);
 
     let fast_money_percentile_52w = fast_money_net_pct_oi.and_then(|latest_fast| {

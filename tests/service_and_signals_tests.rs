@@ -922,3 +922,119 @@ async fn scan_watchlist_sorts_extreme_negative_fcf_yield_before_missing() {
     assert_eq!(rows[1].symbol, "MISS");
     assert!(rows[1].fcf_yield_pct.is_none());
 }
+
+#[test]
+fn fred_52w_percentile_enforces_calendar_span_and_flags_prevent_contradictions() {
+    // 1. 30 daily observations spanning only 29 calendar days must NOT emit a 52w percentile.
+    let start = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+    let daily_30: Vec<MacroSeriesObservationRecord> = (0..30)
+        .map(|d| MacroSeriesObservationRecord {
+            series_id: "VIXCLS".into(),
+            observation_date: (start + Duration::days(d)).format("%Y-%m-%d").to_string(),
+            value: 15.0 + d as f64 * 0.2,
+            fetched_at: 1,
+        })
+        .collect();
+    let vix_spec = fred::MACRO_FRED_SERIES
+        .iter()
+        .find(|s| s.id == "VIXCLS")
+        .unwrap();
+    let short_span = summarize_fred_series(vix_spec, &daily_30).unwrap();
+    assert_eq!(
+        short_span.percentile_52w, None,
+        "29-day daily span must not produce a 52w percentile"
+    );
+
+    // 2. Unsorted EPS snapshots with NaN entries are cleaned and ordered before computing revisions.
+    let base = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+    let unsorted_snaps = vec![
+        EpsEstimateSnapshotRecord {
+            symbol: "ORD".into(),
+            target_period: "2027Q1".into(),
+            captured_date: (base + Duration::days(30)).format("%Y-%m-%d").to_string(),
+            eps_estimate: 2.20,
+            revenue_est: None,
+        },
+        EpsEstimateSnapshotRecord {
+            symbol: "ORD".into(),
+            target_period: "2027Q1".into(),
+            captured_date: (base + Duration::days(15)).format("%Y-%m-%d").to_string(),
+            eps_estimate: f64::NAN,
+            revenue_est: None,
+        },
+        EpsEstimateSnapshotRecord {
+            symbol: "ORD".into(),
+            target_period: "2027Q1".into(),
+            captured_date: base.format("%Y-%m-%d").to_string(),
+            eps_estimate: 2.00,
+            revenue_est: None,
+        },
+    ];
+    let eps = compute_eps_revision_stats(&unsorted_snaps, Some("2027Q1"));
+    assert_eq!(eps.status, MetricStatus::Ok);
+    assert_eq!(eps.rev_30d_pct, Some(10.0));
+    assert_eq!(eps.snapshot_days, 2);
+
+    // 3. Rising 30d revisions (+5%) with stale negative 90d (-6%) must NOT fire falling-estimate flags,
+    // and a 1-mention retail chatter percentile must NOT fire retail_chatter_spike.
+    let val = ValuationStats {
+        status: MetricStatus::Ok,
+        reason: None,
+        as_of: Some("2026-12-04".into()),
+        sources: vec!["finnhub".into()],
+        confidence_flag: Some("high".into()),
+        market_cap_usd: Some(10_000_000_000.0),
+        enterprise_value_usd: None,
+        pe_ttm: Some(15.0),
+        pe_ttm_5y_median: Some(22.0),
+        pe_ttm_5y_pctl: Some(10.0),
+        forward_pe: None,
+        pb: Some(8.0),
+        pb_5y_median: Some(4.0),
+        pb_5y_pctl: Some(90.0),
+        ev_ebitda: None,
+        ev_ebitda_5y_median: None,
+        ev_ebitda_5y_pctl: None,
+        fcf_yield_pct: None,
+        operating_margin_ttm_pct: None,
+        net_cash_pct_mcap: None,
+        gross_buyback_yield_pct: None,
+        net_diluted_share_chg_yoy_pct: None,
+        week_52_high_usd: None,
+        week_52_low_usd: None,
+    };
+    let rebounding_eps = EpsRevisionStats {
+        status: MetricStatus::Ok,
+        reason: None,
+        as_of: Some("2026-12-04".into()),
+        target_period: Some("2027Q1".into()),
+        eps_current_usd: Some(2.10),
+        rev_30d_pct: Some(5.0),
+        rev_90d_pct: Some(-6.0),
+        confidence_flag: Some("high".into()),
+        snapshot_days: 90,
+    };
+    let tiny_chatter = RetailChatterStats {
+        status: MetricStatus::Ok,
+        reason: None,
+        as_of: Some("2026-12-04".into()),
+        source: Some("apewisdom".into()),
+        sample_days: 30,
+        rank: Some(195),
+        rank_24h_ago: None,
+        mentions_24h: Some(1),
+        mentions_24h_ago: Some(0),
+        upvotes_24h: Some(2),
+        percentile_90d: Some(98.33),
+    };
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        valuation: Some(&val),
+        eps_revisions: Some(&rebounding_eps),
+        retail_chatter: Some(&tiny_chatter),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(flags.contains(&"valuation_dislocation_positive_revisions".to_string()));
+    assert!(!flags.contains(&"valuation_rich_falling_estimates".to_string()));
+    assert!(!flags.contains(&"valuation_cheap_falling_estimates".to_string()));
+    assert!(!flags.contains(&"retail_chatter_spike".to_string()));
+}

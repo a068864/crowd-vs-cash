@@ -163,19 +163,27 @@ pub fn compute_valuation_stats(
         sources.push("finnhub".to_string());
     }
 
-    let quarterly: Vec<&SecXbrlQuarterRecord> = xbrl_rows
+    let mut quarterly: Vec<&SecXbrlQuarterRecord> = xbrl_rows
         .iter()
         .filter(|r| r.fiscal_period != "FY")
         .collect();
-    let annual: Vec<&SecXbrlQuarterRecord> = xbrl_rows
+    quarterly.sort_by(|a, b| b.period_end.cmp(&a.period_end));
+    let mut annual: Vec<&SecXbrlQuarterRecord> = xbrl_rows
         .iter()
         .filter(|r| r.fiscal_period == "FY")
         .collect();
+    annual.sort_by(|a, b| b.period_end.cmp(&a.period_end));
 
-    let latest_q = quarterly
-        .first()
-        .copied()
-        .or_else(|| annual.first().copied());
+    // Order all XBRL periods strictly by most recent `period_end` (preferring quarterly on ties)
+    // so a newer 10-K FY balance sheet / share count is never shadowed by an older 10-Q.
+    let mut all_by_recency: Vec<&SecXbrlQuarterRecord> = xbrl_rows.iter().collect();
+    all_by_recency.sort_by(|a, b| {
+        b.period_end
+            .cmp(&a.period_end)
+            .then_with(|| (a.fiscal_period == "FY").cmp(&(b.fiscal_period == "FY")))
+    });
+
+    let latest_q = all_by_recency.first().copied();
     let xbrl_ccy = latest_q
         .and_then(|q| q.currency.as_deref())
         .unwrap_or("USD")
@@ -254,41 +262,51 @@ pub fn compute_valuation_stats(
         _ => None,
     };
 
-    let latest_bs = quarterly
+    let latest_bs = all_by_recency
         .iter()
-        .chain(annual.iter())
         .find(|r| {
-            r.cash_st_inv_usd.is_some() || r.total_debt_usd.is_some() || r.equity_usd.is_some()
+            r.cash_st_inv_usd.is_some_and(f64::is_finite)
+                || r.total_debt_usd.is_some_and(f64::is_finite)
+                || r.equity_usd.is_some_and(f64::is_finite)
         })
         .copied();
-    let cash_st = latest_bs.and_then(|b| b.cash_st_inv_usd);
-    let total_debt = latest_bs.and_then(|b| b.total_debt_usd);
-    let equity = latest_bs.and_then(|b| b.equity_usd);
-    let latest_shares = quarterly
-        .first()
-        .and_then(|q| q.diluted_shares)
-        .or_else(|| annual.first().and_then(|a| a.diluted_shares));
+    let cash_st = latest_bs.and_then(|b| b.cash_st_inv_usd.filter(|v| v.is_finite()));
+    let total_debt = latest_bs.and_then(|b| b.total_debt_usd.filter(|v| v.is_finite()));
+    let equity = latest_bs.and_then(|b| b.equity_usd.filter(|v| v.is_finite()));
+    let annual_newer_than_quarterly = match (annual.first(), quarterly.first()) {
+        (Some(fy), Some(q)) => fy.period_end > q.period_end,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let latest_share_candidates = if annual_newer_than_quarterly {
+        [annual.first().copied(), quarterly.first().copied()]
+    } else {
+        [quarterly.first().copied(), annual.first().copied()]
+    };
+    let latest_shares = latest_share_candidates
+        .into_iter()
+        .flatten()
+        .find_map(|r| r.diluted_shares.filter(|v| v.is_finite() && *v > 0.0));
 
-    // YoY diluted share count reduction/dilution %
-    let quarterly_yoy = quarterly.first().and_then(|cur| {
-        let cur_sh = cur.diluted_shares.filter(|v| *v > 0.0)?;
-        let prior = find_prior_year_period(cur, quarterly.iter().skip(1).copied())?;
-        let prev_sh = prior.diluted_shares.filter(|v| *v > 0.0)?;
+    // YoY diluted share count reduction/dilution %: prefer whichever latest period (Q vs FY) is newer.
+    let calc_yoy = |rows: &[&SecXbrlQuarterRecord]| {
+        let cur = rows.first()?;
+        let cur_sh = cur.diluted_shares.filter(|v| v.is_finite() && *v > 0.0)?;
+        let prior = find_prior_year_period(cur, rows.iter().skip(1).copied())?;
+        let prev_sh = prior.diluted_shares.filter(|v| v.is_finite() && *v > 0.0)?;
         Some(round2(((cur_sh - prev_sh) / prev_sh) * 100.0))
-    });
-    let net_diluted_share_chg_yoy_pct = quarterly_yoy.or_else(|| {
-        let cur = annual.first()?;
-        let cur_sh = cur.diluted_shares.filter(|v| *v > 0.0)?;
-        let prior = find_prior_year_period(cur, annual.iter().skip(1).copied())?;
-        let prev_sh = prior.diluted_shares.filter(|v| *v > 0.0)?;
-        Some(round2(((cur_sh - prev_sh) / prev_sh) * 100.0))
-    });
+    };
+    let net_diluted_share_chg_yoy_pct = if annual_newer_than_quarterly {
+        calc_yoy(&annual).or_else(|| calc_yoy(&quarterly))
+    } else {
+        calc_yoy(&quarterly).or_else(|| calc_yoy(&annual))
+    };
 
     let finnhub_mcap = val_cache
         .and_then(|v| v.market_cap_usd)
-        .filter(|v| *v > 0.0);
+        .filter(|v| v.is_finite() && *v > 0.0);
     let implied_xbrl_mcap = match (quote.map(|q| q.price), latest_shares) {
-        (Some(px), Some(sh)) if px > 0.0 && sh > 0.0 => Some(px * sh),
+        (Some(px), Some(sh)) if px.is_finite() && px > 0.0 && sh > 0.0 => Some(px * sh),
         _ => None,
     };
 
@@ -351,9 +369,13 @@ pub fn compute_valuation_stats(
     // Multiples: prefer Finnhub normalized when available or non-USD, else compute entity-level from XBRL
     let xbrl_pe = if !is_currency_mismatch {
         match (market_cap_usd, ttm_ni) {
-            (Some(mc), Some(ni)) if ni > 0.0 => {
+            (Some(mc), Some(ni)) if ni.is_finite() && ni > 0.0 => {
                 let pe = mc / ni;
-                if pe <= 200.0 { Some(round2(pe)) } else { None }
+                if pe.is_finite() && pe <= 200.0 {
+                    Some(round2(pe))
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -362,18 +384,18 @@ pub fn compute_valuation_stats(
     };
     let finnhub_pe = val_cache
         .and_then(|v| v.pe_ttm)
-        .filter(|v| *v > 0.0 && *v <= 200.0)
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 200.0)
         .map(round2);
     let pe_ttm = finnhub_pe.or(xbrl_pe);
 
     let forward_pe = val_cache
         .and_then(|v| v.forward_pe)
-        .filter(|v| *v > 0.0 && *v <= 200.0)
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 200.0)
         .map(round2);
 
     let finnhub_pb = val_cache
         .and_then(|v| v.pb_annual)
-        .filter(|v| *v > 0.0 && *v <= 200.0)
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 200.0)
         .map(round2);
     let mut pb = None;
     if !is_currency_mismatch && let Some(eq) = equity {
@@ -393,7 +415,7 @@ pub fn compute_valuation_stats(
 
     let finnhub_ev_ebitda = val_cache
         .and_then(|v| v.ev_to_ebitda_ttm)
-        .filter(|v| *v > 0.0 && *v <= 200.0)
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 200.0)
         .map(round2);
     let xbrl_ebitda = match (&ttm_opinc, &ttm_da) {
         (Some((op, ow)), Some((da, dw))) if ow == dw => Some(op + da),
@@ -425,25 +447,25 @@ pub fn compute_valuation_stats(
 
     let fcf_yield_pct = if !is_currency_mismatch {
         match (ttm_fcf, market_cap_usd) {
-            (Some(fcf), Some(mc)) if mc > 0.0 => Some(round2((fcf / mc) * 100.0)),
+            (Some(fcf), Some(mc)) if fcf.is_finite() && mc > 0.0 => Some(round2((fcf / mc) * 100.0)),
             _ => val_cache
                 .and_then(|v| v.ev_to_fcf_ttm)
-                .filter(|v| *v > 0.0)
+                .filter(|v| v.is_finite() && *v > 0.0)
                 .map(|mult| round2(100.0 / mult)),
         }
     } else {
         val_cache
             .and_then(|v| v.ev_to_fcf_ttm)
-            .filter(|v| *v > 0.0)
+            .filter(|v| v.is_finite() && *v > 0.0)
             .map(|mult| round2(100.0 / mult))
     };
 
     let operating_margin_ttm_pct = match (&ttm_opinc, &ttm_rev) {
-        (Some((op, ow)), Some((rev, rw))) if ow == rw && *rev > 0.0 => {
+        (Some((op, ow)), Some((rev, rw))) if ow == rw && op.is_finite() && rev.is_finite() && *rev > 0.0 => {
             Some(round2((op / rev) * 100.0))
         }
         _ => val_cache
-            .and_then(|v| v.operating_margin_ttm_pct)
+            .and_then(|v| v.operating_margin_ttm_pct.filter(|m| m.is_finite()))
             .map(round2),
     };
 

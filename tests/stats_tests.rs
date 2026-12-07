@@ -3448,3 +3448,555 @@ fn news_velocity_nulls_ratio_on_cold_start_and_truncated_provider_baselines() {
     assert_eq!(thin_wiki.percentile_90d, None);
     assert_eq!(thin_wiki.ratio_7d_to_90d_median, None);
 }
+
+#[test]
+fn math_percentile_scale_tolerance_and_news_velocity_zero_median_nulls_ratio() {
+    // Scale-safe tie tolerance for large magnitudes (1e9 + 1e-4 should not break exact ULP ties).
+    let base = 1_000_000_000.0_f64;
+    let ulp_shifted = base + base * 1e-13;
+    assert_eq!(
+        empirical_percentile(&[base - 10.0, base, base + 10.0], ulp_shifted),
+        Some(50.0)
+    );
+    // Out-of-sample extremes legitimately yield 0.0 and 100.0; non-finite target/empty yield None.
+    assert_eq!(empirical_percentile(&[10.0, 20.0, 30.0], 5.0), Some(0.0));
+    assert_eq!(empirical_percentile(&[10.0, 20.0, 30.0], 35.0), Some(100.0));
+    assert_eq!(empirical_percentile(&[10.0, f64::NAN], f64::NAN), None);
+
+    // Quiet ticker with 35d span where >50% of 3d windows are 0 -> median_90d == 0.0.
+    // Must NOT divide by a synthetic median = 1.0 floor.
+    let now_ts = Utc
+        .with_ymd_and_hms(2026, 12, 6, 16, 0, 0)
+        .unwrap()
+        .timestamp();
+    let mut rows = vec![TextEvidenceRecord {
+        id: "old_1".into(),
+        symbol: "QUIET".into(),
+        source: "finnhub".into(),
+        published_at: now_ts - 35 * 86_400,
+        title_or_text: "[Reuters] Quiet Corp opens regional warehouse".into(),
+        url: None,
+    }];
+    for i in 0..4 {
+        rows.push(TextEvidenceRecord {
+            id: format!("cur_{i}"),
+            symbol: "QUIET".into(),
+            source: "finnhub".into(),
+            published_at: now_ts - i * 600,
+            title_or_text: format!(
+                "[{}] Quiet Corp topic{i} announcement{i}",
+                if i % 2 == 0 { "Reuters" } else { "Bloomberg" }
+            ),
+            url: None,
+        });
+    }
+    let stats = compute_news_velocity_stats(&rows, "finnhub", "QUIET", "Quiet Corp", &[], now_ts, None);
+    assert_eq!(stats.status, MetricStatus::Ok);
+    assert_eq!(stats.median_90d_3d_clusters, Some(0.0));
+    assert_eq!(
+        stats.ratio_3d_to_90d_median, None,
+        "zero 90d median must null ratio instead of dividing by synthetic 1.0"
+    );
+    assert_eq!(stats.percentile_90d, Some(100.0));
+}
+
+#[test]
+fn earnings_negative_eps_sign_convention_and_newer_fy_balance_sheet_selection() {
+    use crowd_vs_cash::db::repo::EarningsRecord;
+
+    // 1. Negative EPS estimate (-1.00) with narrower actual loss (-0.80) is a +20% BEAT,
+    // even if upstream returned a wrong-sign surprise or inverted surprise_pct.
+    let rows = vec![
+        EarningsRecord {
+            symbol: "LOSS".into(),
+            period: "2026-09-30".into(),
+            record_type: "surprise".into(),
+            quarter: Some(3),
+            year: Some(2026),
+            actual_eps: Some(-0.80),
+            estimate_eps: Some(-1.00),
+            surprise: Some(-0.20),      // corrupted upstream sign
+            surprise_pct: Some(-20.0),  // naive (a-e)/e inverted sign
+            revenue_estimate: None,
+            revenue_actual: None,
+            hour: None,
+            updated_at: 1_796_300_000,
+        },
+        // Near-zero estimate ($0.005) must null surprise_pct rather than exploding.
+        EarningsRecord {
+            symbol: "LOSS".into(),
+            period: "2026-06-30".into(),
+            record_type: "surprise".into(),
+            quarter: Some(2),
+            year: Some(2026),
+            actual_eps: Some(0.02),
+            estimate_eps: Some(0.005),
+            surprise: None,
+            surprise_pct: Some(300.0),
+            revenue_estimate: None,
+            revenue_actual: None,
+            hour: None,
+            updated_at: 1_796_300_000,
+        },
+    ];
+    let st = compute_earnings_stats(&rows);
+    assert_eq!(st.beats_count, Some(2));
+    assert_eq!(st.misses_count, Some(0));
+    let tbl = st.recent_surprises.unwrap();
+    assert_eq!(tbl.cell(&tbl.rows[0], "surprise_usd").unwrap().as_f64(), Some(0.2));
+    assert_eq!(tbl.cell(&tbl.rows[0], "surprise_pct").unwrap().as_f64(), Some(20.0));
+    assert!(tbl.cell(&tbl.rows[1], "surprise_pct").unwrap().is_null());
+
+    // 2. Newer 10-K FY balance sheet (2026-12-31) must beat stale Q3 (2026-09-30) in valuation,
+    // even when rows are passed in ascending order.
+    let q3 = SecXbrlQuarterRecord {
+        symbol: "NEWFY".into(),
+        period_end: "2026-09-30".into(),
+        fiscal_period: "Q3".into(),
+        form: "10-Q".into(),
+        revenue_usd: Some(200.0),
+        eps_diluted: Some(1.0),
+        operating_income_usd: Some(40.0),
+        da_usd: Some(10.0),
+        net_income_usd: Some(30.0),
+        ocf_usd: Some(50.0),
+        capex_usd: Some(10.0),
+        buybacks_usd: Some(5.0),
+        cash_st_inv_usd: Some(100.0),
+        total_debt_usd: Some(50.0),
+        equity_usd: Some(400.0),
+        diluted_shares: Some(100.0),
+        currency: Some("USD".into()),
+        filed_date: Some("2026-11-01".into()),
+        updated_at: 1,
+    };
+    let fy_newer = SecXbrlQuarterRecord {
+        symbol: "NEWFY".into(),
+        period_end: "2026-12-31".into(),
+        fiscal_period: "FY".into(),
+        form: "10-K".into(),
+        revenue_usd: Some(1_000.0),
+        eps_diluted: Some(5.0),
+        operating_income_usd: Some(250.0),
+        da_usd: Some(50.0),
+        net_income_usd: Some(200.0),
+        ocf_usd: Some(260.0),
+        capex_usd: Some(60.0),
+        buybacks_usd: Some(40.0),
+        cash_st_inv_usd: Some(300.0),
+        total_debt_usd: Some(100.0),
+        equity_usd: Some(500.0),
+        diluted_shares: Some(90.0),
+        currency: Some("USD".into()),
+        filed_date: Some("2027-02-20".into()),
+        updated_at: 1,
+    };
+    let quote = MarketQuoteRecord {
+        symbol: "NEWFY".into(),
+        source: "finnhub".into(),
+        price: 10.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(1_800_000_000),
+        updated_at: 1_800_000_000,
+    };
+    // Pass Q3 before FY (unsorted) -> must use FY (90 shares * $10 = $900 mcap, cash 300, debt 100 -> EV 700, net cash 22.22%).
+    let val = compute_valuation_stats(Some(&quote), None, &[q3, fy_newer]);
+    assert_eq!(val.market_cap_usd, Some(900.0));
+    assert_eq!(val.enterprise_value_usd, Some(700.0));
+    assert_eq!(val.net_cash_pct_mcap, Some(22.22));
+    assert_eq!(val.pb, Some(1.8));
+}
+
+#[test]
+fn insider_clusters_slide_past_lone_early_trade_and_retail_chatter_guards_all_zero_and_90d() {
+    let mk_tx = |date: &str, name: &str| InsiderTxRecord {
+        accession_no: format!("acc-{date}-{name}"),
+        line_idx: 0,
+        symbol: "CLST".into(),
+        filing_date: date.into(),
+        trade_date: date.into(),
+        insider_name: name.into(),
+        insider_title: "Director".into(),
+        tx_code: "P".into(),
+        shares: 100.0,
+        price: 50.0,
+        usd_value: 5_000.0,
+        is_10b5_1: false,
+        is_corporate_insider: true,
+        is_ten_pct_owner: false,
+        ownership_type: "D".into(),
+        nature_of_ownership: None,
+        post_tx_shares: Some(1_000.0),
+        rpt_owner_cik: None,
+        is_amendment: false,
+    };
+    // Lone early trade on Day 0 (Alice), then Day 12 (Alice) + Day 15 (Bob) are 3 days apart -> 1 cluster!
+    let txs = [
+        mk_tx("2026-01-01", "ALICE"),
+        mk_tx("2026-01-13", "ALICE"),
+        mk_tx("2026-01-16", "BOB"),
+    ];
+    let refs: Vec<&InsiderTxRecord> = txs.iter().collect();
+    assert_eq!(crowd_vs_cash::stats::count_14d_clusters(&refs), 1);
+
+    // Retail chatter: 120 sync dates with zero mentions must clamp to 90d and return None percentile (not 50.0).
+    let base = NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
+    let dates_120: Vec<String> = (0..120)
+        .map(|d| (base + Duration::days(d)).format("%Y-%m-%d").to_string())
+        .collect();
+    let silent = compute_retail_chatter_stats(&[], &dates_120, true);
+    assert_eq!(silent.sample_days, 90);
+    assert_eq!(silent.percentile_90d, None);
+    assert!(silent.reason.as_deref().unwrap_or("").contains("no appearances"));
+}
+
+#[test]
+fn yield_curve_pivot_regimes_net_liquidity_lag_cftc_52w_and_implied_fed_path_edge_cases() {
+    use crowd_vs_cash::db::repo::{CftcCotRecord, MacroSeriesObservationRecord};
+    use crowd_vs_cash::service::FredSeriesSummary;
+    use crowd_vs_cash::sources::polymarket::{MarketSignals, PredictionMarketCandidate};
+    use crowd_vs_cash::stats::{
+        compute_copper_gold_metric, compute_implied_fed_path_as_of, compute_net_liquidity_series,
+        compute_yield_curve_states, evaluate_macro_regime_synthesis, merge_cross_venue_macro_markets,
+    };
+
+    // 1. Pivot Bull Steepener: 10Y ticks up +5bps while 2Y collapses -40bps (Δspread = +45bps, Δmid = -17.5bps < 0).
+    let mk_fred = |id: &str, latest: f64, chg4w: Option<f64>| FredSeriesSummary {
+        series_id: id.into(),
+        label: id.into(),
+        category: "Rates & Credit".into(),
+        unit: "%".into(),
+        observation_date: "2026-12-04".into(),
+        latest_value: latest,
+        change_4w: chg4w,
+        change_13w: None,
+        percentile_52w: None,
+    };
+    let bull_steep_pivot = compute_yield_curve_states(&[
+        mk_fred("T10Y2Y", 0.50, Some(0.45)),
+        mk_fred("DFII10", 1.90, Some(0.05)),
+    ]);
+    assert_eq!(bull_steep_pivot[0].regime, "bull_steepening");
+
+    // Pivot Bear Flattener: 10Y dips -5bps while 2Y surges +30bps (Δspread = -35bps, Δmid = +12.5bps > 0).
+    let bear_flat_pivot = compute_yield_curve_states(&[
+        mk_fred("T10Y2Y", -0.20, Some(-0.35)),
+        mk_fred("DFII10", 1.90, Some(-0.05)),
+    ]);
+    assert_eq!(bear_flat_pivot[0].regime, "bear_flattening");
+    assert!(bear_flat_pivot[0].inverted);
+
+    // Missing 4w change must emit "unknown", not "unchanged".
+    let missing_curve = compute_yield_curve_states(&[mk_fred("T10Y2Y", 0.25, None)]);
+    assert_eq!(missing_curve[0].regime, "unknown");
+
+    // 2. Net Liquidity must NOT pair week t WALCL with stale week t-1 WTREGEN (7 days earlier).
+    let walcl = vec![MacroSeriesObservationRecord {
+        series_id: "WALCL".into(),
+        observation_date: "2026-12-02".into(),
+        value: 7000.0,
+        fetched_at: 1,
+    }];
+    let stale_tga = vec![MacroSeriesObservationRecord {
+        series_id: "WTREGEN".into(),
+        observation_date: "2026-11-25".into(), // 7 days stale!
+        value: 800.0,
+        fetched_at: 1,
+    }];
+    let rrp = vec![MacroSeriesObservationRecord {
+        series_id: "RRPONTSYD".into(),
+        observation_date: "2026-12-02".into(),
+        value: 200.0,
+        fetched_at: 1,
+    }];
+    assert!(compute_net_liquidity_series(&walcl, &stale_tga, &rrp).is_empty());
+
+    // 3. CFTC COT enforces 52-week window even when >52 weeks passed, and handles unsorted inputs.
+    let base_cot = NaiveDate::from_ymd_opt(2024, 1, 2).unwrap();
+    let mut cot_100: Vec<CftcCotRecord> = (0..100)
+        .map(|w| CftcCotRecord {
+            contract_code: "13874A".into(),
+            report_date: (base_cot + Duration::weeks(w)).format("%Y-%m-%d").to_string(),
+            market_name: "E-MINI S&P 500".into(),
+            open_interest: 1_000_000.0,
+            noncomm_long: 500_000.0 + w as f64 * 1_000.0,
+            noncomm_short: 400_000.0,
+            noncomm_net: 100_000.0 + w as f64 * 1_000.0,
+            comm_long: None,
+            comm_short: None,
+            report_type: None,
+            fast_money_long: None,
+            fast_money_short: None,
+            fast_money_net: None,
+            slow_money_long: None,
+            slow_money_short: None,
+            slow_money_net: None,
+            updated_at: 1,
+        })
+        .collect();
+    cot_100.reverse(); // Pass descending/unsorted!
+    let cot_stats = compute_cftc_cot_stats(&cot_100, "13874A", "E-MINI S&P 500");
+    assert_eq!(cot_stats.status, MetricStatus::Ok);
+    assert_eq!(cot_stats.sample_weeks, 53); // 364 days inclusive = 53 weekly points
+    assert_eq!(cot_stats.noncomm_net_4w_change_contracts, Some(4_000.0));
+
+    // 4. Implied Fed Path filters expired/past meetings, rejects cumulative annual contracts,
+    // normalizes venues independently, and guarantees Cut + Hold + Hike == 100.00 with zero hold.
+    let mk_mkt = |venue: &str, id: &str, title: &str, prob: f64, vol: Option<f64>, end: &str, cat: &str| {
+        PredictionMarketCandidate {
+            venue: venue.into(),
+            external_id: id.into(),
+            title: title.into(),
+            yes_prob: Some(prob),
+            volume_usd: vol,
+            end_date: Some(end.into()),
+            url: None,
+            matched_query: Some(cat.into()),
+            signals: MarketSignals::default(),
+            sibling_count: 0,
+        }
+    };
+    let as_of = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(); // Day after Dec 9, 2026 FOMC
+    let fed_contracts = vec![
+        // Past Dec 2026 FOMC (Dec 9 < Dec 10) -> must be excluded
+        mk_mkt("polymarket", "dec-cut", "Fed cuts rates in December 2026?", 0.80, Some(100_000.0), "2026-12-31T23:59:59Z", "Rates"),
+        mk_mkt("polymarket", "dec-hold", "Fed no change in December 2026?", 0.20, Some(100_000.0), "2026-12-31T23:59:59Z", "Rates"),
+        // Cumulative annual contract -> must be rejected
+        mk_mkt("polymarket", "ann-1", "How many Fed rate cuts in 2027?", 0.40, Some(500_000.0), "2027-12-31T23:59:59Z", "Rates"),
+        // Upcoming Jan 2027 FOMC: Polymarket complete (sum=1.0), Kalshi single partial contract -> must not distort!
+        mk_mkt("polymarket", "jan-cut", "Fed cuts rates by 25 bps in January 2027?", 0.12345, Some(200_000.0), "2027-01-27T19:00:00Z", "Rates"),
+        mk_mkt("polymarket", "jan-hike", "Fed rate hike in January 2027?", 0.87655, Some(200_000.0), "2027-01-27T19:00:00Z", "Rates"),
+        // Duplicate of jan-cut -> must be deduplicated
+        mk_mkt("polymarket", "jan-cut", "Fed cuts rates by 25 bps in January 2027?", 0.12345, Some(200_000.0), "2027-01-27T19:00:00Z", "Rates"),
+        // Incomplete single-contract venue -> ignored when complete venue exists
+        mk_mkt("kalshi", "KXFEDDECISION-27JAN-C25", "Fed cuts rates in January 2027?", 0.12, Some(100_000.0), "2027-01-27T19:00:00Z", "Rates"),
+    ];
+    let path = compute_implied_fed_path_as_of(&fed_contracts, Some(as_of));
+    assert_eq!(path.len(), 1);
+    assert_eq!(path[0].meeting, "Jan 2027");
+    assert_eq!(path[0].hold_prob_pct, 0.0, "zero hold bucket must never absorb rounding dust");
+    assert!(((path[0].cut_prob_pct + path[0].hold_prob_pct + path[0].hike_prob_pct) - 100.0).abs() < 1e-9);
+    assert_eq!(path[0].contract_count, 2);
+
+    // 5. Cross-venue merge falls back to 50/50 equal weight when one venue's volume is None.
+    let poly_one = vec![mk_mkt("polymarket", "p1", "US Recession in 2027?", 0.40, Some(1_000_000.0), "2027-12-31T00:00:00Z", "Recession")];
+    let kalshi_one = vec![mk_mkt("kalshi", "KXRECESSION-27", "Will the US enter a recession in 2027?", 0.20, None, "2027-12-31T00:00:00Z", "Recession")];
+    let merged = merge_cross_venue_macro_markets(&poly_one, &kalshi_one);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].consensus_prob_pct, 30.0);
+    assert_eq!(merged[0].spread_pp, Some(20.0));
+
+    // 6. Synthesis equity-vs-commodity flag formats RTY properly when SPX is absent (no "SPX 0th pctl"),
+    // and Copper/Gold returns "balanced" when spread and percentiles contradict.
+    let mk_cot_stat = |code: &str, name: &str, pct: f64, pctl: f64| crowd_vs_cash::stats::CftcCotStats {
+        status: MetricStatus::Ok,
+        reason: None,
+        as_of: Some("2026-12-01".into()),
+        contract_code: code.into(),
+        market_name: name.into(),
+        open_interest_contracts: Some(500_000.0),
+        noncomm_long_contracts: Some(200_000.0),
+        noncomm_short_contracts: Some(100_000.0),
+        noncomm_net_contracts: Some(100_000.0),
+        noncomm_net_pct_oi: Some(pct),
+        noncomm_net_4w_change_contracts: None,
+        percentile_52w: Some(pctl),
+        sample_weeks: 52,
+        report_type: None,
+        fast_money_label: None,
+        slow_money_label: None,
+        fast_money_net_contracts: None,
+        fast_money_net_pct_oi: None,
+        fast_money_percentile_52w: None,
+        slow_money_net_contracts: None,
+        slow_money_net_pct_oi: None,
+        slow_money_percentile_52w: None,
+        fast_vs_slow_divergence_pp: None,
+    };
+    let cot_rty = vec![
+        mk_cot_stat("239742", "E-MINI RUSSELL 2000", 18.0, 91.0),
+        mk_cot_stat("085692", "COPPER", 15.0, 18.0),
+        mk_cot_stat("088691", "GOLD", 2.0, 82.0),
+    ];
+    let cg_conflict = compute_copper_gold_metric(&cot_rty, Some(-1.0), Some(2000.0)).unwrap();
+    assert_eq!(cg_conflict.price_ratio, None);
+    assert_eq!(cg_conflict.stance, "balanced");
+
+    let synth = evaluate_macro_regime_synthesis(&[], &cot_rty, &[], None, &[], &[], Some(&cg_conflict));
+    assert!(synth.divergence_flags.iter().any(|f| f.contains("RTY 91st") && !f.contains("SPX 0th")));
+}
+
+#[test]
+fn review_regressions_fed_path_venues_utc_expiry_2s10s_sofr_stale_shares_and_cftc_bad_date() {
+    use crowd_vs_cash::db::repo::CftcCotRecord;
+    use crowd_vs_cash::service::FredSeriesSummary;
+    use crowd_vs_cash::sources::polymarket::{
+        MarketSignals, PredictionMarketCandidate, is_high_signal_macro_market,
+    };
+    use crowd_vs_cash::stats::{compute_implied_fed_path_as_of, compute_yield_curve_states};
+
+    let mk_mkt = |venue: &str, id: &str, title: &str, prob: f64, vol: f64, end: &str| {
+        PredictionMarketCandidate {
+            venue: venue.into(),
+            external_id: id.into(),
+            title: title.into(),
+            yes_prob: Some(prob),
+            volume_usd: Some(vol),
+            end_date: Some(end.into()),
+            url: None,
+            matched_query: Some("Rates".into()),
+            signals: MarketSignals::default(),
+            sibling_count: 0,
+        }
+    };
+
+    // 1. Two single-contract incomplete venues must NOT combine into a fake 100% Cut.
+    let partial_only = vec![
+        mk_mkt("polymarket", "p-cut", "Fed cuts rates in June 2027?", 0.20, 100_000.0, "2027-06-09T19:00:00Z"),
+        mk_mkt("kalshi", "KXFEDDECISION-27JUN-C25", "Fed cuts rates in June 2027?", 0.25, 100_000.0, "2027-06-09T19:00:00Z"),
+    ];
+    assert!(compute_implied_fed_path_as_of(&partial_only, None).is_empty());
+
+    // 2. Two complete venues with different overrounds & volumes normalize independently first,
+    // Kalshi YYMMM ticker parses without month in title, and non-UTC evening expiry stays open in UTC.
+    let as_of = NaiveDate::from_ymd_opt(2027, 3, 17).unwrap();
+    let multi_venue = vec![
+        // Polymarket: sum = 1.00 (60% cut, 40% hold), volume = 300k
+        mk_mkt("polymarket", "mar-cut", "Fed cuts rates in March 2027?", 0.60, 150_000.0, "2027-03-16T21:00:00-05:00"),
+        mk_mkt("polymarket", "mar-hold", "Fed no change in March 2027?", 0.40, 150_000.0, "2027-03-16T21:00:00-05:00"),
+        // Kalshi: overround sum = 1.25 (25% -> 20% cut, 100% -> 80% hold), volume = 100k, month from 27MAR ticker
+        mk_mkt("kalshi", "KXFEDDECISION-27MAR-C25", "Fed cuts rates by 25 bps?", 0.25, 50_000.0, "2027-03-17T19:00:00Z"),
+        mk_mkt("kalshi", "KXFEDDECISION-27MAR-H0", "Fed no change?", 1.00, 50_000.0, "2027-03-17T19:00:00Z"),
+    ];
+    let path = compute_implied_fed_path_as_of(&multi_venue, Some(as_of));
+    assert_eq!(path.len(), 1);
+    assert_eq!(path[0].meeting, "Mar 2027");
+    // Volume-weighted: (0.60 * 300k + 0.20 * 100k) / 400k = 50.0% cut, 50.0% hold.
+    assert_eq!(path[0].cut_prob_pct, 50.0);
+    assert_eq!(path[0].hold_prob_pct, 50.0);
+    assert_eq!(path[0].hike_prob_pct, 0.0);
+
+    // 3. Stale cached `days_to_close` must NOT bypass an expired `end_date`.
+    let mut expired = mk_mkt("polymarket", "exp", "US Fed cuts rates in June 2026?", 0.5, 50_000.0, "2026-06-17T18:00:00Z");
+    expired.signals.days_to_close = Some(5);
+    let now_after = chrono::DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z")
+        .unwrap()
+        .timestamp();
+    assert!(!is_high_signal_macro_market(&expired, now_after));
+
+    // 4. Flat SOFR with missing DFII10 must NOT mislabel 2s10s steepening as bear_steepening.
+    let mk_fred = |id: &str, latest: f64, chg4w: f64| FredSeriesSummary {
+        series_id: id.into(),
+        label: id.into(),
+        category: "Rates & Credit".into(),
+        unit: "%".into(),
+        observation_date: "2026-12-04".into(),
+        latest_value: latest,
+        change_4w: Some(chg4w),
+        change_13w: None,
+        percentile_52w: None,
+    };
+    let curves = compute_yield_curve_states(&[
+        mk_fred("T10Y2Y", 0.50, 0.30),
+        mk_fred("T10Y3M", 0.40, 0.30),
+        mk_fred("SOFR", 4.30, 0.00),
+    ]);
+    assert_eq!(curves[0].regime, "steepening");
+    assert_eq!(curves[1].regime, "bear_steepening");
+
+    // 5. Valuation must NOT fall back to a 3-year-old share count when recent Q and FY omit shares.
+    let make_row = |end: &str, fp: &str, sh: Option<f64>| SecXbrlQuarterRecord {
+        symbol: "OLD".into(),
+        period_end: end.into(),
+        fiscal_period: fp.into(),
+        form: if fp == "FY" { "10-K" } else { "10-Q" }.into(),
+        revenue_usd: Some(100.0),
+        eps_diluted: Some(1.0),
+        operating_income_usd: None,
+        da_usd: None,
+        net_income_usd: Some(10.0),
+        ocf_usd: None,
+        capex_usd: None,
+        buybacks_usd: None,
+        cash_st_inv_usd: None,
+        total_debt_usd: None,
+        equity_usd: None,
+        diluted_shares: sh,
+        currency: Some("USD".into()),
+        filed_date: Some(end.into()),
+        updated_at: 1,
+    };
+    let quote = MarketQuoteRecord {
+        symbol: "OLD".into(),
+        source: "finnhub".into(),
+        price: 100.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(1_800_000_000),
+        updated_at: 1_800_000_000,
+    };
+    let val = compute_valuation_stats(
+        Some(&quote),
+        None,
+        &[
+            make_row("2026-09-30", "Q3", None),
+            make_row("2025-12-31", "FY", None),
+            make_row("2022-12-31", "FY", Some(10.0)),
+        ],
+    );
+    assert_eq!(val.market_cap_usd, None);
+
+    // 6. Malformed CFTC date string must not sort past real ISO dates and hijack `as_of`.
+    let cot_rows = vec![
+        CftcCotRecord {
+            contract_code: "13874A".into(),
+            report_date: "2026-12-01".into(),
+            market_name: "E-MINI S&P 500".into(),
+            open_interest: 1_000_000.0,
+            noncomm_long: 500_000.0,
+            noncomm_short: 400_000.0,
+            noncomm_net: 100_000.0,
+            comm_long: None,
+            comm_short: None,
+            report_type: None,
+            fast_money_long: None,
+            fast_money_short: None,
+            fast_money_net: None,
+            slow_money_long: None,
+            slow_money_short: None,
+            slow_money_net: None,
+            updated_at: 1,
+        },
+        CftcCotRecord {
+            contract_code: "13874A".into(),
+            report_date: "unknown".into(),
+            market_name: "E-MINI S&P 500".into(),
+            open_interest: 1.0,
+            noncomm_long: 0.0,
+            noncomm_short: 0.0,
+            noncomm_net: 0.0,
+            comm_long: None,
+            comm_short: None,
+            report_type: None,
+            fast_money_long: None,
+            fast_money_short: None,
+            fast_money_net: None,
+            slow_money_long: None,
+            slow_money_short: None,
+            slow_money_net: None,
+            updated_at: 1,
+        },
+    ];
+    let cot = compute_cftc_cot_stats(&cot_rows, "13874A", "E-MINI S&P 500");
+    assert_eq!(cot.as_of.as_deref(), Some("2026-12-01"));
+    assert_eq!(cot.noncomm_net_contracts, Some(100_000.0));
+}

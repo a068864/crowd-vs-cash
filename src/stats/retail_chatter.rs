@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::Utc;
+use chrono::{Duration, NaiveDate, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -65,21 +65,21 @@ pub fn compute_retail_chatter_stats(
     global_sync_dates: &[String],
     sync_succeeded: bool,
 ) -> RetailChatterStats {
-    let mut all_dates: BTreeSet<&str> = BTreeSet::new();
+    let mut parsed_dates: BTreeSet<NaiveDate> = BTreeSet::new();
     for d in global_sync_dates {
-        if !d.is_empty() {
-            all_dates.insert(d.as_str());
+        if let Ok(dt) = NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d") {
+            parsed_dates.insert(dt);
         }
     }
-    let mut by_date: BTreeMap<&str, &RetailChatterRecord> = BTreeMap::new();
+    let mut by_date: BTreeMap<NaiveDate, &RetailChatterRecord> = BTreeMap::new();
     for r in rows {
-        if !r.trade_date.is_empty() {
-            all_dates.insert(r.trade_date.as_str());
-            by_date.insert(r.trade_date.as_str(), r);
+        if let Ok(dt) = NaiveDate::parse_from_str(r.trade_date.trim(), "%Y-%m-%d") {
+            parsed_dates.insert(dt);
+            by_date.insert(dt, r);
         }
     }
 
-    let Some(&latest_date) = all_dates.iter().next_back() else {
+    let Some(&latest_date) = parsed_dates.iter().next_back() else {
         return if sync_succeeded {
             RetailChatterStats {
                 status: MetricStatus::Ok,
@@ -111,17 +111,24 @@ pub fn compute_retail_chatter_stats(
         };
     };
 
-    let sample_days = all_dates.len();
-    let mentions_series: Vec<f64> = all_dates
-        .iter()
-        .map(|d| by_date.get(d).and_then(|r| r.mentions_24h).unwrap_or(0) as f64)
+    // Enforce the trailing 90-calendar-day window ending on `latest_date`.
+    let window_start = latest_date - Duration::days(89);
+    let window_dates: Vec<NaiveDate> = parsed_dates
+        .range(window_start..=latest_date)
+        .copied()
         .collect();
+    let sample_days = window_dates.len();
+    let mentions_series: Vec<f64> = window_dates
+        .iter()
+        .map(|d| by_date.get(d).and_then(|r| r.mentions_24h).unwrap_or(0).max(0) as f64)
+        .collect();
+    let has_any_mentions = mentions_series.iter().any(|&m| m > 0.0);
 
-    if let Some(latest) = by_date.get(latest_date) {
-        let percentile_90d = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS {
+    if let Some(latest) = by_date.get(&latest_date) {
+        let percentile_90d = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_any_mentions {
             latest
                 .mentions_24h
-                .and_then(|m| empirical_percentile(&mentions_series, m as f64))
+                .and_then(|m| empirical_percentile(&mentions_series, m.max(0) as f64))
         } else {
             None
         };
@@ -130,6 +137,8 @@ pub fn compute_retail_chatter_stats(
             Some(format!(
                 "rank/mentions live; 90d percentile nulled until {RETAIL_CHATTER_MIN_SAMPLE_DAYS} daily snapshots accumulate ({sample_days}d)"
             ))
+        } else if !has_any_mentions {
+            Some("no positive ApeWisdom mentions recorded in trailing 90d".to_string())
         } else {
             None
         };
@@ -148,7 +157,7 @@ pub fn compute_retail_chatter_stats(
             percentile_90d,
         }
     } else {
-        let percentile_90d = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS {
+        let percentile_90d = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_any_mentions {
             empirical_percentile(&mentions_series, 0.0)
         } else {
             None
@@ -157,6 +166,11 @@ pub fn compute_retail_chatter_stats(
             Some(format!(
                 "not in ApeWisdom top-200 discussed stocks; 90d percentile nulled until {RETAIL_CHATTER_MIN_SAMPLE_DAYS} daily snapshots accumulate ({sample_days}d)"
             ))
+        } else if !has_any_mentions {
+            Some(
+                "not in ApeWisdom top-200 discussed stocks (no appearances in trailing 90d)"
+                    .to_string(),
+            )
         } else {
             Some("not in ApeWisdom top-200 discussed stocks".to_string())
         };
@@ -164,7 +178,7 @@ pub fn compute_retail_chatter_stats(
         RetailChatterStats {
             status: MetricStatus::Ok,
             reason,
-            as_of: Some(latest_date.to_string()),
+            as_of: Some(latest_date.format("%Y-%m-%d").to_string()),
             source: Some("apewisdom".to_string()),
             sample_days,
             rank: None,

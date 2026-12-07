@@ -35,8 +35,8 @@ pub const DERIVED_SOFR_IORB_SPEC: FredSeriesSpec = FredSeriesSpec {
 };
 
 /// Computes US Net Liquidity (`WALCL - WTREGEN - RRPONTSYD`) in USD bn aligned to weekly `WALCL`
-/// observation dates using the latest `WTREGEN` and `RRPONTSYD` values on or before each date
-/// within a 7-day staleness guard.
+/// observation dates using the latest same-week `WTREGEN` (<=3d lag) and `RRPONTSYD` (<=5d lag)
+/// values on or before each date.
 pub fn compute_net_liquidity_series(
     walcl: &[MacroSeriesObservationRecord],
     wtregen: &[MacroSeriesObservationRecord],
@@ -58,10 +58,13 @@ pub fn compute_net_liquidity_series(
 
     let mut out = Vec::new();
     for (date, walcl_val) in walcl_pts {
-        let Some(tga_val) = latest_on_or_before(&tga_pts, date, 7) else {
+        // WALCL and WTREGEN share the same weekly H.4.1 Wednesday release (3d tolerates holiday
+        // shifts without pairing week t WALCL with week t-1 WTREGEN).
+        let Some(tga_val) = latest_on_or_before(&tga_pts, date, 3) else {
             continue;
         };
-        let Some(rrp_val) = latest_on_or_before(&rrp_pts, date, 7) else {
+        // RRPONTSYD is a daily business-day series (5d covers holiday-extended weekends).
+        let Some(rrp_val) = latest_on_or_before(&rrp_pts, date, 5) else {
             continue;
         };
         let net_liq = walcl_val - tga_val - rrp_val;
@@ -187,7 +190,7 @@ pub struct YieldCurveState {
     #[schemars(description = "True when the spread is below zero (inverted).")]
     pub inverted: bool,
     #[schemars(
-        description = "4-week regime: bull_steepening, bear_steepening, bull_flattening, bear_flattening, steepening, flattening, or unchanged."
+        description = "4-week regime: bull_steepening, bear_steepening, bull_flattening, bear_flattening, steepening, flattening, unchanged, or unknown."
     )]
     pub regime: String,
     #[schemars(description = "Human-readable regime label (e.g., 'Bull steepening').")]
@@ -195,39 +198,54 @@ pub struct YieldCurveState {
 }
 
 /// Classifies 2s10s (`T10Y2Y`) and 3m10s (`T10Y3M`) yield curve states over the trailing 4 weeks.
-/// Uses the 4-week move in implied 10Y yield (`DFII10 + T5YIFR`, or `DFII10` / `SOFR` fallback)
-/// to distinguish bull (rates falling) from bear (rates rising) moves.
+/// Uses the exact curve identity `Δspread = Δlong - Δshort` to recover both leg moves from the
+/// long-end yield proxy (`DFII10 + T5YIFR`, or `DFII10`), or `SOFR` for `3m10s`, classifying bull
+/// (net yields falling) vs. bear (net yields rising) via the midpoint shift `(Δlong + Δshort) / 2`.
 pub fn compute_yield_curve_states(fred: &[FredSeriesSummary]) -> Vec<YieldCurveState> {
     let find = |id: &str| fred.iter().find(|s| s.series_id == id);
 
-    // Determine trailing 4w rate direction (negative => bull / rates falling, positive => bear / rates rising).
-    let rate_delta_4w = match (
-        find("DFII10").and_then(|s| s.change_4w),
-        find("T5YIFR").and_then(|s| s.change_4w),
+    let long_delta_4w = match (
+        find("DFII10").and_then(|s| s.change_4w.filter(|v| v.is_finite())),
+        find("T5YIFR").and_then(|s| s.change_4w.filter(|v| v.is_finite())),
     ) {
         (Some(real_d), Some(infl_d)) => Some(real_d + infl_d),
         (Some(real_d), None) => Some(real_d),
-        _ => find("SOFR").and_then(|s| s.change_4w),
+        _ => None,
     };
+    let sofr_delta_4w = find("SOFR").and_then(|s| s.change_4w.filter(|v| v.is_finite()));
 
     let mut out = Vec::new();
-    for (curve, id) in [("2s10s", "T10Y2Y"), ("3m10s", "T10Y3M")] {
+    for (curve, id, allow_sofr_short) in [("2s10s", "T10Y2Y", false), ("3m10s", "T10Y3M", true)] {
         let Some(series) = find(id) else {
             continue;
         };
-        let change = series.change_4w;
+        let change = series.change_4w.filter(|v| v.is_finite());
+
+        // Recover midpoint shift `(Δlong + Δshort) / 2` via `Δspread = Δlong - Δshort`.
+        // Negative => bull (rates falling), positive => bear (rates rising).
+        let midpoint_delta_4w = change.and_then(|d_spread| {
+            if let Some(d_long) = long_delta_4w {
+                Some(d_long - d_spread / 2.0)
+            } else if allow_sofr_short {
+                sofr_delta_4w.map(|d_short| d_short + d_spread / 2.0)
+            } else {
+                None
+            }
+        });
+
         let (regime, regime_label) = match change {
-            Some(d) if d > 0.02 => match rate_delta_4w {
-                Some(r) if r < -0.02 => ("bull_steepening", "Bull steepening"),
-                Some(r) if r > 0.02 => ("bear_steepening", "Bear steepening"),
+            None => ("unknown", "Insufficient 4w history"),
+            Some(d) if d > 0.02 => match midpoint_delta_4w {
+                Some(mid) if mid < -0.02 => ("bull_steepening", "Bull steepening"),
+                Some(mid) if mid > 0.02 => ("bear_steepening", "Bear steepening"),
                 _ => ("steepening", "Steepening"),
             },
-            Some(d) if d < -0.02 => match rate_delta_4w {
-                Some(r) if r < -0.02 => ("bull_flattening", "Bull flattening"),
-                Some(r) if r > 0.02 => ("bear_flattening", "Bear flattening"),
+            Some(d) if d < -0.02 => match midpoint_delta_4w {
+                Some(mid) if mid < -0.02 => ("bull_flattening", "Bull flattening"),
+                Some(mid) if mid > 0.02 => ("bear_flattening", "Bear flattening"),
                 _ => ("flattening", "Flattening"),
             },
-            _ => ("unchanged", "Flat / unchanged"),
+            Some(_) => ("unchanged", "Flat / unchanged"),
         };
 
         out.push(YieldCurveState {
@@ -282,7 +300,9 @@ pub fn compute_copper_gold_metric(
     let copper = cot.iter().find(|c| c.contract_code == "085692");
     let gold = cot.iter().find(|c| c.contract_code == "088691");
     let price_ratio = match (copper_price, gold_price) {
-        (Some(c), Some(g)) if c.is_finite() && g.is_finite() && g > 0.0 => Some(round2(c / g * 1000.0) / 1000.0),
+        (Some(c), Some(g)) if c.is_finite() && g.is_finite() && c > 0.0 && g > 0.0 => {
+            Some(round2(c / g * 1000.0) / 1000.0)
+        }
         _ => None,
     };
 
@@ -299,16 +319,14 @@ pub fn compute_copper_gold_metric(
     let c_pctl = copper.and_then(|c| c.percentile_52w);
     let g_pctl = gold.and_then(|g| g.percentile_52w);
 
-    let stance = if spread.is_some_and(|s| s >= 10.0)
-        || (c_pctl.is_some_and(|c| c >= 70.0) && g_pctl.is_some_and(|g| g <= 30.0))
-    {
-        "growth_favored"
-    } else if spread.is_some_and(|s| s <= -10.0)
-        || (c_pctl.is_some_and(|c| c <= 30.0) && g_pctl.is_some_and(|g| g >= 70.0))
-    {
-        "fear_favored"
-    } else {
-        "balanced"
+    let growth_signal = spread.is_some_and(|s| s >= 10.0)
+        || (c_pctl.is_some_and(|c| c >= 70.0) && g_pctl.is_some_and(|g| g <= 30.0));
+    let fear_signal = spread.is_some_and(|s| s <= -10.0)
+        || (c_pctl.is_some_and(|c| c <= 30.0) && g_pctl.is_some_and(|g| g >= 70.0));
+    let stance = match (growth_signal, fear_signal) {
+        (true, false) => "growth_favored",
+        (false, true) => "fear_favored",
+        _ => "balanced",
     };
 
     let summary = match (copper_pct, gold_pct, spread) {
@@ -547,34 +565,43 @@ pub fn build_upcoming_macro_catalysts(
 }
 
 /// Official Federal Reserve FOMC Day-2 rate-decision dates (federalreserve.gov/monetarypolicy/fomccalendars.htm).
+const SCHEDULED_FOMC: &[(i32, u32, u32)] = &[
+    (2025, 1, 29),
+    (2025, 3, 19),
+    (2025, 5, 7),
+    (2025, 6, 18),
+    (2025, 7, 30),
+    (2025, 9, 17),
+    (2025, 10, 29),
+    (2025, 12, 10),
+    (2026, 1, 28),
+    (2026, 3, 18),
+    (2026, 4, 29),
+    (2026, 6, 17),
+    (2026, 7, 29),
+    (2026, 9, 16),
+    (2026, 10, 28),
+    (2026, 12, 9),
+    (2027, 1, 27),
+    (2027, 3, 17),
+    (2027, 4, 28),
+    (2027, 6, 9),
+    (2027, 7, 28),
+    (2027, 9, 15),
+    // Oct 26-27, 2027 is designated a Monetary Policy Strategy Meeting (not a rate decision).
+    (2027, 11, 17),
+    (2028, 1, 26),
+];
+
+/// Returns the official scheduled FOMC Day-2 rate-decision date for `(year, month)` when listed.
+pub fn fomc_decision_date_for_month(year: i32, month: u32) -> Option<NaiveDate> {
+    SCHEDULED_FOMC
+        .iter()
+        .find(|&&(y, m, _)| y == year && m == month)
+        .and_then(|&(y, m, d)| NaiveDate::from_ymd_opt(y, m, d))
+}
+
 fn next_fomc_decision_date(today: NaiveDate) -> (NaiveDate, &'static str) {
-    const SCHEDULED_FOMC: &[(i32, u32, u32)] = &[
-        (2025, 1, 29),
-        (2025, 3, 19),
-        (2025, 5, 7),
-        (2025, 6, 18),
-        (2025, 7, 30),
-        (2025, 9, 17),
-        (2025, 10, 29),
-        (2025, 12, 10),
-        (2026, 1, 28),
-        (2026, 3, 18),
-        (2026, 4, 29),
-        (2026, 6, 17),
-        (2026, 7, 29),
-        (2026, 9, 16),
-        (2026, 10, 28),
-        (2026, 12, 9),
-        (2027, 1, 27),
-        (2027, 3, 17),
-        (2027, 4, 28),
-        (2027, 6, 9),
-        (2027, 7, 28),
-        (2027, 9, 15),
-        // Oct 26-27, 2027 is designated a Monetary Policy Strategy Meeting (not a rate decision).
-        (2027, 11, 17),
-        (2028, 1, 26),
-    ];
     for &(y, m, d) in SCHEDULED_FOMC {
         if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d)
             && dt >= today

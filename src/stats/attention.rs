@@ -404,6 +404,7 @@ pub fn apply_wiki_spike_filter(
         if a.is_non_company_page {
             wiki.slug_verified = false;
             wiki.status = MetricStatus::Suspect;
+            wiki.ratio_7d_to_90d_median = None;
             wiki.percentile_90d = None;
             wiki.spike_context = Some(WikiSpikeContext::UnconfirmedCulturalOrBrand);
             wiki.reason = Some(format!(

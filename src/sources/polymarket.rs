@@ -227,11 +227,9 @@ pub fn is_high_signal_macro_market(item: &PredictionMarketCandidate, now_ts: i64
     if volume < MACRO_MIN_VOLUME_USD {
         return false;
     }
-    if let Some(days) = item.signals.days_to_close {
-        if days > MACRO_MAX_EXPIRY_DAYS {
-            return false;
-        }
-    } else if let Some(end_date) = item.end_date.as_deref()
+    // Always validate explicit `end_date` against `now_ts` first so cached `days_to_close`
+    // values cannot let expired contracts slip through.
+    if let Some(end_date) = item.end_date.as_deref()
         && let Ok(dt) = DateTime::parse_from_rfc3339(end_date)
     {
         let diff_secs = dt.timestamp() - now_ts;
@@ -239,6 +237,10 @@ pub fn is_high_signal_macro_market(item: &PredictionMarketCandidate, now_ts: i64
             return false;
         }
         let days = (diff_secs / 86_400) as u32;
+        if days > MACRO_MAX_EXPIRY_DAYS {
+            return false;
+        }
+    } else if let Some(days) = item.signals.days_to_close {
         if days > MACRO_MAX_EXPIRY_DAYS {
             return false;
         }

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{Duration, NaiveDate};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -51,7 +53,18 @@ pub fn compute_eps_revision_stats(
     snapshots: &[EpsEstimateSnapshotRecord],
     target_period: Option<&str>,
 ) -> EpsRevisionStats {
-    let Some(latest) = snapshots.last() else {
+    let by_date: BTreeMap<NaiveDate, &EpsEstimateSnapshotRecord> = snapshots
+        .iter()
+        .filter(|s| s.eps_estimate.is_finite())
+        .filter_map(|s| {
+            NaiveDate::parse_from_str(&s.captured_date, "%Y-%m-%d")
+                .ok()
+                .map(|d| (d, s))
+        })
+        .collect();
+    let deduped: Vec<(NaiveDate, &EpsEstimateSnapshotRecord)> = by_date.into_iter().collect();
+
+    let Some(&(latest_date, latest)) = deduped.last() else {
         return EpsRevisionStats {
             status: MetricStatus::Missing,
             reason: Some("no consensus EPS snapshots cached yet".to_string()),
@@ -65,25 +78,17 @@ pub fn compute_eps_revision_stats(
         };
     };
 
-    let latest_date = NaiveDate::parse_from_str(&latest.captured_date, "%Y-%m-%d").ok();
-    let earliest_date = snapshots
-        .first()
-        .and_then(|s| NaiveDate::parse_from_str(&s.captured_date, "%Y-%m-%d").ok());
-    let span_days = match (earliest_date, latest_date) {
-        (Some(a), Some(b)) => (b - a).num_days().max(0) as usize,
-        _ => 0,
-    };
+    let earliest_date = deduped.first().map(|(d, _)| *d).unwrap_or(latest_date);
+    let span_days = (latest_date - earliest_date).num_days().max(0) as usize;
 
     let find_prior = |days_ago: i64| -> Option<&EpsEstimateSnapshotRecord> {
-        let ld = latest_date?;
-        let target = ld - Duration::days(days_ago);
-        snapshots
+        let target = latest_date - Duration::days(days_ago);
+        deduped
             .iter()
-            .filter_map(|s| {
-                let d = NaiveDate::parse_from_str(&s.captured_date, "%Y-%m-%d").ok()?;
-                let diff = (d - target).num_days().abs();
-                if diff <= 7 && d < ld {
-                    Some((diff, s))
+            .filter_map(|(d, s)| {
+                let diff = (*d - target).num_days().abs();
+                if diff <= 7 && *d < latest_date {
+                    Some((diff, *s))
                 } else {
                     None
                 }
@@ -95,7 +100,7 @@ pub fn compute_eps_revision_stats(
     let mut near_zero_guard = false;
     let calc_rev = |prior: Option<&EpsEstimateSnapshotRecord>, guard: &mut bool| -> Option<f64> {
         let p = prior?.eps_estimate;
-        if p.abs() < 0.10 || p * latest.eps_estimate < 0.0 {
+        if !p.is_finite() || p.abs() < 0.10 || p * latest.eps_estimate < 0.0 {
             *guard = true;
             return None;
         }
@@ -141,6 +146,6 @@ pub fn compute_eps_revision_stats(
         rev_30d_pct,
         rev_90d_pct,
         confidence_flag: Some(conf.to_string()),
-        snapshot_days: snapshots.len(),
+        snapshot_days: deduped.len(),
     }
 }

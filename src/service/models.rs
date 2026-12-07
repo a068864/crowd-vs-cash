@@ -12,7 +12,7 @@ use crate::stats::{
     MacroCatalystDate, MacroDiffWindow, MacroHistoricalDiff, MacroNewsVelocityStats,
     MacroRegimeSynthesis, MarketQuoteStats, MetricStatus, NewsVelocityStats,
     PredictionMarketsStats, RecentFilingsStats, RetailChatterStats, ScanChanges,
-    SecFundamentalsStats, ValuationStats, WikiStats, YieldCurveState, empirical_percentile,
+    SecFundamentalsStats, ValuationStats, WikiStats, YieldCurveState, empirical_percentile, round4,
 };
 
 pub const TICKER_DOSSIER_SCHEMA: &str = "cvc.ticker_dossier";
@@ -317,7 +317,7 @@ pub fn summarize_fred_series(
         .iter()
         .rev()
         .find(|(date, _)| *date <= target_4w && *date >= floor_4w)
-        .map(|(_, value)| latest_value - value);
+        .map(|(_, value)| round4(latest_value - value));
 
     let target_13w = latest_date - Duration::days(91);
     let floor_13w = target_13w - Duration::days(10);
@@ -325,15 +325,22 @@ pub fn summarize_fred_series(
         .iter()
         .rev()
         .find(|(date, _)| *date <= target_13w && *date >= floor_13w)
-        .map(|(_, value)| latest_value - value);
+        .map(|(_, value)| round4(latest_value - value));
 
     let cutoff = latest_date - Duration::days(364);
-    let values: Vec<f64> = dated
+    let window: Vec<(NaiveDate, f64)> = dated
         .iter()
+        .copied()
         .filter(|(date, _)| *date >= cutoff)
-        .map(|(_, value)| *value)
         .collect();
-    let percentile_52w = if values.len() >= 26 {
+    let span_days = window
+        .first()
+        .map(|(first_date, _)| (latest_date - *first_date).num_days())
+        .unwrap_or(0);
+    // Require both >=26 observations and >=175 calendar days (~26 weekly intervals) so daily
+    // series with only ~5 weeks of observations cannot emit a misleading "52w percentile".
+    let percentile_52w = if window.len() >= 26 && span_days >= 175 {
+        let values: Vec<f64> = window.iter().map(|(_, value)| *value).collect();
         empirical_percentile(&values, latest_value)
     } else {
         None
