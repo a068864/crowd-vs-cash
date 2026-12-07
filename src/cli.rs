@@ -374,7 +374,7 @@ pub enum WatchAction {
         #[arg(long)]
         yes: bool,
         /// Print the unchanged structured removal result without prompting
-        /// (JSON is forced when stdout is redirected; removal requires --yes there)
+        /// (when stdout is redirected without --json, JSON is still emitted and removal requires --yes)
         #[arg(long)]
         json: bool,
     },
@@ -548,13 +548,13 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                 Ok(())
             }
             WatchAction::Remove { symbol, yes, json } => {
-                let interactive = !json && io::stdin().is_terminal() && io::stdout().is_terminal();
-                if !interactive && !yes {
+                let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+                if !is_tty && !yes && !json {
                     return Err(CvcError::InvalidArg(
                         "cannot confirm ticker removal outside an interactive terminal; re-run with --yes to confirm".into(),
                     ).into());
                 }
-                if interactive && !yes && !confirm_remove(&symbol)? {
+                if is_tty && !json && !yes && !confirm_remove(&symbol)? {
                     println!("Removal cancelled. No local data was changed.");
                     return Ok(());
                 }
@@ -642,6 +642,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                 .iter()
                 .any(|e| crate::error::is_storage_error(&e.message))
             {
+                drop(service);
                 io::stdout().flush()?;
                 std::process::exit(2);
             }

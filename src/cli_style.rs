@@ -7,9 +7,7 @@ use unicode_width::UnicodeWidthStr;
 
 pub const DEFAULT_MAX_WIDTH: usize = 116;
 
-/// Effective layout width: actual terminal columns clamped to `[80, 116]`,
-/// or `DEFAULT_MAX_WIDTH` when the terminal size is unknown (piped output, tests).
-pub fn max_width() -> usize {
+fn detect_max_width() -> usize {
     terminal_size::terminal_size()
         .map(|(cols, _)| (cols.0 as usize).clamp(80, DEFAULT_MAX_WIDTH))
         .unwrap_or(DEFAULT_MAX_WIDTH)
@@ -23,30 +21,49 @@ pub fn max_width() -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     color: bool,
+    max_width: usize,
 }
 
 impl Theme {
-    /// Detect terminal color support from stdout TTY status and `NO_COLOR`.
+    /// Detect terminal color support and width from stdout TTY status, `NO_COLOR`, and terminal size.
     pub fn detect() -> Self {
         let is_tty = std::io::stdout().is_terminal();
         let no_color = std::env::var_os("NO_COLOR");
         Self {
             color: should_enable_color(is_tty, no_color.as_deref()),
+            max_width: detect_max_width(),
         }
     }
 
     /// Plain unstyled theme for tests, pipes, and `NO_COLOR`.
     pub const fn plain() -> Self {
-        Self { color: false }
+        Self {
+            color: false,
+            max_width: DEFAULT_MAX_WIDTH,
+        }
     }
 
     /// Force ANSI color output (primarily for unit tests).
     pub const fn colored() -> Self {
-        Self { color: true }
+        Self {
+            color: true,
+            max_width: DEFAULT_MAX_WIDTH,
+        }
     }
 
     pub const fn is_colored(&self) -> bool {
         self.color
+    }
+
+    pub const fn max_width(&self) -> usize {
+        self.max_width
+    }
+
+    pub fn with_max_width(self, width: usize) -> Self {
+        Self {
+            max_width: width.clamp(80, DEFAULT_MAX_WIDTH),
+            ..self
+        }
     }
 
     fn apply(&self, fg: Option<AnsiColor>, effects: Effects, text: &str) -> String {
@@ -132,7 +149,7 @@ fn color_decision(
     (is_tty || forced) && no_color.is_none_or(|v| v.is_empty())
 }
 
-/// Compute visible display width (in Unicode scalar chars), ignoring ANSI CSI escape sequences.
+/// Compute visible display width (in terminal display columns), ignoring ANSI CSI escape sequences.
 pub fn visible_width(s: &str) -> usize {
     let mut width = 0usize;
     let mut chars = s.chars().peekable();

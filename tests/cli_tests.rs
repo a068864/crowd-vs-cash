@@ -24,11 +24,7 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        if let Ok(metadata) = fs::metadata(self.db_path()) {
-            let mut permissions = metadata.permissions();
-            permissions.set_readonly(false);
-            let _ = fs::set_permissions(self.db_path(), permissions);
-        }
+        make_writable(&self.db_path());
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -53,6 +49,26 @@ fn make_readonly(path: &Path) {
     let mut permissions = fs::metadata(path).unwrap().permissions();
     permissions.set_readonly(true);
     fs::set_permissions(path, permissions).unwrap();
+}
+
+#[cfg(unix)]
+fn make_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(metadata) = fs::metadata(path) {
+        let mut permissions = metadata.permissions();
+        permissions.set_mode(0o600);
+        let _ = fs::set_permissions(path, permissions);
+    }
+}
+
+#[cfg(not(unix))]
+fn make_writable(path: &Path) {
+    if let Ok(metadata) = fs::metadata(path) {
+        let mut permissions = metadata.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        let _ = fs::set_permissions(path, permissions);
+    }
 }
 
 fn init_db(dir: &TestDir) {
@@ -101,6 +117,16 @@ fn redirected_removal_requires_yes_and_preserves_ticker_history() {
         )
         .unwrap();
     assert_eq!((tickers, history), (1, 1));
+
+    // Explicit --json skips interactive confirmation as documented in --help and README.
+    let json_output = cvc(&dir)
+        .args(["watch", "remove", "FOO", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_output.status.code(), Some(0));
+    let removed: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    assert_eq!(removed["symbol"], "FOO");
+    assert_eq!(removed["removed"], true);
 }
 
 #[test]

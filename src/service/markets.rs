@@ -69,11 +69,10 @@ fn is_contract_resolution_miss(error: &CvcError) -> bool {
     else {
         return false;
     };
-    let lower = message.trim_start().to_ascii_lowercase();
-    lower.starts_with("http 404")
-        || lower.starts_with("no market found")
-        || lower.starts_with("no price fields")
-        || lower.starts_with("unable to resolve price")
+    let trimmed = message.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    crate::error::source_http_status(trimmed) == Some(404)
+        || crate::error::is_unresolved_contract_message(&lower)
 }
 
 fn contract_resolution_error(
@@ -1007,6 +1006,19 @@ mod tests {
             "Polymarket or Kalshi",
             missing(),
             CvcError::source("kalshi", "no price fields on ABC"),
+        );
+        assert!(matches!(
+            &error,
+            CvcError::Source { source_name, message }
+                if source_name == "prediction_markets"
+                    && message.contains("unable to resolve contract")
+        ));
+
+        let error = contract_resolution_error(
+            "ABC",
+            "Polymarket or Kalshi",
+            missing(),
+            CvcError::source("kalshi", "market ABC missing in payload"),
         );
         assert!(matches!(
             &error,
