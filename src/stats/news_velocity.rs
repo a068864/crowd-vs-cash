@@ -126,6 +126,11 @@ pub struct NewsVelocityStats {
     pub event_breakdown_3d: Option<EventBreakdown3d>,
 }
 
+pub(crate) const STORY_CLUSTER_WINDOW_SECS: i64 = 48 * 3_600;
+pub(crate) const STORY_CLUSTER_JACCARD_THRESHOLD: f64 = 0.60;
+pub(crate) const STORY_CLUSTER_MIN_TOKENS: usize = 3;
+pub(crate) const STORY_CLUSTER_CONTAINMENT_THRESHOLD: f64 = 0.78;
+
 #[derive(Debug, Clone)]
 struct StoryCluster {
     published_at: i64,
@@ -210,7 +215,7 @@ pub fn compute_news_velocity_stats(
             .unwrap_or_else(|| "unknown".to_string());
 
         let matched_idx = clusters.iter().rposition(|c| {
-            if (r.published_at - c.latest_article_at).abs() > 48 * 3_600 {
+            if (r.published_at - c.latest_article_at).abs() > STORY_CLUSTER_WINDOW_SECS {
                 return false;
             }
             if let (Some(u1), Some(u2)) = (&canon_url, &c.canonical_url)
@@ -223,9 +228,9 @@ pub fn compute_news_velocity_stats(
                 &c.tokens,
                 &norm_text,
                 &tokens,
-                0.60,
-                3,
-                Some(0.78),
+                STORY_CLUSTER_JACCARD_THRESHOLD,
+                STORY_CLUSTER_MIN_TOKENS,
+                Some(STORY_CLUSTER_CONTAINMENT_THRESHOLD),
             )
         });
 
@@ -717,7 +722,7 @@ fn contains_any_word(haystack: &str, patterns: &[&str]) -> bool {
     })
 }
 
-fn extract_publisher_name(title_or_text: &str, fallback_source: &str) -> String {
+pub(crate) fn extract_publisher_name(title_or_text: &str, fallback_source: &str) -> String {
     let s = title_or_text.trim();
     if s.starts_with('[')
         && let Some(end) = s.find("] ")

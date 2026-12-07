@@ -49,6 +49,10 @@ pub use news_velocity::{
     classify_headline_event_type, compute_macro_news_velocity, compute_news_velocity_stats,
     poisson_upper_tail,
 };
+pub(crate) use news_velocity::{
+    STORY_CLUSTER_CONTAINMENT_THRESHOLD, STORY_CLUSTER_JACCARD_THRESHOLD, STORY_CLUSTER_MIN_TOKENS,
+    STORY_CLUSTER_WINDOW_SECS, extract_publisher_name,
+};
 pub use positioning::{
     CftcCotStats, FinraShortStats, InsiderBucket, InsiderStats, TenPctOwnerSummary,
     apply_insider_sync_meta, compute_cftc_cot_stats, compute_finra_short_stats,

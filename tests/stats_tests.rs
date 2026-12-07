@@ -517,6 +517,360 @@ fn untrusted_text_dedups_strips_html_urls_and_assigns_stable_ids() {
 }
 
 #[test]
+fn untrusted_text_borda_older_multi_publisher_cluster_outranks_newer_single_publisher() {
+    let items = vec![
+        // Brand-new single-publisher cluster (pubs=1, latest=1_796_400_000)
+        // rank_publishers=3, rank_recency=1 => borda_score=4
+        TextEvidenceRecord {
+            id: "new_single".into(),
+            symbol: "NVDA".into(),
+            source: "yahoo".into(),
+            published_at: 1_796_400_000,
+            title_or_text: "Nvidia analyst updates price target ahead of conference".into(),
+            url: Some("https://finance.yahoo.com/news/price-target".into()),
+        },
+        // Slightly older 3-publisher cluster (pubs=3, latest=1_796_396_400)
+        // rank_publishers=1, rank_recency=2 => borda_score=3 (wins H1)
+        TextEvidenceRecord {
+            id: "multi_direct".into(),
+            symbol: "NVDA".into(),
+            source: "finnhub".into(),
+            published_at: 1_796_396_000,
+            title_or_text: "[Reuters] Nvidia unveils Rubin data center architecture".into(),
+            url: Some("https://finnhub.io/api/news?id=rubin-1".into()),
+        },
+        TextEvidenceRecord {
+            id: "multi_g1".into(),
+            symbol: "NVDA".into(),
+            source: "google_news".into(),
+            published_at: 1_796_396_200,
+            title_or_text: "Nvidia unveils Rubin data center architecture - Bloomberg".into(),
+            url: Some("https://news.google.com/rss/articles/RUBIN_BBG".into()),
+        },
+        TextEvidenceRecord {
+            id: "multi_g2".into(),
+            symbol: "NVDA".into(),
+            source: "google_news".into(),
+            published_at: 1_796_396_400,
+            title_or_text: "Nvidia unveils Rubin data center architecture - WSJ".into(),
+            url: Some("https://news.google.com/rss/articles/RUBIN_WSJ".into()),
+        },
+        // Older 2-publisher cluster (pubs=2, latest=1_796_390_100)
+        // rank_publishers=2, rank_recency=3 => borda_score=5
+        TextEvidenceRecord {
+            id: "old_two_a".into(),
+            symbol: "NVDA".into(),
+            source: "finnhub".into(),
+            published_at: 1_796_390_000,
+            title_or_text: "[CNBC] Nvidia expands Taiwan packaging capacity for Blackwell".into(),
+            url: Some("https://finnhub.io/api/news?id=taiwan-1".into()),
+        },
+        TextEvidenceRecord {
+            id: "old_two_b".into(),
+            symbol: "NVDA".into(),
+            source: "google_news".into(),
+            published_at: 1_796_390_100,
+            title_or_text: "Nvidia expands Taiwan packaging capacity for Blackwell - Barrons".into(),
+            url: Some("https://news.google.com/rss/articles/TAIWAN_BARRONS".into()),
+        },
+    ];
+
+    let (tbl, deduped, _, _) = build_untrusted_text_table(items.clone(), "H", 10);
+    assert_eq!(tbl.rows.len(), 3);
+    assert_eq!(deduped, 3);
+    assert_eq!(tbl.rows[0][0], "H1");
+    assert_eq!(tbl.rows[1][0], "H2");
+    assert_eq!(tbl.rows[2][0], "H3");
+    assert_eq!(
+        tbl.rows[0][4].as_str(),
+        Some("https://finnhub.io/api/news?id=rubin-1"),
+        "slightly older 3-publisher cluster must outrank brand-new single-publisher article"
+    );
+    assert_eq!(
+        tbl.rows[1][4].as_str(),
+        Some("https://finance.yahoo.com/news/price-target")
+    );
+    assert_eq!(
+        tbl.rows[2][4].as_str(),
+        Some("https://finnhub.io/api/news?id=taiwan-1")
+    );
+
+    // Input order must not change Borda output.
+    let reversed: Vec<TextEvidenceRecord> = items.into_iter().rev().collect();
+    let (tbl_rev, deduped_rev, _, _) = build_untrusted_text_table(reversed, "H", 10);
+    assert_eq!(tbl_rev.rows, tbl.rows);
+    assert_eq!(deduped_rev, deduped);
+}
+
+#[test]
+fn untrusted_text_borda_tie_breaking_is_deterministic() {
+    // Part 1: Borda score tie broken by cluster latest_published_at DESC.
+    // Brand-new single-publisher (pubs=1 -> rank 2, recency=1 -> borda 3)
+    // vs older 2-publisher (pubs=2 -> rank 1, recency=2 -> borda 3).
+    let recency_tie_items = vec![
+        TextEvidenceRecord {
+            id: "a_old_1".into(),
+            symbol: "NVDA".into(),
+            source: "finnhub".into(),
+            published_at: 1_796_300_000,
+            title_or_text: "[Reuters] Nvidia reports quarterly data center surge".into(),
+            url: Some("https://example.com/q-surge-1".into()),
+        },
+        TextEvidenceRecord {
+            id: "a_old_2".into(),
+            symbol: "NVDA".into(),
+            source: "google_news".into(),
+            published_at: 1_796_300_100,
+            title_or_text: "Nvidia reports quarterly data center surge - Bloomberg".into(),
+            url: Some("https://news.google.com/rss/articles/Q_SURGE".into()),
+        },
+        TextEvidenceRecord {
+            id: "z_new_single".into(),
+            symbol: "NVDA".into(),
+            source: "yahoo".into(),
+            published_at: 1_796_310_000,
+            title_or_text: "Nvidia launches developer contest for robotics researchers".into(),
+            url: Some("https://example.com/contest".into()),
+        },
+    ];
+    let (tbl_rec, _, _, _) = build_untrusted_text_table(recency_tie_items, "H", 10);
+    assert_eq!(tbl_rec.rows.len(), 2);
+    assert_eq!(tbl_rec.rows[0][0], "H1");
+    assert_eq!(tbl_rec.rows[0][4].as_str(), Some("https://example.com/contest"));
+    assert_eq!(tbl_rec.rows[1][0], "H2");
+    assert_eq!(tbl_rec.rows[1][4].as_str(), Some("https://example.com/q-surge-1"));
+
+    // Part 2: Borda score + latest_published_at ties broken by representative source ASC,
+    // then representative article_id ASC.
+    let ts = 1_796_350_000;
+    let source_and_id_tie_items = vec![
+        TextEvidenceRecord {
+            id: "b2".into(),
+            symbol: "NVDA".into(),
+            source: "yahoo".into(),
+            published_at: ts,
+            title_or_text: "Nvidia signs European sovereign cloud partnership".into(),
+            url: Some("https://example.com/y-b2".into()),
+        },
+        TextEvidenceRecord {
+            id: "b1".into(),
+            symbol: "NVDA".into(),
+            source: "yahoo".into(),
+            published_at: ts,
+            title_or_text: "Nvidia updates CUDA compiler optimization toolkit".into(),
+            url: Some("https://example.com/y-b1".into()),
+        },
+        TextEvidenceRecord {
+            id: "z9".into(),
+            symbol: "NVDA".into(),
+            source: "seeking_alpha".into(),
+            published_at: ts,
+            title_or_text: "Nvidia autonomous vehicle fleet reaches milestone".into(),
+            url: Some("https://example.com/sa-z9".into()),
+        },
+    ];
+
+    let (tbl_tie, _, _, _) = build_untrusted_text_table(source_and_id_tie_items.clone(), "H", 10);
+    assert_eq!(tbl_tie.rows.len(), 3);
+    // seeking_alpha < yahoo, then article_id b1 < b2
+    assert_eq!(tbl_tie.rows[0][0], "H1");
+    assert_eq!(tbl_tie.rows[0][2], "seeking_alpha");
+    assert_eq!(tbl_tie.rows[0][4].as_str(), Some("https://example.com/sa-z9"));
+    assert_eq!(tbl_tie.rows[1][0], "H2");
+    assert_eq!(tbl_tie.rows[1][2], "yahoo");
+    assert_eq!(tbl_tie.rows[1][4].as_str(), Some("https://example.com/y-b1"));
+    assert_eq!(tbl_tie.rows[2][0], "H3");
+    assert_eq!(tbl_tie.rows[2][2], "yahoo");
+    assert_eq!(tbl_tie.rows[2][4].as_str(), Some("https://example.com/y-b2"));
+
+    // Reversed input order produces identical ranking.
+    let rev: Vec<TextEvidenceRecord> = source_and_id_tie_items.into_iter().rev().collect();
+    let (tbl_tie_rev, _, _, _) = build_untrusted_text_table(rev, "H", 10);
+    assert_eq!(tbl_tie_rev.rows, tbl_tie.rows);
+}
+
+#[test]
+fn untrusted_text_prefers_direct_feed_representative_over_google_syndication() {
+    // Same cluster: Google-syndicated copy is newer, but direct publisher feed must win.
+    // Between two direct feeds with different timestamps, newest published_at wins.
+    let items = vec![
+        TextEvidenceRecord {
+            id: "00_google_newest".into(),
+            symbol: "NVDA".into(),
+            source: "google_news".into(),
+            published_at: 1_796_400_500,
+            title_or_text: "Nvidia acquires inference startup in billion dollar deal - Reuters".into(),
+            url: Some("https://news.google.com/rss/articles/ACQ_TRACKING".into()),
+        },
+        TextEvidenceRecord {
+            id: "01_finnhub_older".into(),
+            symbol: "NVDA".into(),
+            source: "finnhub".into(),
+            published_at: 1_796_400_000,
+            title_or_text: "[Reuters] Nvidia acquires inference startup in billion dollar deal".into(),
+            url: Some("https://finnhub.io/api/news?id=acq-old".into()),
+        },
+        TextEvidenceRecord {
+            id: "02_yahoo_newer_direct".into(),
+            symbol: "NVDA".into(),
+            source: "yahoo".into(),
+            published_at: 1_796_400_200,
+            title_or_text: "Nvidia acquires inference startup in billion dollar deal".into(),
+            url: Some("https://finance.yahoo.com/news/acq-newer".into()),
+        },
+    ];
+    let (tbl, deduped, _, _) = build_untrusted_text_table(items, "H", 10);
+    assert_eq!(tbl.rows.len(), 1);
+    assert_eq!(deduped, 2);
+    assert_eq!(tbl.rows[0][0], "H1");
+    assert_eq!(tbl.rows[0][2], "yahoo");
+    assert_eq!(
+        tbl.rows[0][4].as_str(),
+        Some("https://finance.yahoo.com/news/acq-newer")
+    );
+
+    // Within a cluster when two direct feeds tie on published_at, source ASC then article_id ASC wins.
+    let rep_tie_items = vec![
+        TextEvidenceRecord {
+            id: "a1".into(),
+            symbol: "NVDA".into(),
+            source: "yahoo".into(),
+            published_at: 1_796_400_200,
+            title_or_text: "Nvidia unveils workstation graphics card lineup".into(),
+            url: Some("https://finance.yahoo.com/news/ws-y".into()),
+        },
+        TextEvidenceRecord {
+            id: "z2".into(),
+            symbol: "NVDA".into(),
+            source: "finnhub".into(),
+            published_at: 1_796_400_200,
+            title_or_text: "Nvidia unveils workstation graphics card lineup".into(),
+            url: Some("https://finnhub.io/api/news?id=ws-f2".into()),
+        },
+        TextEvidenceRecord {
+            id: "z1".into(),
+            symbol: "NVDA".into(),
+            source: "finnhub".into(),
+            published_at: 1_796_400_200,
+            title_or_text: "Nvidia unveils workstation graphics card lineup".into(),
+            url: Some("https://finnhub.io/api/news?id=ws-f1".into()),
+        },
+    ];
+    let (tbl_rep, deduped_rep, _, _) = build_untrusted_text_table(rep_tie_items, "H", 10);
+    assert_eq!(tbl_rep.rows.len(), 1);
+    assert_eq!(deduped_rep, 2);
+    assert_eq!(tbl_rep.rows[0][2], "finnhub");
+    assert_eq!(
+        tbl_rep.rows[0][4].as_str(),
+        Some("https://finnhub.io/api/news?id=ws-f1")
+    );
+}
+
+#[test]
+fn untrusted_text_borda_edge_cases_empty_single_and_uniform_publishers() {
+    // Empty input
+    let (empty_tbl, empty_deduped, empty_latest, empty_sources) =
+        build_untrusted_text_table(Vec::new(), "H", 10);
+    assert!(empty_tbl.rows.is_empty());
+    assert_eq!(empty_deduped, 0);
+    assert!(empty_latest.is_none());
+    assert!(empty_sources.is_empty());
+
+    // Sanitization-only discards (HTML/URL/chrome leaving empty normalized text)
+    let discarded = vec![
+        TextEvidenceRecord {
+            id: "d1".into(),
+            symbol: "NVDA".into(),
+            source: "finnhub".into(),
+            published_at: 1_796_400_000,
+            title_or_text: "<b></b> https://spam.example/only-url".into(),
+            url: None,
+        },
+        TextEvidenceRecord {
+            id: "d2".into(),
+            symbol: "NVDA".into(),
+            source: "google_news".into(),
+            published_at: 1_796_400_100,
+            title_or_text: "[Yahoo] ---".into(),
+            url: None,
+        },
+    ];
+    let (disc_tbl, disc_deduped, disc_latest, disc_sources) =
+        build_untrusted_text_table(discarded, "H", 10);
+    assert!(disc_tbl.rows.is_empty());
+    assert_eq!(disc_deduped, 0);
+    assert!(disc_latest.is_none());
+    assert!(disc_sources.is_empty());
+
+    // Single cluster
+    let single = vec![TextEvidenceRecord {
+        id: "s1".into(),
+        symbol: "NVDA".into(),
+        source: "yahoo".into(),
+        published_at: 1_796_400_000,
+        title_or_text: "Nvidia reports strong quarterly gross margin expansion".into(),
+        url: Some("https://finance.yahoo.com/news/margin".into()),
+    }];
+    let (single_tbl, single_deduped, single_latest, single_sources) =
+        build_untrusted_text_table(single, "H", 10);
+    assert_eq!(single_tbl.rows.len(), 1);
+    assert_eq!(single_deduped, 0);
+    assert_eq!(single_tbl.rows[0][0], "H1");
+    assert!(single_latest.is_some());
+    assert!(single_sources.contains("yahoo"));
+
+    // All clusters have distinct_publishers == 1 -> degrades cleanly to pure recency
+    let uniform = vec![
+        TextEvidenceRecord {
+            id: "u2".into(),
+            symbol: "NVDA".into(),
+            source: "finnhub".into(),
+            published_at: 1_796_302_000,
+            title_or_text: "Nvidia opens Munich artificial intelligence research lab".into(),
+            url: Some("https://example.com/u2".into()),
+        },
+        TextEvidenceRecord {
+            id: "u4".into(),
+            symbol: "NVDA".into(),
+            source: "seeking_alpha".into(),
+            published_at: 1_796_304_000,
+            title_or_text: "Nvidia CFO speaks at semiconductor investor summit".into(),
+            url: Some("https://example.com/u4".into()),
+        },
+        TextEvidenceRecord {
+            id: "u1".into(),
+            symbol: "NVDA".into(),
+            source: "yahoo".into(),
+            published_at: 1_796_301_000,
+            title_or_text: "Nvidia automotive division partners with Japanese automaker".into(),
+            url: Some("https://example.com/u1".into()),
+        },
+        TextEvidenceRecord {
+            id: "u3".into(),
+            symbol: "NVDA".into(),
+            source: "google_news".into(),
+            published_at: 1_796_303_000,
+            title_or_text: "Nvidia gaming GPU shipments climb in fourth quarter - CNBC".into(),
+            url: Some("https://news.google.com/rss/articles/U3".into()),
+        },
+    ];
+    let (uni_tbl, uni_deduped, _, _) = build_untrusted_text_table(uniform, "H", 10);
+    assert_eq!(uni_deduped, 0);
+    assert_eq!(uni_tbl.rows.len(), 4);
+    assert_eq!(uni_tbl.rows[0][0], "H1");
+    assert_eq!(uni_tbl.rows[0][4].as_str(), Some("https://example.com/u4"));
+    assert_eq!(uni_tbl.rows[1][0], "H2");
+    assert_eq!(
+        uni_tbl.rows[1][4].as_str(),
+        Some("https://news.google.com/rss/articles/U3")
+    );
+    assert_eq!(uni_tbl.rows[2][0], "H3");
+    assert_eq!(uni_tbl.rows[2][4].as_str(), Some("https://example.com/u2"));
+    assert_eq!(uni_tbl.rows[3][0], "H4");
+    assert_eq!(uni_tbl.rows[3][4].as_str(), Some("https://example.com/u1"));
+}
+
+#[test]
 fn scan_changes_diffs_flags_metrics_and_market_odds() {
     let mut prev_mkts = BTreeMap::new();
     prev_mkts.insert("kalshi:KX1".into(), 42.0);
