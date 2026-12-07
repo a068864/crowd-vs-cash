@@ -10,8 +10,17 @@ $running = Get-Process -Name cvc -ErrorAction SilentlyContinue | Where-Object {
 }
 if ($running) {
     Write-Host "Stopping running cvc process(es) before reinstalling..."
-    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    foreach ($proc in $running) {
+        $null = $proc.CloseMainWindow()
+    }
     Start-Sleep -Milliseconds 300
+    $stillRunning = Get-Process -Name cvc -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and ($_.Path -ieq $CargoCvcPath)
+    }
+    if ($stillRunning) {
+        $stillRunning | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+    }
 }
 
 Push-Location $RepoRoot
@@ -54,22 +63,14 @@ try {
 }
 
 # Create local config directory & .env template if missing
-$DataDir = Join-Path $env:USERPROFILE ".crowd-vs-cash"
+$DataDir = if ($env:CVC_DATA_DIR) { $env:CVC_DATA_DIR } else { Join-Path $env:USERPROFILE ".crowd-vs-cash" }
+$CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 if (-not (Test-Path $DataDir)) {
     New-Item -ItemType Directory -Path $DataDir | Out-Null
-}
-$CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-& icacls $DataDir /reset /T | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "failed to reset permissions on $DataDir"
-}
-& icacls $DataDir /inheritance:r /grant:r "${CurrentUser}:(F)" /T | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "failed to grant existing data files access"
-}
-& icacls $DataDir /inheritance:r /grant:r "${CurrentUser}:(OI)(CI)(F)" | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "failed to restrict permissions on $DataDir"
+    & icacls $DataDir /inheritance:r /grant:r "${CurrentUser}:(OI)(CI)(F)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "failed to restrict permissions on $DataDir"
+    }
 }
 
 $EnvExample = Join-Path $DataDir ".env.example"

@@ -171,6 +171,7 @@ impl SourceClients {
             }
         }
 
+        let mut attempts = 0u32;
         let response = self
             .fetch_text_inner(
                 client,
@@ -180,11 +181,15 @@ impl SourceClients {
                 spec.url,
                 MAX_FETCH_RETRIES,
                 false,
+                &mut attempts,
             )
             .await;
-        if spec.source == "finnhub" {
+        if spec.source == "finnhub" && attempts > 0 {
             let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
-            if let Err(e) = db.quota_increment("finnhub", &day).await {
+            if let Err(e) = db
+                .quota_increment_by("finnhub", &day, i64::from(attempts))
+                .await
+            {
                 tracing::warn!(error = %e, "failed recording Finnhub quota usage");
             }
         }
@@ -204,7 +209,8 @@ impl SourceClients {
         source: &str,
         url: &str,
     ) -> Result<String> {
-        self.fetch_text_inner(client, limiter, source, url, url, 0, false)
+        let mut attempts = 0u32;
+        self.fetch_text_inner(client, limiter, source, url, url, 0, false, &mut attempts)
             .await?
             .ok_or_else(|| CvcError::source(source, "unexpected empty response"))
     }
@@ -217,6 +223,7 @@ impl SourceClients {
         retry_key: &str,
         url: &str,
     ) -> Result<Option<String>> {
+        let mut attempts = 0u32;
         self.fetch_text_inner(
             client,
             limiter,
@@ -225,6 +232,7 @@ impl SourceClients {
             url,
             MAX_FETCH_RETRIES,
             true,
+            &mut attempts,
         )
         .await
     }
@@ -239,12 +247,14 @@ impl SourceClients {
         url: &str,
         max_retries: u32,
         treat_not_found_as_none: bool,
+        attempts: &mut u32,
     ) -> Result<Option<String>> {
         let mut retry_attempt = 0;
         'request: loop {
             if let Some(rl) = limiter {
                 rl.until_ready().await;
             }
+            *attempts = attempts.saturating_add(1);
 
             let mut resp = match client.get(url).send().await {
                 Ok(resp) => resp,
@@ -254,7 +264,10 @@ impl SourceClients {
                     continue;
                 }
                 Err(e) => {
-                    return Err(CvcError::source(source, format!("request failed: {e}")));
+                    return Err(CvcError::source(
+                        source,
+                        format!("request failed: {}", e.without_url()),
+                    ));
                 }
             };
 
@@ -296,7 +309,7 @@ impl SourceClients {
                     Err(e) => {
                         return Err(CvcError::source(
                             source,
-                            format!("failed reading body: {e}"),
+                            format!("failed reading body: {}", e.without_url()),
                         ));
                     }
                 };
@@ -334,8 +347,8 @@ fn validate_cache_body(source: &str, body: &str) -> Result<bool> {
     if trimmed.starts_with(['{', '[']) {
         let value: serde_json::Value = parse_source_json(source, "response JSON", body)?;
         let error_only = value.as_object().is_some_and(|obj| {
-            obj.contains_key("error")
-                || obj.contains_key("errors")
+            obj.get("error").is_some_and(is_nonempty_error_value)
+                || obj.get("errors").is_some_and(is_nonempty_error_value)
                 || (obj.len() == 1 && obj.contains_key("message"))
         });
         return Ok(!error_only);
@@ -367,6 +380,16 @@ fn validate_cache_body(source: &str, body: &str) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+fn is_nonempty_error_value(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null | serde_json::Value::Bool(false) => false,
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(m) => !m.is_empty(),
+        _ => true,
+    }
 }
 
 pub(crate) async fn collect_macro_category_markets<F, Fut>(
@@ -548,11 +571,58 @@ mod tests {
         assert!(validate_cache_body("test", "[]").unwrap());
         assert!(validate_cache_body("test", "{}").unwrap());
         assert!(!validate_cache_body("test", "{\"error\":\"bad\"}").unwrap());
+        assert!(!validate_cache_body("test", "{\"errors\":[\"bad\"]}").unwrap());
+        assert!(validate_cache_body("test", "{\"error\":null,\"data\":[]}").unwrap());
+        assert!(validate_cache_body("test", "{\"errors\":[],\"data\":[]}").unwrap());
+        assert!(validate_cache_body("test", "{\"error\":false,\"ok\":true}").unwrap());
         assert!(!validate_cache_body("test", "{\"message\":\"bad\"}").unwrap());
         assert!(validate_cache_body("test", "{broken").is_err());
         assert!(validate_cache_body("test", "<rss><channel></rss>").is_err());
         assert!(validate_cache_body("test", "{\"ok\":true}").unwrap());
         assert!(validate_cache_body("test", "plain body").unwrap());
+    }
+
+    #[tokio::test]
+    async fn cached_get_counts_retry_attempts_and_redacts_query_secrets_on_error() {
+        let cfg = AppConfig::default();
+        let clients = SourceClients::new(&cfg).unwrap();
+        let http = Client::builder().no_proxy().build().unwrap();
+        let db = Db::open_in_memory().await.unwrap();
+
+        let (url, handle) = serve_responses(vec![
+            ("500 Internal Server Error", "err"),
+            ("200 OK", "{\"ok\":true}"),
+        ]);
+        let (body, from_cache) = clients
+            .cached_get(
+                &db,
+                &http,
+                None,
+                FetchSpec::new("finnhub", "test:quota:retry", &url, 60, false),
+                |b| Ok(b.to_string()),
+            )
+            .await
+            .unwrap();
+        assert!(!from_cache);
+        assert_eq!(body, "{\"ok\":true}");
+        assert_eq!(handle.join().unwrap(), 2);
+
+        let quotas = db.quota_list().await.unwrap();
+        assert_eq!(quotas.len(), 1);
+        assert_eq!(quotas[0].0, "finnhub");
+        assert_eq!(quotas[0].2, 2);
+
+        // Request to an invalid host with an API key query param must never expose the secret.
+        let err = clients
+            .fetch_text_once(
+                &http,
+                None,
+                "fred",
+                "http://127.0.0.1:1/series?api_key=TOP_SECRET_FRED_KEY",
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains("TOP_SECRET_FRED_KEY"));
     }
 
     #[tokio::test]

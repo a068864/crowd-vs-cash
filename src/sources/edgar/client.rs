@@ -9,7 +9,7 @@ use crate::db::Db;
 use crate::db::repo::{
     InsiderSyncMetaRecord, InsiderTxRecord, SecXbrlQuarterRecord, TextEvidenceRecord,
 };
-use crate::error::Result;
+use crate::error::{CvcError, Result};
 use crate::sources::{FetchSpec, SourceClients, clean_snippet, evidence_id, parse_source_json};
 
 use super::filings::{
@@ -158,6 +158,12 @@ pub async fn fetch_form4_transactions(
     cik_padded: &str,
     force_refresh: bool,
 ) -> Result<Form4SyncData> {
+    let cik_num: u64 = cik_padded
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| CvcError::InvalidArg(format!("invalid SEC CIK '{cik_padded}'")))?;
     let url = format!("https://data.sec.gov/submissions/CIK{cik_padded}.json");
     let cache_key = format!("sec:submissions:{cik_padded}");
     let (subs, _) = clients
@@ -179,7 +185,6 @@ pub async fn fetch_form4_transactions(
     let cutoff = (Utc::now() - Duration::days(95))
         .format("%Y-%m-%d")
         .to_string();
-    let cik_num: u64 = cik_padded.parse().unwrap_or(0);
     let target_cik = normalize_cik_10(cik_padded);
 
     let mut entries = flatten_recent_filings(&subs.filings.recent);

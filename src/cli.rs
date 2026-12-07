@@ -60,7 +60,7 @@ impl Cli {
                 ..
             } => {
                 if !matches!(
-                    venue.to_lowercase().as_str(),
+                    venue.trim().to_lowercase().as_str(),
                     "all" | "polymarket" | "kalshi"
                 ) {
                     return Err(CvcError::InvalidArg(format!(
@@ -69,7 +69,7 @@ impl Cli {
                 }
                 validate_limit("search-markets", *limit, 30)?;
                 if !matches!(
-                    sort.to_lowercase().as_str(),
+                    sort.trim().to_lowercase().as_str(),
                     "volume" | "volume-24h" | "price-change-24h" | "close-time"
                 ) {
                     return Err(CvcError::InvalidArg(format!(
@@ -110,13 +110,16 @@ impl Cli {
             Commands::Link {
                 venue, relation, ..
             } => {
-                if !matches!(venue.to_lowercase().as_str(), "polymarket" | "kalshi") {
+                if !matches!(
+                    venue.trim().to_lowercase().as_str(),
+                    "polymarket" | "kalshi"
+                ) {
                     return Err(CvcError::InvalidArg(format!(
                         "Unsupported venue '{venue}'. Choose polymarket or kalshi."
                     )));
                 }
                 if !matches!(
-                    relation.to_lowercase().as_str(),
+                    relation.trim().to_lowercase().as_str(),
                     "bullish" | "bearish" | "macro"
                 ) {
                     return Err(CvcError::InvalidArg(format!(
@@ -305,7 +308,7 @@ pub enum Commands {
         /// Filter output to a single section: odds, cot, fred, news, or flags
         #[arg(long, value_name = "SECTION")]
         section: Option<String>,
-        /// Render only the Regime/Divergence Banner and extreme flags
+        /// Render only the Regime/Divergence Banner, extreme flags, optional diff, and catalysts
         #[arg(long)]
         compact: bool,
         #[command(flatten)]
@@ -504,17 +507,20 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                     return Ok(());
                 }
                 let removed = service.remove_ticker(&symbol).await?;
+                let normalized_symbol = symbol.trim().trim_start_matches('$').to_uppercase();
                 if json || !io::stdout().is_terminal() {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
-                            "symbol": symbol.to_uppercase(),
+                            "symbol": normalized_symbol,
                             "removed": removed
                         }))?
                     );
                 } else {
-                    let symbol = symbol.trim().trim_start_matches('$').to_uppercase();
-                    print!("{}", output::render_watch_removed(&symbol, removed, &theme));
+                    print!(
+                        "{}",
+                        output::render_watch_removed(&normalized_symbol, removed, &theme)
+                    );
                 }
                 Ok(())
             }
@@ -829,5 +835,30 @@ mod tests {
             let cli = Cli::try_parse_from(bad).unwrap();
             assert!(cli.validate().is_err());
         }
+
+        // Padded venue/sort/relation arguments match service-layer trimming.
+        let padded_search = Cli::try_parse_from([
+            "cvc",
+            "search-markets",
+            "Fed",
+            "--venue",
+            " kalshi ",
+            "--sort",
+            " volume ",
+        ])
+        .unwrap();
+        padded_search.validate().unwrap();
+        let padded_link = Cli::try_parse_from([
+            "cvc",
+            "link",
+            "NVDA",
+            " polymarket ",
+            "mkt-1",
+            "Title",
+            "--relation",
+            " bullish ",
+        ])
+        .unwrap();
+        padded_link.validate().unwrap();
     }
 }

@@ -244,8 +244,9 @@ impl CvcMcpServer {
                     .remove_ticker(sym)
                     .await
                     .map_err(|e| e.to_string())?;
+                let normalized_sym = sym.trim().trim_start_matches('$').to_uppercase();
                 serde_json::to_string(&serde_json::json!({
-                    "symbol": sym.to_uppercase(),
+                    "symbol": normalized_sym,
                     "removed": deleted
                 }))
                 .map_err(|e| e.to_string())
@@ -502,5 +503,18 @@ mod tests {
             .await
             .unwrap_err();
         assert!(bad_section.contains("unsupported section"));
+
+        // manage_watchlist remove normalizes whitespace and leading '$' in its JSON echo
+        let removed_json = server
+            .manage_watchlist(Parameters(ManageWatchlistArgs {
+                action: "remove".into(),
+                symbol: Some(" $aapl ".into()),
+                wiki_slug: None,
+            }))
+            .await
+            .unwrap();
+        let removed_val: serde_json::Value = serde_json::from_str(&removed_json).unwrap();
+        assert_eq!(removed_val["symbol"], "AAPL");
+        assert_eq!(removed_val["removed"], false);
     }
 }

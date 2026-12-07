@@ -31,7 +31,9 @@ impl CvcService {
         raw_symbol: &str,
         force_refresh: bool,
     ) -> Result<TickerDossier> {
-        self.prune_stale_rows().await;
+        if force_refresh {
+            self.prune_stale_rows().await;
+        }
 
         let symbol = normalize_symbol(raw_symbol)?;
         let mut ticker = match self.db.get_ticker(&symbol).await? {

@@ -5,7 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 echo "Building and installing cvc from $REPO_ROOT ..."
 (cd "$REPO_ROOT" && cargo install --path . --force)
 
-DATA_DIR="$HOME/.crowd-vs-cash"
+DATA_DIR="${CVC_DATA_DIR:-$HOME/.crowd-vs-cash}"
 mkdir -p "$DATA_DIR"
 chmod 700 "$DATA_DIR"
 cat > "$DATA_DIR/.env.example" <<'EOF'

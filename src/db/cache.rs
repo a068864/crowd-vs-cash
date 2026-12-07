@@ -93,18 +93,24 @@ impl Db {
         .await
     }
 
-    pub(crate) async fn quota_increment(&self, source: &str, period_key: &str) -> Result<i64> {
+    pub(crate) async fn quota_increment_by(
+        &self,
+        source: &str,
+        period_key: &str,
+        delta: i64,
+    ) -> Result<i64> {
+        let delta = delta.max(0);
         let source = source.to_string();
         let period_key = period_key.to_string();
         self.with_conn(move |conn| {
             conn.execute(
                 r#"
                 INSERT INTO api_quota_ledger (source, period_key, call_count)
-                VALUES (?1, ?2, 1)
+                VALUES (?1, ?2, ?3)
                 ON CONFLICT(source, period_key) DO UPDATE SET
-                    call_count = api_quota_ledger.call_count + 1
+                    call_count = api_quota_ledger.call_count + ?3
                 "#,
-                params![source, period_key],
+                params![source, period_key, delta],
             )?;
             let count: i64 = conn.query_row(
                 "SELECT call_count FROM api_quota_ledger WHERE source = ?1 AND period_key = ?2",

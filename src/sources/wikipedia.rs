@@ -615,7 +615,7 @@ pub fn parse_wiki_pageviews_json(body: &str) -> Result<Vec<(String, i64)>> {
 
     let mut out = Vec::with_capacity(parsed.items.len());
     for item in parsed.items {
-        if item.timestamp.len() >= 8 {
+        if item.timestamp.is_ascii() && item.timestamp.len() >= 8 {
             let y = &item.timestamp[0..4];
             let m = &item.timestamp[4..6];
             let d = &item.timestamp[6..8];
@@ -623,4 +623,16 @@ pub fn parse_wiki_pageviews_json(body: &str) -> Result<Vec<(String, i64)>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_wiki_pageviews_skips_non_ascii_timestamps_without_panicking() {
+        let body = r#"{"items":[{"timestamp":"2026年01月01","views":10},{"timestamp":"2026010200","views":42}]}"#;
+        let parsed = parse_wiki_pageviews_json(body).unwrap();
+        assert_eq!(parsed, vec![("2026-01-02".to_string(), 42)]);
+    }
 }

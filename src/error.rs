@@ -36,7 +36,7 @@ impl CvcError {
     pub(crate) fn source(source_name: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Source {
             source_name: source_name.into(),
-            message: message.into(),
+            message: redact_url_secrets(&message.into()),
         }
     }
 
@@ -247,8 +247,24 @@ impl SourceErrorRecord {
     }
 }
 
+fn redact_url_secrets(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for key in ["api_key=", "token=", "apikey="] {
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(key) {
+            let val_start = search_from + rel + key.len();
+            let val_end = out[val_start..]
+                .find(['&', ' ', ')', '"', '\''])
+                .map_or(out.len(), |offset| val_start + offset);
+            out.replace_range(val_start..val_end, "[REDACTED]");
+            search_from = val_start + "[REDACTED]".len();
+        }
+    }
+    out
+}
+
 fn sanitize_error_message(raw: &str) -> String {
-    let mut s = raw.trim().to_string();
+    let mut s = redact_url_secrets(raw.trim());
     // Strip redundant `source error (X): ` wrapper from CvcError::Source Display
     if let Some(rest) = s.strip_prefix("source error (")
         && let Some(idx) = rest.find("): ")
@@ -408,5 +424,16 @@ mod tests {
             fred_429,
             "FRED: Rate limit reached. Wait about a minute and retry; cached data is unchanged."
         );
+    }
+
+    #[test]
+    fn source_error_redacts_query_api_keys() {
+        let err = CvcError::source(
+            "fred",
+            "request failed for url (https://api.stlouisfed.org/fred/series?series_id=CPI&api_key=MY_SECRET_123&file_type=json)",
+        );
+        let msg = err.to_string();
+        assert!(!msg.contains("MY_SECRET_123"));
+        assert!(msg.contains("api_key=[REDACTED]"));
     }
 }

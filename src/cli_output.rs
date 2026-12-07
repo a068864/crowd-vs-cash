@@ -17,8 +17,7 @@ use crate::service::{
 };
 use crate::sources::polymarket::{MACRO_MARKET_CATEGORIES, PredictionMarketCandidate};
 use crate::sources::{
-    canonicalize_news_url, decode_html_entities, is_duplicate_headline, normalize_headline_tokens,
-    strip_html_tags,
+    canonicalize_news_url, clean_snippet, is_duplicate_headline, normalize_headline_tokens,
 };
 use crate::stats::{
     CompactTable, InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricStatus,
@@ -227,11 +226,8 @@ fn normalize_headline_date(raw: Option<&str>) -> String {
 }
 
 fn clean_headline_text(raw: &str) -> String {
-    let decoded = decode_html_entities(&strip_html_tags(raw));
-    let no_tags = strip_html_tags(&decoded);
-
-    let mut normalized = String::with_capacity(no_tags.len());
-    for ch in no_tags.chars() {
+    let mut normalized = String::with_capacity(raw.len());
+    for ch in raw.chars() {
         match ch {
             '\u{2018}' | '\u{2019}' => normalized.push('\''),
             '\u{201c}' | '\u{201d}' => normalized.push('"'),
@@ -241,24 +237,7 @@ fn clean_headline_text(raw: &str) -> String {
             c => normalized.push(c),
         }
     }
-
-    normalized
-        .split_whitespace()
-        .filter(|tok| {
-            let trimmed = tok
-                .trim_matches(|c: char| {
-                    matches!(
-                        c,
-                        '(' | ')' | '[' | ']' | '"' | '\'' | '<' | '>' | ',' | '.'
-                    )
-                })
-                .to_ascii_lowercase();
-            !trimmed.starts_with("http://")
-                && !trimmed.starts_with("https://")
-                && !trimmed.starts_with("www.")
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    clean_snippet(&normalized, usize::MAX)
 }
 
 fn extract_publisher_and_title(cleaned: &str, raw_source: Option<&str>) -> (String, bool, String) {
@@ -2836,20 +2815,21 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
             )
             .unwrap();
         }
+        let env_path = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join(".env").display().to_string())
+            .unwrap_or_else(|| "~/.crowd-vs-cash/.env".to_string());
         writeln!(out, "\n{}", theme.header("How to fix:")).unwrap();
         if !finnhub {
             writeln!(
                 out,
-                "  Add FINNHUB_API_KEY to ~/.crowd-vs-cash/.env, then run cvc sync."
+                "  Add FINNHUB_API_KEY to {env_path}, then run cvc sync."
             )
             .unwrap();
         }
         if !fred {
-            writeln!(
-                out,
-                "  Add FRED_API_KEY to ~/.crowd-vs-cash/.env, then run cvc macro."
-            )
-            .unwrap();
+            writeln!(out, "  Add FRED_API_KEY to {env_path}, then run cvc macro.").unwrap();
         }
     }
     append_source_errors(&mut out, &r.source_errors, theme);
