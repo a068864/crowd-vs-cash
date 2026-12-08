@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod cli_banner;
 pub mod cli_format;
 pub mod cli_output;
 pub mod cli_style;

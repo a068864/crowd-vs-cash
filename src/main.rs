@@ -1,7 +1,9 @@
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use tracing_subscriber::EnvFilter;
 
 use crowd_vs_cash::cli::{Cli, run_cli};
+use crowd_vs_cash::cli_banner;
+use crowd_vs_cash::cli_style::Theme;
 use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::service::CvcService;
 
@@ -23,7 +25,9 @@ async fn main() {
 }
 
 async fn run() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    // CRT boot plate precedes clap's help on root `cvc` and `cvc --help`.
+    let cmd = Cli::command().before_help(cli_banner::render(&Theme::detect()));
+    let cli = Cli::from_arg_matches(&cmd.get_matches()).expect("clap validated arguments");
     cli.validate()?;
     let config = AppConfig::load();
     let service = CvcService::new(config).await?;

@@ -28,6 +28,7 @@ const SORT_FIELDS: &[&str] = &[
 #[command(
     name = "cvc",
     version,
+    arg_required_else_help = true,
     about = "Compare market attention with real-money positioning for US stocks",
     after_help = "Get started:\n  cvc watch add <SYMBOL>\n  cvc sync <SYMBOL>\n  cvc analyze <SYMBOL>\n\nEveryday commands:\n  watch add/list/remove   Manage your local watchlist\n  sync                    Update cached watchlist data\n  scan                    Compare cached watchlist signals\n  analyze                 Inspect one company\n  search-markets          Find prediction markets\n  macro                   Review US macro positioning\n\nUse --json on research commands for machine-readable output.\nRun cvc <COMMAND> --help for arguments and examples."
 )]

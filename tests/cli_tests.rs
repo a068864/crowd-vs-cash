@@ -187,3 +187,36 @@ fn sync_storage_failure_prints_json_and_exits_two() {
             })
     );
 }
+
+#[test]
+fn root_and_help_output_show_boot_banner() {
+    let dir = TestDir::new("banner");
+    let arg_sets: [&[&str]; 2] = [&[], &["--help"]];
+    for args in arg_sets {
+        let output = cvc(&dir).args(args).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            if args.is_empty() { Some(2) } else { Some(0) },
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            text.contains("CROWD VS. CASH // TERMLINK v0.1.0"),
+            "banner missing for args {args:?}:\n{text}"
+        );
+        assert!(text.contains("RULES  ZERO SCORES · FACTUAL ONLY"));
+        // Plate precedes clap's own help text.
+        assert!(
+            text.find('╔')
+                .is_some_and(|banner| text.find("Usage:").is_some_and(|usage| banner < usage))
+        );
+        // NO_COLOR plus piped streams: the plate must render plain.
+        assert!(!text.contains('\x1b'), "unexpected ANSI in: {text}");
+    }
+}
