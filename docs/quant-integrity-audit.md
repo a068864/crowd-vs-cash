@@ -34,7 +34,7 @@ All ten P1 findings and all remediable P2 findings are FIXED and test-pinned as 
 | F-22 flag doc undercount | **Fixed** (all 31 flags documented; both-direction parity test) | 4 / `d18cd88` |
 | F-23 FOMC schedule expiry | **Guarded** (freshness test fails when current-year coverage thins) | 4 / `d18cd88` |
 
-**F-05 deferred scope:** full dual-vintage (`as_reported` vs `latest`) persistence needs a new facts table plus a parallel forensic read path — not clean within one migration, so the pre-agreed interim amendment flag shipped instead. The vintage rule itself (newest filed wins) is now test-pinned.
+**F-05 resolution (decision taken):** full dual-vintage (`as_reported` vs `latest`) persistence was assessed as not clean within one migration — it needs a new facts table plus a parallel forensic read path. The user chose to **keep the interim `restated_inputs` amendment flag as the final resolution**: as-reported vintages are disclosed, not preserved (a 10-K/A overwrites the original 10-K values in the DB), and the vintage rule (newest filed wins) is test-pinned.
 
 **Frozen trade-offs:** all 18 methodological assumptions in Section 3 were left untouched except where a finding required a change (Piotroski completeness semantics per the decision locks).
 
