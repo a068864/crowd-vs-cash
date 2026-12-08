@@ -201,6 +201,8 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         }
         if let MetricValue::Computed { value: ref v, .. } = f.piotroski
             && v.score <= 3
+            && (v.available_components == 9
+                || v.score + (9 - v.available_components) <= 3)
         {
             flags.push("piotroski_weak".to_string());
         }

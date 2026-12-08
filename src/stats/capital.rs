@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::repo::{MarketQuoteRecord, SecXbrlQuarterRecord};
 
 use super::forensics::{fy, opt, provenance, quarterly_rows, unavailable_fields};
-use super::issuers::{IssuerClass, MetricValue};
+use super::issuers::{IssuerClass, MetricValue, PeriodBasis};
 use super::round2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -26,6 +26,11 @@ pub struct CapitalStats {
     pub issuer_class: IssuerClass,
     #[schemars(description = "TTM (or latest FY) ordered capital-deployment waterfall.")]
     pub waterfall_ttm: MetricValue<Vec<WaterfallStep>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Period basis of waterfall_ttm: 'ttm_4q' or 'latest_fy' when the quarterly window is incomplete."
+    )]
+    pub waterfall_period_basis: Option<PeriodBasis>,
     #[schemars(description = "Buyback efficiency versus the current market price.")]
     pub buyback_efficiency: MetricValue<BuybackEfficiency>,
     #[schemars(
@@ -100,9 +105,13 @@ pub fn compute_capital(input: CapitalInput) -> CapitalStats {
     fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
     let fq = quarterly_rows(input.rows);
 
+    let (waterfall_ttm, waterfall_period_basis) =
+        compute_waterfall(&fq, &fy_rows, input.issuer, input.cik);
+
     CapitalStats {
         issuer_class: input.issuer,
-        waterfall_ttm: compute_waterfall(&fq, &fy_rows, input.issuer, input.cik),
+        waterfall_ttm,
+        waterfall_period_basis,
         buyback_efficiency: compute_buyback_efficiency(
             input.quote,
             &fq,
@@ -121,9 +130,12 @@ fn compute_waterfall(
     fy_rows: &[&SecXbrlQuarterRecord],
     issuer: IssuerClass,
     cik: Option<&str>,
-) -> MetricValue<Vec<WaterfallStep>> {
+) -> (MetricValue<Vec<WaterfallStep>>, Option<PeriodBasis>) {
     if matches!(issuer, IssuerClass::BankOrInsurer | IssuerClass::Reit) {
-        return MetricValue::not_applicable(issuer, "capital deployment waterfall");
+        return (
+            MetricValue::not_applicable(issuer, "capital deployment waterfall"),
+            None,
+        );
     }
     // (field key, waterfall label)
     const STEPS: &[(&str, &str)] = &[
@@ -159,14 +171,14 @@ fn compute_waterfall(
     // Period to sum over: the TTM quarterly window (only when all 4 quarters report
     // OCF and CapEx, so missing quarters never coerce to 0), else the latest FY row.
     let quarterly_complete = fq.len() == 4 && fq.iter().all(|r| opt(r.ocf_usd) && opt(r.capex_usd));
-    let recs: Vec<&SecXbrlQuarterRecord> = if quarterly_complete {
-        fq.to_vec()
+    let (recs, basis) = if quarterly_complete {
+        (fq.to_vec(), PeriodBasis::Ttm4Q)
     } else {
         let latest = match fy(fy_rows, 0) {
             Some(l) if opt(l.ocf_usd) && opt(l.capex_usd) => l,
-            _ => return unavailable_fields(&["ocf", "capex"]),
+            _ => return (unavailable_fields(&["ocf", "capex"]), None),
         };
-        vec![latest]
+        (vec![latest], PeriodBasis::LatestFy)
     };
 
     // Sum every waterfall field over the chosen records.
@@ -192,10 +204,13 @@ fn compute_waterfall(
         .last()
         .copied()
         .and_then(|r| provenance(r, &["ocf", "capex"], cik));
-    MetricValue::Computed {
-        value: steps,
-        provenance: dominant,
-    }
+    (
+        MetricValue::Computed {
+            value: steps,
+            provenance: dominant,
+        },
+        Some(basis),
+    )
 }
 
 fn compute_buyback_efficiency(
@@ -620,6 +635,56 @@ mod tests {
             reit.refinancing,
             MetricValue::NotApplicable { .. }
         ));
+    }
+
+    #[test]
+    fn waterfall_period_basis_distinguishes_ttm_from_fy_fallback() {
+        // Incomplete quarterly window (Q1-Q3 lack OCF/CapEx) + complete FY row:
+        // the waterfall falls back to FY and must say so.
+        let mut rows = vec![
+            row("2025-03-31", "Q1"),
+            row("2025-06-30", "Q2"),
+            row("2025-09-30", "Q3"),
+            row("2025-12-31", "Q4"),
+        ];
+        set(&mut rows[3], 100.0, 20.0);
+        let mut fy_row = row("2025-12-31", "FY");
+        set(&mut fy_row, 500.0, 100.0);
+        rows.push(fy_row);
+        let with_fy = compute_capital(CapitalInput {
+            quote: None,
+            rows: &rows,
+            issuer: IssuerClass::GeneralCorporate,
+            cik: None,
+            hy_oas_pct: None,
+            ig_oas_pct: None,
+        });
+        assert!(with_fy.waterfall_ttm.is_computed());
+        assert_eq!(
+            with_fy.waterfall_period_basis,
+            Some(PeriodBasis::LatestFy)
+        );
+
+        // Four complete quarters: true TTM basis.
+        let mut complete = vec![
+            row("2025-03-31", "Q1"),
+            row("2025-06-30", "Q2"),
+            row("2025-09-30", "Q3"),
+            row("2025-12-31", "Q4"),
+        ];
+        for r in &mut complete {
+            set(r, 100.0, 20.0);
+        }
+        let ttm = compute_capital(CapitalInput {
+            quote: None,
+            rows: &complete,
+            issuer: IssuerClass::GeneralCorporate,
+            cik: None,
+            hy_oas_pct: None,
+            ig_oas_pct: None,
+        });
+        assert!(ttm.waterfall_ttm.is_computed());
+        assert_eq!(ttm.waterfall_period_basis, Some(PeriodBasis::Ttm4Q));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::repo::SecXbrlQuarterRecord;
 
-use super::issuers::{IssuerClass, MetricValue, Provenance};
+use super::issuers::{IssuerClass, MetricValue, PeriodBasis, Provenance};
 use super::{median, round2, round4};
 
 /// NOPAT proxy: operating income (pre-tax). Tax expense is not reliably tagged in
@@ -72,6 +72,15 @@ pub struct SbcFcfProfile {
         description = "Basis notes; 'negative_ocf' marks sbc_pct_ocf null because OCF <= 0."
     )]
     pub confidence_flags: Vec<String>,
+    #[serde(default = "default_ttm_basis")]
+    #[schemars(
+        description = "Period basis: 'ttm_4q' (summed trailing four quarters) or 'latest_fy' (annual fallback when the quarterly window is incomplete)."
+    )]
+    pub period_basis: PeriodBasis,
+}
+
+fn default_ttm_basis() -> PeriodBasis {
+    PeriodBasis::Ttm4Q
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -140,10 +149,21 @@ pub struct PiotroskiProfile {
     pub components: PiotroskiComponents,
     #[schemars(description = "Piotroski F-Score, 0-9.")]
     pub score: i64,
+    #[serde(default = "default_available_components")]
+    #[schemars(
+        description = "How many of the 9 components were actually computable; the score covers only these. piotroski_weak fires on incomplete profiles only when even the best case stays weak."
+    )]
+    pub available_components: i64,
     #[schemars(description = "Period end of the latest annual row.")]
     pub latest_period_end: String,
     #[schemars(description = "Period end of the prior-year annual row.")]
     pub prior_period_end: String,
+}
+
+fn default_available_components() -> i64 {
+    // Profiles cached before this field existed are treated as complete so
+    // piotroski_weak keeps its score-only behavior until the next resync.
+    9
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
@@ -499,13 +519,14 @@ fn compute_sbc_fcf(
             latest.capex_usd.unwrap(),
             latest.sbc_usd.unwrap(),
             latest.revenue_usd.unwrap(),
+            PeriodBasis::LatestFy,
             provenance(latest, &["ocf", "capex", "sbc", "revenue"], cik),
         );
     };
     let (ocf, capex, sbc, rev) = (vals[0], vals[1], vals[2], vals[3]);
     let last = fq.last().copied();
     let prov = last.and_then(|r| provenance(r, &["ocf", "capex", "sbc", "revenue"], cik));
-    finish_sbc_fcf(ocf, capex, sbc, rev, prov)
+    finish_sbc_fcf(ocf, capex, sbc, rev, PeriodBasis::Ttm4Q, prov)
 }
 
 fn finish_sbc_fcf(
@@ -513,6 +534,7 @@ fn finish_sbc_fcf(
     capex: f64,
     sbc: f64,
     revenue: f64,
+    basis: PeriodBasis,
     provenance: Option<Provenance>,
 ) -> MetricValue<SbcFcfProfile> {
     if !(ocf.is_finite() && ocf.abs() > f64::EPSILON && revenue.is_finite() && revenue > 0.0) {
@@ -539,6 +561,7 @@ fn finish_sbc_fcf(
             sbc_pct_ocf,
             sbc_pct_revenue: round2(sbc_pct_revenue),
             confidence_flags,
+            period_basis: basis,
         },
         provenance,
     }
@@ -756,13 +779,41 @@ fn compute_piotroski(
     .filter(|v| v.is_some())
     .count();
     if available < 6 {
-        return unavailable_fields(&[
-            "net_income",
-            "ocf",
-            "total_assets",
-            "cogs",
-            "diluted_shares",
-        ]);
+        // Report the inputs that are actually missing, not a fixed list.
+        let fin = |v: Option<f64>| v.is_some_and(|v| v.is_finite());
+        let pos = |v: Option<f64>| v.is_some_and(|v| v.is_finite() && v > 1.0);
+        let mut missing: Vec<&str> = Vec::new();
+        if !(fin(t.net_income_usd) && fin(p.net_income_usd)) {
+            missing.push("net_income");
+        }
+        if !(fin(t.ocf_usd) && fin(p.ocf_usd)) {
+            missing.push("ocf");
+        }
+        if !(pos(t.total_assets_usd) && pos(p.total_assets_usd)) {
+            missing.push("total_assets");
+        }
+        if !(fin(t.revenue_usd) && fin(p.revenue_usd)) {
+            missing.push("revenue");
+        }
+        if !(fin(t.cogs_usd) && fin(p.cogs_usd)) {
+            missing.push("cogs");
+        }
+        // Leverage needs Liabilities on both years or Debt on both (see leverage_pair).
+        if !(fin(t.total_liabilities_usd) && fin(p.total_liabilities_usd))
+            && !(fin(t.total_debt_usd) && fin(p.total_debt_usd))
+        {
+            missing.push("total_liabilities");
+        }
+        if !(fin(t.current_assets_usd) && fin(p.current_assets_usd)) {
+            missing.push("current_assets");
+        }
+        if !(fin(t.current_liabilities_usd) && fin(p.current_liabilities_usd)) {
+            missing.push("current_liabilities");
+        }
+        if !(fin(t.diluted_shares) && fin(p.diluted_shares)) {
+            missing.push("diluted_shares");
+        }
+        return unavailable_fields(&missing);
     }
     let score = [
         components.roa_positive,
@@ -782,6 +833,7 @@ fn compute_piotroski(
         value: PiotroskiProfile {
             components,
             score,
+            available_components: available as i64,
             latest_period_end: t.period_end.clone(),
             prior_period_end: p.period_end.clone(),
         },
@@ -1334,6 +1386,7 @@ mod tests {
                     sbc_pct_ocf: None,
                     sbc_pct_revenue: 10.0,
                     confidence_flags: vec!["negative_ocf".to_string()],
+                    period_basis: PeriodBasis::Ttm4Q,
                 },
                 provenance: None,
             },
@@ -1514,6 +1567,244 @@ mod tests {
             matches!(stats, MetricValue::Unavailable { .. }),
             "negative avg TA must not yield a computed ratio: {stats:?}"
         );
+    }
+
+    #[test]
+    fn piotroski_unavailable_reports_the_actually_missing_inputs() {
+        // Missing: revenue (margin+turnover), total_liabilities (leverage),
+        // current_liabilities (liquidity). Present: ni, ocf, TA, cogs, shares.
+        // The old code always listed the same hardcoded five tags.
+        let mut t = rec("2024-12-31", "FY");
+        let mut p = rec("2023-12-31", "FY");
+        for r in [&mut t, &mut p] {
+            set(r, |r| {
+                r.net_income_usd = Some(100.0);
+                r.ocf_usd = Some(120.0);
+                r.total_assets_usd = Some(1000.0);
+                r.cogs_usd = Some(300.0);
+                r.diluted_shares = Some(1000.0);
+                r.current_assets_usd = Some(400.0);
+            });
+        }
+        let rows = [p, t]; // ascending: fy(0) = newest
+        let stats = compute_piotroski(
+            &rows.iter().collect::<Vec<_>>(),
+            IssuerClass::GeneralCorporate,
+            None,
+        );
+        match stats {
+            MetricValue::Unavailable { missing_inputs } => {
+                assert!(
+                    missing_inputs.contains(&"us-gaap:Revenues".to_string()),
+                    "{missing_inputs:?}"
+                );
+                assert!(
+                    missing_inputs.contains(&"us-gaap:Liabilities".to_string()),
+                    "{missing_inputs:?}"
+                );
+                assert!(
+                    missing_inputs
+                        .contains(&"us-gaap:LiabilitiesCurrent".to_string()),
+                    "{missing_inputs:?}"
+                );
+                assert!(
+                    !missing_inputs.contains(&"us-gaap:NetIncomeLoss".to_string()),
+                    "net_income is present: {missing_inputs:?}"
+                );
+                assert!(
+                    !missing_inputs.contains(&"us-gaap:Assets".to_string()),
+                    "total_assets is present: {missing_inputs:?}"
+                );
+                assert!(
+                    !missing_inputs
+                        .contains(&"us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding".to_string()),
+                    "diluted_shares is present: {missing_inputs:?}"
+                );
+            }
+            other => panic!("expected Unavailable (5 of 9 components), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn piotroski_weak_requires_completeness_or_a_hopeless_best_case() {
+        use crate::stats::{EmpiricalFlagInputs, evaluate_empirical_flags};
+        let mk = |score: i64, available: i64, components: PiotroskiComponents| ForensicsStats {
+            issuer_class: IssuerClass::GeneralCorporate,
+            piotroski: MetricValue::Computed {
+                value: PiotroskiProfile {
+                    components,
+                    score,
+                    available_components: available,
+                    latest_period_end: "2024-12-31".into(),
+                    prior_period_end: "2023-12-31".into(),
+                },
+                provenance: None,
+            },
+            dilution: MetricValue::Unavailable {
+                missing_inputs: Vec::new(),
+            },
+            sbc_fcf: MetricValue::Unavailable {
+                missing_inputs: Vec::new(),
+            },
+            sloan_accruals: MetricValue::Unavailable {
+                missing_inputs: Vec::new(),
+            },
+            beneish: MetricValue::Unavailable {
+                missing_inputs: Vec::new(),
+            },
+            working_capital_divergence: MetricValue::Unavailable {
+                missing_inputs: Vec::new(),
+            },
+            roic: MetricValue::Unavailable {
+                missing_inputs: Vec::new(),
+            },
+        };
+        let flags_of = |stats: &ForensicsStats| {
+            evaluate_empirical_flags(&EmpiricalFlagInputs {
+                forensics: Some(stats),
+                ..EmpiricalFlagInputs::default()
+            })
+        };
+
+        // Score 2 on a profile where only 2 of 9 components are computable:
+        // the 7 missing ones could all have passed, so this cannot prove a
+        // weak F-Score and must not fire.
+        let excusable = mk(
+            2,
+            2,
+            PiotroskiComponents {
+                roa_positive: Some(true),
+                cfo_positive: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !flags_of(&excusable).contains(&"piotroski_weak".to_string()),
+            "2 of 9 computable components cannot prove weakness"
+        );
+
+        // Complete and weak (1/9) fires.
+        let complete_weak = mk(
+            1,
+            9,
+            PiotroskiComponents {
+                roa_positive: Some(true),
+                cfo_positive: Some(false),
+                roa_improving: Some(false),
+                accruals_quality: Some(false),
+                leverage_decreasing: Some(false),
+                liquidity_improving: Some(false),
+                margin_improving: Some(false),
+                turnover_improving: Some(false),
+                no_dilution: Some(false),
+            },
+        );
+        assert!(
+            flags_of(&complete_weak)
+                .contains(&"piotroski_weak".to_string()),
+            "1/9 complete must fire"
+        );
+
+        // Incomplete but hopeless: score 1 with 7 computable -> even the
+        // best case (3/9) stays weak, so it fires despite the gap.
+        let hopeless = mk(
+            1,
+            7,
+            PiotroskiComponents {
+                roa_positive: Some(true),
+                cfo_positive: Some(false),
+                roa_improving: Some(false),
+                accruals_quality: Some(false),
+                leverage_decreasing: Some(false),
+                liquidity_improving: Some(false),
+                margin_improving: Some(false),
+                turnover_improving: None,
+                no_dilution: None,
+            },
+        );
+        assert!(
+            flags_of(&hopeless).contains(&"piotroski_weak".to_string()),
+            "best case 3/9 is still weak and must fire"
+        );
+    }
+
+    #[test]
+    fn piotroski_profile_reports_available_components() {
+        // All 9 would pass except cogs and diluted shares are missing, so 7
+        // are computable; the score covers only those (6 of 7 pass here).
+        let mut t = rec("2024-12-31", "FY");
+        let mut p = rec("2023-12-31", "FY");
+        for r in [&mut t, &mut p] {
+            set(r, |r| {
+                r.net_income_usd = Some(100.0);
+                r.ocf_usd = Some(120.0);
+                r.total_assets_usd = Some(1000.0);
+                r.revenue_usd = Some(500.0);
+                r.total_liabilities_usd = Some(600.0);
+                r.current_assets_usd = Some(400.0);
+                r.current_liabilities_usd = Some(200.0);
+            });
+        }
+        // Latest year improves everything measurable.
+        set(&mut t, |r| {
+            r.net_income_usd = Some(150.0);
+            r.ocf_usd = Some(200.0);
+            r.revenue_usd = Some(600.0);
+            r.current_assets_usd = Some(500.0);
+        });
+        let rows = [p, t]; // ascending: fy(0) = newest
+        let stats = compute_piotroski(
+            &rows.iter().collect::<Vec<_>>(),
+            IssuerClass::GeneralCorporate,
+            None,
+        );
+        let v = stats.as_value().unwrap();
+        assert_eq!(v.available_components, 7);
+        // Hand-computed: roa+, cfo+, roa improving, accruals quality (200 > 150),
+        // liquidity improving, turnover improving pass; leverage is flat.
+        assert_eq!(v.score, 6);
+    }
+
+    #[test]
+    fn sbc_fcf_period_basis_distinguishes_ttm_from_fy_fallback() {
+        let mut r = rec("2025-12-31", "FY");
+        set(&mut r, |r| {
+            r.ocf_usd = Some(200.0);
+            r.capex_usd = Some(50.0);
+            r.sbc_usd = Some(30.0);
+            r.revenue_usd = Some(400.0);
+        });
+        let fy_only = compute_sbc_fcf(&[&r], &[], IssuerClass::GeneralCorporate, None);
+        match &fy_only {
+            MetricValue::Computed { value, .. } => {
+                assert_eq!(value.period_basis, PeriodBasis::LatestFy);
+            }
+            other => panic!("expected FY fallback profile, got {other:?}"),
+        }
+
+        let q_rows: Vec<SecXbrlQuarterRecord> =
+            ["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, pe)| {
+                    let mut q = rec(pe, &format!("Q{}", i + 1));
+                    set(&mut q, |q| {
+                        q.ocf_usd = Some(50.0);
+                        q.capex_usd = Some(10.0);
+                        q.sbc_usd = Some(15.0);
+                        q.revenue_usd = Some(100.0);
+                    });
+                    q
+                })
+                .collect();
+        let fq: Vec<&SecXbrlQuarterRecord> = q_rows.iter().collect();
+        let ttm = compute_sbc_fcf(&[], &fq, IssuerClass::GeneralCorporate, None);
+        match &ttm {
+            MetricValue::Computed { value, .. } => {
+                assert_eq!(value.period_basis, PeriodBasis::Ttm4Q);
+            }
+            other => panic!("expected TTM profile, got {other:?}"),
+        }
     }
 
     #[test]

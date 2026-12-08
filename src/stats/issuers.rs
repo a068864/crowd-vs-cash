@@ -164,6 +164,21 @@ impl<T> MetricValue<T> {
         matches!(self, Self::Computed { .. })
     }
 }
+/// Period basis of TTM-labeled metrics: summed trailing four quarters, or the
+/// latest annual FY row the code falls back to when the quarterly window is
+/// incomplete. Surfaced so FY fallbacks are never silently presented as TTM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Period basis of TTM-labeled metrics: 'ttm_4q' (summed trailing four quarters) or 'latest_fy' (latest annual fallback)."
+)]
+pub enum PeriodBasis {
+    #[serde(rename = "ttm_4q")]
+    #[schemars(description = "Summed trailing four fiscal quarters.")]
+    Ttm4Q,
+    #[serde(rename = "latest_fy")]
+    #[schemars(description = "Latest annual FY row (quarterly window incomplete).")]
+    LatestFy,
+}
 
 #[cfg(test)]
 mod tests {

@@ -55,7 +55,7 @@ pub use fundamentals::{
     UpcomingEarningsSummary, compute_analyst_rating_stats, compute_earnings_stats,
     compute_quote_stats, compute_sec_fundamentals_stats, find_prior_year_period,
 };
-pub use issuers::{IssuerClass, MetricValue, Provenance};
+pub use issuers::{IssuerClass, MetricValue, PeriodBasis, Provenance};
 pub use macro_metrics::{
     CopperGoldMetric, DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC,
     DERIVED_SOFR_IORB_SPEC, DERIVED_VIX_VIX3M_SPEC, MacroCatalystDate, MacroCotDiff,

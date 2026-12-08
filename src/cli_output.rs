@@ -27,8 +27,9 @@ use crate::sources::{
 use crate::stats::{
     CompactTable, DiffSeverity, EarningsStats, FinraShortStats, InsiderStats, IssuerClass,
     LinkedMarketStats, MarketQuoteStats, MetricMove, MetricMoveKind, MetricStatus, MetricValue,
-    PredictionMarketsStats, RecentFilingsStats, RetailChatterStats, SecFundamentalsStats,
-    SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus, ValuationStats, WikiStats,
+    PeriodBasis, PredictionMarketsStats, RecentFilingsStats, RetailChatterStats,
+    SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus, ValuationStats,
+    WikiStats,
 };
 const MISSING: &str = "—";
 const UNKNOWN_DATE: &str = "unknown-date";
@@ -1173,11 +1174,15 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
                 "{} {}",
                 fcf,
                 theme.muted(&format!(
-                    "→ {} ({})",
+                    "→ {} ({}{})",
                     fmt_compact_usd(v.sbc_adjusted_fcf_ttm_usd),
                     match v.sbc_pct_ocf {
                         Some(pct) => format!("SBC {pct:.0}% of OCF"),
                         None => "SBC % of OCF: n/a (negative OCF)".to_string(),
+                    },
+                    match v.period_basis {
+                        PeriodBasis::LatestFy => " [FY basis]",
+                        PeriodBasis::Ttm4Q => "",
                     }
                 ))
             ),
@@ -1217,8 +1222,12 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
         kv_line(out, "  ", 20, "Sloan accruals", &styled, theme);
     }
     if let MetricValue::Computed { value: v, .. } = &f.piotroski {
-        let text = v.score.to_string();
-        let styled = if v.score <= 3 {
+        let text = if v.available_components == 9 {
+            v.score.to_string()
+        } else {
+            format!("{}/{}", v.score, v.available_components)
+        };
+        let styled = if v.available_components == 9 && v.score <= 3 {
             theme.warning(&text)
         } else {
             text
@@ -4571,6 +4580,7 @@ mod tests {
             capital: CapitalStats {
                 issuer_class: IssuerClass::GeneralCorporate,
                 waterfall_ttm: MetricValue::unavailable(&["ocf"]),
+                waterfall_period_basis: None,
                 buyback_efficiency: MetricValue::unavailable(&["buybacks"]),
                 refinancing: MetricValue::unavailable(&["total_debt"]),
             },
