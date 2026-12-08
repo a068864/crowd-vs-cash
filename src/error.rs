@@ -344,13 +344,7 @@ fn sanitize_error_message(raw: &str) -> String {
     if let Some(idx) = s.find(" for url (") {
         s.truncate(idx);
     }
-    if s.chars().count() > 160 {
-        let mut t: String = s.chars().take(159).collect();
-        t.push('…');
-        t
-    } else {
-        s
-    }
+    crate::cli_format::truncate_words(&s, 160)
 }
 
 #[cfg(test)]

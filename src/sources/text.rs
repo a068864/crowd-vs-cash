@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::cli_format::truncate_words;
+
 pub fn decode_html_entities(raw: &str) -> String {
     raw.replace("&amp;", "&")
         .replace("&quot;", "\"")
@@ -68,13 +70,7 @@ pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
         .collect::<Vec<_>>()
         .join(" ");
 
-    if cleaned.chars().count() <= max_chars {
-        cleaned
-    } else {
-        let mut s: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
-        s.push('…');
-        s
-    }
+    truncate_words(&cleaned, max_chars)
 }
 
 /// Strips `[Publisher] `, trailing ` - Publisher`, and optional wire prefixes,

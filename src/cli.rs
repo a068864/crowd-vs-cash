@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write as _};
 
 use clap::{Args, Parser, Subcommand};
@@ -436,7 +437,16 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                 }
             } else {
                 if let Some(reports) = &diff_reports {
-                    print!("{}", output::render_watchlist_diff(reports, &theme));
+                    let mut titles = BTreeMap::new();
+                    for report in reports {
+                        if let Ok(per_symbol) = service.get_market_titles(&report.symbol).await {
+                            titles.extend(per_symbol);
+                        }
+                    }
+                    print!(
+                        "{}",
+                        output::render_watchlist_diff(reports, &theme, &titles)
+                    );
                 }
                 print!("{}", output::render_scan(&rows, &sort_by, &theme));
             }
@@ -451,7 +461,11 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print!("{}", output::render_snapshot_diff_report(&report, &theme));
+                let titles = service.get_market_titles(&symbol).await?;
+                print!(
+                    "{}",
+                    output::render_snapshot_diff_report(&report, &theme, &titles)
+                );
             }
             Ok(())
         }

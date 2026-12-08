@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::Value;
 
 use crate::cli_format::{
-    capitalize_first, fmt_filing_type, fmt_market_ref, id_tail, join_present, plural,
+    capitalize_first, fmt_filing_type, fmt_market_ref_resolved, id_tail, join_present, plural,
 };
 use crate::cli_style::{
     Theme, format_wrapped_detail, pad_left, pad_right, visible_width, wrap_plain_text,
@@ -650,7 +650,11 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
     }
 
     if let Some(changes) = &d.changes_since_last_scan {
-        out.push_str(&render_snapshot_diff(changes, theme));
+        out.push_str(&render_snapshot_diff(
+            changes,
+            theme,
+            &market_titles_from_dossier(d),
+        ));
     }
 
     append_market_quote(&mut out, &d.market_context.quote, theme);
@@ -786,16 +790,35 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             counts
         };
         kv_line(&mut out, "  ", 18, "Counts", &counts_display, theme);
-        let buy_sell = join_present(&[
-            r.buy_pct.map(|b| match b {
-                b if b >= 80.0 => theme.warning(&fmt_pct(b)),
-                b if b <= 20.0 => theme.positive(&fmt_pct(b)),
-                _ => fmt_pct(b),
-            }),
-            r.sell_pct.map(|s| fmt_pct(s)),
-            r.buy_pct_delta_1m_pp
-                .map(|d| format!("monthly change {}", fmt_opt_pp(Some(d)))),
-        ]);
+        // One paired buy/sell reading, sample size, and the explicit MoM buy
+        // delta: `81.7% / 2.8% (71 analysts) · buy -14.0 pp MoM`.
+        let pair = match (&r.buy_pct, &r.sell_pct) {
+            (Some(b), Some(s)) => match *b {
+                b if b >= 80.0 => format!("{} / {}", theme.warning(&fmt_pct(b)), fmt_pct(*s)),
+                b if b <= 20.0 => format!("{} / {}", theme.positive(&fmt_pct(b)), fmt_pct(*s)),
+                _ => format!("{} / {}", fmt_pct(*b), fmt_pct(*s)),
+            },
+            (Some(b), None) => fmt_pct(*b),
+            (None, Some(s)) => fmt_pct(*s),
+            (None, None) => String::new(),
+        };
+        let mut buy_sell = pair;
+        if let Some(total) = r.total_analysts.filter(|n| *n > 0) {
+            if !buy_sell.is_empty() {
+                buy_sell.push_str(&format!(
+                    " ({})",
+                    plural(total as usize, "analyst", "analysts")
+                ));
+            }
+        }
+        if let Some(d) = r.buy_pct_delta_1m_pp {
+            let mom = format!("buy {} MoM", fmt_opt_pp(Some(d)));
+            if buy_sell.is_empty() {
+                buy_sell = mom;
+            } else {
+                buy_sell.push_str(&format!(" · {mom}"));
+            }
+        }
         let buy_sell_display = if buy_sell.is_empty() {
             theme.muted(MISSING)
         } else {
@@ -1263,19 +1286,26 @@ fn append_market_quote(out: &mut String, q: &MarketQuoteStats, theme: &Theme) {
         &style_missing_or_plain(&fmt_opt_usd(q.price_usd), q.price_usd.is_none(), theme),
         theme,
     );
-    let change_plain = join_present(&[
-        q.change_usd.map(|v| fmt_opt_signed_usd(Some(v))),
-        q.change_pct.map(|v| format!("({})", fmt_opt_signed_pct(Some(v)))),
-    ]);
-    let change_display = if change_plain.is_empty() {
-        theme.muted(MISSING)
-    } else {
-        change_plain
+    // `-$7.94 (-5.7%)`: the percent leg is parenthetical, so it joins with a
+    // space instead of the `·` separator.
+    let usd_leg = q
+        .change_usd
+        .map(|v| fmt_opt_signed_usd(Some(v)))
+        .unwrap_or_default();
+    let pct_leg = q
+        .change_pct
+        .map(|v| format!("({})", fmt_opt_signed_pct(Some(v))))
+        .unwrap_or_default();
+    let change_plain = match (usd_leg.is_empty(), pct_leg.is_empty()) {
+        (false, false) => format!("{usd_leg} {pct_leg}"),
+        (false, true) => usd_leg,
+        (true, false) => pct_leg,
+        (true, true) => MISSING.to_string(),
     };
     let change_styled = match q.change_usd {
-        Some(v) if v > 0.0 => theme.positive(&change_display),
-        Some(v) if v < 0.0 => theme.danger(&change_display),
-        _ => theme.muted(&change_display),
+        Some(v) if v > 0.0 => theme.positive(&change_plain),
+        Some(v) if v < 0.0 => theme.danger(&change_plain),
+        _ => theme.muted(&change_plain),
     };
     kv_line(out, "  ", 18, "Change", &change_styled, theme);
     kv_line(
@@ -1307,11 +1337,19 @@ fn append_insider_stats(out: &mut String, ins: &InsiderStats, theme: &Theme) {
         return;
     }
     let buys_plain = format!(
-        "{} · {} · {} insiders · {} clusters",
+        "{} · {} · {} · {}",
         ins.discretionary_buys.tx_count,
         fmt_compact_usd(ins.discretionary_buys.total_usd),
-        ins.discretionary_buys.distinct_insiders,
-        ins.discretionary_buys.cluster_count_14d
+        plural(
+            ins.discretionary_buys.distinct_insiders,
+            "insider",
+            "insiders"
+        ),
+        plural(
+            ins.discretionary_buys.cluster_count_14d,
+            "cluster",
+            "clusters"
+        )
     );
     let buys_styled = if ins.discretionary_buys.tx_count > 0 {
         theme.positive(&buys_plain)
@@ -1321,10 +1359,14 @@ fn append_insider_stats(out: &mut String, ins: &InsiderStats, theme: &Theme) {
     kv_line(out, "  ", 19, "Discretionary buys", &buys_styled, theme);
 
     let plan_plain = format!(
-        "{} · {} · {} insiders",
+        "{} · {} · {}",
         ins.plan_10b5_1_sells.tx_count,
         fmt_compact_usd(ins.plan_10b5_1_sells.total_usd),
-        ins.plan_10b5_1_sells.distinct_insiders
+        plural(
+            ins.plan_10b5_1_sells.distinct_insiders,
+            "insider",
+            "insiders"
+        )
     );
     kv_line(
         out,
@@ -1336,11 +1378,11 @@ fn append_insider_stats(out: &mut String, ins: &InsiderStats, theme: &Theme) {
     );
 
     let other_plain = format!(
-        "{} · {} · {} insiders · {} clusters",
+        "{} · {} · {} · {}",
         ins.other_sells.tx_count,
         fmt_compact_usd(ins.other_sells.total_usd),
-        ins.other_sells.distinct_insiders,
-        ins.other_sells.cluster_count_14d
+        plural(ins.other_sells.distinct_insiders, "insider", "insiders"),
+        plural(ins.other_sells.cluster_count_14d, "cluster", "clusters")
     );
     let other_styled = if ins.other_sells.tx_count == 0 {
         theme.muted(&other_plain)
@@ -1363,9 +1405,13 @@ fn append_insider_stats(out: &mut String, ins: &InsiderStats, theme: &Theme) {
     append_reason(out, ins.reason.as_deref(), theme);
 }
 
-pub(crate) fn render_snapshot_diff_report(report: &SnapshotDiffReport, theme: &Theme) -> String {
+pub(crate) fn render_snapshot_diff_report(
+    report: &SnapshotDiffReport,
+    theme: &Theme,
+    market_titles: &BTreeMap<String, String>,
+) -> String {
     match (&report.status, &report.diff) {
-        (SnapshotDiffStatus::Ready, Some(diff)) => render_snapshot_diff(diff, theme),
+        (SnapshotDiffStatus::Ready, Some(diff)) => render_snapshot_diff(diff, theme, market_titles),
         (SnapshotDiffStatus::NoSnapshots, _) => format!(
             "{}\n  {}\n",
             theme.header(&format!("SNAPSHOT DIFF · {}", report.symbol)),
@@ -1383,7 +1429,11 @@ pub(crate) fn render_snapshot_diff_report(report: &SnapshotDiffReport, theme: &T
     }
 }
 
-pub(crate) fn render_watchlist_diff(reports: &[SnapshotDiffReport], theme: &Theme) -> String {
+pub(crate) fn render_watchlist_diff(
+    reports: &[SnapshotDiffReport],
+    theme: &Theme,
+    market_titles: &BTreeMap<String, String>,
+) -> String {
     let mut out = format!("{}\n", theme.header("SNAPSHOT DIFF TRIAGE"));
     let mut quiet = 0usize;
     let mut no_baseline = 0usize;
@@ -1401,7 +1451,7 @@ pub(crate) fn render_watchlist_diff(reports: &[SnapshotDiffReport], theme: &Them
                     diff.current_snapshot_date
                 )
                 .unwrap();
-                for line in snapshot_diff_lines(diff) {
+                for line in snapshot_diff_lines(diff, market_titles) {
                     writeln!(out, "  • {line}").unwrap();
                 }
             }
@@ -1432,7 +1482,31 @@ pub(crate) fn render_watchlist_diff(reports: &[SnapshotDiffReport], theme: &Them
     out
 }
 
-fn render_snapshot_diff(diff: &SnapshotDiff, theme: &Theme) -> String {
+/// Linked/cached prediction-market titles keyed by the raw snapshot metric
+/// key (`venue:external_id`) so diff lines show the full contract question
+/// instead of a shortened id.
+fn market_titles_from_dossier(d: &TickerDossier) -> BTreeMap<String, String> {
+    let mut titles = BTreeMap::new();
+    if let Some(tbl) = &d.prediction_markets.contracts {
+        for row in &tbl.rows {
+            let external_id = json_str(tbl.cell(row, "external_id"));
+            let title = json_str(tbl.cell(row, "title"));
+            if !external_id.is_empty() && !title.is_empty() {
+                titles.insert(
+                    format!("{}:{}", json_str(tbl.cell(row, "venue")), external_id),
+                    title.to_string(),
+                );
+            }
+        }
+    }
+    titles
+}
+
+fn render_snapshot_diff(
+    diff: &SnapshotDiff,
+    theme: &Theme,
+    market_titles: &BTreeMap<String, String>,
+) -> String {
     let severity = match diff.severity {
         DiffSeverity::Actionable => theme.warning("Actionable"),
         DiffSeverity::Minor => theme.muted("Minor"),
@@ -1458,13 +1532,16 @@ fn render_snapshot_diff(diff: &SnapshotDiff, theme: &Theme) -> String {
         .unwrap();
         return out;
     }
-    for line in snapshot_diff_lines(diff) {
+    for line in snapshot_diff_lines(diff, market_titles) {
         writeln!(out, "  • {line}").unwrap();
     }
     out
 }
 
-fn snapshot_diff_lines(diff: &SnapshotDiff) -> Vec<String> {
+fn snapshot_diff_lines(
+    diff: &SnapshotDiff,
+    market_titles: &BTreeMap<String, String>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     if !diff.added_flags.is_empty() {
         lines.push(format!(
@@ -1503,12 +1580,16 @@ fn snapshot_diff_lines(diff: &SnapshotDiff) -> Vec<String> {
             },
         );
     }
-    lines.extend(diff.material_metric_moves.iter().map(format_metric_move));
+    lines.extend(
+        diff.material_metric_moves
+            .iter()
+            .map(|change| format_metric_move(change, market_titles)),
+    );
     lines
 }
 
-fn format_metric_move(change: &MetricMove) -> String {
-    let metric = human_change_metric(&change.metric);
+fn format_metric_move(change: &MetricMove, market_titles: &BTreeMap<String, String>) -> String {
+    let metric = human_change_metric(&change.metric, market_titles);
     match change.kind {
         MetricMoveKind::NewlyAvailable => format!(
             "{metric}: newly available ({})",
@@ -1562,9 +1643,9 @@ fn fmt_snapshot_value(metric: &str, value: Option<f64>) -> String {
     }
 }
 
-fn human_change_metric(metric: &str) -> String {
+fn human_change_metric(metric: &str, market_titles: &BTreeMap<String, String>) -> String {
     if let Some(market) = metric.strip_prefix("prediction_probability:") {
-        return fmt_market_ref(market);
+        return fmt_market_ref_resolved(market, market_titles);
     }
     match metric {
         "pe_ttm" => "Trailing P/E",
@@ -3210,9 +3291,11 @@ fn human_filing_summary(summary: &str) -> String {
     if items.is_empty() {
         return summary.to_string();
     }
+    let item_word = if items.contains(',') { "Items" } else { "Item" };
     format!(
-        "{} (Items {}): {}",
+        "{} ({} {}): {}",
         &summary[..open],
+        item_word,
         items,
         &summary[metadata_end + 3..]
     )
@@ -3259,8 +3342,17 @@ fn insider_signal(d: &TickerDossier, theme: &Theme) -> String {
         theme.muted(&unavailable(i.reason.as_deref()))
     } else {
         let text = format!(
-            "{} discretionary buyers · {} other sellers",
-            i.discretionary_buys.distinct_insiders, i.other_sells.distinct_insiders
+            "{} · {}",
+            plural(
+                i.discretionary_buys.distinct_insiders,
+                "discretionary buyer",
+                "discretionary buyers"
+            ),
+            plural(
+                i.other_sells.distinct_insiders,
+                "other seller",
+                "other sellers"
+            )
         );
         if i.discretionary_buys.distinct_insiders > 0 && i.other_sells.distinct_insiders == 0 {
             theme.positive(&text)
@@ -3407,6 +3499,12 @@ fn append_section_header(
     writeln!(out, "{line}").unwrap();
 }
 
+/// The one global KV standard: every key column is 20 visible chars and the
+/// gutter between label and value is at least two spaces, in every section of
+/// every command. Labels longer than 20 push the value out instead of
+/// colliding with a single space.
+const KV_LABEL_WIDTH: usize = 20;
+
 fn kv_present(
     out: &mut String,
     indent: &str,
@@ -3425,15 +3523,17 @@ fn kv_present(
 fn kv_line(
     out: &mut String,
     indent: &str,
-    label_width: usize,
+    _label_width: usize,
     label: &str,
     value: &str,
     theme: &Theme,
 ) {
+    // The call-site width is advisory; the global standard always wins.
+    let width = KV_LABEL_WIDTH.max(visible_width(label) + 2);
     writeln!(
         out,
         "{indent}{}{value}",
-        pad_right(label, label_width, |s| theme.muted(s))
+        pad_right(label, width, |s| theme.muted(s))
     )
     .unwrap();
 }
@@ -4057,8 +4157,8 @@ mod tests {
 
         let status = render_status(&report, Path::new("test.db"), &Theme::plain());
         assert!(status.contains("offline status; no source checks performed"));
-        assert!(status.contains("Finnhub               Not configured"));
-        assert!(status.contains("FRED                  Not configured"));
+        assert!(status.contains("Finnhub             Not configured"));
+        assert!(status.contains("FRED                Not configured"));
         assert!(status.contains("How to fix:"));
         assert!(status.contains("FINNHUB_API_KEY"));
         assert!(status.contains("FRED_API_KEY"));
@@ -4100,6 +4200,9 @@ mod tests {
         let mut output = String::new();
         append_market_quote(&mut output, &quote, &Theme::plain());
         assert!(output.contains("MARKET [OK] · 2026-02-13 20:00 UTC"));
+        // Percent leg is parenthetical: no `·` before the parentheses.
+        assert!(output.contains("Change              +$1.00 (+1.0%)"));
+        assert!(!output.contains("· (+1.0%)"));
 
         output.clear();
         append_insider_stats(
@@ -4107,7 +4210,7 @@ mod tests {
             &crate::stats::compute_insider_stats(&[], false, 0),
             &Theme::plain(),
         );
-        assert!(output.contains("Activity           —"));
+        assert!(output.contains("Activity            —"));
         assert!(output.contains("SEC CIK unresolved"));
         assert!(!output.contains("Discretionary buys 0"));
         assert!(!output.contains("10b5-1 sells       0"));
@@ -4175,7 +4278,7 @@ mod tests {
                 },
             ],
         };
-        let output = render_snapshot_diff(&changes, &Theme::plain());
+        let output = render_snapshot_diff(&changes, &Theme::plain(), &BTreeMap::new());
         assert!(output.contains("SINCE LAST SCAN · 2026-02-13 → 2026-02-14 · Actionable"));
         assert!(output.contains("Wikipedia attention spike"));
         assert!(output.contains("SEC Form 10-Q: new filing (new-filing)"));
@@ -4187,6 +4290,41 @@ mod tests {
         assert!(!output.contains("wiki_attention_spike"));
         assert!(!output.contains("pe_ttm"));
         assert!(!output.contains("prediction_probability:"));
+    }
+
+    #[test]
+    fn snapshot_diff_resolves_linked_prediction_market_titles() {
+        let changes = SnapshotDiff {
+            symbol: "NVDA".into(),
+            previous_snapshot_date: "2026-02-13".into(),
+            current_snapshot_date: "2026-02-14".into(),
+            severity: DiffSeverity::Actionable,
+            added_flags: vec![],
+            removed_flags: vec![],
+            new_primary_events: vec![],
+            material_metric_moves: vec![MetricMove {
+                metric: "prediction_probability:kalshi:KX1".into(),
+                kind: MetricMoveKind::NewlyAvailable,
+                previous_value: None,
+                current_value: Some(3.5),
+                delta: None,
+                relative_change_pct: None,
+            }],
+        };
+        let mut titles = BTreeMap::new();
+        titles.insert(
+            "kalshi:KX1".to_string(),
+            "Will NVDA beat Q4 earnings estimates?".to_string(),
+        );
+        let output = render_snapshot_diff(&changes, &Theme::plain(), &titles);
+        assert!(
+            output.contains("Will NVDA beat Q4 earnings estimates?: newly available (3.5%)"),
+            "resolved title should replace the shortened id: {output}"
+        );
+        assert!(!output.contains("Kalshi market"));
+        // Unknown markets keep the shortened-id fallback.
+        let fallback = render_snapshot_diff(&changes, &Theme::plain(), &BTreeMap::new());
+        assert!(fallback.contains("Kalshi market …KX1: newly available (3.5%)"));
     }
 
     #[test]
@@ -4340,7 +4478,7 @@ mod tests {
         assert!(hidden.contains("8-K (Items 5.02, 9.01): Officer change and exhibits"));
         assert_eq!(
             human_filing_summary("8-K [2.02]: Beat estimates"),
-            "8-K (Items 2.02): Beat estimates"
+            "8-K (Item 2.02): Beat estimates"
         );
         assert!(!hidden.contains("primary_html"));
         assert!(!hidden.contains("URL:"));
@@ -4490,8 +4628,8 @@ mod tests {
         dossier.insiders.reason = Some("post-IPO lockup window".into());
 
         let rendered = render_dossier(&dossier, false, &Theme::plain());
-        assert!(rendered.contains("Crowd attention   Suspect — Wrong wikipedia slug"));
-        assert!(rendered.contains("Cash / insiders   Suspect — Post-IPO lockup window"));
+        assert!(rendered.contains("Crowd attention     Suspect — Wrong wikipedia slug"));
+        assert!(rendered.contains("Cash / insiders     Suspect — Post-IPO lockup window"));
         assert!(!rendered.contains("Wikipedia 7d / 90d median: 4.20x"));
         assert!(!rendered.contains("discretionary buyers"));
         // Top-line status derives from section badges; KEY SIGNALS matches the badge.
@@ -4499,7 +4637,7 @@ mod tests {
         assert!(rendered.contains("2 check source"));
         dossier.market_context.valuation.status = MetricStatus::Thin;
         let rendered = render_dossier(&dossier, false, &Theme::plain());
-        assert!(rendered.contains("Valuation         Limited — P/E missing"));
+        assert!(rendered.contains("Valuation           Limited — P/E missing"));
         assert!(rendered.contains("VALUATION [LIMITED HISTORY]"));
     }
 

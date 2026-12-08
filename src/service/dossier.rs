@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
 use serde_json::json;
@@ -241,6 +241,18 @@ impl CvcService {
             reports.push(self.get_ticker_diff(&ticker.symbol, since).await?);
         }
         Ok(reports)
+    }
+
+    /// Linked prediction-market titles keyed by the snapshot metric key
+    /// (`venue:external_id`) so diff views can show full contract questions.
+    pub async fn get_market_titles(&self, raw_symbol: &str) -> Result<BTreeMap<String, String>> {
+        let symbol = normalize_symbol(raw_symbol)?;
+        let links = self.db.list_event_links(&symbol).await?;
+        Ok(links
+            .into_iter()
+            .filter(|link| !link.title.trim().is_empty())
+            .map(|link| (format!("{}:{}", link.venue, link.external_id), link.title))
+            .collect())
     }
 
     pub async fn scan_watchlist(
