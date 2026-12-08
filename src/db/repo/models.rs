@@ -71,6 +71,8 @@ pub struct SecXbrlQuarterRecord {
     pub debt_repayment_usd: Option<f64>,
     pub debt_issuance_usd: Option<f64>,
     pub cash_change_usd: Option<f64>,
+    pub preferred_stock_usd: Option<f64>,
+    pub minority_interest_usd: Option<f64>,
     pub accession_no: Option<String>,
     pub fact_provenance_json: Option<String>,
     pub currency: Option<String>,
@@ -208,8 +210,9 @@ pub struct CompanyValuationRecord {
     pub pe_ttm: Option<f64>,
     pub forward_pe: Option<f64>,
     pub pb_annual: Option<f64>,
-    /// Legacy column name; stores equity P/FCF, never EV/FCF.
-    pub ev_to_fcf_ttm: Option<f64>,
+    /// Finnhub `pfcfShareTTM`: price divided by per-share FCF (equity basis),
+    /// never enterprise value / FCF.
+    pub equity_p_fcf_ttm: Option<f64>,
     pub ev_to_ebitda_ttm: Option<f64>,
     pub operating_margin_ttm_pct: Option<f64>,
     pub week_52_high: Option<f64>,

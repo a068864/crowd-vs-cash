@@ -1430,6 +1430,29 @@ fn xbrl_debt_avoids_current_maturity_double_count_and_picks_majority_currency() 
 }
 
 #[test]
+fn xbrl_parser_extracts_preferred_stock_and_minority_interest() {
+    let json = r#"{
+      "entityName": "MIN CO",
+      "facts": {
+        "us-gaap": {
+          "Revenue": {"units": {"USD": [
+            {"start":"2025-01-01","end":"2025-12-31","val":600000000,"fp":"FY","form":"10-K","filed":"2026-02-01"}
+          ]}},
+          "MinorityInterest": {"units": {"USD": [
+            {"end":"2025-12-31","val":50000000,"fp":"FY","form":"10-K","filed":"2026-02-01"}
+          ]}},
+          "PreferredStockValue": {"units": {"USD": [
+            {"end":"2025-12-31","val":10000000,"fp":"FY","form":"10-K","filed":"2026-02-01"}
+          ]}}
+        }
+      }
+    }"#;
+    let rows = edgar::parse_xbrl_company_facts_json(json, "MIN").unwrap();
+    assert_eq!(rows[0].minority_interest_usd, Some(50_000_000.0));
+    assert_eq!(rows[0].preferred_stock_usd, Some(10_000_000.0));
+}
+
+#[test]
 fn form4_amendment_supersedes_share_count_correction_without_dropping_other_tranches() {
     let make = |acc: &str, line: i64, filed: &str, shares: f64, price: f64, is_amend: bool| {
         crowd_vs_cash::db::repo::InsiderTxRecord {

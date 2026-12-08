@@ -229,6 +229,12 @@ const SGA_CONCEPTS: &[&str] = &[
     "SellingGeneralAndAdministrativeExpense",
 ];
 const TOTAL_LIABILITIES_CONCEPTS: &[&str] = &["Liabilities"];
+const PREFERRED_STOCK_CONCEPTS: &[&str] = &["PreferredStockValue"];
+const MINORITY_INTEREST_CONCEPTS: &[&str] = &[
+    "MinorityInterest",
+    "StockholdersEquityAttributableToNoncontrollingStockholders",
+    "RedeemableNoncontrollingInterestEquityCarryingAmount",
+];
 
 /// Per-fact provenance captured while parsing: the filing and XBRL tag that produced
 /// each bucket value (serialized into `fact_provenance_json`).
@@ -279,6 +285,8 @@ struct XbrlPeriodBucket {
     cogs: Option<f64>,
     sga: Option<f64>,
     total_liabilities: Option<f64>,
+    preferred_stock: Option<f64>,
+    minority_interest: Option<f64>,
     dividends_paid: Option<f64>,
     acquisitions: Option<f64>,
     debt_repayment: Option<f64>,
@@ -370,6 +378,10 @@ pub fn parse_xbrl_company_facts_json(
     let lease_liab_inst = collect_instant_points(facts, OPERATING_LEASE_LIAB_CONCEPTS, &ccy_slice);
     let total_liabilities_inst =
         collect_instant_points(facts, TOTAL_LIABILITIES_CONCEPTS, &ccy_slice);
+    let preferred_stock_inst =
+        collect_instant_points(facts, PREFERRED_STOCK_CONCEPTS, &ccy_slice);
+    let minority_interest_inst =
+        collect_instant_points(facts, MINORITY_INTEREST_CONCEPTS, &ccy_slice);
 
     let mut buckets: HashMap<(String, String), XbrlPeriodBucket> = HashMap::new();
 
@@ -463,6 +475,8 @@ pub fn parse_xbrl_company_facts_json(
         b.ppe_net = set(b, "ppe_net", &ppe_inst);
         b.operating_lease_liability = set(b, "operating_lease_liability", &lease_liab_inst);
         b.total_liabilities = set(b, "total_liabilities", &total_liabilities_inst);
+        b.preferred_stock = set(b, "preferred_stock", &preferred_stock_inst);
+        b.minority_interest = set(b, "minority_interest", &minority_interest_inst);
 
         // Goodwill + intangibles: sum whichever tags exist; provenance keeps both tags.
         let g_pt = goodwill_inst.get(end_str);
@@ -526,6 +540,8 @@ pub fn parse_xbrl_company_facts_json(
             cogs_usd: b.cogs,
             sga_usd: b.sga,
             total_liabilities_usd: b.total_liabilities,
+            preferred_stock_usd: b.preferred_stock,
+            minority_interest_usd: b.minority_interest,
             dividends_paid_usd: b.dividends_paid,
             acquisitions_usd: b.acquisitions,
             debt_repayment_usd: b.debt_repayment,

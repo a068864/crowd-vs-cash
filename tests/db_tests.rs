@@ -419,7 +419,7 @@ async fn version_one_database_migrates_without_losing_text_evidence() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     let has_eps_table: i64 = db
         .with_conn(|conn| {
             conn.query_row(
@@ -496,7 +496,7 @@ async fn version_seven_database_gains_ticker_snapshots_without_losing_legacy_row
         })
         .await
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     assert_eq!(legacy_snapshot, "{\"legacy\":true}");
     assert!(db.get_latest_snapshot("NVDA").await.unwrap().is_none());
 
@@ -544,7 +544,7 @@ async fn version_three_event_links_gain_nullable_urls_without_data_loss() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
 
     let linked = db
         .upsert_event_link(
@@ -998,7 +998,7 @@ async fn version_six_database_gains_sync_indexes_without_data_loss() {
         })
         .await
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     assert!(!old_index_exists);
     assert!(
         eps_plan.contains("idx_eps_snapshots_captured_date"),

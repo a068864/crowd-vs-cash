@@ -175,7 +175,7 @@ pub fn parse_profile2_json(body: &str, symbol: &str) -> Result<Option<CompanyVal
         pe_ttm: None,
         forward_pe: None,
         pb_annual: None,
-        ev_to_fcf_ttm: None,
+        equity_p_fcf_ttm: None,
         ev_to_ebitda_ttm: None,
         operating_margin_ttm_pct: None,
         week_52_high: None,
@@ -244,7 +244,7 @@ pub fn parse_basic_financials_json(
         forward_pe,
         pb_annual,
         // Legacy storage field now carries only equity P/FCF, never EV/FCF.
-        ev_to_fcf_ttm: pfcf_ttm,
+        equity_p_fcf_ttm: pfcf_ttm,
         ev_to_ebitda_ttm,
         operating_margin_ttm_pct,
         week_52_high,

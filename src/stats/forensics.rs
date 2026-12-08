@@ -200,6 +200,11 @@ pub struct BeneishProfile {
     pub m_score: Option<f64>,
     #[schemars(description = "Names of components that could not be computed.")]
     pub missing_components: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "True when an input period's newest filing is an amendment (10-K/A, 10-Q/A): the M-Score may reflect restated figures rather than as-originally-reported."
+    )]
+    pub restated_inputs: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -962,6 +967,10 @@ fn compute_beneish(
             components,
             m_score,
             missing_components: missing,
+            // Amendment forms are the restatement vehicle: the newest filing
+            // for an input period is an amended return, so the M-Score may
+            // reflect restated figures rather than as-originally-reported.
+            restated_inputs: t.form.ends_with("/A") || p.form.ends_with("/A"),
         },
         provenance: provenance(
             t,
@@ -1804,6 +1813,60 @@ mod tests {
                 assert_eq!(value.period_basis, PeriodBasis::Ttm4Q);
             }
             other => panic!("expected TTM profile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn beneish_marks_restated_inputs_from_amendment_filings() {
+        // Full component coverage, but the newest input period was filed as a
+        // 10-K/A: the M-Score basis may be restated and must say so.
+        let mut rows: Vec<SecXbrlQuarterRecord> = Vec::new();
+        for (pe, form) in [("2023-12-31", "10-K"), ("2024-12-31", "10-K/A")] {
+            let mut r = rec(pe, "FY");
+            r.form = form.into();
+            set(&mut r, |r| {
+                r.revenue_usd = Some(600.0);
+                r.cogs_usd = Some(400.0);
+                r.sga_usd = Some(100.0);
+                r.net_income_usd = Some(50.0);
+                r.ocf_usd = Some(40.0);
+                r.accounts_receivable_usd = Some(90.0);
+                r.current_assets_usd = Some(400.0);
+                r.ppe_net_usd = Some(500.0);
+                r.da_usd = Some(50.0);
+                r.total_assets_usd = Some(1000.0);
+                r.total_liabilities_usd = Some(900.0);
+            });
+            rows.push(r);
+        }
+        let stats = compute_beneish(
+            &rows.iter().collect::<Vec<_>>(),
+            IssuerClass::GeneralCorporate,
+            None,
+        );
+        match stats {
+            MetricValue::Computed { value, .. } => {
+                assert!(
+                    value.restated_inputs,
+                    "a 10-K/A input period must set restated_inputs"
+                );
+            }
+            other => panic!("expected Computed profile, got {other:?}"),
+        }
+
+        // Unamended filings stay clean.
+        let mut clean = rows;
+        clean[1].form = "10-K".into();
+        let stats = compute_beneish(
+            &clean.iter().collect::<Vec<_>>(),
+            IssuerClass::GeneralCorporate,
+            None,
+        );
+        match stats {
+            MetricValue::Computed { value, .. } => {
+                assert!(!value.restated_inputs);
+            }
+            other => panic!("expected Computed profile, got {other:?}"),
         }
     }
 

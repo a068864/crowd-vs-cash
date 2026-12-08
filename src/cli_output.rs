@@ -1241,7 +1241,12 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
             Some(m) => format!("{m:.2}"),
             None => MISSING.to_string(),
         };
-        kv_line(out, "  ", 20, "Beneish M", &styled, theme);
+        let label = if v.restated_inputs {
+            format!("{styled} {}", theme.muted("[amended inputs]"))
+        } else {
+            styled
+        };
+        kv_line(out, "  ", 20, "Beneish M", &label, theme);
     }
     if let MetricValue::Computed { value: v, .. } = &f.working_capital_divergence {
         // Backs the Receivables/Inventory outpacing-revenue flags with the

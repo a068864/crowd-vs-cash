@@ -43,7 +43,7 @@ pub struct ValuationStats {
     pub market_cap_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Enterprise value: Market Cap + Total Debt - Unrestricted Cash & ST Investments (USD)."
+        description = "Enterprise value: Market Cap + Total Debt + Preferred Stock + Minority Interest - Unrestricted Cash & ST Investments (USD)."
     )]
     pub enterprise_value_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,6 +121,21 @@ pub struct ValuationStats {
 
 /// Computes valuation multiples, 5-year historical percentiles/medians, and capital-return metrics
 /// combining SEC EDGAR XBRL actuals with Finnhub free `/stock/profile2` & `/stock/metric`.
+/// Enterprise value with every component explicit so none can be silently
+/// omitted: EV = market cap + total debt + preferred + minority interest - cash.
+/// Absent preferred/minority contribute 0 (disclosed via the EV note).
+fn enterprise_value(
+    market_cap: f64,
+    total_debt: f64,
+    preferred: Option<f64>,
+    minority_interest: Option<f64>,
+    cash: f64,
+) -> f64 {
+    // zero-fill: absent preferred/minority contribute 0 to the EV sum,
+    // disclosed via the "includes preferred stock and/or minority interest" note
+    market_cap + total_debt + preferred.unwrap_or(0.0) + minority_interest.unwrap_or(0.0) - cash
+}
+
 pub fn compute_valuation_stats(
     quote: Option<&MarketQuoteRecord>,
     val_cache: Option<&CompanyValuationRecord>,
@@ -357,9 +372,24 @@ pub fn compute_valuation_stats(
         );
     }
 
+    let preferred_stock = latest_bs.and_then(|b| b.preferred_stock_usd.filter(|v| v.is_finite()));
+    let minority_interest =
+        latest_bs.and_then(|b| b.minority_interest_usd.filter(|v| v.is_finite()));
+    if preferred_stock.or(minority_interest).is_some() {
+        notes.push(
+            "enterprise value includes preferred stock and/or minority interest".to_string(),
+        );
+    }
+
     let enterprise_value_usd = if !is_currency_mismatch {
         match (market_cap_usd, total_debt, cash_st) {
-            (Some(mc), Some(debt), Some(cash)) => Some(round2(mc + debt - cash)),
+            (Some(mc), Some(debt), Some(cash)) => Some(round2(enterprise_value(
+                mc,
+                debt,
+                preferred_stock,
+                minority_interest,
+                cash,
+            ))),
             _ => None,
         }
     } else {
@@ -451,13 +481,13 @@ pub fn compute_valuation_stats(
                 Some(round2((fcf / mc) * 100.0))
             }
             _ => val_cache
-                .and_then(|v| v.ev_to_fcf_ttm)
+                .and_then(|v| v.equity_p_fcf_ttm)
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .map(|mult| round2(100.0 / mult)),
         }
     } else {
         val_cache
-            .and_then(|v| v.ev_to_fcf_ttm)
+            .and_then(|v| v.equity_p_fcf_ttm)
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|mult| round2(100.0 / mult))
     };

@@ -2881,7 +2881,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 9);
+    assert_eq!(user_ver, 10);
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[
@@ -3431,7 +3431,7 @@ fn valuation_rejects_mismatched_ttm_periods_and_negative_ebitda_fallback() {
         pe_ttm: Some(15.0),
         forward_pe: None,
         pb_annual: Some(4.0),
-        ev_to_fcf_ttm: None,
+        equity_p_fcf_ttm: None,
         ev_to_ebitda_ttm: Some(19.0),
         operating_margin_ttm_pct: None,
         week_52_high: None,
@@ -3677,7 +3677,7 @@ fn financial_sector_label_excludes_ev_ebitda_and_says_so_in_reason() {
         pe_ttm: Some(10.0),
         forward_pe: None,
         pb_annual: Some(1.0),
-        ev_to_fcf_ttm: None,
+        equity_p_fcf_ttm: None,
         ev_to_ebitda_ttm: Some(19.0),
         operating_margin_ttm_pct: None,
         week_52_high: None,
@@ -3783,6 +3783,62 @@ fn empirical_flags_doc_parity_is_exact() {
         stale.is_empty(),
         "field-guide section 3 references unknown identifiers: {stale:?}"
     );
+}
+
+#[test]
+fn enterprise_value_includes_preferred_stock_and_minority_interest() {
+    let val_cache = CompanyValuationRecord {
+        symbol: "EVT".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: Some("Industrial Conglomerates".into()),
+        market_cap_usd: Some(100_000_000.0),
+        shares_outstanding: None,
+        pe_ttm: None,
+        forward_pe: None,
+        pb_annual: None,
+        equity_p_fcf_ttm: None,
+        ev_to_ebitda_ttm: None,
+        operating_margin_ttm_pct: None,
+        week_52_high: None,
+        week_52_low: None,
+        series_json: None,
+        updated_at: 1_796_300_000,
+    };
+    let mut row = xbrl_row("2026-03-31", "Q1");
+    row.total_debt_usd = Some(0.0);
+    row.cash_st_inv_usd = Some(0.0);
+    row.preferred_stock_usd = Some(10_000_000.0);
+    row.minority_interest_usd = Some(50_000_000.0);
+    let stats = compute_valuation_stats(None, Some(&val_cache), &[row]);
+    // Hand-computed: 100M market cap + 0 debt + 10M preferred + 50M minority
+    // interest - 0 cash = 160M (the pre-fix formula returned 100M).
+    assert_eq!(stats.enterprise_value_usd, Some(160_000_000.0));
+}
+
+#[test]
+fn equity_p_fcf_ttm_backs_the_fcf_yield_fallback() {
+    let val_cache = CompanyValuationRecord {
+        symbol: "PFCF".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: Some("Technology".into()),
+        market_cap_usd: Some(1_000_000_000.0),
+        shares_outstanding: Some(100_000_000.0),
+        pe_ttm: None,
+        forward_pe: None,
+        pb_annual: None,
+        equity_p_fcf_ttm: Some(25.0),
+        ev_to_ebitda_ttm: None,
+        operating_margin_ttm_pct: None,
+        week_52_high: None,
+        week_52_low: None,
+        series_json: None,
+        updated_at: 1_796_300_000,
+    };
+    let stats = compute_valuation_stats(None, Some(&val_cache), &[]);
+    // The stored multiple is price / FCF: yield = 100 / 25 = 4%.
+    assert_eq!(stats.fcf_yield_pct, Some(4.0));
 }
 
 #[test]

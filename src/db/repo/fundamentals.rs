@@ -32,10 +32,10 @@ impl Db {
                          dividends_paid_usd, acquisitions_usd,
                          debt_repayment_usd, debt_issuance_usd, cash_change_usd,
                          accession_no, fact_provenance_json, currency,
-                         filed_date, updated_at)
+                         filed_date, updated_at, preferred_stock_usd, minority_interest_usd)
                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                             ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30,
-                            ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39)
+                            ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41)
                     ON CONFLICT(symbol, period_end, fiscal_period) DO UPDATE SET
                         form = excluded.form,
                         revenue_usd = COALESCE(excluded.revenue_usd, sec_xbrl_quarters.revenue_usd),
@@ -116,6 +116,8 @@ impl Db {
                         row.currency,
                         row.filed_date,
                         row.updated_at,
+                        row.preferred_stock_usd,
+                        row.minority_interest_usd,
                     ])?;
                 }
             }
@@ -144,7 +146,7 @@ impl Db {
                        dividends_paid_usd, acquisitions_usd,
                        debt_repayment_usd, debt_issuance_usd, cash_change_usd,
                        accession_no, fact_provenance_json, currency,
-                       filed_date, updated_at
+                       filed_date, updated_at, preferred_stock_usd, minority_interest_usd
                 FROM sec_xbrl_quarters
                 WHERE symbol = ?1
                 ORDER BY period_end DESC, fiscal_period DESC
@@ -193,6 +195,8 @@ impl Db {
                         currency: r.get(36)?,
                         filed_date: r.get(37)?,
                         updated_at: r.get(38)?,
+                        preferred_stock_usd: r.get(39)?,
+                        minority_interest_usd: r.get(40)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -208,7 +212,7 @@ impl Db {
                 r#"
                 INSERT INTO company_valuation_cache
                     (symbol, source, currency, finnhub_industry, market_cap_usd, shares_outstanding,
-                     pe_ttm, forward_pe, pb_annual, ev_to_fcf_ttm, ev_to_ebitda_ttm,
+                     pe_ttm, forward_pe, pb_annual, equity_p_fcf_ttm, ev_to_ebitda_ttm,
                      operating_margin_ttm_pct, week_52_high, week_52_low, series_json, updated_at)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                 ON CONFLICT(symbol) DO UPDATE SET
@@ -220,7 +224,7 @@ impl Db {
                     pe_ttm = COALESCE(excluded.pe_ttm, company_valuation_cache.pe_ttm),
                     forward_pe = COALESCE(excluded.forward_pe, company_valuation_cache.forward_pe),
                     pb_annual = COALESCE(excluded.pb_annual, company_valuation_cache.pb_annual),
-                    ev_to_fcf_ttm = COALESCE(excluded.ev_to_fcf_ttm, company_valuation_cache.ev_to_fcf_ttm),
+                    equity_p_fcf_ttm = COALESCE(excluded.equity_p_fcf_ttm, company_valuation_cache.equity_p_fcf_ttm),
                     ev_to_ebitda_ttm = COALESCE(excluded.ev_to_ebitda_ttm, company_valuation_cache.ev_to_ebitda_ttm),
                     operating_margin_ttm_pct = COALESCE(excluded.operating_margin_ttm_pct, company_valuation_cache.operating_margin_ttm_pct),
                     week_52_high = COALESCE(excluded.week_52_high, company_valuation_cache.week_52_high),
@@ -238,7 +242,7 @@ impl Db {
                     rec.pe_ttm,
                     rec.forward_pe,
                     rec.pb_annual,
-                    rec.ev_to_fcf_ttm,
+                    rec.equity_p_fcf_ttm,
                     rec.ev_to_ebitda_ttm,
                     rec.operating_margin_ttm_pct,
                     rec.week_52_high,
@@ -261,7 +265,7 @@ impl Db {
             conn.query_row(
                 r#"
                 SELECT symbol, source, currency, finnhub_industry, market_cap_usd, shares_outstanding,
-                       pe_ttm, forward_pe, pb_annual, ev_to_fcf_ttm, ev_to_ebitda_ttm,
+                       pe_ttm, forward_pe, pb_annual, equity_p_fcf_ttm, ev_to_ebitda_ttm,
                        operating_margin_ttm_pct, week_52_high, week_52_low, series_json, updated_at
                 FROM company_valuation_cache
                 WHERE symbol = ?1
@@ -278,7 +282,7 @@ impl Db {
                         pe_ttm: r.get(6)?,
                         forward_pe: r.get(7)?,
                         pb_annual: r.get(8)?,
-                        ev_to_fcf_ttm: r.get(9)?,
+                        equity_p_fcf_ttm: r.get(9)?,
                         ev_to_ebitda_ttm: r.get(10)?,
                         operating_margin_ttm_pct: r.get(11)?,
                         week_52_high: r.get(12)?,
