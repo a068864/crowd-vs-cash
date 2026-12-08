@@ -5,6 +5,7 @@ use std::path::Path;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::Value;
 
+use crate::cli_format::{join_present, plural};
 use crate::cli_style::{
     Theme, format_wrapped_detail, pad_left, pad_right, visible_width, wrap_plain_text,
     wrap_styled_items,
@@ -660,156 +661,102 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         v.as_of.as_deref(),
         theme,
     );
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "Market cap",
-        &style_missing_or_plain(
-            &fmt_opt_compact_usd(v.market_cap_usd),
-            v.market_cap_usd.is_none(),
-            theme,
-        ),
-        theme,
-    );
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "Enterprise value",
-        &style_missing_or_plain(
-            &fmt_opt_compact_usd(v.enterprise_value_usd),
-            v.enterprise_value_usd.is_none(),
-            theme,
-        ),
-        theme,
-    );
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "P/E",
-        &format!(
-            "{} {} {} {} {}",
-            style_missing_or_plain(&fmt_opt_f64(v.pe_ttm, 1), v.pe_ttm.is_none(), theme),
-            theme.muted("· 5y median"),
-            style_missing_or_plain(
-                &fmt_opt_f64(v.pe_ttm_5y_median, 1),
-                v.pe_ttm_5y_median.is_none(),
-                theme
+    if v.status == MetricStatus::Missing {
+        // No valuation inputs at all: omit the metric template, keep the reason.
+        append_reason(&mut out, v.reason.as_deref(), theme);
+    } else {
+        // Populated rows render normally; absent fields collapse onto one
+        // muted "Missing:" line instead of rows of dashes.
+        let pe_row = join_present(&[
+            v.pe_ttm.map(|x| fmt_f64(x, 1)),
+            v.pe_ttm_5y_median
+                .map(|x| format!("5y median {}", fmt_f64(x, 1))),
+            v.pe_ttm_5y_pctl
+                .map(|p| style_valuation_pctl(Some(p), &fmt_pctl(p), theme)),
+        ]);
+        let pb_row = join_present(&[
+            v.pb.map(|x| fmt_f64(x, 1)),
+            v.pb_5y_median
+                .map(|x| format!("5y median {}", fmt_f64(x, 1))),
+            v.pb_5y_pctl
+                .map(|p| style_valuation_pctl(Some(p), &fmt_pctl(p), theme)),
+        ]);
+        let ev_row = join_present(&[
+            v.ev_ebitda.map(|x| fmt_f64(x, 1)),
+            v.ev_ebitda_5y_median
+                .map(|x| format!("5y median {}", fmt_f64(x, 1))),
+            v.ev_ebitda_5y_pctl
+                .map(|p| style_valuation_pctl(Some(p), &fmt_pctl(p), theme)),
+        ]);
+        let rows: Vec<(&str, String)> = vec![
+            (
+                "Market cap",
+                v.market_cap_usd
+                    .map(fmt_compact_usd)
+                    .unwrap_or_default(),
             ),
-            theme.muted("·"),
-            style_valuation_pctl(v.pe_ttm_5y_pctl, &fmt_opt_pctl(v.pe_ttm_5y_pctl), theme)
-        ),
-        theme,
-    );
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "Forward P/E",
-        &style_missing_or_plain(&fmt_opt_f64(v.forward_pe, 1), v.forward_pe.is_none(), theme),
-        theme,
-    );
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "Price / book",
-        &format!(
-            "{} {} {} {} {}",
-            style_missing_or_plain(&fmt_opt_f64(v.pb, 1), v.pb.is_none(), theme),
-            theme.muted("· 5y median"),
-            style_missing_or_plain(
-                &fmt_opt_f64(v.pb_5y_median, 1),
-                v.pb_5y_median.is_none(),
-                theme
+            (
+                "Enterprise value",
+                v.enterprise_value_usd
+                    .map(fmt_compact_usd)
+                    .unwrap_or_default(),
             ),
-            theme.muted("·"),
-            style_valuation_pctl(v.pb_5y_pctl, &fmt_opt_pctl(v.pb_5y_pctl), theme)
-        ),
-        theme,
-    );
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "EV / EBITDA",
-        &format!(
-            "{} {} {} {} {}",
-            style_missing_or_plain(&fmt_opt_f64(v.ev_ebitda, 1), v.ev_ebitda.is_none(), theme),
-            theme.muted("· 5y median"),
-            style_missing_or_plain(
-                &fmt_opt_f64(v.ev_ebitda_5y_median, 1),
-                v.ev_ebitda_5y_median.is_none(),
-                theme
+            ("P/E", pe_row),
+            (
+                "Forward P/E",
+                v.forward_pe.map(|x| fmt_f64(x, 1)).unwrap_or_default(),
             ),
-            theme.muted("·"),
-            style_valuation_pctl(
-                v.ev_ebitda_5y_pctl,
-                &fmt_opt_pctl(v.ev_ebitda_5y_pctl),
-                theme
-            )
-        ),
-        theme,
-    );
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "FCF yield",
-        &style_missing_or_zero(&fmt_opt_pct(v.fcf_yield_pct), v.fcf_yield_pct, theme),
-        theme,
-    );
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "Operating margin",
-        &style_missing_or_plain(
-            &fmt_opt_pct(v.operating_margin_ttm_pct),
-            v.operating_margin_ttm_pct.is_none(),
-            theme,
-        ),
-        theme,
-    );
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "Net cash / cap",
-        &style_missing_or_plain(
-            &fmt_opt_pct(v.net_cash_pct_mcap),
-            v.net_cash_pct_mcap.is_none(),
-            theme,
-        ),
-        theme,
-    );
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "Gross buyback",
-        &style_missing_or_zero(
-            &fmt_opt_pct(v.gross_buyback_yield_pct),
-            v.gross_buyback_yield_pct,
-            theme,
-        ),
-        theme,
-    );
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "Share change YoY",
-        &style_missing_or_plain(
-            &fmt_opt_signed_pct(v.net_diluted_share_chg_yoy_pct),
-            v.net_diluted_share_chg_yoy_pct.is_none(),
-            theme,
-        ),
-        theme,
-    );
-    append_reason(&mut out, v.reason.as_deref(), theme);
+            ("Price / book", pb_row),
+            ("EV / EBITDA", ev_row),
+            (
+                "FCF yield",
+                v.fcf_yield_pct
+                    .map(|x| style_missing_or_zero(&fmt_pct(x), Some(x), theme))
+                    .unwrap_or_default(),
+            ),
+            (
+                "Operating margin",
+                v.operating_margin_ttm_pct
+                    .map(fmt_pct)
+                    .unwrap_or_default(),
+            ),
+            (
+                "Net cash / cap",
+                v.net_cash_pct_mcap.map(fmt_pct).unwrap_or_default(),
+            ),
+            (
+                "Gross buyback",
+                v.gross_buyback_yield_pct
+                    .map(|x| style_missing_or_zero(&fmt_pct(x), Some(x), theme))
+                    .unwrap_or_default(),
+            ),
+            (
+                "Share change YoY",
+                v.net_diluted_share_chg_yoy_pct
+                    .map(|x| fmt_opt_signed_pct(Some(x)))
+                    .unwrap_or_default(),
+            ),
+        ];
+        let mut missing: Vec<&str> = Vec::new();
+        for (label, value) in rows {
+            if value.trim().is_empty() || value.trim() == MISSING {
+                missing.push(label);
+            } else {
+                kv_line(&mut out, "  ", 18, label, &value, theme);
+            }
+        }
+        if !missing.is_empty() {
+            kv_line(
+                &mut out,
+                "  ",
+                18,
+                "Missing",
+                &theme.muted(&missing.join(", ")),
+                theme,
+            );
+        }
+        append_reason(&mut out, v.reason.as_deref(), theme);
+    }
 
     let r = &d.market_context.analyst_ratings;
     append_section_header(
@@ -819,53 +766,42 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         r.as_of.as_deref(),
         theme,
     );
-    writeln!(
-        out,
-        "  {}",
-        theme.muted("Strong buy / buy / hold / sell / strong sell")
-    )
-    .unwrap();
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "Counts",
-        &format!(
-            "{} / {} / {} / {} / {}",
-            fmt_opt_i64(r.strong_buy),
-            fmt_opt_i64(r.buy),
-            fmt_opt_i64(r.hold),
-            fmt_opt_i64(r.sell),
-            fmt_opt_i64(r.strong_sell)
-        ),
-        theme,
-    );
-    let buy_str = fmt_opt_pct(r.buy_pct);
-    let styled_buy = match r.buy_pct {
-        None => theme.muted(&buy_str),
-        Some(b) if b >= 80.0 => theme.warning(&buy_str),
-        Some(b) if b <= 20.0 => theme.positive(&buy_str),
-        _ => buy_str,
-    };
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "Buy / sell",
-        &format!(
-            "{} / {} {} {}",
-            styled_buy,
-            style_missing_or_plain(&fmt_opt_pct(r.sell_pct), r.sell_pct.is_none(), theme),
-            theme.muted("· monthly change"),
-            style_missing_or_plain(
-                &fmt_opt_pp(r.buy_pct_delta_1m_pp),
-                r.buy_pct_delta_1m_pp.is_none(),
-                theme
-            )
-        ),
-        theme,
-    );
-    append_reason(&mut out, r.reason.as_deref(), theme);
+    if r.status == MetricStatus::Missing {
+        // No analyst data: omit the positional template, keep only the reason.
+        append_reason(&mut out, r.reason.as_deref(), theme);
+    } else {
+        // Labeled inline values replace the split header + positional row.
+        let counts = join_present(&[
+            r.strong_buy.map(|n| format!("Strong buy {n}")),
+            r.buy.map(|n| format!("Buy {n}")),
+            r.hold.map(|n| format!("Hold {n}")),
+            r.sell.map(|n| format!("Sell {n}")),
+            r.strong_sell.map(|n| format!("Strong sell {n}")),
+        ]);
+        let counts_display = if counts.is_empty() {
+            theme.muted(MISSING)
+        } else {
+            counts
+        };
+        kv_line(&mut out, "  ", 18, "Counts", &counts_display, theme);
+        let buy_sell = join_present(&[
+            r.buy_pct.map(|b| match b {
+                b if b >= 80.0 => theme.warning(&fmt_pct(b)),
+                b if b <= 20.0 => theme.positive(&fmt_pct(b)),
+                _ => fmt_pct(b),
+            }),
+            r.sell_pct.map(|s| fmt_pct(s)),
+            r.buy_pct_delta_1m_pp
+                .map(|d| format!("monthly change {}", fmt_opt_pp(Some(d)))),
+        ]);
+        let buy_sell_display = if buy_sell.is_empty() {
+            theme.muted(MISSING)
+        } else {
+            buy_sell
+        };
+        kv_line(&mut out, "  ", 18, "Buy / sell", &buy_sell_display, theme);
+        append_reason(&mut out, r.reason.as_deref(), theme);
+    }
 
     let rev = &d.market_context.eps_revisions;
     append_section_header(
@@ -875,53 +811,44 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         None,
         theme,
     );
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "EPS estimate",
-        &format!(
-            "{} {} {} {} {}",
-            style_missing_or_plain(
-                &fmt_opt_usd(rev.eps_current_usd),
-                rev.eps_current_usd.is_none(),
-                theme
-            ),
-            theme.muted("· 30d"),
-            style_missing_or_plain(
-                &fmt_opt_signed_pct(rev.rev_30d_pct),
-                rev.rev_30d_pct.is_none(),
-                theme
-            ),
-            theme.muted("· 90d"),
-            style_missing_or_plain(
-                &fmt_opt_signed_pct(rev.rev_90d_pct),
-                rev.rev_90d_pct.is_none(),
-                theme
-            )
-        ),
-        theme,
-    );
-    append_reason(&mut out, rev.reason.as_deref(), theme);
+    if rev.status == MetricStatus::Missing {
+        append_reason(&mut out, rev.reason.as_deref(), theme);
+    } else {
+        let eps_row = join_present(&[
+            rev.eps_current_usd
+                .map(|x| style_missing_or_plain(&fmt_opt_usd(Some(x)), false, theme)),
+            rev.rev_30d_pct
+                .map(|x| format!("30d {}", fmt_opt_signed_pct(Some(x)))),
+            rev.rev_90d_pct
+                .map(|x| format!("90d {}", fmt_opt_signed_pct(Some(x)))),
+        ]);
+        let eps_display = if eps_row.is_empty() {
+            theme.muted(MISSING)
+        } else {
+            eps_row
+        };
+        kv_line(&mut out, "  ", 18, "EPS estimate", &eps_display, theme);
+        append_reason(&mut out, rev.reason.as_deref(), theme);
+    }
 
     if let Some(u) = &d.market_context.earnings.upcoming {
         writeln!(out, "\n{}", theme.header("UPCOMING EARNINGS")).unwrap();
-        writeln!(
-            out,
-            "  {} · EPS estimate {} · revenue estimate {}",
-            theme.symbol(&fmt_timestamp(&u.date)),
-            style_missing_or_plain(
-                &fmt_opt_usd(u.eps_estimate_usd),
-                u.eps_estimate_usd.is_none(),
-                theme
-            ),
-            style_missing_or_plain(
-                &fmt_opt_compact_usd(u.revenue_estimate_usd),
-                u.revenue_estimate_usd.is_none(),
-                theme
+        let estimates = join_present(&[
+            u.eps_estimate_usd
+                .map(|x| format!("EPS estimate {}", fmt_opt_usd(Some(x)))),
+            u.revenue_estimate_usd
+                .map(|x| format!("revenue estimate {}", fmt_opt_compact_usd(Some(x)))),
+        ]);
+        if estimates.is_empty() {
+            writeln!(out, "  {}", theme.symbol(&fmt_timestamp(&u.date))).unwrap();
+        } else {
+            writeln!(
+                out,
+                "  {} · {estimates}",
+                theme.symbol(&fmt_timestamp(&u.date))
             )
-        )
-        .unwrap();
+            .unwrap();
+        }
     }
     let earnings = &d.market_context.earnings;
     if earnings.beats_count.is_some() || earnings.misses_count.is_some() {
@@ -933,44 +860,41 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             fmt_opt_usize(earnings.misses_count)
         )
         .unwrap();
+        // The earnings note belongs to this section; never orphaned under the
+        // preceding section when the beats/misses header is absent.
+        append_reason(&mut out, earnings.reason.as_deref(), theme);
     }
-    append_reason(&mut out, earnings.reason.as_deref(), theme);
 
     let f = &d.market_context.sec_fundamentals;
     append_section_header(&mut out, "SEC FUNDAMENTALS", Some(f.status), None, theme);
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "Revenue / EPS",
-        &format!(
-            "{} / {}",
-            style_missing_or_plain(
-                &fmt_opt_compact_usd(f.latest_quarterly_revenue_usd),
-                f.latest_quarterly_revenue_usd.is_none(),
-                theme
+    if f.status == MetricStatus::Missing {
+        append_reason(&mut out, f.reason.as_deref(), theme);
+    } else {
+        let rev = f.latest_quarterly_revenue_usd.map(fmt_compact_usd);
+        let eps = f
+            .latest_quarterly_eps_diluted_usd
+            .map(|x| fmt_opt_usd(Some(x)));
+        let rev_eps = match (&rev, &eps) {
+            (Some(a), Some(b)) => format!("{a} / {b}"),
+            (Some(a), None) => a.clone(),
+            (None, Some(b)) => b.clone(),
+            (None, None) => theme.muted(MISSING),
+        };
+        kv_line(&mut out, "  ", 18, "Revenue / EPS", &rev_eps, theme);
+        kv_line(
+            &mut out,
+            "  ",
+            18,
+            "Revenue growth",
+            &style_signed_change(
+                f.yoy_revenue_growth_pct,
+                &fmt_opt_signed_pct(f.yoy_revenue_growth_pct),
+                theme,
             ),
-            style_missing_or_plain(
-                &fmt_opt_usd(f.latest_quarterly_eps_diluted_usd),
-                f.latest_quarterly_eps_diluted_usd.is_none(),
-                theme
-            )
-        ),
-        theme,
-    );
-    kv_line(
-        &mut out,
-        "  ",
-        18,
-        "Revenue growth",
-        &style_signed_change(
-            f.yoy_revenue_growth_pct,
-            &fmt_opt_signed_pct(f.yoy_revenue_growth_pct),
             theme,
-        ),
-        theme,
-    );
-    append_reason(&mut out, f.reason.as_deref(), theme);
+        );
+        append_reason(&mut out, f.reason.as_deref(), theme);
+    }
 
     let w = &d.attention.wikipedia;
     append_section_header(
@@ -980,42 +904,30 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         w.as_of.as_deref(),
         theme,
     );
-    kv_line(
+    kv_present(
         &mut out,
         "  ",
         18,
         "Views / day",
-        &format!(
-            "{} {} {} {}",
-            style_missing_or_plain(
-                &fmt_opt_count_f64(w.avg_7d_views_per_day),
-                w.avg_7d_views_per_day.is_none(),
-                theme
-            ),
-            theme.muted("(7d avg) ·"),
-            style_missing_or_plain(
-                &fmt_opt_count_f64(w.median_90d_views_per_day),
-                w.median_90d_views_per_day.is_none(),
-                theme
-            ),
-            theme.muted("(90d median)")
-        ),
+        join_present(&[
+            w.avg_7d_views_per_day
+                .map(|v| format!("{} (7d avg)", fmt_opt_count_f64(Some(v)))),
+            w.median_90d_views_per_day
+                .map(|v| format!("{} (90d median)", fmt_opt_count_f64(Some(v)))),
+        ]),
         theme,
     );
-    kv_line(
+    kv_present(
         &mut out,
         "  ",
         18,
         "Comparison",
-        &format!(
-            "{} · {}",
-            style_missing_or_plain(
-                &fmt_opt_ratio(w.ratio_7d_to_90d_median),
-                w.ratio_7d_to_90d_median.is_none(),
-                theme
-            ),
-            style_attention_pctl(w.percentile_90d, &fmt_opt_pctl(w.percentile_90d), theme)
-        ),
+        join_present(&[
+            w.ratio_7d_to_90d_median
+                .map(|r| style_missing_or_plain(&fmt_opt_ratio(Some(r)), false, theme)),
+            w.percentile_90d
+                .map(|p| style_attention_pctl(Some(p), &fmt_pctl(p), theme)),
+        ]),
         theme,
     );
     append_reason(&mut out, w.reason.as_deref(), theme);
@@ -1028,38 +940,32 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         nv.as_of.as_deref(),
         theme,
     );
-    kv_line(
+    kv_present(
         &mut out,
         "  ",
         18,
         "Last 3 days",
-        &format!(
-            "{} clusters · {} articles · {} publishers",
-            fmt_opt_usize(nv.unique_clusters_3d),
-            fmt_opt_usize(nv.raw_articles_3d),
-            fmt_opt_usize(nv.distinct_publishers_3d)
-        ),
+        join_present(&[
+            nv.unique_clusters_3d.map(|n| plural(n, "cluster", "clusters")),
+            nv.raw_articles_3d.map(|n| plural(n, "article", "articles")),
+            nv.distinct_publishers_3d
+                .map(|n| plural(n, "publisher", "publishers")),
+        ]),
         theme,
     );
-    kv_line(
+    kv_present(
         &mut out,
         "  ",
         18,
         "Comparison",
-        &format!(
-            "{} · {} · catalyst share {}",
-            style_missing_or_plain(
-                &fmt_opt_ratio(nv.ratio_3d_to_90d_median),
-                nv.ratio_3d_to_90d_median.is_none(),
-                theme
-            ),
-            style_attention_pctl(nv.percentile_90d, &fmt_opt_pctl(nv.percentile_90d), theme),
-            style_missing_or_plain(
-                &fmt_opt_pct(nv.catalyst_share_pct),
-                nv.catalyst_share_pct.is_none(),
-                theme
-            )
-        ),
+        join_present(&[
+            nv.ratio_3d_to_90d_median
+                .map(|r| style_missing_or_plain(&fmt_opt_ratio(Some(r)), false, theme)),
+            nv.percentile_90d
+                .map(|p| style_attention_pctl(Some(p), &fmt_pctl(p), theme)),
+            nv.catalyst_share_pct
+                .map(|c| format!("catalyst share {}", fmt_pct(c))),
+        ]),
         theme,
     );
     append_reason(&mut out, nv.reason.as_deref(), theme);
@@ -1072,44 +978,32 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         rc.as_of.as_deref(),
         theme,
     );
-    kv_line(
+    kv_present(
         &mut out,
         "  ",
         18,
         "Rank",
-        &format!(
-            "{} {} {}",
-            style_missing_or_plain(&fmt_opt_i64(rc.rank), rc.rank.is_none(), theme),
-            theme.muted("· previous"),
-            style_missing_or_plain(
-                &fmt_opt_i64(rc.rank_24h_ago),
-                rc.rank_24h_ago.is_none(),
-                theme
-            )
-        ),
+        join_present(&[
+            rc.rank
+                .map(|n| style_missing_or_plain(&fmt_opt_i64(Some(n)), false, theme)),
+            rc.rank_24h_ago
+                .map(|n| format!("previous {}", fmt_opt_i64(Some(n)))),
+        ]),
         theme,
     );
-    kv_line(
+    kv_present(
         &mut out,
         "  ",
         18,
         "Mentions",
-        &format!(
-            "{} {} {} {} {}",
-            style_missing_or_plain(
-                &fmt_opt_i64(rc.mentions_24h),
-                rc.mentions_24h.is_none(),
-                theme
-            ),
-            theme.muted("· previous"),
-            style_missing_or_plain(
-                &fmt_opt_i64(rc.mentions_24h_ago),
-                rc.mentions_24h_ago.is_none(),
-                theme
-            ),
-            theme.muted("·"),
-            style_attention_pctl(rc.percentile_90d, &fmt_opt_pctl(rc.percentile_90d), theme)
-        ),
+        join_present(&[
+            rc.mentions_24h
+                .map(|n| style_missing_or_plain(&fmt_opt_i64(Some(n)), false, theme)),
+            rc.mentions_24h_ago
+                .map(|n| format!("previous {}", fmt_opt_i64(Some(n)))),
+            rc.percentile_90d
+                .map(|p| style_attention_pctl(Some(p), &fmt_pctl(p), theme)),
+        ]),
         theme,
     );
     append_reason(&mut out, rc.reason.as_deref(), theme);
@@ -1128,50 +1022,31 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         theme.muted("Not short interest; this is off-exchange short volume / total volume.")
     )
     .unwrap();
-    kv_line(
+    kv_present(
         &mut out,
         "  ",
         18,
         "Share",
-        &format!(
-            "{} {} {} {} {} {}",
-            style_missing_or_plain(
-                &fmt_opt_pct(f.avg_10d_short_pct),
-                f.avg_10d_short_pct.is_none(),
-                theme
-            ),
-            theme.muted("(10d avg) ·"),
-            style_missing_or_plain(
-                &fmt_opt_pct(f.median_90d_short_pct),
-                f.median_90d_short_pct.is_none(),
-                theme
-            ),
-            theme.muted("(90d median) ·"),
-            style_missing_or_plain(
-                &fmt_opt_pct(f.latest_short_pct),
-                f.latest_short_pct.is_none(),
-                theme
-            ),
-            theme.muted("(latest)")
-        ),
+        join_present(&[
+            f.avg_10d_short_pct
+                .map(|v| format!("{} (10d avg)", fmt_pct(v))),
+            f.median_90d_short_pct
+                .map(|v| format!("{} (90d median)", fmt_pct(v))),
+            f.latest_short_pct.map(|v| format!("{} (latest)", fmt_pct(v))),
+        ]),
         theme,
     );
-    kv_line(
+    kv_present(
         &mut out,
         "  ",
         18,
         "Comparison",
-        &format!(
-            "{} {} {} {}",
-            style_missing_or_plain(
-                &fmt_opt_pp(f.latest_vs_10d_avg_pp),
-                f.latest_vs_10d_avg_pp.is_none(),
-                theme
-            ),
-            theme.muted("vs 10d average"),
-            theme.muted("·"),
-            style_short_pctl(f.percentile_90d, &fmt_opt_pctl(f.percentile_90d), theme)
-        ),
+        join_present(&[
+            f.latest_vs_10d_avg_pp
+                .map(|d| format!("{} vs 10d average", fmt_opt_pp(Some(d)))),
+            f.percentile_90d
+                .map(|p| style_short_pctl(Some(p), &fmt_pctl(p), theme)),
+        ]),
         theme,
     );
     append_reason(&mut out, f.reason.as_deref(), theme);
@@ -1357,6 +1232,11 @@ fn diff_item_short_label(item_code: &str) -> &str {
 
 fn append_market_quote(out: &mut String, q: &MarketQuoteStats, theme: &Theme) {
     append_section_header(out, "MARKET", Some(q.status), q.as_of.as_deref(), theme);
+    if q.status == MetricStatus::Missing {
+        // No data at all: omit the metric template, keep only the reason.
+        append_reason(out, q.reason.as_deref(), theme);
+        return;
+    }
     kv_line(
         out,
         "  ",
@@ -1365,15 +1245,19 @@ fn append_market_quote(out: &mut String, q: &MarketQuoteStats, theme: &Theme) {
         &style_missing_or_plain(&fmt_opt_usd(q.price_usd), q.price_usd.is_none(), theme),
         theme,
     );
-    let change_plain = format!(
-        "{} ({})",
-        fmt_opt_signed_usd(q.change_usd),
-        fmt_opt_signed_pct(q.change_pct)
-    );
+    let change_plain = join_present(&[
+        q.change_usd.map(|v| fmt_opt_signed_usd(Some(v))),
+        q.change_pct.map(|v| format!("({})", fmt_opt_signed_pct(Some(v)))),
+    ]);
+    let change_display = if change_plain.is_empty() {
+        theme.muted(MISSING)
+    } else {
+        change_plain
+    };
     let change_styled = match q.change_usd {
-        Some(v) if v > 0.0 => theme.positive(&change_plain),
-        Some(v) if v < 0.0 => theme.danger(&change_plain),
-        _ => theme.muted(&change_plain),
+        Some(v) if v > 0.0 => theme.positive(&change_display),
+        Some(v) if v < 0.0 => theme.danger(&change_display),
+        _ => theme.muted(&change_display),
     };
     kv_line(out, "  ", 18, "Change", &change_styled, theme);
     kv_line(
@@ -3468,6 +3352,21 @@ fn append_section_header(
     writeln!(out, "{line}").unwrap();
 }
 
+fn kv_present(
+    out: &mut String,
+    indent: &str,
+    label_width: usize,
+    label: &str,
+    value: String,
+    theme: &Theme,
+) {
+    // Rows whose joined value is empty (all legs absent) are metric templates
+    // for absent data: they are omitted rather than rendered as dashes.
+    if !value.is_empty() {
+        kv_line(out, indent, label_width, label, &value, theme);
+    }
+}
+
 fn kv_line(
     out: &mut String,
     indent: &str,
@@ -3875,10 +3774,6 @@ fn fmt_opt_probability(value: Option<f64>) -> String {
         .filter(|v| v.is_finite())
         .map(|v| format!("{:.1}%", v * 100.0))
         .unwrap_or_else(|| MISSING.to_string())
-}
-
-fn fmt_opt_pctl(value: Option<f64>) -> String {
-    value.map(fmt_pctl).unwrap_or_else(|| MISSING.to_string())
 }
 
 fn fmt_opt_pctl_short(value: Option<f64>) -> String {
