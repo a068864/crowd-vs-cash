@@ -5,7 +5,9 @@ use std::path::Path;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::Value;
 
-use crate::cli_format::{join_present, plural};
+use crate::cli_format::{
+    capitalize_first, fmt_filing_type, fmt_market_ref, id_tail, join_present, plural,
+};
 use crate::cli_style::{
     Theme, format_wrapped_detail, pad_left, pad_right, visible_width, wrap_plain_text,
     wrap_styled_items,
@@ -1097,7 +1099,7 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
                 "{} {}",
                 fcf,
                 theme.muted(&format!(
-                    "-> {} (SBC {:.0}% ocf)",
+                    "→ {} (SBC {:.0}% of OCF)",
                     fmt_compact_usd(v.sbc_adjusted_fcf_ttm_usd),
                     v.sbc_pct_ocf
                 ))
@@ -1196,7 +1198,11 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
         } else {
             format!("{} {}", diff.form, diff_item_short_label(&diff.item_code))
         };
-        let mut summary = format!("+{}/-{}", diff.added_paragraphs, diff.removed_paragraphs);
+        // Explicit paragraph counter — bare +/- is ambiguous (items? words?).
+        let mut summary = format!(
+            "+{}/-{} paragraphs",
+            diff.added_paragraphs, diff.removed_paragraphs
+        );
         if let Some(kw) = diff.risk_keywords.as_deref() {
             summary.push_str(&format!(" [{kw}]"));
         }
@@ -1212,8 +1218,8 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
     }
 }
 
-/// Short (<=12 char) filing-diff item label so form + item stays within the 19-char
-/// kv_line label column and never loses its separator.
+/// Short (<=16 char) filing-diff item label so form + item stays within the
+/// 20-char kv_line label column and never loses its separator.
 fn diff_item_short_label(item_code: &str) -> &str {
     match item_code {
         "risk_factors" => "risk factors",
@@ -1226,6 +1232,17 @@ fn diff_item_short_label(item_code: &str) -> &str {
         "golden_parachutes" => "parachute",
         "clawback" => "clawback",
         "related_party" => "related",
+        "4.02" => "non-reliance",
+        "1.03" => "bankruptcy",
+        "1.05" => "cyber incident",
+        "5.02" => "officer change",
+        "2.02" => "earnings release",
+        "1.01" => "material agrmt",
+        "1.02" => "agrm terminated",
+        "2.01" => "acquisition",
+        "2.05" => "exit costs",
+        "2.06" => "impairment",
+        "8.01" => "other events",
         other => other,
     }
 }
@@ -1463,18 +1480,21 @@ fn snapshot_diff_lines(diff: &SnapshotDiff) -> Vec<String> {
         ));
     }
     for event in &diff.new_primary_events {
-        lines.push(format!(
-            "{}: {} → {}",
-            event.event,
-            event
-                .previous_identifier
-                .as_deref()
-                .unwrap_or("not reported"),
-            event
-                .current_identifier
-                .as_deref()
-                .unwrap_or("not reported")
-        ));
+        // Human-facing primary-filing transition: formal filing type, and the
+        // new accession only (the previous one is visible in earlier snapshots).
+        let filing = fmt_filing_type(&event.event);
+        lines.push(
+            match (
+                event.previous_identifier.as_deref(),
+                event.current_identifier.as_deref(),
+            ) {
+                (_, Some(current)) => format!("{filing}: new filing ({current})"),
+                (Some(previous), None) => {
+                    format!("{filing}: latest filing unavailable (was {previous})")
+                }
+                (None, None) => format!("{filing}: no filing reported"),
+            },
+        );
     }
     lines.extend(diff.material_metric_moves.iter().map(format_metric_move));
     lines
@@ -1509,7 +1529,7 @@ fn format_metric_move(change: &MetricMove) -> String {
             } else if change.metric.starts_with("prediction_probability:") {
                 format!("{delta:+.1} pp")
             } else {
-                format!("Δ {delta:+.2}")
+                format!("{delta:+.2}")
             };
             format!(
                 "{metric}: {} → {} ({delta_text})",
@@ -1535,9 +1555,9 @@ fn fmt_snapshot_value(metric: &str, value: Option<f64>) -> String {
     }
 }
 
-fn human_change_metric(metric: &str) -> &str {
+fn human_change_metric(metric: &str) -> String {
     if let Some(market) = metric.strip_prefix("prediction_probability:") {
-        return market;
+        return fmt_market_ref(market);
     }
     match metric {
         "pe_ttm" => "Trailing P/E",
@@ -1552,6 +1572,7 @@ fn human_change_metric(metric: &str) -> &str {
         "news_velocity_z_score" => "News velocity z-score",
         _ => metric,
     }
+    .to_string()
 }
 
 pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Theme) -> String {
@@ -1709,7 +1730,7 @@ pub(crate) fn render_markets(
     writeln!(
         out,
         "{}\n",
-        theme.muted(&format!("{} match(es)", markets.len()))
+        theme.muted(&plural(markets.len(), "match", "matches"))
     )
     .unwrap();
     if markets.is_empty() {
@@ -1787,7 +1808,7 @@ pub(crate) fn render_markets(
         }
         if let Some(change) = m.signals.price_change_24h {
             let pp = change * 100.0;
-            let text = format!("24h move: {pp:+.1}pp");
+            let text = format!("24h move: {pp:+.1} pp");
             if pp.abs() >= 5.0 {
                 signals.push(if pp > 0.0 {
                     theme.positive(&text)
@@ -1801,7 +1822,10 @@ pub(crate) fn render_markets(
         if let Some(spread) = m.signals.bid_ask_spread
             && spread > 0.10
         {
-            signals.push(theme.warning(&format!("wide spread: {:.1}pp", spread * 100.0)));
+            signals.push(theme.warning(&format!(
+                "Wide spread {:.1} pp",
+                spread * 100.0
+            )));
         }
         if let Some(days) = m.signals.days_to_close {
             let close_txt = format!("closes in {days}d");
@@ -1823,7 +1847,7 @@ pub(crate) fn render_markets(
         writeln!(
             out,
             "     {}",
-            theme.muted(&format!("Contract ID: {}", m.external_id))
+            theme.muted(&format!("Contract ID: {}", id_tail(&m.external_id)))
         )
         .unwrap();
         append_url_line(&mut out, "   ", m.url.as_deref(), show_urls, theme);
@@ -2307,7 +2331,7 @@ pub(crate) fn render_macro_with_options(
                         theme.symbol(s)
                     });
                     let detail = if let Some(spread) = m.spread_pp {
-                        let spread_s = format!("Δ {spread:.1} pp");
+                        let spread_s = format!("{spread:+.1} pp");
                         let spread_styled = if spread >= 5.0 {
                             theme.warning(&spread_s)
                         } else {
@@ -2476,7 +2500,7 @@ pub(crate) fn render_macro_with_options(
                     let div_note = c
                         .fast_vs_slow_divergence_pp
                         .map(|d| {
-                            let note = format!("Δ {d:+.1} pp");
+                            let note = format!("{d:+.1} pp");
                             if d.abs() >= 25.0 {
                                 format!(" · {}", theme.warning(&note))
                             } else {
@@ -2629,7 +2653,7 @@ pub(crate) fn render_macro_with_options(
                 writeln!(
                     out,
                     "  {}",
-                    theme.muted(&format!("Velocity note: {reason}"))
+                    theme.muted(&format!("Velocity note: {}", capitalize_first(reason)))
                 )
                 .unwrap();
             }
@@ -2661,9 +2685,14 @@ pub(crate) fn render_macro_with_options(
         )
         .unwrap();
         for source in &r.optional_enhancers_inactive {
-            append_wrapped_text(&mut out, "  - ", "    ", source, theme, |s| {
-                theme.plain_text(s)
-            });
+            append_wrapped_text(
+                &mut out,
+                "  - ",
+                "    ",
+                &capitalize_first(source),
+                theme,
+                |s| theme.plain_text(s),
+            );
         }
     }
     out
@@ -3552,7 +3581,7 @@ fn human_reason(reason: &str) -> String {
     } else if reason.starts_with("no prediction markets linked") {
         "No linked market. Use cvc search-markets, then cvc link.".to_string()
     } else {
-        reason.replace('_', " ")
+        capitalize_first(&reason.replace('_', " "))
     }
 }
 
@@ -4136,12 +4165,12 @@ mod tests {
         let output = render_snapshot_diff(&changes, &Theme::plain());
         assert!(output.contains("SINCE LAST SCAN · 2026-02-13 → 2026-02-14 · Actionable"));
         assert!(output.contains("Wikipedia attention spike"));
-        assert!(output.contains("10q: old-filing → new-filing"));
+        assert!(output.contains("SEC Form 10-Q: new filing (new-filing)"));
         assert!(output.contains("Trailing P/E: 20.00 → 22.00 (+10.0%)"));
-        assert!(output.contains("Wikipedia attention z-score: 1.00 → 2.00 (Δ +1.00)"));
+        assert!(output.contains("Wikipedia attention z-score: 1.00 → 2.00 (+1.00)"));
         assert!(output.contains("Net cash / market cap: 12.5% → 15.0% (+20.0%)"));
         assert!(output.contains("Insider net activity (30d): $0 → $5.00M (+$5.00M)"));
-        assert!(output.contains("kalshi:KX1: 50.0% → 58.0% (+8.0 pp)"));
+        assert!(output.contains("Kalshi market …KX1: 50.0% → 58.0% (+8.0 pp)"));
         assert!(!output.contains("wiki_attention_spike"));
         assert!(!output.contains("pe_ttm"));
         assert!(!output.contains("prediction_probability:"));
@@ -4207,8 +4236,8 @@ mod tests {
         assert!(!hidden.contains("1.   polymarket"));
         assert!(!hidden.contains("cvc link "));
         assert!(hidden.contains("24h volume: $24.00K"));
-        assert!(hidden.contains("24h move: -0.3pp"));
-        assert!(hidden.contains("wide spread: 20.0pp"));
+        assert!(hidden.contains("24h move: -0.3 pp"));
+        assert!(hidden.contains("Wide spread 20.0 pp"));
         assert!(hidden.contains("closes in 25d"));
         assert!(hidden.contains("+2 siblings"));
         assert!(!hidden.contains("URL:"));
@@ -4250,8 +4279,8 @@ mod tests {
         assert!(output.contains("Kalshi"));
         assert!(!output.contains("cvc link "));
         assert!(!output.contains("Link a market"));
-        assert!(output.contains("Contract ID: contract-1"));
-        assert!(output.contains("Contract ID: OAIAGI-26"));
+        assert!(output.contains("Contract ID: …ract-1"));
+        assert!(output.contains("Contract ID: …AGI-26"));
     }
 
     #[test]
@@ -4448,8 +4477,8 @@ mod tests {
         dossier.insiders.reason = Some("post-IPO lockup window".into());
 
         let rendered = render_dossier(&dossier, false, &Theme::plain());
-        assert!(rendered.contains("Crowd attention   Suspect — wrong wikipedia slug"));
-        assert!(rendered.contains("Cash / insiders   Suspect — post-IPO lockup window"));
+        assert!(rendered.contains("Crowd attention   Suspect — Wrong wikipedia slug"));
+        assert!(rendered.contains("Cash / insiders   Suspect — Post-IPO lockup window"));
         assert!(!rendered.contains("Wikipedia 7d / 90d median: 4.20x"));
         assert!(!rendered.contains("discretionary buyers"));
         // Top-line status derives from section badges; KEY SIGNALS matches the badge.
@@ -4635,7 +4664,7 @@ mod tests {
         assert!(full.contains("REGIME & DIVERGENCE BANNER"));
         assert!(full.contains("HISTORICAL DIFF · trailing 7d"));
         assert!(full.contains("Jun 2026: Cut: 65.0% | Hold: 30.0% | Hike: 5.0%"));
-        assert!(full.contains("Δ 4.5 pp"));
+        assert!(full.contains("+4.5 pp"));
         assert!(full.contains("+61,257 contracts"));
         assert!(full.contains("-10,000"));
         assert!(full.contains("[██████████]  96%"));

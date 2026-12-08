@@ -35,6 +35,41 @@ pub fn capitalize_first(text: &str) -> String {
     }
 }
 
+/// Formal filing-type names — raw slugs never reach stdout.
+pub fn fmt_filing_type(event: &str) -> String {
+    match event {
+        "form4" | "form_4" => "SEC Form 4".to_string(),
+        "form8k" | "8k" => "SEC Form 8-K".to_string(),
+        "form10k" | "10k" => "SEC Form 10-K".to_string(),
+        "form10q" | "10q" => "SEC Form 10-Q".to_string(),
+        "sc13d" | "sc_13d" => "SEC Schedule 13D".to_string(),
+        other => capitalize_first(other),
+    }
+}
+
+/// Human-readable prediction-market reference: venue name plus a shortened
+/// contract id (full ids are 40+ characters of screen noise).
+pub fn fmt_market_ref(raw: &str) -> String {
+    let (venue, id) = match raw.split_once(':') {
+        Some((venue, rest)) => (venue, rest),
+        None => ("", raw),
+    };
+    let tail = id_tail(id);
+    match venue {
+        "polymarket" => format!("Polymarket market {tail}"),
+        "kalshi" => format!("Kalshi market {tail}"),
+        "" => format!("market {tail}"),
+        other => format!("{other} market {tail}"),
+    }
+}
+
+/// Display-shortened identifier: `…` plus the last 6 characters.
+pub fn id_tail(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    let start = chars.len().saturating_sub(6);
+    format!("…{}", chars[start..].iter().collect::<String>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,5 +100,17 @@ mod tests {
     fn capitalize_first_only_touches_the_first_letter() {
         assert_eq!(capitalize_first("no cache yet"), "No cache yet");
         assert_eq!(capitalize_first(""), "");
+    }
+
+    #[test]
+    fn filing_types_and_market_refs_are_human_readable() {
+        assert_eq!(fmt_filing_type("form4"), "SEC Form 4");
+        assert_eq!(fmt_filing_type("10q"), "SEC Form 10-Q");
+        assert_eq!(fmt_filing_type("random"), "Random");
+        assert_eq!(
+            fmt_market_ref("polymarket:1129799410589277"),
+            "Polymarket market …589277"
+        );
+        assert_eq!(fmt_market_ref("OAIAGI-26"), "market …AGI-26");
     }
 }

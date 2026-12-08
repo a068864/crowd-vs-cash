@@ -270,6 +270,18 @@ fn source_label(source: &str) -> String {
         "Kalshi"
     } else if lower.starts_with("apewisdom") {
         "ApeWisdom"
+    } else if lower.starts_with("yahoo") {
+        "Yahoo Finance"
+    } else if lower.starts_with("news_velocity") {
+        "News velocity"
+    } else if lower.starts_with("retail_chatter") {
+        "Retail chatter"
+    } else if lower.starts_with("rss_local") {
+        "Local RSS"
+    } else if lower.starts_with("treasury") {
+        "US Treasury"
+    } else if lower.starts_with("prediction_markets") {
+        "Prediction markets"
     } else if lower.starts_with("google_news") {
         "Google News"
     } else if lower.starts_with("seeking_alpha") {
