@@ -19,10 +19,11 @@ use crate::sources::polymarket::{MACRO_MARKET_CATEGORIES, PredictionMarketCandid
 use crate::sources::{
     canonicalize_news_url, clean_snippet, is_duplicate_headline, normalize_headline_tokens,
 };
+use crate::service::FundamentalContext;
 use crate::stats::{
     CompactTable, DiffSeverity, InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricMove,
-    MetricMoveKind, MetricStatus, PredictionMarketsStats, RecentFilingsStats, SnapshotDiff,
-    SnapshotDiffReport, SnapshotDiffStatus,
+    MetricMoveKind, MetricStatus, MetricValue, PredictionMarketsStats, RecentFilingsStats,
+    SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus,
 };
 
 const MISSING: &str = "Not reported";
@@ -1167,8 +1168,125 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         show_urls,
         theme,
     );
+    render_fundamental_context(&mut out, &d.fundamental_context, theme);
     append_source_errors(&mut out, &d.source_errors, theme);
     out
+}
+
+fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: &Theme) {
+    append_section_header(out, "FUNDAMENTAL FORENSICS", None, None, theme);
+    kv_line(
+        out,
+        "  ",
+        18,
+        "Issuer class",
+        &theme.muted(fc.issuer_class.as_str()),
+        theme,
+    );
+    let f = &fc.forensics;
+    if let MetricValue::Computed { value: v, .. } = &f.sbc_fcf {
+        kv_line(
+            out,
+            "  ",
+            18,
+            "FCF / adj FCF",
+            &format!(
+                "{} {}",
+                fmt_compact_usd(v.fcf_ttm_usd),
+                theme.muted(&format!(
+                    "-> {} (SBC {:.0}% ocf)",
+                    fmt_compact_usd(v.sbc_adjusted_fcf_ttm_usd),
+                    v.sbc_pct_ocf
+                ))
+            ),
+            theme,
+        );
+    }
+    if let MetricValue::Computed { value: v, .. } = &f.dilution {
+        let cagr = v
+            .diluted_share_cagr_5y_pct
+            .or(v.diluted_share_cagr_3y_pct);
+        kv_line(
+            out,
+            "  ",
+            18,
+            "Share CAGR",
+            &match cagr {
+                Some(c) => format!("{:.1}%{}", c, if v.split_adjusted { " (split-adj)" } else { "" }),
+                None => "missing".to_string(),
+            },
+            theme,
+        );
+    }
+    if let MetricValue::Computed { value: v, .. } = &f.sloan_accruals {
+        kv_line(
+            out,
+            "  ",
+            18,
+            "Sloan accruals",
+            &format!("{:.1}%", v.ratio * 100.0),
+            theme,
+        );
+    }
+    if let MetricValue::Computed { value: v, .. } = &f.piotroski {
+        kv_line(out, "  ", 18, "Piotroski F", &v.score.to_string(), theme);
+    }
+    if let MetricValue::Computed { value: v, .. } = &f.beneish {
+        kv_line(
+            out,
+            "  ",
+            18,
+            "Beneish M",
+            &match v.m_score {
+                Some(m) => format!("{m:.2}"),
+                None => "missing".to_string(),
+            },
+            theme,
+        );
+    }
+    if let MetricValue::Computed { value: v, .. } = &f.roic {
+        kv_line(
+            out,
+            "  ",
+            18,
+            "ROIC med 5y",
+            &fmt_opt_pct(v.roic_5y_median_pct),
+            theme,
+        );
+    }
+    if let MetricValue::Computed { value: v, .. } = &fc.expectations {
+        let gap = match &v.expectations_gap {
+            MetricValue::Computed { value, .. } => format!("{:+.1}pp", value * 100.0),
+            MetricValue::NotApplicable { .. } => "n/a".to_string(),
+            MetricValue::Unavailable { .. } => MISSING.to_string(),
+        };
+        kv_line(
+            out,
+            "  ",
+            18,
+            "Implied - realized",
+            &gap,
+            theme,
+        );
+    }
+    if let MetricValue::Computed { value: v, .. } = &fc.capital.refinancing {
+        kv_line(out, "  ", 18, "Refinancing", &v.tier, theme);
+    }
+    for diff in fc.filing_text_diffs.iter().take(3) {
+        let label = if diff.form == "8-K" {
+            format!("8-K item {}", diff.item_code)
+        } else {
+            format!("{} {}", diff.form, diff.item_code)
+        };
+        let mut summary = format!("+{}/-{}", diff.added_paragraphs, diff.removed_paragraphs);
+        if let Some(kw) = diff.risk_keywords.as_deref() {
+            summary.push_str(&format!(" [{kw}]"));
+        }
+        kv_line(out, "  ", 18, &label, &summary, theme);
+    }
+    if let MetricValue::NotApplicable { reason, .. } = &fc.forensics.sbc_fcf {
+        append_reason(out, Some(reason.as_str()), theme);
+    }
 }
 
 fn append_market_quote(out: &mut String, q: &MarketQuoteStats, theme: &Theme) {

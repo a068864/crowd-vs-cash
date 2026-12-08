@@ -1,0 +1,351 @@
+//! Phase 2: Reverse DCF / expectations engine.
+//!
+//! Inverts a 2-stage free-cash-flow DCF to answer one question: *what growth
+//! does the current price already pay for?* All arithmetic is deterministic
+//! (monotone bisection) and every output carries typed `MetricValue` semantics.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::{IssuerClass, MetricValue, Provenance, bisect_monotone, round4};
+
+/// Terminal-value assumption for the DCF tail.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum TerminalValue {
+    /// FCF at year N × exit EV/FCF multiple.
+    ExitMultiple(f64),
+    /// Perpetuity growth beyond year N (`Gordon { growth }`, must be < hurdle rate).
+    Gordon {
+        #[schemars(description = "Perpetual FCF growth rate beyond the explicit window (fraction).")]
+        growth: f64,
+    },
+}
+
+impl TerminalValue {
+    pub fn as_label(&self) -> String {
+        match self {
+            TerminalValue::ExitMultiple(m) => format!("exit_{m}x"),
+            TerminalValue::Gordon { growth } => format!("gordon_{:.1}pct", growth * 100.0),
+        }
+    }
+}
+
+/// Forward DCF present value of `years` of FCF growing at `fcf_cagr` from
+/// `base_fcf_usd`, discounted at `hurdle_rate`, plus the discounted terminal value.
+pub fn forward_dcf(
+    base_fcf_usd: f64,
+    years: u32,
+    hurdle_rate: f64,
+    terminal: &TerminalValue,
+    fcf_cagr: f64,
+) -> f64 {
+    let mut pv = 0.0;
+    for t in 1..=years {
+        let fcf_t = base_fcf_usd * (1.0 + fcf_cagr).powi(t as i32);
+        pv += fcf_t / (1.0 + hurdle_rate).powi(t as i32);
+    }
+    let fcf_n = base_fcf_usd * (1.0 + fcf_cagr).powi(years as i32);
+    let terminal_value = match terminal {
+        TerminalValue::ExitMultiple(m) => m * fcf_n,
+        TerminalValue::Gordon { growth } => fcf_n * (1.0 + growth) / (hurdle_rate - growth),
+    };
+    pv + terminal_value / (1.0 + hurdle_rate).powi(years as i32)
+}
+
+/// Solves for the FCF CAGR the market is implicitly paying for: the growth `g`
+/// at which the forward DCF reproduces `ev_usd` exactly.
+pub fn implied_fcf_cagr(
+    ev_usd: Option<f64>,
+    base_fcf_usd: Option<f64>,
+    years: u32,
+    hurdle_rate: f64,
+    terminal: &TerminalValue,
+) -> MetricValue<f64> {
+    let Some(ev) = ev_usd.filter(|v| v.is_finite()) else {
+        return MetricValue::unavailable(&["enterprise_value_usd"]);
+    };
+    let Some(base_fcf) = base_fcf_usd.filter(|v| v.is_finite()) else {
+        return MetricValue::unavailable(&["base_fcf_usd"]);
+    };
+    if ev <= 0.0 || base_fcf <= 0.0 {
+        return MetricValue::NotApplicable {
+            reason: if ev <= 0.0 {
+                "enterprise value is not positive".into()
+            } else {
+                "base free cash flow is not positive".into()
+            },
+        };
+    }
+    if years == 0 {
+        return MetricValue::NotApplicable {
+            reason: "projection window must be at least one year".into(),
+        };
+    }
+    if !hurdle_rate.is_finite() || hurdle_rate <= 0.0 {
+        return MetricValue::NotApplicable {
+            reason: "hurdle rate must be positive".into(),
+        };
+    }
+    if let TerminalValue::Gordon { growth } = terminal
+        && (!growth.is_finite() || *growth < 0.0 || *growth >= hurdle_rate)
+    {
+        return MetricValue::NotApplicable {
+            reason: "terminal growth must be in [0, hurdle rate)".into(),
+        };
+    }
+    // EV is strictly increasing in g over the search window.
+    let lo_ev = forward_dcf(base_fcf, years, hurdle_rate, terminal, -0.95);
+    let hi_ev = forward_dcf(base_fcf, years, hurdle_rate, terminal, 15.0);
+    if ev < lo_ev || ev > hi_ev {
+        return MetricValue::Unavailable {
+            missing_inputs: vec!["no_solution_in_search_bounds".into()],
+        };
+    }
+    let root = bisect_monotone(
+        |g| forward_dcf(base_fcf, years, hurdle_rate, terminal, g) - ev,
+        -0.95,
+        15.0,
+    );
+    match root {
+        Some(g) => MetricValue::Computed {
+            value: round4(g),
+            provenance: None,
+        },
+        None => MetricValue::Unavailable {
+            missing_inputs: vec!["solver_failure".into()],
+        },
+    }
+}
+
+/// One sensitivity-matrix cell: implied FCF CAGR under (hurdle rate, terminal assumption).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ImpliedGrowthCell {
+    #[schemars(description = "Discount rate applied to explicit FCF and terminal value (fraction).")]
+    pub hurdle_rate: f64,
+    #[schemars(description = "Terminal-value label, e.g. 'exit_18x' or 'gordon_2.5pct'.")]
+    pub terminal: String,
+    #[schemars(
+        description = "Implied FCF CAGR the current EV pays for under this (hurdle, terminal) pair."
+    )]
+    pub implied_fcf_cagr: MetricValue<f64>,
+}
+
+/// Reverse-DCF expectations profile: sensitivity matrix plus the historical gap.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Reverse DCF: growth implied by the current enterprise value across a small sensitivity grid, compared with realized 5-year FCF growth."
+)]
+pub struct ExpectationsStats {
+    #[schemars(description = "TTM base FCF (OCF minus |CapEx|) feeding the DCF (USD).")]
+    pub base_fcf_usd: MetricValue<f64>,
+    #[schemars(description = "Realized 5-year FCF CAGR used as the historical anchor (fraction).")]
+    pub historical_fcf_cagr_5y: MetricValue<f64>,
+    #[schemars(
+        description = "Sensitivity grid: implied FCF CAGR per (hurdle rate, terminal) combination."
+    )]
+    pub cells: Vec<ImpliedGrowthCell>,
+    #[schemars(
+        description = "Implied CAGR minus realized 5-year CAGR (fraction, positive = price expects acceleration beyond history); from the base cell (10% hurdle, exit 18x)."
+    )]
+    pub expectations_gap: MetricValue<f64>,
+}
+
+const HURDLE_RATES: [f64; 2] = [0.10, 0.12];
+const TERMINALS: [TerminalValue; 3] = [
+    TerminalValue::ExitMultiple(12.0),
+    TerminalValue::ExitMultiple(18.0),
+    TerminalValue::Gordon { growth: 0.025 },
+];
+const PROJECTION_YEARS: u32 = 10;
+
+/// Builds the expectations profile. Free-cash-flow DCFs do not describe banks,
+/// insurers, or REITs (capital structure / depreciation conventions differ),
+/// so those issuers get a typed `NotApplicable` rather than a number.
+pub fn compute_expectations(
+    ev_usd: Option<f64>,
+    base_fcf_usd: Option<f64>,
+    historical_fcf_cagr_5y: Option<f64>,
+    issuer: IssuerClass,
+    provenance: Option<Provenance>,
+) -> MetricValue<ExpectationsStats> {
+    match issuer {
+        IssuerClass::BankOrInsurer | IssuerClass::Reit => {
+            return MetricValue::NotApplicable {
+                reason: format!(
+                    "free-cash-flow DCF framework does not apply to {} issuers",
+                    issuer.as_str()
+                ),
+            };
+        }
+        IssuerClass::GeneralCorporate => {}
+    }
+    let Some(base_fcf) = base_fcf_usd.filter(|v| v.is_finite() && *v > 0.0) else {
+        return MetricValue::unavailable(&["base_fcf_usd"]);
+    };
+    let Some(ev) = ev_usd.filter(|v| v.is_finite() && *v > 0.0) else {
+        return MetricValue::unavailable(&["enterprise_value_usd"]);
+    };
+    let cells: Vec<ImpliedGrowthCell> = HURDLE_RATES
+        .iter()
+        .flat_map(|&hurdle| {
+            TERMINALS.iter().map(move |terminal| ImpliedGrowthCell {
+                hurdle_rate: hurdle,
+                terminal: terminal.as_label(),
+                implied_fcf_cagr: implied_fcf_cagr(
+                    Some(ev),
+                    Some(base_fcf),
+                    PROJECTION_YEARS,
+                    hurdle,
+                    terminal,
+                ),
+            })
+        })
+        .collect();
+    // Base cell for the headline gap: 10% hurdle, exit 18x.
+    let base_implied = cells
+        .iter()
+        .find(|c| (c.hurdle_rate - 0.10).abs() < f64::EPSILON && c.terminal == "exit_18x")
+        .and_then(|c| c.implied_fcf_cagr.as_value().copied());
+    let gap = match (base_implied, historical_fcf_cagr_5y.filter(|v| v.is_finite())) {
+        (Some(implied), Some(historical)) => MetricValue::Computed {
+            value: round4(implied - historical),
+            provenance: provenance.clone(),
+        },
+        (Some(_), None) => MetricValue::unavailable(&["historical_fcf_cagr_5y"]),
+        (None, _) => MetricValue::unavailable(&["enterprise_value_usd"]),
+    };
+    MetricValue::Computed {
+        value: ExpectationsStats {
+            base_fcf_usd: MetricValue::Computed {
+                value: base_fcf,
+                provenance: provenance.clone(),
+            },
+            historical_fcf_cagr_5y: match historical_fcf_cagr_5y.filter(|v| v.is_finite()) {
+                Some(v) => MetricValue::Computed {
+                    value: v,
+                    provenance: provenance.clone(),
+                },
+                None => MetricValue::unavailable(&["historical_fcf_cagr_5y"]),
+            },
+            cells,
+            expectations_gap: gap,
+        },
+        provenance,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pv(base: f64, g: f64, r: f64, years: u32, terminal: &TerminalValue) -> f64 {
+        forward_dcf(base, years, r, terminal, g)
+    }
+
+    #[test]
+    fn round_trip_recovers_growth_from_value() {
+        let base = 500.0;
+        let terminal = TerminalValue::ExitMultiple(18.0);
+        let ev = pv(base, 0.08, 0.10, 10, &terminal);
+        let implied = implied_fcf_cagr(Some(ev), Some(base), 10, 0.10, &terminal);
+        match implied {
+            MetricValue::Computed { value, .. } => assert!((value - 0.08).abs() < 1e-6),
+            other => panic!("expected computed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn implied_growth_falls_as_ev_rises() {
+        let base = 300.0;
+        let terminal = TerminalValue::Gordon { growth: 0.025 };
+        let low = implied_fcf_cagr(Some(2_000.0), Some(base), 10, 0.10, &terminal);
+        let high = implied_fcf_cagr(Some(6_000.0), Some(base), 10, 0.10, &terminal);
+        let l = low.as_value().copied().unwrap();
+        let h = high.as_value().copied().unwrap();
+        assert!(h > l, "higher EV must imply higher growth: {l} vs {h}");
+    }
+
+    #[test]
+    fn negative_or_missing_fcf_is_not_applicable() {
+        let t = TerminalValue::ExitMultiple(15.0);
+        assert!(matches!(
+            implied_fcf_cagr(Some(1_000.0), Some(-50.0), 10, 0.10, &t),
+            MetricValue::NotApplicable { .. }
+        ));
+        assert!(matches!(
+            implied_fcf_cagr(None, Some(100.0), 10, 0.10, &t),
+            MetricValue::Unavailable { .. }
+        ));
+        assert!(matches!(
+            implied_fcf_cagr(Some(1_000.0), None, 10, 0.10, &t),
+            MetricValue::Unavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn gordon_terminal_above_hurdle_is_rejected() {
+        let t = TerminalValue::Gordon { growth: 0.13 };
+        assert!(matches!(
+            implied_fcf_cagr(Some(1_000.0), Some(100.0), 10, 0.12, &t),
+            MetricValue::NotApplicable { .. }
+        ));
+    }
+
+    #[test]
+    fn absurd_ev_is_unavailable_not_fabricated() {
+        let t = TerminalValue::ExitMultiple(18.0);
+        assert!(matches!(
+            implied_fcf_cagr(Some(1.0e15), Some(10.0), 10, 0.10, &t),
+            MetricValue::Unavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn expectations_matrix_and_gap_for_gc_issuer() {
+        let prov = Provenance {
+            accession_no: "0000000000-25-000001".into(),
+            form: "10-K".into(),
+            filed_date: "2025-02-01".into(),
+            period_end: "2024-12-31".into(),
+            xbrl_tags: vec![],
+            edgar_url: String::new(),
+        };
+        let out = compute_expectations(
+            Some(20_000.0),
+            Some(1_000.0),
+            Some(0.12),
+            IssuerClass::GeneralCorporate,
+            Some(prov),
+        );
+        let stats = out.as_value().unwrap();
+        assert_eq!(stats.cells.len(), 6);
+        assert!(stats
+            .cells
+            .iter()
+            .all(|c| c.implied_fcf_cagr.is_computed()));
+        match &stats.expectations_gap {
+            MetricValue::Computed { value, .. } => {
+                assert!(value.is_finite());
+            }
+            other => panic!("expected computed gap, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bank_issuer_is_not_applicable_not_computed() {
+        let out = compute_expectations(Some(1.0e6), Some(50.0), Some(0.1), IssuerClass::BankOrInsurer, None);
+        assert!(matches!(out, MetricValue::NotApplicable { .. }));
+    }
+
+    #[test]
+    fn missing_ev_fcf_reports_unavailable_inputs() {
+        let out = compute_expectations(None, Some(100.0), None, IssuerClass::GeneralCorporate, None);
+        match out {
+            MetricValue::Unavailable { missing_inputs } => {
+                assert!(missing_inputs.iter().any(|m| m == "enterprise_value_usd"));
+            }
+            other => panic!("expected unavailable, got {other:?}"),
+        }
+    }
+}

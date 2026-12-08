@@ -67,18 +67,77 @@ fn parses_sec_form4_open_market_only_and_10b5_1() {
     let rows = edgar::parse_form4_xml(xml, "0001234567-26-000001", "NVDA", "2026-11-24");
     assert_eq!(
         rows.len(),
-        2,
-        "must include only P and S open-market trades"
+        4,
+        "P/S open-market trades plus classification-bearing A/F noise lines"
     );
     assert_eq!(rows[0].tx_code, "P");
     assert_eq!(rows[0].insider_name, "JANE DOE");
     assert_eq!(rows[0].insider_title, "Chief Financial Officer, Director");
     assert!((rows[0].usd_value - 125_500.0).abs() < 1e-6);
     assert!(rows[0].is_10b5_1);
+    assert!(!rows[0].is_tax_withholding);
+    assert_eq!(rows[0].pre_tx_shares, None);
 
-    assert_eq!(rows[1].tx_code, "S");
-    assert!((rows[1].usd_value - 330_066.0).abs() < 1e-6);
-    assert!(rows[1].is_10b5_1);
+    // Award line: zero reported price is kept with zero value for noise accounting.
+    assert_eq!(rows[1].tx_code, "A");
+    assert_eq!(rows[1].price, 0.0);
+    assert_eq!(rows[1].usd_value, 0.0);
+    assert!(!rows[1].is_tax_withholding);
+
+    // Tax-withholding line: classified; document-level aff10b5One smears onto every
+    // unlinked line in the document (existing semantic), so the plan flag is true too.
+    assert_eq!(rows[2].tx_code, "F");
+    assert!(rows[2].is_tax_withholding);
+    assert!(rows[2].is_plan_flagged);
+
+    assert_eq!(rows[3].tx_code, "S");
+    assert!((rows[3].usd_value - 330_066.0).abs() < 1e-6);
+    assert!(rows[3].is_10b5_1);
+    assert!(rows[3].is_plan_flagged);
+    assert!(!rows[3].is_footnote_10b5_1);
+}
+
+#[test]
+fn form4_pre_tx_shares_adds_on_disposal_and_subtracts_on_acquisition() {
+    let xml = r#"
+    <ownershipDocument>
+      <issuer><issuerCik>0001045810</issuerCik></issuer>
+      <reportingOwner>
+        <reportingOwnerId><rptOwnerName>ALICE SMITH</rptOwnerName></reportingOwnerId>
+        <reportingOwnerRelationship><isOfficer>1</isOfficer><officerTitle>CEO</officerTitle></reportingOwnerRelationship>
+      </reportingOwner>
+      <nonDerivativeTable>
+        <nonDerivativeTransaction>
+          <transactionDate><value>2026-03-01</value></transactionDate>
+          <transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+          <transactionAmounts>
+            <transactionShares><value>1000</value></transactionShares>
+            <transactionPricePerShare><value>50.0</value></transactionPricePerShare>
+          </transactionAmounts>
+          <postTransactionAmounts>
+            <sharesOwnedFollowingTransaction><value>0</value></sharesOwnedFollowingTransaction>
+          </postTransactionAmounts>
+        </nonDerivativeTransaction>
+        <nonDerivativeTransaction>
+          <transactionDate><value>2026-03-02</value></transactionDate>
+          <transactionCoding><transactionCode>P</transactionCode></transactionCoding>
+          <transactionAmounts>
+            <transactionShares><value>200</value></transactionShares>
+            <transactionPricePerShare><value>50.0</value></transactionPricePerShare>
+          </transactionAmounts>
+          <postTransactionAmounts>
+            <sharesOwnedFollowingTransaction><value>1200</value></sharesOwnedFollowingTransaction>
+          </postTransactionAmounts>
+        </nonDerivativeTransaction>
+      </nonDerivativeTable>
+    </ownershipDocument>
+    "#;
+    let rows = edgar::parse_form4_xml(xml, "NVDA", "0001-26-0001", "2026-03-03");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].tx_code, "S");
+    assert_eq!(rows[0].pre_tx_shares, Some(1000.0));
+    assert_eq!(rows[1].tx_code, "P");
+    assert_eq!(rows[1].pre_tx_shares, Some(1000.0));
 }
 
 #[test]
@@ -1393,6 +1452,10 @@ fn form4_amendment_supersedes_share_count_correction_without_dropping_other_tran
             post_tx_shares: None,
             rpt_owner_cik: Some("0001234567".into()),
             is_amendment: is_amend,
+            pre_tx_shares: None,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
         }
     };
 

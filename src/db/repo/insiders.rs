@@ -43,8 +43,10 @@ impl Db {
                         (accession_no, line_idx, symbol, filing_date, trade_date, insider_name, insider_title,
                          tx_code, shares, price, usd_value, is_10b5_1,
                          is_corporate_insider, is_ten_pct_owner, ownership_type, nature_of_ownership,
-                         post_tx_shares, rpt_owner_cik, is_amendment)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                         post_tx_shares, rpt_owner_cik, is_amendment,
+                         pre_tx_shares, is_plan_flagged, is_footnote_10b5_1, is_tax_withholding)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
+                            ?20, ?21, ?22, ?23)
                     ON CONFLICT(accession_no, line_idx) DO UPDATE SET
                         symbol = excluded.symbol,
                         filing_date = excluded.filing_date,
@@ -62,7 +64,11 @@ impl Db {
                         nature_of_ownership = excluded.nature_of_ownership,
                         post_tx_shares = excluded.post_tx_shares,
                         rpt_owner_cik = excluded.rpt_owner_cik,
-                        is_amendment = excluded.is_amendment
+                        is_amendment = excluded.is_amendment,
+                        pre_tx_shares = excluded.pre_tx_shares,
+                        is_plan_flagged = excluded.is_plan_flagged,
+                        is_footnote_10b5_1 = excluded.is_footnote_10b5_1,
+                        is_tax_withholding = excluded.is_tax_withholding
                     "#,
                 )?;
                 for row in &txs {
@@ -86,6 +92,10 @@ impl Db {
                         row.post_tx_shares,
                         row.rpt_owner_cik,
                         if row.is_amendment { 1_i64 } else { 0_i64 },
+                        row.pre_tx_shares,
+                        if row.is_plan_flagged { 1_i64 } else { 0_i64 },
+                        if row.is_footnote_10b5_1 { 1_i64 } else { 0_i64 },
+                        if row.is_tax_withholding { 1_i64 } else { 0_i64 },
                     ])?;
                 }
             }
@@ -108,7 +118,8 @@ impl Db {
                 SELECT accession_no, line_idx, symbol, filing_date, trade_date, insider_name,
                        insider_title, tx_code, shares, price, usd_value, is_10b5_1,
                        is_corporate_insider, is_ten_pct_owner, ownership_type, nature_of_ownership,
-                       post_tx_shares, rpt_owner_cik, is_amendment
+                       post_tx_shares, rpt_owner_cik, is_amendment,
+                       pre_tx_shares, is_plan_flagged, is_footnote_10b5_1, is_tax_withholding
                 FROM insider_transactions
                 WHERE symbol = ?1 AND trade_date >= ?2
                 ORDER BY trade_date DESC, usd_value DESC
@@ -136,6 +147,10 @@ impl Db {
                         post_tx_shares: r.get(16)?,
                         rpt_owner_cik: r.get(17)?,
                         is_amendment: r.get::<_, i64>(18)? != 0,
+                        pre_tx_shares: r.get(19)?,
+                        is_plan_flagged: r.get::<_, i64>(20)? != 0,
+                        is_footnote_10b5_1: r.get::<_, i64>(21)? != 0,
+                        is_tax_withholding: r.get::<_, i64>(22)? != 0,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

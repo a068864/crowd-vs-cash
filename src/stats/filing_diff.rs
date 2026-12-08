@@ -1,0 +1,440 @@
+//! SEC filing text forensics: section extraction from 10-K/10-Q/DEF 14A primary documents,
+//! YoY paragraph-level diffs, risk-keyword scanning, and 8-K priority-item watching.
+//!
+//! All functions are pure: callers (sources/edgar) fetch and decode HTML into clean lines
+//! via `html_to_clean_lines`, then feed them here. Rows are persisted into
+//! `edgar_filing_text_diffs` by the sync service.
+
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+
+use crate::db::repo::FilingTextDiffRecord;
+use crate::sources::{clean_snippet, edgar};
+
+/// One named section of a filing, identified by case-insensitive heading prefixes.
+#[derive(Debug, Clone, Copy)]
+pub struct SectionSpec {
+    /// Stable row identifier used as `item_code` in `edgar_filing_text_diffs`.
+    pub item_code: &'static str,
+    /// Case-insensitive line-start prefixes that identify the section heading.
+    pub headings: &'static [&'static str],
+}
+
+/// Substantive 10-K / 10-Q narrative sections worth tracking YoY.
+pub const ANNUAL_REPORT_SECTIONS: &[SectionSpec] = &[
+    SectionSpec {
+        item_code: "risk_factors",
+        headings: &["item 1a.", "item 1a ", "risk factors"],
+    },
+    SectionSpec {
+        item_code: "legal_proceedings",
+        headings: &["item 3.", "item 3 ", "legal proceedings"],
+    },
+    SectionSpec {
+        item_code: "mda",
+        headings: &["item 7.", "item 7 ", "management's discussion and analysis"],
+    },
+    SectionSpec {
+        item_code: "liquidity",
+        headings: &["liquidity and capital resources"],
+    },
+    SectionSpec {
+        item_code: "critical_accounting",
+        headings: &["critical accounting estimates", "critical accounting policies"],
+    },
+];
+
+/// Substantive DEF 14A proxy sections worth tracking YoY.
+pub const PROXY_SECTIONS: &[SectionSpec] = &[
+    SectionSpec {
+        item_code: "executive_comp",
+        headings: &["compensation discussion and analysis", "executive compensation"],
+    },
+    SectionSpec {
+        item_code: "say_on_pay",
+        headings: &["say-on-pay", "say on pay", "advisory vote to approve"],
+    },
+    SectionSpec {
+        item_code: "golden_parachutes",
+        headings: &["golden parachute"],
+    },
+    SectionSpec {
+        item_code: "clawback",
+        headings: &["clawback", "recoupment"],
+    },
+    SectionSpec {
+        item_code: "related_party",
+        headings: &[
+            "related party transactions",
+            "related person transactions",
+            "certain relationships and related",
+        ],
+    },
+];
+
+/// Red-flag vocabulary scanned in newly added paragraphs (case-insensitive).
+pub const RISK_KEYWORDS: &[&str] = &[
+    "going concern",
+    "material weakness",
+    "restatement",
+    "non-reliance",
+    "impairment",
+    "cybersecurity incident",
+    "data breach",
+    "ransomware",
+    "bankruptcy",
+    "chapter 11",
+    "receivership",
+    "delisting",
+    "covenant violation",
+    "default",
+    "sec investigation",
+    "subpoena",
+];
+
+/// Heading detection heuristic: a heading line is short, starts with the pattern,
+/// and stays within a small word count so body prose starting with the phrase
+/// is not mistaken for a heading.
+fn is_heading(line: &str, pattern: &str) -> bool {
+    let low = line.to_lowercase();
+    if !low.starts_with(pattern) || low.len() > 90 {
+        return false;
+    }
+    low.split_whitespace().count() <= 10
+}
+
+/// End-of-section markers: the next heading of any spec, any "Item N" heading,
+/// signature blocks, or an explicit table-of-contents label.
+fn is_section_boundary(line: &str) -> bool {
+    let low = line.to_lowercase();
+    (low.starts_with("item ") && low.len() <= 90 && low.split_whitespace().count() <= 14)
+        || low == "signatures"
+        || low.starts_with("signatures ")
+        || low == "table of contents"
+}
+
+/// Extracts one section body (lines between its heading and the next heading).
+/// Returns `None` when no heading match yields at least one substantive paragraph;
+/// TOC entries produce empty bodies and the search continues past them.
+pub fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<Vec<String>> {
+    let mut start = 0usize;
+    while start < lines.len() {
+        let rel = lines[start..]
+            .iter()
+            .position(|l| spec.headings.iter().any(|h| is_heading(l, h)))?;
+        let head = start + rel;
+        let mut body = Vec::new();
+        let mut end = head + 1;
+        while end < lines.len() {
+            if is_section_boundary(&lines[end])
+                || ANNUAL_REPORT_SECTIONS
+                    .iter()
+                    .chain(PROXY_SECTIONS)
+                    .any(|s| s.headings.iter().any(|h| is_heading(&lines[end], h)))
+            {
+                break;
+            }
+            body.push(lines[end].clone());
+            end += 1;
+            if body.len() >= 400 {
+                break;
+            }
+        }
+        let substantive: Vec<String> = body
+            .into_iter()
+            .filter(|l| l.chars().count() >= 40)
+            .collect();
+        if !substantive.is_empty() {
+            return Some(substantive);
+        }
+        start = end;
+    }
+    None
+}
+
+/// Paragraph-level YoY diff summary between two filings of the same form.
+#[derive(Debug, Clone, Serialize)]
+pub struct SectionDiff {
+    pub item_code: &'static str,
+    pub added_paragraphs: usize,
+    pub removed_paragraphs: usize,
+    /// 1 - |intersection| / |union| over normalized paragraph sets; 0.0 when both empty.
+    pub jaccard_churn: f64,
+    /// Risk vocabulary found in newly added paragraphs.
+    pub risk_keywords: Vec<&'static str>,
+    /// First substantive added paragraph, truncated.
+    pub excerpt: Option<String>,
+}
+
+fn normalize_paragraph(p: &str) -> String {
+    p.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn truncate_utf8(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// Diffs one section between the previous and current filing text.
+pub fn diff_section(
+    item_code: &'static str,
+    prev: &[String],
+    curr: &[String],
+) -> SectionDiff {
+    let prev_set: BTreeSet<String> = prev.iter().map(|p| normalize_paragraph(p)).collect();
+    let curr_set: BTreeSet<String> = curr.iter().map(|p| normalize_paragraph(p)).collect();
+    let added: Vec<&String> = curr_set.difference(&prev_set).collect();
+    let removed_count = prev_set.difference(&curr_set).count();
+    let union = curr_set.union(&prev_set).count();
+    let churn = if union == 0 {
+        0.0
+    } else {
+        1.0 - (curr_set.intersection(&prev_set).count() as f64) / (union as f64)
+    };
+    let risk_keywords = RISK_KEYWORDS
+        .iter()
+        .filter(|kw| added.iter().any(|p| p.contains(*kw)))
+        .copied()
+        .collect();
+    let excerpt = added
+        .iter()
+        .find_map(|p| {
+            let snippet = clean_snippet(p, 240);
+            (!snippet.is_empty()).then(|| truncate_utf8(&snippet, 240))
+        });
+    SectionDiff {
+        item_code,
+        added_paragraphs: added.len(),
+        removed_paragraphs: removed_count,
+        jaccard_churn: (churn * 1000.0).round() / 1000.0,
+        risk_keywords,
+        excerpt,
+    }
+}
+
+/// One fetched filing's clean text, ready for section diffing.
+#[derive(Debug, Clone)]
+pub struct FilingText {
+    pub accession_no: String,
+    pub filing_date: String,
+    /// Clean text lines from `html_to_clean_lines`.
+    pub lines: Vec<String>,
+}
+
+/// Builds `edgar_filing_text_diffs` rows for one form pair (e.g. this year's 10-K vs
+/// last year's 10-K). Returns an empty vec when no prior filing is available or no
+/// section could be extracted.
+pub fn compute_filing_text_diffs(
+    symbol: &str,
+    form: &str,
+    specs: &[SectionSpec],
+    current: &FilingText,
+    previous: Option<&FilingText>,
+) -> Vec<FilingTextDiffRecord> {
+    let Some(previous) = previous else {
+        return Vec::new();
+    };
+    let period_key: String = current
+        .filing_date
+        .get(..4)
+        .map(|y| format!("FY{y}"))
+        .unwrap_or_else(|| format!("FY{}", current.filing_date));
+    let now = chrono::Utc::now().timestamp();
+    let mut rows = Vec::new();
+    for spec in specs {
+        let Some(curr_body) = extract_section(&current.lines, spec) else {
+            continue;
+        };
+        let prev_body = extract_section(&previous.lines, spec).unwrap_or_default();
+        let diff = diff_section(spec.item_code, &prev_body, &curr_body);
+        let provenance = serde_json::json!({
+            "accession_no": current.accession_no,
+            "prev_accession_no": previous.accession_no,
+            "form": form,
+            "filed_date": current.filing_date,
+            "prev_filed_date": previous.filing_date,
+        })
+        .to_string();
+        rows.push(FilingTextDiffRecord {
+            symbol: symbol.to_uppercase(),
+            form: form.to_string(),
+            period_key: period_key.clone(),
+            item_code: spec.item_code.to_string(),
+            accession_no: current.accession_no.clone(),
+            prev_accession: Some(previous.accession_no.clone()),
+            filing_date: current.filing_date.clone(),
+            added_paragraphs: diff.added_paragraphs as i64,
+            removed_paragraphs: diff.removed_paragraphs as i64,
+            jaccard_churn: Some(diff.jaccard_churn),
+            risk_keywords: (!diff.risk_keywords.is_empty())
+                .then(|| diff.risk_keywords.join(","))
+            ,
+            excerpt: diff.excerpt,
+            extraction_confidence: "full".to_string(),
+            provenance_json: provenance,
+            updated_at: now,
+        });
+    }
+    rows
+}
+
+/// 8-K priority-item watcher: priority codes reported by the most recent 8-K that
+/// were absent from every older 8-K in the submissions window.
+pub fn new_priority_8k_items(
+    current_items: &[String],
+    historical_8k_items: &[&[String]],
+) -> Vec<String> {
+    let current: BTreeSet<&str> = current_items
+        .iter()
+        .map(|c| c.trim())
+        .filter(|c| edgar::is_priority_8k_item(c))
+        .collect();
+    let mut historical: BTreeSet<&str> = BTreeSet::new();
+    for items in historical_8k_items {
+        historical.extend(items.iter().map(|c| c.trim()));
+    }
+    current.difference(&historical).map(|c| c.to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn extract_section_skips_toc_and_matches_heading_aliases() {
+        let ls = lines(&[
+            "Table of Contents",
+            "Item 1A. Risk Factors ......... 12",
+            "Item 1B. Unresolved Staff Comments",
+            "PART II",
+            "Item 7. Management's Discussion and Analysis of Financial Condition",
+            "Overview of the business and results of operations for the fiscal year ended.",
+            "Liquidity and Capital Resources",
+            "We believe our existing cash and cash equivalents will be sufficient.",
+        ]);
+        // The TOC hit yields no substantive body and the real section is absent: None.
+        assert!(extract_section(&ls, &ANNUAL_REPORT_SECTIONS[0]).is_none());
+        let mda = extract_section(&ls, &ANNUAL_REPORT_SECTIONS[2]).expect("mda");
+        assert_eq!(mda.len(), 1);
+        assert!(mda[0].starts_with("Overview of the business"));
+        let liq = extract_section(&ls, &ANNUAL_REPORT_SECTIONS[3]).expect("liquidity");
+        assert!(liq[0].starts_with("We believe our existing cash"));
+    }
+
+    #[test]
+    fn extract_section_finds_real_heading_after_toc_miss() {
+        let ls = lines(&[
+            "Table of Contents",
+            "Item 1A. Risk Factors ......... 12",
+            "Item 1B. Unresolved Staff Comments",
+            "Item 1A. Risk Factors",
+            "Competition in our industry is intense and any failure to compete could hurt us.",
+        ]);
+        let risk = extract_section(&ls, &ANNUAL_REPORT_SECTIONS[0]).expect("risk factors");
+        assert_eq!(risk.len(), 1);
+        assert!(risk[0].starts_with("Competition in our industry"));
+    }
+
+    #[test]
+    fn extract_section_returns_none_when_heading_absent() {
+        let ls = lines(&["Some intro paragraph that is quite long to be substantive here ok."]);
+        assert!(extract_section(&ls, &ANNUAL_REPORT_SECTIONS[0]).is_none());
+    }
+
+    #[test]
+    fn diff_section_counts_added_removed_and_churn() {
+        let prev = lines(&["Steady paragraph about operations and normal course of business.",
+                           "Paragraph that got removed in the newer filing entirely."]);
+        let curr = lines(&["Steady paragraph about operations and normal course of business.",
+                           "Brand new paragraph mentioning a material weakness in controls.",
+                           "Another brand new paragraph about the going concern doubt."]);
+        let d = diff_section("mda", &prev, &curr);
+        assert_eq!(d.added_paragraphs, 2);
+        assert_eq!(d.removed_paragraphs, 1);
+        assert_eq!(d.jaccard_churn, 0.75);
+        let kws: Vec<&str> = d.risk_keywords.clone();
+        assert_eq!(kws, vec!["going concern", "material weakness"]);
+        // BTreeSet ordering: the alphabetically-first added paragraph becomes the excerpt.
+        assert!(d.excerpt.as_deref().unwrap().contains("going concern"));
+    }
+
+    #[test]
+    fn diff_section_identical_text_is_zero_churn() {
+        let both = lines(&["Identical paragraph across the two filings for sure here."]);
+        let d = diff_section("mda", &both, &both);
+        assert_eq!(d.added_paragraphs, 0);
+        assert_eq!(d.removed_paragraphs, 0);
+        assert_eq!(d.jaccard_churn, 0.0);
+        assert!(d.excerpt.is_none());
+    }
+
+    #[test]
+    fn compute_filing_text_diffs_requires_prior_and_builds_rows() {
+        let prev = FilingText {
+            accession_no: "0001".into(),
+            filing_date: "2024-02-15".into(),
+            lines: lines(&["Item 1A. Risk Factors",
+                           "Old risk paragraph about supply chain constraints and tariffs."]),
+        };
+        let curr = FilingText {
+            accession_no: "0002".into(),
+            filing_date: "2025-02-15".into(),
+            lines: lines(&["Item 1A. Risk Factors",
+                           "New risk paragraph discussing a cybersecurity incident last quarter."]),
+        };
+        let no_prior = compute_filing_text_diffs("ACME", "10-K", ANNUAL_REPORT_SECTIONS, &curr, None);
+        assert!(no_prior.is_empty());
+
+        let rows = compute_filing_text_diffs("acme", "10-K", ANNUAL_REPORT_SECTIONS, &curr, Some(&prev));
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(r.symbol, "ACME");
+        assert_eq!(r.form, "10-K");
+        assert_eq!(r.period_key, "FY2025");
+        assert_eq!(r.item_code, "risk_factors");
+        assert_eq!(r.added_paragraphs, 1);
+        assert_eq!(r.removed_paragraphs, 1);
+        assert_eq!(r.jaccard_churn, Some(1.0));
+        assert_eq!(r.risk_keywords.as_deref(), Some("cybersecurity incident"));
+        assert_eq!(r.prev_accession.as_deref(), Some("0001"));
+        assert_eq!(r.extraction_confidence, "full");
+        assert!(r.provenance_json.contains("0002"));
+    }
+
+    #[test]
+    fn new_priority_8k_items_flags_only_new_codes() {
+        let current = vec!["2.02".to_string(), "1.05".to_string(), "9.01".to_string()];
+        let older = vec!["2.02".to_string(), "9.01".to_string()];
+        let older2: Vec<String> = Vec::new();
+        let new = new_priority_8k_items(&current, &[&older, &older2]);
+        assert_eq!(new, vec!["1.05"]);
+        // Non-priority codes never flag, even when unseen.
+        let new2 = new_priority_8k_items(&["7.01".to_string()], &[&older]);
+        assert!(new2.is_empty());
+    }
+
+    #[test]
+    fn is_heading_rejects_body_prose_and_long_lines() {
+        assert!(is_heading("Item 1A. Risk Factors", "item 1a."));
+        assert!(is_heading("RISK FACTORS", "risk factors"));
+        // Body prose starting with the phrase but far too long is not a heading.
+        assert!(!is_heading(
+            "Risk factors include many conditions beyond our control that could hurt results",
+            "risk factors"
+        ));
+    }
+}

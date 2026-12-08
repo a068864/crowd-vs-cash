@@ -2,9 +2,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AnalystRatingStats, EpsRevisionStats, FinraShortStats, InsiderStats, MetricStatus,
-    NewsVelocityStats, PredictionMarketsStats, RetailChatterStats, ValuationStats,
-    WikiSpikeContext, WikiStats,
+    AnalystRatingStats, EpsRevisionStats, FinraShortStats, ForensicsStats, InsiderStats,
+    MetricStatus, MetricValue, NewsVelocityStats, PredictionMarketsStats, RetailChatterStats,
+    ValuationStats, WikiSpikeContext, WikiStats,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -18,6 +18,7 @@ pub struct EmpiricalFlagInputs<'a> {
     pub retail_chatter: Option<&'a RetailChatterStats>,
     pub valuation: Option<&'a ValuationStats>,
     pub eps_revisions: Option<&'a EpsRevisionStats>,
+    pub forensics: Option<&'a ForensicsStats>,
 }
 
 /// Unified entry point for emitting purely factual, sample-guarded empirical flags across
@@ -62,6 +63,15 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         }
         if insiders.other_sells.tx_count >= 3 && insiders.discretionary_buys.tx_count == 0 {
             flags.push("insider_heavy_selling".to_string());
+        }
+        // Discretionary sales that mostly re-finance option exercises are noise, not conviction.
+        if let Some(financed) = insiders.exercise_financed_sells_90d_usd
+            && financed > 0.0
+            && insiders.other_sells.total_usd > 0.0
+            && insiders.other_sells.tx_count >= 2
+            && financed / insiders.other_sells.total_usd >= 0.5
+        {
+            flags.push("insider_exercise_financed_selling".to_string());
         }
     }
 
@@ -169,7 +179,114 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         }
     }
 
+    if let Some(f) = inputs.forensics {
+        if let MetricValue::Computed { value: ref v, .. } = f.sloan_accruals {
+            if v.ratio >= 0.10 {
+                flags.push("sloan_accruals_high".to_string());
+            } else if v.ratio >= 0.05 {
+                flags.push("sloan_accruals_elevated".to_string());
+            }
+        }
+        if let MetricValue::Computed { value: ref v, .. } = f.beneish
+            && let Some(m) = v.m_score
+        {
+            if m > -1.49 {
+                flags.push("beneish_m_manipulation_window".to_string());
+            } else if m > -1.78 {
+                flags.push("beneish_m_grey_zone".to_string());
+            }
+        }
+        if let MetricValue::Computed { value: ref v, .. } = f.piotroski
+            && v.score <= 3
+        {
+            flags.push("piotroski_weak".to_string());
+        }
+        if let MetricValue::Computed { value: ref v, .. } = f.sbc_fcf
+            && (v.sbc_pct_ocf >= 50.0 || v.sbc_pct_revenue >= 15.0)
+        {
+            flags.push("high_sbc_burn".to_string());
+        }
+        if let MetricValue::Computed { value: ref v, .. } = f.dilution
+            && v.diluted_share_cagr_5y_pct.is_some_and(|c| c >= 5.0)
+        {
+            flags.push("shrine_dilution".to_string());
+        }
+        if let MetricValue::Computed { value: ref v, .. } = f.working_capital_divergence {
+            if v.ar_growth_minus_revenue_pp >= 10.0 {
+                flags.push("ar_outpacing_revenue".to_string());
+            }
+            if v
+                .inventory_growth_minus_revenue_pp
+                .is_some_and(|g| g >= 10.0)
+            {
+                flags.push("inventory_outpacing_revenue".to_string());
+            }
+        }
+        if let MetricValue::Computed { value: ref v, .. } = f.roic
+            && v.roic_5y_median_pct.is_some_and(|r| r >= 15.0)
+        {
+            flags.push("compounding_moat".to_string());
+        }
+    }
+
     flags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::repo::SecXbrlQuarterRecord;
+    use crate::stats::issuers::IssuerClass;
+    use crate::stats::ForensicsInput;
+
+    fn fy_row(pe: &str, ni: f64, ocf: f64, ta: f64, rev: f64) -> SecXbrlQuarterRecord {
+        SecXbrlQuarterRecord {
+            symbol: "TEST".into(),
+            period_end: pe.into(),
+            fiscal_period: "FY".into(),
+            form: "10-K".into(),
+            net_income_usd: Some(ni),
+            ocf_usd: Some(ocf),
+            total_assets_usd: Some(ta),
+            revenue_usd: Some(rev),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn high_accruals_flag_fires() {
+        let rows = vec![
+            fy_row("2022-12-31", 250.0, 90.0, 1000.0, 900.0),
+            fy_row("2023-12-31", 300.0, 100.0, 1000.0, 1000.0),
+        ];
+        let f = crate::stats::compute_forensics(ForensicsInput {
+            rows: &rows,
+            issuer: IssuerClass::GeneralCorporate,
+            cik: None,
+        });
+        let inputs = EmpiricalFlagInputs {
+            forensics: Some(&f),
+            ..Default::default()
+        };
+        let flags = evaluate_empirical_flags(&inputs);
+        assert!(flags.contains(&"sloan_accruals_high".to_string()));
+    }
+
+    #[test]
+    fn benign_forensics_emit_no_flags() {
+        let rows = vec![fy_row("2023-12-31", 100.0, 130.0, 1000.0, 1000.0)];
+        let f = crate::stats::compute_forensics(ForensicsInput {
+            rows: &rows,
+            issuer: IssuerClass::GeneralCorporate,
+            cik: None,
+        });
+        let inputs = EmpiricalFlagInputs {
+            forensics: Some(&f),
+            ..Default::default()
+        };
+        let flags = evaluate_empirical_flags(&inputs);
+        assert!(flags.is_empty(), "got {flags:?}");
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

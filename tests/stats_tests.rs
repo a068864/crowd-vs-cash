@@ -82,6 +82,7 @@ fn xbrl_row(period_end: &str, fiscal_period: &str) -> SecXbrlQuarterRecord {
         currency: Some("USD".into()),
         filed_date: None,
         updated_at: 0,
+        ..Default::default()
     }
 }
 
@@ -127,6 +128,10 @@ fn empirical_percentiles_and_flags_work_without_composite_weights() {
             post_tx_shares: Some(11_000.0),
             rpt_owner_cik: None,
             is_amendment: false,
+            pre_tx_shares: None,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
         },
         InsiderTxRecord {
             accession_no: "a2".into(),
@@ -148,6 +153,10 @@ fn empirical_percentiles_and_flags_work_without_composite_weights() {
             post_tx_shares: Some(12_000.0),
             rpt_owner_cik: None,
             is_amendment: false,
+            pre_tx_shares: None,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
         },
     ];
     let insiders = compute_insider_stats(&txs, true, finra.sample_days);
@@ -309,6 +318,10 @@ fn thin_history_recent_ipo_nulls_percentiles_and_marks_suspect_slug_and_ipo_sell
             post_tx_shares: None,
             rpt_owner_cik: None,
             is_amendment: false,
+            pre_tx_shares: None,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
         },
         InsiderTxRecord {
             accession_no: "ipo2".into(),
@@ -330,6 +343,10 @@ fn thin_history_recent_ipo_nulls_percentiles_and_marks_suspect_slug_and_ipo_sell
             post_tx_shares: None,
             rpt_owner_cik: None,
             is_amendment: false,
+            pre_tx_shares: None,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
         },
         InsiderTxRecord {
             accession_no: "ipo3".into(),
@@ -351,6 +368,10 @@ fn thin_history_recent_ipo_nulls_percentiles_and_marks_suspect_slug_and_ipo_sell
             post_tx_shares: None,
             rpt_owner_cik: None,
             is_amendment: false,
+            pre_tx_shares: None,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
         },
     ];
     let insiders = compute_insider_stats(&ipo_txs, true, finra.sample_days);
@@ -399,6 +420,10 @@ fn insider_buckets_separate_10b5_1_from_discretionary_and_ignore_routine_selling
             post_tx_shares: None,
             rpt_owner_cik: None,
             is_amendment: false,
+            pre_tx_shares: None,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
         },
         InsiderTxRecord {
             accession_no: "p2".into(),
@@ -420,6 +445,10 @@ fn insider_buckets_separate_10b5_1_from_discretionary_and_ignore_routine_selling
             post_tx_shares: None,
             rpt_owner_cik: None,
             is_amendment: false,
+            pre_tx_shares: None,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
         },
         InsiderTxRecord {
             accession_no: "p3".into(),
@@ -441,6 +470,10 @@ fn insider_buckets_separate_10b5_1_from_discretionary_and_ignore_routine_selling
             post_tx_shares: None,
             rpt_owner_cik: None,
             is_amendment: false,
+            pre_tx_shares: None,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
         },
     ];
     let ins = compute_insider_stats(&txs, true, 60);
@@ -1309,6 +1342,10 @@ async fn snapshot_metric_extractors_compute_insider_filings_and_log_mad_z() {
             post_tx_shares: Some(5000.0),
             rpt_owner_cik: None,
             is_amendment: false,
+            pre_tx_shares: None,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
         },
         InsiderTxRecord {
             accession_no: "0001-26-000002".into(),
@@ -1330,6 +1367,10 @@ async fn snapshot_metric_extractors_compute_insider_filings_and_log_mad_z() {
             post_tx_shares: Some(10_000.0),
             rpt_owner_cik: None,
             is_amendment: false,
+            pre_tx_shares: None,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
         },
         InsiderTxRecord {
             accession_no: "0001-26-000003".into(),
@@ -1351,6 +1392,10 @@ async fn snapshot_metric_extractors_compute_insider_filings_and_log_mad_z() {
             post_tx_shares: Some(9000.0),
             rpt_owner_cik: None,
             is_amendment: false,
+            pre_tx_shares: None,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
         },
     ];
     let insiders = compute_insider_stats(&txs, true, 30);
@@ -2819,7 +2864,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 8);
+    assert_eq!(user_ver, 9);
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[
@@ -3349,6 +3394,7 @@ fn valuation_rejects_mismatched_ttm_periods_and_negative_ebitda_fallback() {
             currency: Some("USD".into()),
             filed_date: Some("2026-05-01".into()),
             updated_at: 1_796_300_000,
+            ..Default::default()
         };
 
     let mismatched_rows = vec![
@@ -3582,6 +3628,10 @@ async fn gapped_history_marks_wiki_and_finra_thin_and_dossier_uses_90d_insider_w
         post_tx_shares: None,
         rpt_owner_cik: None,
         is_amendment: false,
+        pre_tx_shares: None,
+        is_plan_flagged: false,
+        is_footnote_10b5_1: false,
+        is_tax_withholding: false,
     };
     db.replace_insider_transactions_for_symbol(
         "WINS",
@@ -3687,6 +3737,10 @@ fn valuation_mcap_fallback_eps_neg_zero_word_boundaries_and_insider_meta() {
         post_tx_shares: Some(500.0), // pre = -500 -> invalid
         rpt_owner_cik: None,
         is_amendment: false,
+        pre_tx_shares: None,
+        is_plan_flagged: false,
+        is_footnote_10b5_1: false,
+        is_tax_withholding: false,
     };
     let sell = InsiderTxRecord {
         accession_no: "acc-sell".into(),
@@ -4525,6 +4579,7 @@ fn earnings_negative_eps_sign_convention_and_newer_fy_balance_sheet_selection() 
         currency: Some("USD".into()),
         filed_date: Some("2026-11-01".into()),
         updated_at: 1,
+        ..Default::default()
     };
     let fy_newer = SecXbrlQuarterRecord {
         symbol: "NEWFY".into(),
@@ -4546,6 +4601,7 @@ fn earnings_negative_eps_sign_convention_and_newer_fy_balance_sheet_selection() 
         currency: Some("USD".into()),
         filed_date: Some("2027-02-20".into()),
         updated_at: 1,
+        ..Default::default()
     };
     let quote = MarketQuoteRecord {
         symbol: "NEWFY".into(),
@@ -4590,6 +4646,10 @@ fn insider_clusters_slide_past_lone_early_trade_and_retail_chatter_guards_all_ze
         post_tx_shares: Some(1_000.0),
         rpt_owner_cik: None,
         is_amendment: false,
+        pre_tx_shares: None,
+        is_plan_flagged: false,
+        is_footnote_10b5_1: false,
+        is_tax_withholding: false,
     };
     // Lone early trade on Day 0 (Alice), then Day 12 (Alice) + Day 15 (Bob) are 3 days apart -> 1 cluster!
     let txs = [
@@ -5030,6 +5090,7 @@ fn review_regressions_fed_path_venues_utc_expiry_2s10s_sofr_stale_shares_and_cft
         currency: Some("USD".into()),
         filed_date: Some(end.into()),
         updated_at: 1,
+        ..Default::default()
     };
     let quote = MarketQuoteRecord {
         symbol: "OLD".into(),
@@ -5182,4 +5243,320 @@ fn vix_vix3m_ratio_and_labor_freeze_synthesis_flags_trigger_cleanly() {
         "expected labor freeze divergence flag, got {:?}",
         synth.divergence_flags
     );
+}
+
+#[test]
+fn form4_noise_classification_flags_exercise_financed_selling_and_net30d_excludes_noise_codes() {
+    use crowd_vs_cash::stats::evaluate_empirical_flags;
+    let mk = |acc: &str, date: &str, name: &str, code: &str, usd: f64, plan: bool| InsiderTxRecord {
+        accession_no: acc.into(),
+        line_idx: 0,
+        symbol: "NOIZ".into(),
+        filing_date: date.into(),
+        trade_date: date.into(),
+        insider_name: name.into(),
+        insider_title: "Chief Executive Officer".into(),
+        tx_code: code.into(),
+        shares: if usd > 0.0 { usd / 50.0 } else { 100.0 },
+        price: 50.0,
+        usd_value: usd,
+        is_10b5_1: plan,
+        is_corporate_insider: true,
+        is_ten_pct_owner: false,
+        ownership_type: "D".into(),
+        nature_of_ownership: None,
+        post_tx_shares: Some(10_000.0),
+        rpt_owner_cik: None,
+        is_amendment: false,
+        pre_tx_shares: Some(10_000.0),
+        is_plan_flagged: plan,
+        is_footnote_10b5_1: false,
+        is_tax_withholding: code == "F",
+    };
+
+    let txs = vec![
+        mk("acc-1", "2026-01-10", "CEO", "M", 200_000.0, false), // option exercise
+        mk("acc-2", "2026-01-15", "CEO", "S", 300_000.0, false), // within 30d of exercise -> financed; before the 30d net window
+        mk("acc-3", "2026-02-01", "CFO", "S", 150_000.0, false), // conviction sell
+        mk("acc-4", "2026-02-10", "CEO", "F", 0.0, false),       // tax withholding noise
+        mk("acc-5", "2026-02-15", "CEO", "P", 100_000.0, false), // discretionary buy
+        mk("acc-6", "2026-02-16", "CEO", "A", 0.0, false),       // award noise
+    ];
+    let stats = compute_insider_stats(&txs, true, 40);
+    assert_eq!(stats.discretionary_buys.tx_count, 1);
+    assert_eq!(stats.other_sells.tx_count, 2);
+    assert_eq!(stats.exercise_award_noise_90d_usd, Some(200_000.0));
+    assert_eq!(stats.tax_withholding_noise_90d_usd, None);
+    assert_eq!(stats.exercise_financed_sells_90d_usd, Some(300_000.0));
+    // net_30d (from 2026-02-16) counts only P/S rows: +100_000 (P) - 150_000 (CFO S) = -50_000.
+    assert_eq!(stats.net_30d_usd, Some(-50_000.0));
+
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        insiders: Some(&stats),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(
+        flags.iter().any(|f| f == "insider_exercise_financed_selling"),
+        "financed sells are 2/3 of discretionary sells and tx_count >= 2: {flags:?}"
+    );
+    assert!(
+        !flags.iter().any(|f| f == "insider_heavy_selling"),
+        "one discretionary buy exists so heavy-selling must not fire: {flags:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Golden XBRL fixtures: five issuer archetypes through the full forensics,
+// expectations, and capital engines.
+// ---------------------------------------------------------------------------
+
+use crowd_vs_cash::stats::{
+    CapitalInput, IssuerClass, MetricValue, compute_capital, compute_expectations,
+    compute_forensics, fcf_cagr_5y, ttm_fcf_usd,
+};
+
+fn fixture_rows(name: &str) -> Vec<SecXbrlQuarterRecord> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/xbrl")
+        .join(name)
+        .join("companyfacts.json");
+    let body = std::fs::read_to_string(&path).expect("fixture must exist");
+    edgar::parse_xbrl_company_facts_json(&body, "TEST").expect("fixture must parse")
+}
+
+#[test]
+fn golden_saas_high_sbc_flags_burn_and_dilution() {
+    let rows = fixture_rows("saas_high_sbc");
+    let stats = compute_forensics(compute_forensics_input(&rows, IssuerClass::GeneralCorporate));
+
+    let sbc = match &stats.sbc_fcf {
+        MetricValue::Computed { value, .. } => value,
+        other => panic!("sbc_fcf must be computed: {other:?}"),
+    };
+    assert!((sbc.fcf_ttm_usd - 480_000_000.0).abs() < 1.0);
+    assert!(sbc.sbc_pct_ocf >= 50.0, "sbc/ocf must flag burn: {}", sbc.sbc_pct_ocf);
+    assert!(sbc.sbc_pct_revenue >= 15.0);
+
+    let dilution = match &stats.dilution {
+        MetricValue::Computed { value, .. } => value,
+        other => panic!("dilution must be computed: {other:?}"),
+    };
+    // The XBRL parser keeps 6 annual rows, so both 3y and 5y share-CAGR windows compute.
+    let cagr3 = dilution
+        .diluted_share_cagr_3y_pct
+        .expect("3y cagr computable from 6 annual rows");
+    assert!((cagr3 - 8.13).abs() < 0.2, "cagr3: {cagr3}");
+    let cagr5 = dilution
+        .diluted_share_cagr_5y_pct
+        .expect("5y cagr computable from 6 annual rows");
+    assert!((cagr5 - 8.21).abs() < 0.2, "cagr5: {cagr5}");
+    assert_eq!(dilution.net_share_change_5y_pct, Some(48.33));
+    assert_eq!(dilution.gross_buybacks_5y_usd, Some(850_000_000.0));
+
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        forensics: Some(&stats),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(flags.contains(&"high_sbc_burn".to_string()), "{flags:?}");
+    assert!(flags.contains(&"shrine_dilution".to_string()), "{flags:?}");
+    assert!(!flags.contains(&"sloan_accruals_high".to_string()), "{flags:?}");
+    assert!(!flags.contains(&"compounding_moat".to_string()), "{flags:?}");
+
+    // TTM FCF from the quarterly window; realized FCF CAGR from annual rows.
+    assert!((ttm_fcf_usd(&rows).unwrap() - 480_000_000.0).abs() < 1.0);
+    // FY2025 FCF 480M vs FY2020 FCF 190M over the 5-year annual span.
+    let hist = fcf_cagr_5y(&rows).unwrap();
+    assert!((hist - 0.2037).abs() < 0.005, "fcf cagr: {hist}");
+
+    // Reverse DCF: $12B EV against $480M base FCF computes an implied growth.
+    let expectations = compute_expectations(
+        Some(12_000_000_000.0),
+        ttm_fcf_usd(&rows),
+        fcf_cagr_5y(&rows),
+        IssuerClass::GeneralCorporate,
+        None,
+    );
+    assert!(expectations.is_computed());
+
+    // Capital: waterfall computed; buybacks retired fewer shares than issued
+    // historically -> net dilution keeps efficiency Unavailable.
+    let capital = compute_capital(capital_input(&rows, IssuerClass::GeneralCorporate, None));
+    assert!(capital.waterfall_ttm.is_computed());
+    assert!(matches!(
+        capital.buyback_efficiency,
+        MetricValue::Unavailable { .. }
+    ));
+    assert!(capital.refinancing.is_computed());
+}
+
+#[test]
+fn golden_industrial_is_benign_and_shows_buyback_efficiency() {
+    let rows = fixture_rows("industrial");
+    let stats = compute_forensics(compute_forensics_input(&rows, IssuerClass::GeneralCorporate));
+
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        forensics: Some(&stats),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(
+        flags.is_empty(),
+        "industrial archetype must be flag-free: {flags:?}"
+    );
+
+    let piotroski = match &stats.piotroski {
+        MetricValue::Computed { value, .. } => value.score,
+        other => panic!("piotroski must be computed: {other:?}"),
+    };
+    assert!(piotroski >= 6, "healthy industrial: {piotroski}");
+
+    let sloan = match &stats.sloan_accruals {
+        MetricValue::Computed { value, .. } => value.ratio,
+        other => panic!("sloan must be computed: {other:?}"),
+    };
+    assert!(sloan.abs() < 0.10, "sloan accruals: {sloan}");
+
+    // Buyback efficiency: shares retired over the TTM window below the quote.
+    let quote = MarketQuoteRecord {
+        symbol: "INDS".into(),
+        source: "test".into(),
+        price: 50.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: None,
+        updated_at: 0,
+    };
+    let capital = compute_capital(capital_input(
+        &rows,
+        IssuerClass::GeneralCorporate,
+        Some(&quote),
+    ));
+    let efficiency = match &capital.buyback_efficiency {
+        MetricValue::Computed { value, .. } => value,
+        other => panic!("buyback efficiency must be computed: {other:?}"),
+    };
+    assert!(efficiency.shares_retired_ttm > 0.0);
+    assert!(efficiency.efficiency_pct < 100.0, "avg repurchase price 200 vs price 50");
+}
+
+#[test]
+fn golden_retailer_leases_keeps_lease_liability_and_stays_benign() {
+    let rows = fixture_rows("retailer_leases");
+    let stats = compute_forensics(compute_forensics_input(&rows, IssuerClass::GeneralCorporate));
+
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        forensics: Some(&stats),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(
+        flags.is_empty(),
+        "balanced retailer must be flag-free: {flags:?}"
+    );
+
+    // Inventory growth tracks revenue growth (no divergence) and the lease
+    // liability is carried through the quarter record (asset-heavy retailer).
+    let wc = match &stats.working_capital_divergence {
+        MetricValue::Computed { value, .. } => value,
+        other => panic!("working capital divergence must be computed: {other:?}"),
+    };
+    let inv_gap = wc
+        .inventory_growth_minus_revenue_pp
+        .expect("inventory growth gap");
+    assert!(inv_gap.abs() < 5.0, "{wc:?}");
+    assert!(rows.iter().any(|r| r.operating_lease_liability_usd.is_some()));
+
+    let capital = compute_capital(capital_input(&rows, IssuerClass::GeneralCorporate, None));
+    assert!(capital.waterfall_ttm.is_computed());
+    assert!(capital.refinancing.is_computed());
+}
+
+#[test]
+fn golden_bank_is_not_applicable_across_fcf_frameworks() {
+    let rows = fixture_rows("bank");
+    let stats = compute_forensics(compute_forensics_input(&rows, IssuerClass::BankOrInsurer));
+    macro_rules! assert_na {
+        ($metric:expr, $name:expr) => {
+            assert!(
+                matches!($metric, MetricValue::NotApplicable { .. }),
+                concat!($name, " must be NotApplicable for banks: {:?}"),
+                $metric
+            );
+        };
+    }
+    assert_na!(stats.sbc_fcf, "sbc_fcf");
+    assert_na!(stats.sloan_accruals, "sloan_accruals");
+    assert_na!(stats.piotroski, "piotroski");
+    assert_na!(stats.beneish, "beneish");
+    assert_na!(stats.working_capital_divergence, "working_capital_divergence");
+    assert_na!(stats.roic, "roic");
+
+    let expectations = compute_expectations(
+        Some(100_000_000_000.0),
+        None,
+        None,
+        IssuerClass::BankOrInsurer,
+        None,
+    );
+    assert!(matches!(expectations, MetricValue::NotApplicable { .. }));
+
+    let capital = compute_capital(capital_input(&rows, IssuerClass::BankOrInsurer, None));
+    assert!(matches!(
+        capital.waterfall_ttm,
+        MetricValue::NotApplicable { .. }
+    ));
+    assert!(matches!(
+        capital.refinancing,
+        MetricValue::NotApplicable { .. }
+    ));
+}
+
+#[test]
+fn golden_reit_is_not_applicable_across_fcf_frameworks() {
+    let rows = fixture_rows("reit");
+    let stats = compute_forensics(compute_forensics_input(&rows, IssuerClass::Reit));
+    assert!(matches!(stats.sbc_fcf, MetricValue::NotApplicable { .. }));
+    assert!(matches!(stats.piotroski, MetricValue::NotApplicable { .. }));
+    assert!(matches!(stats.roic, MetricValue::NotApplicable { .. }));
+
+    let expectations = compute_expectations(Some(10e9), None, None, IssuerClass::Reit, None);
+    assert!(matches!(expectations, MetricValue::NotApplicable { .. }));
+
+    let capital = compute_capital(capital_input(&rows, IssuerClass::Reit, None));
+    assert!(matches!(
+        capital.waterfall_ttm,
+        MetricValue::NotApplicable { .. }
+    ));
+    assert!(matches!(
+        capital.refinancing,
+        MetricValue::NotApplicable { .. }
+    ));
+}
+
+fn compute_forensics_input<'a>(
+    rows: &'a [SecXbrlQuarterRecord],
+    issuer: IssuerClass,
+) -> crowd_vs_cash::stats::ForensicsInput<'a> {
+    crowd_vs_cash::stats::ForensicsInput {
+        rows,
+        issuer,
+        cik: Some("0000000000"),
+    }
+}
+
+fn capital_input<'a>(
+    rows: &'a [SecXbrlQuarterRecord],
+    issuer: IssuerClass,
+    quote: Option<&'a MarketQuoteRecord>,
+) -> CapitalInput<'a> {
+    CapitalInput {
+        quote,
+        rows,
+        issuer,
+        cik: Some("0000000000"),
+        hy_oas_pct: Some(3.5),
+        ig_oas_pct: Some(1.0),
+    }
 }

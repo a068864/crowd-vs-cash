@@ -2,9 +2,9 @@ use chrono::{Duration, Utc};
 use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
-    EPS_SNAPSHOT_RETENTION_DAYS, EarningsRecord, EpsEstimateSnapshotRecord, InsiderSyncMetaRecord,
-    MacroSeriesObservationRecord, RetailChatterRecord, TextEvidenceRecord, TickerRecord,
-    WikiSpikeAuditRecord,
+    EPS_SNAPSHOT_RETENTION_DAYS, EarningsRecord, EpsEstimateSnapshotRecord, FilingTextDiffRecord,
+    InsiderSyncMetaRecord, MacroSeriesObservationRecord, RetailChatterRecord, TextEvidenceRecord,
+    TickerRecord, WikiSpikeAuditRecord,
 };
 use crowd_vs_cash::service::{CvcService, SnapshotMetrics, TickerSnapshot};
 use crowd_vs_cash::sources::SourceClients;
@@ -39,6 +39,7 @@ async fn fresh_database_matches_squashed_initial_schema() {
             "daily_metrics",
             "dossier_snapshots",
             "earnings_records",
+            "edgar_filing_text_diffs",
             "eps_estimate_snapshots",
             "insider_sync_meta",
             "insider_transactions",
@@ -321,6 +322,50 @@ async fn text_evidence_allows_the_same_article_for_multiple_tickers() {
 }
 
 #[tokio::test]
+async fn filing_text_diffs_upsert_overwrites_on_pk_and_cascade_deletes() {
+    let db = Db::open_in_memory().await.unwrap();
+    db.upsert_ticker(&TickerRecord {
+        symbol: "ACME".into(),
+        name: "Acme Corp".into(),
+        cik: None,
+        wiki_slug: None,
+        added_at: 1,
+    })
+    .await
+    .unwrap();
+
+    let row = |accession: &str, added: i64| FilingTextDiffRecord {
+        symbol: "ACME".into(),
+        form: "10-K".into(),
+        period_key: "FY2025".into(),
+        item_code: "risk_factors".into(),
+        accession_no: accession.into(),
+        prev_accession: Some("0000".into()),
+        filing_date: "2025-02-15".into(),
+        added_paragraphs: added,
+        removed_paragraphs: 2,
+        jaccard_churn: Some(0.75),
+        risk_keywords: Some("going concern".into()),
+        excerpt: None,
+        extraction_confidence: "full".into(),
+        provenance_json: "{}".into(),
+        updated_at: Utc::now().timestamp(),
+    };
+
+    db.upsert_filing_text_diffs(&[row("0001", 3)]).await.unwrap();
+    db.upsert_filing_text_diffs(&[row("0002", 5)]).await.unwrap();
+    let rows = db.list_filing_text_diffs("ACME", 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].accession_no, "0002");
+    assert_eq!(rows[0].added_paragraphs, 5);
+    assert_eq!(rows[0].jaccard_churn, Some(0.75));
+
+    // FK cascade: deleting the ticker removes its diff rows.
+    assert!(db.delete_ticker("ACME").await.unwrap());
+    assert!(db.list_filing_text_diffs("ACME", 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn version_one_database_migrates_without_losing_text_evidence() {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -365,7 +410,7 @@ async fn version_one_database_migrates_without_losing_text_evidence() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let has_eps_table: i64 = db
         .with_conn(|conn| {
             conn.query_row(
@@ -442,7 +487,7 @@ async fn version_seven_database_gains_ticker_snapshots_without_losing_legacy_row
         })
         .await
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     assert_eq!(legacy_snapshot, "{\"legacy\":true}");
     assert!(db.get_latest_snapshot("NVDA").await.unwrap().is_none());
 
@@ -490,7 +535,7 @@ async fn version_three_event_links_gain_nullable_urls_without_data_loss() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 
     let linked = db
         .upsert_event_link(
@@ -934,7 +979,7 @@ async fn version_six_database_gains_sync_indexes_without_data_loss() {
         })
         .await
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     assert!(!old_index_exists);
     assert!(
         eps_plan.contains("idx_eps_snapshots_captured_date"),

@@ -164,6 +164,21 @@ pub struct InsiderStats {
     pub other_sells: InsiderBucket,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
+        description = "Aggregate USD footprint of option exercises (M), conversions (C), awards/gifts (A/G) and derivative (I) lines in the 90-day window — non-signal noise excluded from the buckets above; omitted when none."
+    )]
+    pub exercise_award_noise_90d_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Aggregate USD footprint of code-F tax-withholding lines (issuer-withheld shares, usually zero value); omitted when none."
+    )]
+    pub tax_withholding_noise_90d_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Portion of discretionary (non-10b5-1) corporate sale USD made within 30 days after that insider's own option exercise/conversion/award (M/C/A) — exercise-financing noise rather than conviction selling; omitted when none."
+    )]
+    pub exercise_financed_sells_90d_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
         description = "Separated summary of outside 10%-owner-only open-market Form 4 trades (excluded from officer/director cluster flags); omitted when empty."
     )]
     pub ten_pct_owner_summary: Option<TenPctOwnerSummary>,
@@ -453,6 +468,9 @@ pub fn compute_insider_stats(
             plan_10b5_1_buys: None,
             plan_10b5_1_sells: InsiderBucket::default(),
             other_sells: InsiderBucket::default(),
+            exercise_award_noise_90d_usd: None,
+            tax_withholding_noise_90d_usd: None,
+            exercise_financed_sells_90d_usd: None,
             ten_pct_owner_summary: None,
             notable_rows: None,
         };
@@ -521,6 +539,29 @@ pub fn compute_insider_stats(
     };
     let plan_10b5_1_sells = build_insider_bucket(&plan_sells);
     let other_sells_bucket = build_insider_bucket(&other_sells);
+
+    // Noise accounting: M/C/A/G/I exercises, awards, gifts and derivatives, plus code-F
+    // tax withholding, are stored but excluded from every signal bucket above.
+    let exercise_award_noise_90d_usd = {
+        let sum: f64 = corp_txs
+            .iter()
+            .filter(|t| matches!(t.tx_code.as_str(), "M" | "C" | "A" | "G" | "I"))
+            .map(|t| t.usd_value)
+            .sum();
+        (sum > 0.0).then(|| round2(sum))
+    };
+    let tax_withholding_noise_90d_usd = {
+        let sum: f64 = corp_txs
+            .iter()
+            .filter(|t| t.tx_code == "F" || t.is_tax_withholding)
+            .map(|t| t.usd_value)
+            .sum();
+        (sum > 0.0).then(|| round2(sum))
+    };
+    let exercise_financed_sells_90d_usd = {
+        let sum = summarize_exercise_financed_sells(&corp_txs);
+        (sum > 0.0).then(|| round2(sum))
+    };
 
     let mut notable: Vec<&InsiderTxRecord> = Vec::with_capacity(5);
     let mut picked_ids: HashSet<(&str, i64)> = HashSet::new();
@@ -601,12 +642,10 @@ pub fn compute_insider_stats(
                             .ok()
                             .is_some_and(|date| date >= start && date <= latest)
                     })
-                    .map(|tx| {
-                        if tx.tx_code == "P" {
-                            tx.usd_value
-                        } else {
-                            -tx.usd_value
-                        }
+                    .map(|tx| match tx.tx_code.as_str() {
+                        "P" => tx.usd_value,
+                        "S" => -tx.usd_value,
+                        _ => 0.0,
                     })
                     .sum::<f64>()
             })
@@ -665,9 +704,45 @@ pub fn compute_insider_stats(
         plan_10b5_1_buys,
         plan_10b5_1_sells,
         other_sells: other_sells_bucket,
+        exercise_award_noise_90d_usd,
+        tax_withholding_noise_90d_usd,
+        exercise_financed_sells_90d_usd,
         ten_pct_owner_summary,
         notable_rows,
     }
+}
+
+fn summarize_exercise_financed_sells(corp_txs: &[&InsiderTxRecord]) -> f64 {
+    let exercises: Vec<(i32, String)> = corp_txs
+        .iter()
+        .filter(|t| matches!(t.tx_code.as_str(), "M" | "C" | "A"))
+        .filter_map(|t| {
+            NaiveDate::parse_from_str(t.trade_date.trim(), "%Y-%m-%d")
+                .ok()
+                .map(|d| (d.num_days_from_ce(), t.insider_name.trim().to_uppercase()))
+        })
+        .collect();
+    if exercises.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for t in corp_txs
+        .iter()
+        .filter(|t| t.tx_code == "S" && !t.is_10b5_1)
+    {
+        let Ok(d) = NaiveDate::parse_from_str(t.trade_date.trim(), "%Y-%m-%d") else {
+            continue;
+        };
+        let day = d.num_days_from_ce();
+        let name = t.insider_name.trim().to_uppercase();
+        let financed = exercises
+            .iter()
+            .any(|(ex_day, ex_name)| *ex_name == name && day >= *ex_day && day - *ex_day <= 30);
+        if financed {
+            total += t.usd_value;
+        }
+    }
+    total
 }
 
 fn compute_stake_change_pct(t: &InsiderTxRecord) -> Option<f64> {

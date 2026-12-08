@@ -299,19 +299,27 @@ pub fn parse_form4_xml_strict(
             continue;
         }
         let code = tx.code.trim().to_uppercase();
-        if code != "P" && code != "S" {
+        // Kept codes: P/S open-market trades plus the classification-bearing noise codes
+        // (A award, M option exercise, F tax withholding, G gift, C conversion, I derivative).
+        if !matches!(code.as_str(), "P" | "S" | "A" | "M" | "F" | "G" | "C" | "I") {
             continue;
         }
         // Cross-check Acquired/Disposed direction when present
         if (code == "P" && tx.ad_code == "D") || (code == "S" && tx.ad_code == "A") {
             continue;
         }
-        let (Some(shares), Some(price)) = (tx.shares, tx.price) else {
+        let Some(shares) = tx.shares.filter(|v| v.is_finite() && *v > 0.0) else {
             continue;
         };
-        if !shares.is_finite() || !price.is_finite() || shares <= 0.0 || price <= 0.0 {
-            continue;
-        }
+        // P/S rows need a real market price for value signals; noise codes may report
+        // zero/absent price (awards, conversions) and are kept with 0.0 value.
+        let price = match code.as_str() {
+            "P" | "S" => match tx.price {
+                Some(p) if p.is_finite() && p > 0.0 => p,
+                _ => continue,
+            },
+            _ => tx.price.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+        };
 
         let has_negated_fn = tx
             .footnote_ids
@@ -344,7 +352,7 @@ pub fn parse_form4_xml_strict(
             trade_date,
             insider_name: owner_name.clone(),
             insider_title: insider_title.clone(),
-            tx_code: code,
+            tx_code: code.clone(),
             shares,
             price,
             usd_value: shares * price,
@@ -356,6 +364,17 @@ pub fn parse_form4_xml_strict(
             post_tx_shares: tx.post_tx_shares.filter(|v| v.is_finite() && *v >= 0.0),
             rpt_owner_cik: rpt_owner_cik.clone(),
             is_amendment,
+            pre_tx_shares: tx
+                .post_tx_shares
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .and_then(|post| match code.as_str() {
+                    "S" | "F" | "G" => Some(post + shares),
+                    "P" | "A" | "M" => Some((post - shares).max(0.0)),
+                    _ => None,
+                }),
+            is_plan_flagged: is_10b5_1,
+            is_footnote_10b5_1: has_affirm_fn,
+            is_tax_withholding: code == "F",
         });
         line_idx += 1;
     }

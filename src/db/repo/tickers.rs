@@ -7,6 +7,34 @@ use crate::error::Result;
 use super::{DailyMetricRow, RetailChatterRecord, TickerRecord, WikiSpikeAuditRecord};
 
 impl Db {
+    /// Stores the SIC-derived issuer classification for a symbol (NULL clears it).
+    pub async fn set_issuer_class(&self, symbol: &str, issuer_class: Option<&str>) -> Result<()> {
+        let symbol = symbol.to_uppercase();
+        let issuer_class = issuer_class.map(str::to_string);
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE tickers SET issuer_class = ?1 WHERE symbol = ?2",
+                params![issuer_class, symbol],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_issuer_class(&self, symbol: &str) -> Result<Option<String>> {
+        let symbol = symbol.to_uppercase();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT issuer_class FROM tickers WHERE symbol = ?1",
+                params![symbol],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(|opt: Option<Option<String>>| opt.flatten())
+        })
+        .await
+    }
+
     pub async fn upsert_ticker(&self, t: &TickerRecord) -> Result<()> {
         let t = t.clone();
         self.with_conn(move |conn| {

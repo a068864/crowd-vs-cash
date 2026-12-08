@@ -21,6 +21,12 @@ pub(crate) struct AnalyzeTickerArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct FundamentalForensicsArgs {
+    /// US ticker symbol already tracked in the watchlist (e.g. NVDA, AAPL)
+    pub symbol: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct GetTickerDiffArgs {
     /// US ticker symbol
     pub symbol: String,
@@ -149,6 +155,22 @@ impl CvcMcpServer {
             .await
             .map_err(|e| e.to_string())?;
         serde_json::to_string(&dossier).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "get_fundamental_forensics",
+        description = "Read-only (no network) fundamental forensics for a tracked ticker: XBRL accounting forensics (SBC-adjusted FCF, 5y dilution, Sloan accruals, Piotroski F-score, Beneish M-score, working-capital divergence, ROIC), reverse-DCF implied-growth sensitivity grid vs realized 5y FCF CAGR, capital deployment waterfall / buyback efficiency / refinancing stress with FRED credit spreads, issuer class from SEC SIC, and YoY 10-K/DEF 14A section diffs plus new-priority 8-K item events.",
+    )]
+    async fn get_fundamental_forensics(
+        &self,
+        Parameters(args): Parameters<FundamentalForensicsArgs>,
+    ) -> Result<String, String> {
+        let context = self
+            .service
+            .get_fundamental_forensics(&args.symbol)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&context).map_err(|e| e.to_string())
     }
 
     #[tool(
@@ -378,6 +400,7 @@ mod tests {
             names,
             [
                 "analyze_ticker",
+                "get_fundamental_forensics",
                 "get_ticker_diff",
                 "get_watchlist_diff",
                 "link_prediction_market",

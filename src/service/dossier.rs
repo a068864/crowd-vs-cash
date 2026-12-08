@@ -3,29 +3,84 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
 use serde_json::json;
 
-use crate::db::repo::{TextEvidenceRecord, TickerRecord};
+use crate::db::repo::{FilingTextDiffRecord, MarketQuoteRecord, SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord};
 use crate::error::{CvcError, Result, SourceErrorRecord};
 use crate::sources::{clean_snippet, headline_matches_ticker};
 use crate::stats::{
-    AnalystRatingStats, CompactTable, EarningsStats, EmpiricalFlagInputs, EpsRevisionStats,
-    FinraShortStats, InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricStatus,
-    NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats, RetailChatterStats,
-    STORY_CLUSTER_CONTAINMENT_THRESHOLD, STORY_CLUSTER_JACCARD_THRESHOLD, STORY_CLUSTER_MIN_TOKENS,
-    STORY_CLUSTER_WINDOW_SECS, SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport,
-    SnapshotDiffStatus, ValuationStats, WikiStats, apply_insider_sync_meta,
-    apply_wiki_spike_filter, compute_analyst_rating_stats, compute_earnings_stats,
-    compute_eps_revision_stats, compute_finra_short_stats, compute_insider_stats,
-    compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
-    compute_retail_chatter_stats, compute_sec_fundamentals_stats, compute_valuation_stats,
-    compute_wiki_stats, detect_financial_co_movement, diff_snapshots, evaluate_empirical_flags,
-    extract_publisher_name,
+    AnalystRatingStats, CapitalInput, CapitalStats, CompactTable, EarningsStats,
+    EmpiricalFlagInputs, EpsRevisionStats, ExpectationsStats, FinraShortStats, ForensicsInput,
+    ForensicsStats, InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats, MetricStatus,
+    MetricValue, NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats,
+    RetailChatterStats, STORY_CLUSTER_CONTAINMENT_THRESHOLD, STORY_CLUSTER_JACCARD_THRESHOLD,
+    STORY_CLUSTER_MIN_TOKENS, STORY_CLUSTER_WINDOW_SECS, SecFundamentalsStats, SnapshotDiff,
+    SnapshotDiffReport, SnapshotDiffStatus, ValuationStats, WikiStats, apply_insider_sync_meta,
+    apply_wiki_spike_filter, compute_analyst_rating_stats, compute_capital, compute_earnings_stats,
+    compute_eps_revision_stats, compute_expectations, compute_finra_short_stats,
+    compute_forensics, compute_insider_stats, compute_news_velocity_stats,
+    compute_prediction_markets_stats, compute_quote_stats, compute_retail_chatter_stats,
+    compute_sec_fundamentals_stats, compute_valuation_stats, compute_wiki_stats,
+    detect_financial_co_movement, diff_snapshots, evaluate_empirical_flags, extract_publisher_name,
+    fcf_cagr_5y, fcf_provenance, ttm_fcf_usd,
 };
 
 use super::{
-    AttentionDimension, CvcService, MarketContext, NarrativeDimension, SnapshotMetrics,
-    TICKER_DOSSIER_SCHEMA, TickerDossier, TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY,
-    UntrustedTextBlock, WatchlistScanRow, normalize_symbol,
+    AttentionDimension, CvcService, FilingTextDiffSummary, FundamentalContext, MarketContext,
+    NarrativeDimension, SnapshotMetrics, TICKER_DOSSIER_SCHEMA, TickerDossier, TickerSnapshot,
+    UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistScanRow, normalize_symbol,
 };
+
+/// Computes the three fundamental stat blocks shared by the dossier and the
+/// standalone `get_fundamental_forensics` reader.
+fn compute_fundamental_stats(
+    ev_usd: Option<f64>,
+    quote_rec: Option<&MarketQuoteRecord>,
+    q_rows: &[SecXbrlQuarterRecord],
+    issuer_class: IssuerClass,
+    cik: Option<&str>,
+    hy_oas_pct: Option<f64>,
+    ig_oas_pct: Option<f64>,
+) -> (ForensicsStats, MetricValue<ExpectationsStats>, CapitalStats) {
+    let forensics = compute_forensics(ForensicsInput {
+        rows: q_rows,
+        issuer: issuer_class,
+        cik,
+    });
+    let expectations = compute_expectations(
+        ev_usd,
+        ttm_fcf_usd(q_rows),
+        fcf_cagr_5y(q_rows),
+        issuer_class,
+        fcf_provenance(q_rows, cik),
+    );
+    let capital = compute_capital(CapitalInput {
+        quote: quote_rec,
+        rows: q_rows,
+        issuer: issuer_class,
+        cik,
+        hy_oas_pct,
+        ig_oas_pct,
+    });
+    (forensics, expectations, capital)
+}
+
+fn build_filing_diff_summaries(rows: Vec<FilingTextDiffRecord>) -> Vec<FilingTextDiffSummary> {
+    rows.into_iter()
+        .map(|r| FilingTextDiffSummary {
+            form: r.form,
+            period_key: r.period_key,
+            item_code: r.item_code,
+            filing_date: r.filing_date,
+            accession_no: r.accession_no,
+            prev_accession: r.prev_accession,
+            added_paragraphs: r.added_paragraphs,
+            removed_paragraphs: r.removed_paragraphs,
+            jaccard_churn: r.jaccard_churn,
+            risk_keywords: r.risk_keywords,
+            excerpt: r.excerpt,
+            extraction_confidence: r.extraction_confidence,
+        })
+        .collect()
+}
 
 impl CvcService {
     pub async fn analyze_ticker(
@@ -112,6 +167,70 @@ impl CvcService {
             baseline_snapshot_date: Some(baseline_snapshot_date),
             diff: Some(diff),
         })
+    }
+
+    /// Read-only fundamental forensics reader (DB only, no network): XBRL accounting
+    /// forensics, reverse-DCF expectations, capital deployment, and filing text diffs.
+    pub async fn get_fundamental_forensics(&self, raw_symbol: &str) -> Result<FundamentalContext> {
+        let symbol = normalize_symbol(raw_symbol)?;
+        let ticker = self
+            .db
+            .get_ticker(&symbol)
+            .await?
+            .ok_or_else(|| {
+                CvcError::InvalidArg(format!(
+                    "unknown ticker '{symbol}'; add it to the watchlist first"
+                ))
+            })?;
+        let q_rows = self.db.get_sec_xbrl_quarters(&ticker.symbol, 32).await?;
+        let quote_rec = self.db.get_market_quote(&ticker.symbol).await?;
+        let val_cache = self.db.get_company_valuation(&ticker.symbol).await?;
+        let valuation = compute_valuation_stats(quote_rec.as_ref(), val_cache.as_ref(), &q_rows);
+        let issuer_class = self
+            .db
+            .get_issuer_class(&ticker.symbol)
+            .await?
+            .and_then(|label| IssuerClass::from_label(&label))
+            .unwrap_or_default();
+        let (hy_oas_pct, ig_oas_pct) = self.latest_credit_spreads().await?;
+        let (forensics, expectations, capital) = compute_fundamental_stats(
+            valuation.enterprise_value_usd,
+            quote_rec.as_ref(),
+            &q_rows,
+            issuer_class,
+            ticker.cik.as_deref(),
+            hy_oas_pct,
+            ig_oas_pct,
+        );
+        let diff_rows = self.db.list_filing_text_diffs(&ticker.symbol, 6).await?;
+        Ok(FundamentalContext {
+            issuer_class,
+            forensics,
+            expectations,
+            capital,
+            filing_text_diffs: build_filing_diff_summaries(diff_rows),
+        })
+    }
+
+    /// Latest cached FRED credit spreads feeding refinancing stress tiers.
+    async fn latest_credit_spreads(&self) -> Result<(Option<f64>, Option<f64>)> {
+        let since = (Utc::now() - Duration::days(400)).format("%Y-%m-%d").to_string();
+        let latest = |rows: Vec<crate::db::repo::MacroSeriesObservationRecord>| {
+            rows.last().map(|r| r.value)
+        };
+        let hy = self
+            .db
+            .get_macro_series_observations("BAMLH0A0HYM2", &since)
+            .await
+            .map(latest)
+            .unwrap_or(None);
+        let ig = self
+            .db
+            .get_macro_series_observations("BAMLC0A0CM", &since)
+            .await
+            .map(latest)
+            .unwrap_or(None);
+        Ok((hy, ig))
     }
 
     pub async fn get_watchlist_diff(&self, since: Option<&str>) -> Result<Vec<SnapshotDiffReport>> {
@@ -295,10 +414,27 @@ impl CvcService {
         };
         let eps_revisions = compute_eps_revision_stats(&snaps, target_period.as_deref());
 
-        let q_rows = self.db.get_sec_xbrl_quarters(&ticker.symbol, 25).await?;
+        let q_rows = self.db.get_sec_xbrl_quarters(&ticker.symbol, 32).await?;
         let val_cache = self.db.get_company_valuation(&ticker.symbol).await?;
         let sec_fundamentals = compute_sec_fundamentals_stats(&q_rows);
         let valuation = compute_valuation_stats(quote_rec.as_ref(), val_cache.as_ref(), &q_rows);
+
+        let issuer_class = self
+            .db
+            .get_issuer_class(&ticker.symbol)
+            .await?
+            .and_then(|label| IssuerClass::from_label(&label))
+            .unwrap_or_default();
+        let (hy_oas_pct, ig_oas_pct) = self.latest_credit_spreads().await?;
+        let (forensics, expectations, capital) = compute_fundamental_stats(
+            valuation.enterprise_value_usd,
+            quote_rec.as_ref(),
+            &q_rows,
+            issuer_class,
+            ticker.cik.as_deref(),
+            hy_oas_pct,
+            ig_oas_pct,
+        );
 
         let raw_filings = self
             .db
@@ -379,6 +515,7 @@ impl CvcService {
             retail_chatter: Some(&retail_chatter),
             valuation: Some(&valuation),
             eps_revisions: Some(&eps_revisions),
+            forensics: Some(&forensics),
         });
 
         Ok(ComputedTickerState {
@@ -396,6 +533,10 @@ impl CvcService {
             earnings,
             sec_fundamentals,
             recent_filings,
+            issuer_class,
+            forensics,
+            expectations,
+            capital,
             empirical_flags,
         })
     }
@@ -529,6 +670,15 @@ impl CvcService {
             headlines: headlines_table,
         };
 
+        let diff_rows = self.db.list_filing_text_diffs(&ticker.symbol, 6).await?;
+        let fundamental_context = FundamentalContext {
+            issuer_class: st.issuer_class,
+            forensics: st.forensics,
+            expectations: st.expectations,
+            capital: st.capital,
+            filing_text_diffs: build_filing_diff_summaries(diff_rows),
+        };
+
         Ok(TickerDossier {
             schema: TICKER_DOSSIER_SCHEMA.to_string(),
             symbol: ticker.symbol.clone(),
@@ -555,6 +705,7 @@ impl CvcService {
                 sec_fundamentals: st.sec_fundamentals,
                 recent_filings: st.recent_filings,
             },
+            fundamental_context,
             source_errors: errors,
             untrusted_text,
         })
@@ -999,6 +1150,10 @@ struct ComputedTickerState {
     earnings: EarningsStats,
     sec_fundamentals: SecFundamentalsStats,
     recent_filings: RecentFilingsStats,
+    issuer_class: IssuerClass,
+    forensics: ForensicsStats,
+    expectations: MetricValue<ExpectationsStats>,
+    capital: CapitalStats,
     empirical_flags: Vec<String>,
 }
 

@@ -9,12 +9,13 @@ use crate::error::SourceErrorRecord;
 use crate::sources::fred::FredSeriesSpec;
 use crate::sources::polymarket::PredictionMarketCandidate;
 use crate::stats::{
-    AnalystRatingStats, CftcCotStats, CompactTable, CopperGoldMetric, CrossVenueMacroMarket,
-    EarningsStats, EpsRevisionStats, FinraShortStats, ImpliedFedMeetingPath, InsiderStats,
-    MacroCatalystDate, MacroDiffWindow, MacroHistoricalDiff, MacroNewsVelocityStats,
-    MacroRegimeSynthesis, MarketQuoteStats, MetricStatus, NewsVelocityStats,
-    PredictionMarketsStats, RecentFilingsStats, RetailChatterStats, SecFundamentalsStats,
-    SnapshotDiff, ValuationStats, WikiStats, YieldCurveState, empirical_percentile, round4,
+    AnalystRatingStats, CftcCotStats, CapitalStats, CompactTable, CopperGoldMetric,
+    CrossVenueMacroMarket, EarningsStats, EpsRevisionStats, ExpectationsStats, FinraShortStats,
+    ForensicsStats, ImpliedFedMeetingPath, InsiderStats, IssuerClass, MacroCatalystDate,
+    MacroDiffWindow, MacroHistoricalDiff, MacroNewsVelocityStats, MacroRegimeSynthesis,
+    MarketQuoteStats, MetricStatus, MetricValue, NewsVelocityStats, PredictionMarketsStats,
+    RecentFilingsStats, RetailChatterStats, SecFundamentalsStats, SnapshotDiff, ValuationStats,
+    WikiStats, YieldCurveState, empirical_percentile, round4,
 };
 
 pub const TICKER_DOSSIER_SCHEMA: &str = "cvc.ticker_dossier";
@@ -174,12 +175,70 @@ pub struct TickerDossier {
         description = "Priced-in expectations, market quote, valuation, SEC XBRL actuals, and material filings."
     )]
     pub market_context: MarketContext,
+    #[schemars(
+        description = "Dimension 7: Fundamental forensics — accounting quality (SBC/FCF, dilution, accruals, Piotroski, Beneish, ROIC), reverse-DCF implied growth, capital deployment, and filing text diffs."
+    )]
+    pub fundamental_context: FundamentalContext,
     #[schemars(description = "Non-fatal upstream source errors encountered during sync.")]
     pub source_errors: Vec<SourceErrorRecord>,
     #[schemars(
         description = "ALWAYS LAST: Clearly labeled untrusted external text (headlines H1..), HTML and inline URLs stripped from text, deduplicated, with separate optional source URLs."
     )]
     pub untrusted_text: UntrustedTextBlock,
+}
+
+/// Compact projection of one `edgar_filing_text_diffs` row for dossier/MCP consumers.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Section-level YoY filing text diff (10-K/DEF 14A), proxy excerpt, or new-priority 8-K item event."
+)]
+pub struct FilingTextDiffSummary {
+    #[schemars(description = "Filing form: 10-K, DEF 14A, or 8-K.")]
+    pub form: String,
+    #[schemars(description = "Period key (FYyyyy) or the 8-K filing date for item events.")]
+    pub period_key: String,
+    #[schemars(description = "Section or 8-K item code (e.g. risk_factors, mda, 2.02).")]
+    pub item_code: String,
+    #[schemars(description = "ISO filing date of the newer document.")]
+    pub filing_date: String,
+    #[schemars(description = "SEC accession number of the newer document.")]
+    pub accession_no: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "SEC accession number of the prior-year document (YoY diffs only).")]
+    pub prev_accession: Option<String>,
+    #[schemars(description = "Added paragraph count versus the prior filing.")]
+    pub added_paragraphs: i64,
+    #[schemars(description = "Removed paragraph count versus the prior filing.")]
+    pub removed_paragraphs: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Jaccard churn: 1 - |intersection| / |union| of section paragraphs.")]
+    pub jaccard_churn: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Risk keywords present in newly added paragraphs.")]
+    pub risk_keywords: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Sanitized excerpt of the first added paragraph or proxy section.")]
+    pub excerpt: Option<String>,
+    #[schemars(description = "Extraction confidence: full, or items_only for 8-K item events.")]
+    pub extraction_confidence: String,
+}
+
+/// Dimension: accounting forensics, reverse-DCF expectations, capital deployment, and filing text diffs.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Fundamental forensics: XBRL accounting-quality forensics (SBC/FCF, dilution, accruals, Piotroski, Beneish, ROIC), reverse-DCF implied growth, capital deployment waterfall/buyback efficiency/refinancing stress, and YoY filing text diffs."
+)]
+pub struct FundamentalContext {
+    #[schemars(description = "Issuer class derived from SEC SIC codes: general_corporate, bank_or_insurer, or reit.")]
+    pub issuer_class: IssuerClass,
+    #[schemars(description = "Accounting forensics and value-trap defense metrics.")]
+    pub forensics: ForensicsStats,
+    #[schemars(description = "Reverse DCF expectations profile; typed NotApplicable for banks/insurers/REITs.")]
+    pub expectations: MetricValue<ExpectationsStats>,
+    #[schemars(description = "Capital deployment waterfall, buyback efficiency, and refinancing stress.")]
+    pub capital: CapitalStats,
+    #[schemars(description = "Most recent filing text diffs and 8-K priority-item events (newest first).")]
+    pub filing_text_diffs: Vec<FilingTextDiffSummary>,
 }
 
 pub const TICKER_SNAPSHOT_SCHEMA_VERSION: i64 = 1;

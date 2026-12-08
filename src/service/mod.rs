@@ -17,10 +17,11 @@ pub use markets::{
     rank_and_dedupe_candidates_by,
 };
 pub use models::{
-    AttentionDimension, EvidenceItem, FredSeriesSummary, MacroRegimeOptions, MacroRegimeReport,
-    MacroSection, MarketContext, NarrativeDimension, SnapshotMetrics, SyncStatusReport,
-    TICKER_DOSSIER_SCHEMA, TickerDossier, TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY,
-    UntrustedTextBlock, WatchlistScanRow, summarize_fred_series,
+    AttentionDimension, EvidenceItem, FilingTextDiffSummary, FredSeriesSummary,
+    FundamentalContext, MacroRegimeOptions, MacroRegimeReport, MacroSection, MarketContext,
+    NarrativeDimension, SnapshotMetrics, SyncStatusReport, TICKER_DOSSIER_SCHEMA, TickerDossier,
+    TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistScanRow,
+    summarize_fred_series,
 };
 
 #[derive(Clone)]
