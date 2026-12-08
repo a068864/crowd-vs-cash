@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::Value;
 
 use crate::cli_format::{
-    capitalize_first, fmt_filing_type, fmt_market_ref_resolved, id_tail, join_present, plural,
+    capitalize_first, fmt_filing_type, fmt_market_ref_resolved, join_present, plural,
 };
 use crate::cli_style::{
     Theme, format_wrapped_detail, pad_left, pad_right, visible_width, wrap_plain_text,
@@ -2015,7 +2015,7 @@ pub(crate) fn render_markets(
         writeln!(
             out,
             "     {}",
-            theme.muted(&format!("Contract ID: {}", id_tail(&m.external_id)))
+            theme.muted(&format!("Contract ID: {}", m.external_id))
         )
         .unwrap();
         append_url_line(&mut out, "   ", m.url.as_deref(), show_urls, theme);
@@ -4715,8 +4715,8 @@ mod tests {
         assert!(output.contains("Kalshi"));
         assert!(!output.contains("cvc link "));
         assert!(!output.contains("Link a market"));
-        assert!(output.contains("Contract ID: …ract-1"));
-        assert!(output.contains("Contract ID: …AGI-26"));
+        assert!(output.contains("Contract ID: contract-1"));
+        assert!(output.contains("Contract ID: OAIAGI-26"));
     }
 
     #[test]
