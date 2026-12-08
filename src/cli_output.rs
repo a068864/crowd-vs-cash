@@ -595,7 +595,6 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             d.attention.retail_chatter.status,
             d.short_volume.status,
             d.insiders.status,
-            d.prediction_markets.status,
         ],
         &d.source_errors,
         theme,
@@ -3302,7 +3301,7 @@ fn render_prediction_markets(
             );
         }
     } else {
-        writeln!(out, "  {}", theme.muted("No linked market.")).unwrap();
+        writeln!(out, "  {}", theme.muted("No linked contracts.")).unwrap();
         if let Some(reason) = pm.reason.as_deref()
             && !reason.starts_with("no prediction markets linked")
         {
@@ -3833,7 +3832,7 @@ fn human_reason(reason: &str) -> String {
     if lower.contains("finnhub") && lower.contains("not configured") {
         "Finnhub is not configured. Add FINNHUB_API_KEY to ~/.crowd-vs-cash/.env.".to_string()
     } else if reason.starts_with("no prediction markets linked") {
-        "No linked market. Use cvc search-markets, then cvc link.".to_string()
+        "No linked contracts. Use cvc search-markets, then cvc link.".to_string()
     } else {
         capitalize_first(&reason.replace('_', " "))
     }
