@@ -6,7 +6,8 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::Value;
 
 use crate::cli_format::{
-    capitalize_first, fmt_filing_type, fmt_market_ref_resolved, join_present, plural,
+    capitalize_first, fmt_cot_market_name, fmt_filing_type, fmt_market_ref_resolved, join_present,
+    plural, sanitize_market_title,
 };
 use crate::cli_style::{
     Theme, format_wrapped_detail, pad_left, pad_right, visible_width, wrap_plain_text,
@@ -2313,6 +2314,10 @@ pub(crate) fn render_macro_with_options(
     theme: &Theme,
 ) -> String {
     let mut out = String::new();
+    // Decorative leading blank line is TTY-only; piped output starts clean.
+    if theme.is_tty() {
+        writeln!(out).unwrap();
+    }
     writeln!(out, "{}", theme.header("US MACRO DASHBOARD")).unwrap();
     writeln!(
         out,
@@ -2329,9 +2334,7 @@ pub(crate) fn render_macro_with_options(
         || !r.synthesis.divergence_flags.is_empty()
     {
         writeln!(out, "\n{}", theme.header("REGIME & DIVERGENCE BANNER")).unwrap();
-        for line in &r.synthesis.banner_lines {
-            append_wrapped_bullet(&mut out, "  • ", "    ", line, theme);
-        }
+        append_macro_banner(&mut out, &r.synthesis.banner_lines, theme);
         if compact || section == Some(MacroSection::Flags) {
             if !r.synthesis.extreme_flags.is_empty() {
                 writeln!(
@@ -2473,12 +2476,12 @@ pub(crate) fn render_macro_with_options(
                 let hike_s = format!("{:.1}%", m.hike_prob_pct);
                 writeln!(
                     out,
-                    "    {}: Cut: {} | Hold: {} | Hike: {}  {}",
+                    "    {}   Cut {} · Hold {} · Hike {} ({})",
                     theme.symbol(&m.meeting),
                     style_fed_prob(m.cut_prob_pct, &cut_s, theme),
                     style_fed_prob(m.hold_prob_pct, &hold_s, theme),
                     style_fed_prob(m.hike_prob_pct, &hike_s, theme),
-                    theme.muted(&format!("({} contracts)", m.contract_count))
+                    theme.muted(&plural(m.contract_count, "contract", "contracts"))
                 )
                 .unwrap();
             }
@@ -2495,9 +2498,14 @@ pub(crate) fn render_macro_with_options(
                 }
                 writeln!(out, "\n  {}", theme.symbol(category)).unwrap();
                 for m in markets {
-                    append_wrapped_text(&mut out, "    ", "    ", &m.title, theme, |s| {
-                        theme.symbol(s)
-                    });
+                    append_wrapped_text(
+                        &mut out,
+                        "    ",
+                        "    ",
+                        &sanitize_market_title(&m.title),
+                        theme,
+                        |s| theme.symbol(s),
+                    );
                     let detail = if let Some(spread) = m.spread_pp {
                         let spread_s = format!("{spread:+.1} pp");
                         let spread_styled = if spread >= 5.0 {
@@ -2506,7 +2514,7 @@ pub(crate) fn render_macro_with_options(
                             theme.muted(&spread_s)
                         };
                         format!(
-                            "consensus YES {} ({spread_styled} · Polymarket {:.1}% / Kalshi {:.1}%) · volume {}",
+                            "Consensus YES {} · venue spread {spread_styled} · Polymarket {:.1}% / Kalshi {:.1}% · volume {}",
                             theme.symbol(&format!("{:.1}%", m.consensus_prob_pct)),
                             m.polymarket_prob_pct.unwrap_or(0.0),
                             m.kalshi_prob_pct.unwrap_or(0.0),
@@ -2557,9 +2565,14 @@ pub(crate) fn render_macro_with_options(
                 }
                 writeln!(out, "\n  {}", theme.symbol(category)).unwrap();
                 for m in markets {
-                    append_wrapped_text(&mut out, "    ", "    ", &m.title, theme, |s| {
-                        theme.symbol(s)
-                    });
+                    append_wrapped_text(
+                        &mut out,
+                        "    ",
+                        "    ",
+                        &sanitize_market_title(&m.title),
+                        theme,
+                        |s| theme.symbol(s),
+                    );
                     let detail = format!(
                         "{} · YES {} · volume {}",
                         theme.muted(human_venue(&m.venue)),
@@ -2574,14 +2587,13 @@ pub(crate) fn render_macro_with_options(
     }
 
     if show_cot {
-        writeln!(
-            out,
-            "\n{} {}",
-            theme.header("FUTURES POSITIONING · CFTC COT"),
-            theme.muted("(Legacy + TFF / Disaggregated)")
-        )
-        .unwrap();
         if r.cftc_macro_cot.is_empty() {
+            writeln!(
+                out,
+                "\n{}",
+                theme.header("FUTURES POSITIONING · CFTC COT (Legacy + TFF / Disaggregated)")
+            )
+            .unwrap();
             writeln!(
                 out,
                 "  {}",
@@ -2589,56 +2601,82 @@ pub(crate) fn render_macro_with_options(
             )
             .unwrap();
         } else {
+            // Hoist shared metadata: when every contract shares one report date
+            // and OK status with no caveats, say it once in the header instead
+            // of repeating `Report date: … · OK` under every row.
+            let first = &r.cftc_macro_cot[0];
+            let uniform = r
+                .cftc_macro_cot
+                .iter()
+                .all(|c| c.status == MetricStatus::Ok && c.as_of == first.as_of);
+            let header_meta = if uniform {
+                format!(
+                    " · As of {} [OK]",
+                    fmt_timestamp(first.as_of.as_deref().unwrap_or(""))
+                )
+            } else {
+                String::new()
+            };
+            writeln!(
+                out,
+                "\n{}{}",
+                theme.header("FUTURES POSITIONING · CFTC COT (Legacy + TFF / Disaggregated)"),
+                theme.muted(&header_meta)
+            )
+            .unwrap();
             let market_w = r
                 .cftc_macro_cot
                 .iter()
-                .map(|c| visible_width(&c.market_name))
+                .map(|c| visible_width(&fmt_cot_market_name(&c.market_name)))
                 .max()
                 .unwrap_or(20)
-                .clamp(20, 26);
+                .clamp(18, 24);
             let header = format!(
-                "{}  {}  {}  {}  {}  {}",
-                pad_right("Code", 8, |s| theme.muted(s)),
+                "  {}  {}  {}  {}  {}  {}",
                 pad_right("Market", market_w, |s| theme.muted(s)),
-                pad_left("Net position", 21, |s| theme.muted(s)),
-                pad_left("% OI", 9, |s| theme.muted(s)),
-                pad_left("4w change", 21, |s| theme.muted(s)),
+                pad_left("Net contracts", 13, |s| theme.muted(s)),
+                pad_left("% OI", 7, |s| theme.muted(s)),
+                pad_left("4w change", 12, |s| theme.muted(s)),
                 pad_left("52w percentile", 17, |s| theme.muted(s)),
+                pad_right("Code", 6, |s| theme.muted(s)),
             );
-            let total_w = 8 + 2 + market_w + 2 + 21 + 2 + 9 + 2 + 21 + 2 + 17;
+            let table_w = 2 + market_w + 2 + 13 + 2 + 7 + 2 + 12 + 2 + 17 + 2 + 6;
             writeln!(out, "{header}").unwrap();
-            writeln!(out, "{}", theme.divider(total_w)).unwrap();
+            writeln!(out, "  {}", theme.divider(table_w.saturating_sub(2))).unwrap();
 
-            for (idx, c) in r.cftc_macro_cot.iter().enumerate() {
-                if idx > 0 {
-                    writeln!(out).unwrap();
-                }
-                let net_str = fmt_opt_contracts(c.noncomm_net_contracts);
+            for c in &r.cftc_macro_cot {
+                let market = fmt_cot_market_name(&c.market_name);
+                let net_str = c
+                    .noncomm_net_contracts
+                    .map(|v| fmt_signed_f64_commas(v, 0))
+                    .unwrap_or_else(|| MISSING.to_string());
                 let oi_str = fmt_opt_signed_pct(c.noncomm_net_pct_oi);
-                let chg_str = fmt_opt_signed_contracts(c.noncomm_net_4w_change_contracts);
+                let chg_str = c
+                    .noncomm_net_4w_change_contracts
+                    .map(|v| fmt_signed_f64_commas(v, 0))
+                    .unwrap_or_else(|| MISSING.to_string());
                 let pctl_str = fmt_pctl_bar(c.percentile_52w);
 
-                let market_fit = visible_width(&c.market_name) <= market_w;
+                let market_fit = visible_width(&market) <= market_w;
                 let market_cell = if market_fit {
-                    pad_right(&c.market_name, market_w, |s| theme.symbol(s))
+                    pad_right(&market, market_w, |s| theme.symbol(s))
                 } else {
                     pad_right("", market_w, |s| theme.plain_text(s))
                 };
                 let row1 = format!(
-                    "{}  {}  {}  {}  {}  {}",
-                    pad_right(&c.contract_code, 8, |s| theme.muted(s)),
+                    "  {}  {}  {}  {}  {}  {}",
                     market_cell,
-                    pad_left(&net_str, 21, |s| style_missing_or_plain(
+                    pad_left(&net_str, 13, |s| style_missing_or_plain(
                         s,
                         c.noncomm_net_contracts.is_none(),
                         theme
                     )),
-                    pad_left(&oi_str, 9, |s| style_signed_change(
+                    pad_left(&oi_str, 7, |s| style_signed_change(
                         c.noncomm_net_pct_oi,
                         s,
                         theme
                     )),
-                    pad_left(&chg_str, 21, |s| style_signed_change(
+                    pad_left(&chg_str, 12, |s| style_signed_change(
                         c.noncomm_net_4w_change_contracts,
                         s,
                         theme
@@ -2648,15 +2686,11 @@ pub(crate) fn render_macro_with_options(
                         s,
                         theme
                     )),
+                    pad_right(&c.contract_code, 6, |s| theme.muted(s)),
                 );
                 writeln!(out, "{row1}").unwrap();
                 if !market_fit {
-                    writeln!(
-                        out,
-                        "{}",
-                        theme.detail_line(2, &theme.symbol(&c.market_name))
-                    )
-                    .unwrap();
+                    writeln!(out, "{}", theme.detail_line(2, &theme.symbol(&market))).unwrap();
                 }
 
                 if let (Some(fast_lbl), Some(slow_lbl), Some(fast_pct), Some(slow_pct)) = (
@@ -2681,30 +2715,21 @@ pub(crate) fn render_macro_with_options(
                     );
                     writeln!(out, "{}", theme.detail_line(2, &split_text)).unwrap();
                 }
-                if let Some(date) = &c.as_of {
-                    writeln!(
-                        out,
-                        "     {}",
-                        theme.muted(&format!(
-                            "Report date: {} · {}",
-                            fmt_timestamp(date),
-                            metric_status(c.status)
-                        ))
-                    )
-                    .unwrap();
+                if !uniform || c.as_of != first.as_of || c.status != MetricStatus::Ok {
+                    if let Some(date) = &c.as_of {
+                        writeln!(
+                            out,
+                            "     {}",
+                            theme.muted(&format!(
+                                "Report date: {} · {}",
+                                fmt_timestamp(date),
+                                metric_status(c.status)
+                            ))
+                        )
+                        .unwrap();
+                    }
                 }
                 append_reason(&mut out, c.reason.as_deref(), theme);
-            }
-            if let Some(cg) = &r.copper_gold {
-                writeln!(out).unwrap();
-                append_wrapped_text(
-                    &mut out,
-                    &format!("  {} ", theme.symbol("Copper/Gold (Growth vs. Fear):")),
-                    "    ",
-                    &cg.summary,
-                    theme,
-                    |s| theme.plain_text(s),
-                );
             }
         }
     }
@@ -2716,7 +2741,7 @@ pub(crate) fn render_macro_with_options(
             theme.header("MACRO INDICATORS (FRED + DERIVED)")
         )
         .unwrap();
-        if r.fred_macro.is_empty() {
+        if r.fred_macro.is_empty() && r.treasury_daily.is_empty() {
             writeln!(
                 out,
                 "  {}",
@@ -2724,7 +2749,14 @@ pub(crate) fn render_macro_with_options(
             )
             .unwrap();
         } else {
-            let ind_w = append_fred_table_header(&mut out, &r.fred_macro, theme);
+            // Daily Fiscal Data series share the MACRO INDICATORS table so
+            // weekly TGA and daily TGA compare in one grid instead of a
+            // second 5-column header for 2 rows.
+            let ind_w = append_fred_table_header(
+                &mut out,
+                r.fred_macro.iter().chain(r.treasury_daily.iter()),
+                theme,
+            );
             let mut category = "";
             for series in &r.fred_macro {
                 if series.category != category {
@@ -2751,46 +2783,16 @@ pub(crate) fn render_macro_with_options(
                     .unwrap();
                 }
             }
-        }
-        if !r.yield_curve_states.is_empty() {
-            writeln!(out, "\n  {}", theme.symbol("Yield Curve State (4w):")).unwrap();
-            for yc in &r.yield_curve_states {
-                let chg = yc
-                    .change_4w_pp
-                    .map(|v| format!(" ({:+.2} pp 4w)", v))
-                    .unwrap_or_default();
-                let inv = if yc.inverted {
-                    format!(" {}", theme.danger("[INVERTED]"))
-                } else {
-                    String::new()
-                };
-                let spread_str = format!("{:+.2}%", yc.latest_spread_pct);
-                let styled_spread = if yc.inverted {
-                    theme.danger(&spread_str)
-                } else {
-                    spread_str
-                };
+            if !r.treasury_daily.is_empty() {
                 writeln!(
                     out,
-                    "    {} {}{} · {}{inv}",
-                    pad_right(&yc.curve, 6, |s| theme.symbol(s)),
-                    styled_spread,
-                    theme.muted(&chg),
-                    yc.regime_label
+                    "\n  {}",
+                    theme.symbol("Liquidity — daily (Fiscal Data)")
                 )
                 .unwrap();
-            }
-        }
-        if !r.treasury_daily.is_empty() {
-            writeln!(
-                out,
-                "\n{}",
-                theme.header("DAILY TREASURY LIQUIDITY (FISCAL DATA)")
-            )
-            .unwrap();
-            let ind_w = append_fred_table_header(&mut out, &r.treasury_daily, theme);
-            for series in &r.treasury_daily {
-                append_fred_series_row(&mut out, series, ind_w, theme);
+                for series in &r.treasury_daily {
+                    append_fred_series_row(&mut out, series, ind_w, theme);
+                }
             }
         }
     }
@@ -2804,19 +2806,12 @@ pub(crate) fn render_macro_with_options(
                     .iter()
                     .take(4)
                     .map(|s| match s.ratio_to_30d_avg {
-                        Some(ratio) => format!("{}: {ratio:.1}x 30d avg", s.theme),
-                        None => format!("{}: {} stories (3d)", s.theme, s.clusters_3d),
+                        Some(ratio) => format!("{} {:.1}x 30d avg", s.theme, ratio),
+                        None => format!("{} {}", s.theme, s.clusters_3d),
                     })
                     .collect::<Vec<_>>()
                     .join(" · ");
-                append_wrapped_text(
-                    &mut out,
-                    &format!("  {} ", theme.warning("Narrative surges:")),
-                    "    ",
-                    &tags,
-                    theme,
-                    |s| theme.plain_text(s),
-                );
+                append_kv_wrapped(&mut out, "Narrative surges (3d)", &tags, 21, theme);
             } else if let Some(reason) = &nv.reason {
                 writeln!(
                     out,
@@ -2866,15 +2861,14 @@ pub(crate) fn render_macro_with_options(
     out
 }
 
-fn append_fred_table_header(
+fn append_fred_table_header<'a>(
     out: &mut String,
-    series: &[FredSeriesSummary],
+    series: impl Iterator<Item = &'a FredSeriesSummary>,
     theme: &Theme,
 ) -> usize {
     const FRED_FIXED_COLS: usize = 2 + 2 + 11 + 2 + 11 + 2 + 14 + 2 + 17;
     let max_ind_w = theme.max_width().saturating_sub(FRED_FIXED_COLS);
     let ind_w = series
-        .iter()
         .map(|s| visible_width(&format!("{} ({})", s.label, s.unit)))
         .filter(|&w| w <= max_ind_w)
         .max()
@@ -2946,31 +2940,70 @@ fn append_catalysts_footer(
         return;
     }
     writeln!(out, "\n{}", theme.header("UPCOMING MACRO CATALYSTS")).unwrap();
-    let items: Vec<String> = catalysts
+    // Aligned 3-column list: event, ISO date, days-away (estimated sources
+    // keep their suffix). Days within a week stay warning-styled.
+    let event_w = catalysts
         .iter()
-        .map(|c| {
-            let est = if c.source == "estimated_schedule" {
-                " (estimated)"
-            } else {
-                ""
-            };
-            let day = if c.days_away == 1 { "day" } else { "days" };
-            let item = format!(
-                "{} · {} · {} {}{est}",
-                c.event,
-                fmt_timestamp(&c.date),
-                c.days_away,
-                day
-            );
-            if c.days_away <= 7 {
-                theme.warning(&item)
-            } else {
-                item
-            }
-        })
-        .collect();
-    for line in wrap_styled_items(&items, "  |  ", "  ", "  ", theme.max_width()) {
-        writeln!(out, "{line}").unwrap();
+        .map(|c| visible_width(&c.event))
+        .max()
+        .unwrap_or(4)
+        .max(4)
+        + 3;
+    for c in catalysts {
+        let est = if c.source == "estimated_schedule" {
+            " (estimated)"
+        } else {
+            ""
+        };
+        let day = if c.days_away == 1 { "day" } else { "days" };
+        let row = format!(
+            "  {}{} {:>4} {day}{est}",
+            pad_right(&c.event, event_w, |s| theme.plain_text(s)),
+            fmt_timestamp(&c.date),
+            c.days_away,
+        );
+        if c.days_away <= 7 {
+            writeln!(out, "{}", theme.warning(&row)).unwrap();
+        } else {
+            writeln!(out, "{row}").unwrap();
+        }
+    }
+}
+
+/// Renders `Key: value` banner strings as an aligned fixed-width KV block
+/// (matching KEY SIGNALS in `cvc analyze`) with clean hanging wraps, so no
+/// line reads as a ragged bullet with a double colon.
+fn append_macro_banner(out: &mut String, lines: &[String], theme: &Theme) {
+    let key_w = lines
+        .iter()
+        .map(|l| l.split_once(": ").map_or(0, |(k, _)| visible_width(k)))
+        .max()
+        .unwrap_or(10)
+        .clamp(8, 22);
+    for line in lines {
+        let (key, value) = line.split_once(": ").unwrap_or(("", line.as_str()));
+        append_kv_wrapped(out, key, value, key_w, theme);
+    }
+}
+
+/// One aligned `key  value` row at indent 2, values hanging-wrapped.
+fn append_kv_wrapped(out: &mut String, key: &str, value: &str, key_w: usize, theme: &Theme) {
+    let indent = 2 + key_w + 2;
+    let first_w = theme.max_width().saturating_sub(indent);
+    for (idx, part) in wrap_plain_text(value, first_w, first_w).iter().enumerate() {
+        if idx == 0 {
+            let padded = pad_right(key, key_w, |s| theme.muted(s));
+            writeln!(out, "  {padded}  {}", theme.plain_text(part)).unwrap();
+        } else {
+            writeln!(
+                out,
+                "{:indent$}{}",
+                "",
+                theme.plain_text(part),
+                indent = indent
+            )
+            .unwrap();
+        }
     }
 }
 
@@ -4099,13 +4132,6 @@ fn fmt_compact_usd(value: f64) -> String {
     format!("${:.2}{suffix}", value / divisor).replace("$-", "-$")
 }
 
-fn fmt_opt_contracts(value: Option<f64>) -> String {
-    value
-        .filter(|v| v.is_finite())
-        .map(|v| format!("{} contracts", fmt_i64(v.round() as i64)))
-        .unwrap_or_else(|| MISSING.to_string())
-}
-
 fn fmt_opt_signed_contracts(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
@@ -4979,6 +5005,7 @@ mod tests {
                 banner_lines: vec![
                     "Extremes: COT E-MINI S&P 500 crowded long (96th pctl)".into(),
                     "Divergence: Narrative vs. labor".into(),
+                    "Growth vs. Fear: Copper +11.1% OI vs. Gold +44.4% OI (spread -33.3 pp; fear favored)".into(),
                 ],
             },
             implied_fed_path: vec![ImpliedFedMeetingPath {
@@ -5082,9 +5109,11 @@ mod tests {
 
         let theme = Theme::plain();
         let full = render_macro_with_options(&report, false, None, false, &theme);
+        // Copper/Gold lives only in the aligned banner now; no table footer.
+        assert!(!full.contains("Copper/Gold (Growth vs. Fear):"));
         assert!(
-            full.contains("Copper/Gold (Growth vs. Fear):"),
-            "copper/gold footer rendered"
+            full.contains("Growth vs. Fear  Copper +11.1% OI vs. Gold +44.4% OI"),
+            "banner carries the copper/gold signal as aligned KV: {full}"
         );
         for line in full.lines() {
             assert!(
@@ -5094,18 +5123,18 @@ mod tests {
         }
         let colored = render_macro_with_options(&report, false, None, false, &Theme::colored());
         assert!(
-            colored.contains("Copper/Gold (Growth vs. Fear):\x1b[0m Copper net"),
-            "copper/gold summary should remain unstyled plain text"
+            colored.contains("\x1b[0m  Copper +11.1% OI"),
+            "copper/gold summary should remain unstyled plain text after the muted key"
         );
         assert!(full.contains("REGIME & DIVERGENCE BANNER"));
         assert!(full.contains("HISTORICAL DIFF · trailing 7d"));
-        assert!(full.contains("Jun 2026: Cut: 65.0% | Hold: 30.0% | Hike: 5.0%"));
+        assert!(full.contains("Jun 2026   Cut 65.0% · Hold 30.0% · Hike 5.0% (3 contracts)"));
         assert!(full.contains("+4.5 pp"));
-        assert!(full.contains("+61,257 contracts"));
+        assert!(full.contains("+61,257"));
         assert!(full.contains("-10,000"));
         assert!(full.contains("[██████████]  96%"));
         assert!(full.contains("UPCOMING MACRO CATALYSTS"));
-        assert!(full.contains("FOMC · 2026-12-09 · 3 days (estimated)"));
+        assert!(full.contains("FOMC   2026-12-09    3 days (estimated)"));
 
         let compact = render_macro_with_options(&report, false, None, true, &Theme::plain());
         assert!(compact.contains("REGIME & DIVERGENCE BANNER"));
@@ -5596,6 +5625,110 @@ mod tests {
     }
 
     #[test]
+    fn macro_cot_hoists_metadata_and_signs_nets_while_folding_treasury_daily() {
+        use crate::stats::{CftcCotStats, MacroRegimeSynthesis};
+
+        let mk_row = |code: &str, name: &str, net: f64, date: &str| CftcCotStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some(date.into()),
+            contract_code: code.into(),
+            market_name: name.into(),
+            open_interest_contracts: Some(2_000_000.0),
+            noncomm_long_contracts: Some(300_000.0),
+            noncomm_short_contracts: Some(200_000.0),
+            noncomm_net_contracts: Some(net),
+            noncomm_net_pct_oi: Some(5.0),
+            noncomm_net_4w_change_contracts: Some(61_257.0),
+            percentile_52w: Some(50.0),
+            sample_weeks: 52,
+            report_type: None,
+            fast_money_label: None,
+            slow_money_label: None,
+            fast_money_net_contracts: None,
+            fast_money_net_pct_oi: None,
+            fast_money_percentile_52w: None,
+            slow_money_net_contracts: None,
+            slow_money_net_pct_oi: None,
+            slow_money_percentile_52w: None,
+            fast_vs_slow_divergence_pp: None,
+        };
+
+        // Uniform report date + OK status: metadata is hoisted to the header.
+        let mut report = MacroRegimeReport {
+            as_of_utc: "2026-12-08T07:22:00Z".into(),
+            synthesis: MacroRegimeSynthesis::default(),
+            implied_fed_path: vec![],
+            cross_venue_markets: vec![],
+            polymarket_macro: vec![],
+            kalshi_macro: vec![],
+            cftc_macro_cot: vec![
+                mk_row("13874A", "E-MINI S&P 500", 100_000.0, "2026-12-01"),
+                mk_row("085692", "COPPER- #1", -32_650.0, "2026-12-01"),
+            ],
+            fred_macro: vec![],
+            treasury_daily: vec![FredSeriesSummary {
+                series_id: "TGA".into(),
+                label: "Daily TGA Balance".into(),
+                category: "Liquidity".into(),
+                unit: "USD bn".into(),
+                observation_date: "2026-12-08".into(),
+                latest_value: 800.0,
+                change_4w: Some(50.0),
+                change_13w: None,
+                percentile_52w: Some(70.0),
+            }],
+            yield_curve_states: vec![],
+            copper_gold: None,
+            macro_news_velocity: None,
+            historical_diff: None,
+            upcoming_catalysts: vec![],
+            trust_boundary: String::new(),
+            macro_headlines: vec![],
+            source_errors: vec![],
+            optional_enhancers_inactive: vec![],
+        };
+        let theme = Theme::plain();
+
+        let cot = render_macro_with_options(&report, false, Some(MacroSection::Cot), false, &theme);
+        assert!(
+            cot.contains("As of 2026-12-01 [OK]"),
+            "hoisted metadata in header: {cot}"
+        );
+        assert!(!cot.contains("Report date:"), "no per-row repetition");
+        assert!(cot.contains("Net contracts"), "unit lives in the header");
+        assert!(cot.contains("+100,000"), "positive nets carry +: {cot}");
+        assert!(cot.contains("-32,650"));
+        assert!(cot.contains("E-Mini S&P 500"), "clean market name");
+        assert!(cot.contains("Copper"));
+        assert!(!cot.contains("E-MINI S&P 500"));
+
+        // Differing report dates fall back to per-row notes.
+        report.cftc_macro_cot[1].as_of = Some("2026-11-24".into());
+        let cot_mixed =
+            render_macro_with_options(&report, false, Some(MacroSection::Cot), false, &theme);
+        assert!(
+            !cot_mixed.contains("As of 2026-12-01 [OK]"),
+            "no hoist when dates differ"
+        );
+        assert!(cot_mixed.contains("Report date: 2026-12-01"));
+        assert!(cot_mixed.contains("Report date: 2026-11-24"));
+
+        // Daily Fiscal Data series fold into the MACRO INDICATORS table.
+        let fred =
+            render_macro_with_options(&report, false, Some(MacroSection::Fred), false, &theme);
+        assert!(
+            fred.contains("Liquidity — daily (Fiscal Data)"),
+            "folded: {fred}"
+        );
+        assert!(!fred.contains("DAILY TREASURY LIQUIDITY"));
+        assert!(
+            !fred.contains("Yield Curve State"),
+            "curve state lives in the banner (with the 4w change)"
+        );
+    }
+
+    #[test]
     fn macro_cot_aligns_million_contract_rows_and_wraps_long_banner() {
         use crate::stats::{CftcCotStats, MacroRegimeSynthesis};
 
@@ -5605,7 +5738,7 @@ mod tests {
                 extreme_flags: vec![],
                 divergence_flags: vec![],
                 banner_lines: vec![
-                    "Extremes: US High Yield OAS: 96th 52w pctl (latest 3.48 %); US IG Corporate OAS: 94th 52w pctl (latest 0.93 %); 10Y-2Y Treasury Spread: 2nd 52w pctl (latest 0.22 %) (+7 more)".into(),
+                    "Extremes: US High Yield OAS: 96th 52w pctl (latest 3.48%); US IG Corporate OAS: 94th 52w pctl (latest 0.93 %); 10Y-2Y Treasury Spread: 2nd 52w pctl (latest 0.22 %) (+7 more)".into(),
                 ],
             },
             implied_fed_path: vec![],
@@ -5691,6 +5824,7 @@ mod tests {
                 visible_width(line)
             );
         }
+        let debug_lines: Vec<String> = colored.lines().map(|l| l.to_string()).collect();
         let cot_widths: Vec<usize> = colored
             .lines()
             .filter(|l| l.contains("Code") || l.contains("13874A") || l.contains("042601"))
@@ -5699,7 +5833,7 @@ mod tests {
         assert_eq!(cot_widths.len(), 3);
         assert!(
             cot_widths.windows(2).all(|w| w[0] == w[1]),
-            "COT rows misaligned: {cot_widths:?}"
+            "COT rows misaligned: {cot_widths:?} debug: {debug_lines:#?}"
         );
     }
 
@@ -5765,7 +5899,7 @@ mod tests {
             },
         ];
         let mut fred_out = String::new();
-        let ind_w = append_fred_table_header(&mut fred_out, &fred_series, &theme);
+        let ind_w = append_fred_table_header(&mut fred_out, fred_series.iter(), &theme);
         for s in &fred_series {
             append_fred_series_row(&mut fred_out, s, ind_w, &theme);
         }
@@ -5788,7 +5922,7 @@ mod tests {
         let narrow_theme = Theme::colored().with_max_width(80);
         let mut narrow_fred_out = String::new();
         let narrow_ind_w =
-            append_fred_table_header(&mut narrow_fred_out, &fred_series, &narrow_theme);
+            append_fred_table_header(&mut narrow_fred_out, fred_series.iter(), &narrow_theme);
         assert_eq!(narrow_ind_w, 17);
         for s in &fred_series {
             append_fred_series_row(&mut narrow_fred_out, s, narrow_ind_w, &narrow_theme);
