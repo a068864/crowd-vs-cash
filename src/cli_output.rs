@@ -1184,11 +1184,12 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
         kv_line(out, "  ", 20, "Implied-realized", &styled, theme);
     }
     if let MetricValue::Computed { value: v, .. } = &fc.capital.refinancing {
+        let tier = capitalize_first(&v.tier);
         let styled = match v.tier.as_str() {
-            "comfortable" => theme.positive(&v.tier),
-            "elevated" => theme.warning(&v.tier),
-            "stressed" => theme.danger(&v.tier),
-            other => other.to_string(),
+            "comfortable" => theme.positive(&tier),
+            "elevated" => theme.warning(&tier),
+            "stressed" => theme.danger(&tier),
+            _ => tier.clone(),
         };
         kv_line(out, "  ", 20, "Refinancing", &styled, theme);
     }
@@ -1204,7 +1205,7 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
             diff.added_paragraphs, diff.removed_paragraphs
         );
         if let Some(kw) = diff.risk_keywords.as_deref() {
-            summary.push_str(&format!(" [{kw}]"));
+            summary.push_str(&format!(" [{}]", capitalize_first(kw)));
         }
         let styled = if diff.risk_keywords.is_some() {
             theme.warning(&summary)
@@ -1222,27 +1223,27 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
 /// 20-char kv_line label column and never loses its separator.
 fn diff_item_short_label(item_code: &str) -> &str {
     match item_code {
-        "risk_factors" => "risk factors",
-        "legal_proceedings" => "legal",
+        "risk_factors" => "Risk factors",
+        "legal_proceedings" => "Legal",
         "mda" => "MD&A",
-        "liquidity" => "liquidity",
-        "critical_accounting" => "critical acctg",
-        "executive_comp" => "exec comp",
-        "say_on_pay" => "say on pay",
-        "golden_parachutes" => "parachute",
-        "clawback" => "clawback",
-        "related_party" => "related",
-        "4.02" => "non-reliance",
-        "1.03" => "bankruptcy",
-        "1.05" => "cyber incident",
-        "5.02" => "officer change",
-        "2.02" => "earnings release",
-        "1.01" => "material agrmt",
-        "1.02" => "agrm terminated",
-        "2.01" => "acquisition",
-        "2.05" => "exit costs",
-        "2.06" => "impairment",
-        "8.01" => "other events",
+        "liquidity" => "Liquidity",
+        "critical_accounting" => "Critical acctg",
+        "executive_comp" => "Exec comp",
+        "say_on_pay" => "Say on pay",
+        "golden_parachutes" => "Parachute",
+        "clawback" => "Clawback",
+        "related_party" => "Related",
+        "4.02" => "Non-reliance",
+        "1.03" => "Bankruptcy",
+        "1.05" => "Cyber incident",
+        "5.02" => "Officer change",
+        "2.02" => "Earnings release",
+        "1.01" => "Material agrmt",
+        "1.02" => "Agrm terminated",
+        "2.01" => "Acquisition",
+        "2.05" => "Exit costs",
+        "2.06" => "Impairment",
+        "8.01" => "Other events",
         other => other,
     }
 }
