@@ -318,7 +318,10 @@ pub fn parse_form4_xml_strict(
                 Some(p) if p.is_finite() && p > 0.0 => p,
                 _ => continue,
             },
-            _ => tx.price.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+            _ => tx
+                .price
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0),
         };
 
         let has_negated_fn = tx

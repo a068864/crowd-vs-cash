@@ -609,36 +609,32 @@ pub async fn fetch_market_quote(
     external_id: &str,
     force_refresh: bool,
 ) -> Result<MarketQuote> {
-    let (token_id, meta_prob, volume_usd, mut spread, market_url, market_title) =
-        if external_id.len() > 20 && external_id.chars().all(|c| c.is_ascii_digit()) {
-            let url = format!(
-                "{GAMMA_BASE}/markets?clob_token_ids={}",
-                urlencoding::encode(external_id)
-            );
-            let cache_key = format!("poly:gamma_tok:{external_id}");
-            match resolve_gamma_market_by_url(
-                clients,
-                db,
-                &cache_key,
-                &url,
-                external_id,
-                force_refresh,
-            )
+    let (token_id, meta_prob, volume_usd, mut spread, market_url, market_title) = if external_id
+        .len()
+        > 20
+        && external_id.chars().all(|c| c.is_ascii_digit())
+    {
+        let url = format!(
+            "{GAMMA_BASE}/markets?clob_token_ids={}",
+            urlencoding::encode(external_id)
+        );
+        let cache_key = format!("poly:gamma_tok:{external_id}");
+        match resolve_gamma_market_by_url(clients, db, &cache_key, &url, external_id, force_refresh)
             .await
-            {
-                Ok(((_, prob, vol, sp), url, title)) => {
-                    (external_id.to_string(), prob, vol, sp, url, title)
-                }
-                Err(e) => {
-                    tracing::warn!(external_id, error = %e, "Polymarket Gamma metadata lookup failed for CLOB token");
-                    (external_id.to_string(), None, None, None, None, None)
-                }
+        {
+            Ok(((_, prob, vol, sp), url, title)) => {
+                (external_id.to_string(), prob, vol, sp, url, title)
             }
-        } else {
-            let ((token_id, prob, vol, spread), url, title) =
-                resolve_gamma_market(clients, db, external_id, force_refresh).await?;
-            (token_id, prob, vol, spread, url, title)
-        };
+            Err(e) => {
+                tracing::warn!(external_id, error = %e, "Polymarket Gamma metadata lookup failed for CLOB token");
+                (external_id.to_string(), None, None, None, None, None)
+            }
+        }
+    } else {
+        let ((token_id, prob, vol, spread), url, title) =
+            resolve_gamma_market(clients, db, external_id, force_refresh).await?;
+        (token_id, prob, vol, spread, url, title)
+    };
 
     // Fetch live CLOB buy/midpoint price if we have a token_id
     let mut yes_prob = meta_prob;
@@ -1119,7 +1115,10 @@ mod delta_tests {
             url.as_deref(),
             Some("https://polymarket.com/event/canonical-event")
         );
-        assert_eq!(title.as_deref(), Some("Will Anthropic announce bankruptcy?"));
+        assert_eq!(
+            title.as_deref(),
+            Some("Will Anthropic announce bankruptcy?")
+        );
 
         let (_, fallback_url, fallback_title) =
             parse_gamma_market_metadata(r#"{"slug":"market-slug"}"#, "test").unwrap();

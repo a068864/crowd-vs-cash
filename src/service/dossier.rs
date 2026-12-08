@@ -3,24 +3,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
 use serde_json::json;
 
-use crate::db::repo::{FilingTextDiffRecord, MarketQuoteRecord, SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord};
+use crate::db::repo::{
+    FilingTextDiffRecord, MarketQuoteRecord, SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord,
+};
 use crate::error::{CvcError, Result, SourceErrorRecord};
 use crate::sources::{clean_snippet, headline_matches_ticker};
 use crate::stats::{
     AnalystRatingStats, CapitalInput, CapitalStats, CompactTable, EarningsStats,
     EmpiricalFlagInputs, EpsRevisionStats, ExpectationsStats, FinraShortStats, ForensicsInput,
     ForensicsStats, InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats, MetricStatus,
-    MetricValue, NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats,
-    RetailChatterStats, STORY_CLUSTER_CONTAINMENT_THRESHOLD, STORY_CLUSTER_JACCARD_THRESHOLD,
-    STORY_CLUSTER_MIN_TOKENS, STORY_CLUSTER_WINDOW_SECS, SecFundamentalsStats, SnapshotDiff,
-    SnapshotDiffReport, SnapshotDiffStatus, ValuationStats, WikiStats, apply_insider_sync_meta,
+    MetricValue, NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats, RetailChatterStats,
+    STORY_CLUSTER_CONTAINMENT_THRESHOLD, STORY_CLUSTER_JACCARD_THRESHOLD, STORY_CLUSTER_MIN_TOKENS,
+    STORY_CLUSTER_WINDOW_SECS, SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport,
+    SnapshotDiffStatus, ValuationStats, WikiStats, apply_insider_sync_meta,
     apply_wiki_spike_filter, compute_analyst_rating_stats, compute_capital, compute_earnings_stats,
-    compute_eps_revision_stats, compute_expectations, compute_finra_short_stats,
-    compute_forensics, compute_insider_stats, compute_news_velocity_stats,
-    compute_prediction_markets_stats, compute_quote_stats, compute_retail_chatter_stats,
-    compute_sec_fundamentals_stats, compute_valuation_stats, compute_wiki_stats,
-    detect_financial_co_movement, diff_snapshots, evaluate_empirical_flags, extract_publisher_name,
-    fcf_cagr_5y, fcf_provenance, ttm_fcf_usd,
+    compute_eps_revision_stats, compute_expectations, compute_finra_short_stats, compute_forensics,
+    compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
+    compute_quote_stats, compute_retail_chatter_stats, compute_sec_fundamentals_stats,
+    compute_valuation_stats, compute_wiki_stats, detect_financial_co_movement, diff_snapshots,
+    evaluate_empirical_flags, extract_publisher_name, fcf_cagr_5y, fcf_provenance, ttm_fcf_usd,
 };
 
 use super::{
@@ -173,15 +174,11 @@ impl CvcService {
     /// forensics, reverse-DCF expectations, capital deployment, and filing text diffs.
     pub async fn get_fundamental_forensics(&self, raw_symbol: &str) -> Result<FundamentalContext> {
         let symbol = normalize_symbol(raw_symbol)?;
-        let ticker = self
-            .db
-            .get_ticker(&symbol)
-            .await?
-            .ok_or_else(|| {
-                CvcError::InvalidArg(format!(
-                    "unknown ticker '{symbol}'; add it to the watchlist first"
-                ))
-            })?;
+        let ticker = self.db.get_ticker(&symbol).await?.ok_or_else(|| {
+            CvcError::InvalidArg(format!(
+                "unknown ticker '{symbol}'; add it to the watchlist first"
+            ))
+        })?;
         let q_rows = self.db.get_sec_xbrl_quarters(&ticker.symbol, 32).await?;
         let quote_rec = self.db.get_market_quote(&ticker.symbol).await?;
         let val_cache = self.db.get_company_valuation(&ticker.symbol).await?;
@@ -214,10 +211,11 @@ impl CvcService {
 
     /// Latest cached FRED credit spreads feeding refinancing stress tiers.
     async fn latest_credit_spreads(&self) -> Result<(Option<f64>, Option<f64>)> {
-        let since = (Utc::now() - Duration::days(400)).format("%Y-%m-%d").to_string();
-        let latest = |rows: Vec<crate::db::repo::MacroSeriesObservationRecord>| {
-            rows.last().map(|r| r.value)
-        };
+        let since = (Utc::now() - Duration::days(400))
+            .format("%Y-%m-%d")
+            .to_string();
+        let latest =
+            |rows: Vec<crate::db::repo::MacroSeriesObservationRecord>| rows.last().map(|r| r.value);
         let hy = self
             .db
             .get_macro_series_observations("BAMLH0A0HYM2", &since)

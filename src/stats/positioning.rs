@@ -726,10 +726,7 @@ fn summarize_exercise_financed_sells(corp_txs: &[&InsiderTxRecord]) -> f64 {
         return 0.0;
     }
     let mut total = 0.0;
-    for t in corp_txs
-        .iter()
-        .filter(|t| t.tx_code == "S" && !t.is_10b5_1)
-    {
+    for t in corp_txs.iter().filter(|t| t.tx_code == "S" && !t.is_10b5_1) {
         let Ok(d) = NaiveDate::parse_from_str(t.trade_date.trim(), "%Y-%m-%d") else {
             continue;
         };

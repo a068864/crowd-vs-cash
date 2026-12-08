@@ -537,6 +537,16 @@ impl CvcService {
         Ok((link, stats, errors))
     }
 
+    pub async fn unlink_prediction_market(
+        &self,
+        raw_symbol: &str,
+        contract_id: &str,
+    ) -> Result<Option<EventLinkRecord>> {
+        let symbol = normalize_symbol(raw_symbol)?;
+        let contract_id = validate_contract_id(contract_id)?;
+        self.db.deactivate_event_link(&symbol, contract_id).await
+    }
+
     async fn resolve_contract_quote(
         &self,
         contract_id: &str,

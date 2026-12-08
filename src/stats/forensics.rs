@@ -25,21 +25,21 @@ const NOPAT_PROXY_NOTE: &str = "nopat proxy = operating income (pre-tax); cash t
     description = "Forensic fundamental engine output for one issuer; each metric is a typed MetricValue."
 )]
 pub struct ForensicsStats {
-#[schemars(description = "Issuer class derived from SEC SIC codes.")]
+    #[schemars(description = "Issuer class derived from SEC SIC codes.")]
     pub issuer_class: IssuerClass,
-#[schemars(description = "TTM SBC-adjusted free-cash-flow profile.")]
+    #[schemars(description = "TTM SBC-adjusted free-cash-flow profile.")]
     pub sbc_fcf: MetricValue<SbcFcfProfile>,
-#[schemars(description = "Dilution profile: share CAGR and net share change.")]
+    #[schemars(description = "Dilution profile: share CAGR and net share change.")]
     pub dilution: MetricValue<DilutionProfile>,
-#[schemars(description = "Sloan accrual ratio profile.")]
+    #[schemars(description = "Sloan accrual ratio profile.")]
     pub sloan_accruals: MetricValue<SloanProfile>,
-#[schemars(description = "Piotroski F-Score profile.")]
+    #[schemars(description = "Piotroski F-Score profile.")]
     pub piotroski: MetricValue<PiotroskiProfile>,
-#[schemars(description = "Beneish M-Score profile.")]
+    #[schemars(description = "Beneish M-Score profile.")]
     pub beneish: MetricValue<BeneishProfile>,
-#[schemars(description = "AR/inventory growth divergence versus revenue.")]
+    #[schemars(description = "AR/inventory growth divergence versus revenue.")]
     pub working_capital_divergence: MetricValue<WorkingCapitalDivergenceProfile>,
-#[schemars(description = "ROIC series and incremental returns profile.")]
+    #[schemars(description = "ROIC series and incremental returns profile.")]
     pub roic: MetricValue<RoicProfile>,
 }
 
@@ -48,21 +48,21 @@ pub struct ForensicsStats {
     description = "TTM cash flow quality: FCF = OCF - CapEx; SBC-adjusted FCF = OCF - CapEx - SBC."
 )]
 pub struct SbcFcfProfile {
-#[schemars(description = "TTM operating cash flow (USD).")]
+    #[schemars(description = "TTM operating cash flow (USD).")]
     pub ocf_ttm_usd: f64,
-#[schemars(description = "TTM capital expenditure, positive magnitude (USD).")]
+    #[schemars(description = "TTM capital expenditure, positive magnitude (USD).")]
     pub capex_ttm_usd: f64,
-#[schemars(description = "TTM share-based compensation expense (USD).")]
+    #[schemars(description = "TTM share-based compensation expense (USD).")]
     pub sbc_ttm_usd: f64,
-#[schemars(description = "TTM revenue (USD).")]
+    #[schemars(description = "TTM revenue (USD).")]
     pub revenue_ttm_usd: f64,
-#[schemars(description = "TTM free cash flow: OCF minus capex (USD).")]
+    #[schemars(description = "TTM free cash flow: OCF minus capex (USD).")]
     pub fcf_ttm_usd: f64,
-#[schemars(description = "TTM FCF minus SBC (USD).")]
+    #[schemars(description = "TTM FCF minus SBC (USD).")]
     pub sbc_adjusted_fcf_ttm_usd: f64,
-#[schemars(description = "SBC as a percent of OCF (0-100).")]
+    #[schemars(description = "SBC as a percent of OCF (0-100).")]
     pub sbc_pct_ocf: f64,
-#[schemars(description = "SBC as a percent of revenue (0-100).")]
+    #[schemars(description = "SBC as a percent of revenue (0-100).")]
     pub sbc_pct_revenue: f64,
 }
 
@@ -71,17 +71,17 @@ pub struct SbcFcfProfile {
     description = "True dilution: diluted share CAGR over 3y/5y (split-consistent), net share change vs. gross buyback spend."
 )]
 pub struct DilutionProfile {
-#[schemars(description = "3-year diluted-share CAGR (percent, 0-100), split-adjusted.")]
+    #[schemars(description = "3-year diluted-share CAGR (percent, 0-100), split-adjusted.")]
     pub diluted_share_cagr_3y_pct: Option<f64>,
-#[schemars(description = "5-year diluted-share CAGR (percent, 0-100), split-adjusted.")]
+    #[schemars(description = "5-year diluted-share CAGR (percent, 0-100), split-adjusted.")]
     pub diluted_share_cagr_5y_pct: Option<f64>,
-#[schemars(description = "Net share count change over 5 years (percent, 0-100).")]
+    #[schemars(description = "Net share count change over 5 years (percent, 0-100).")]
     pub net_share_change_5y_pct: Option<f64>,
-#[schemars(description = "Total buyback dollars spent over 5 years (USD).")]
+    #[schemars(description = "Total buyback dollars spent over 5 years (USD).")]
     pub gross_buybacks_5y_usd: Option<f64>,
-#[schemars(description = "Average dollars spent per share actually retired (USD).")]
+    #[schemars(description = "Average dollars spent per share actually retired (USD).")]
     pub net_cost_per_share_retired_usd: Option<f64>,
-#[schemars(description = "Whether the share series required split adjustment.")]
+    #[schemars(description = "Whether the share series required split adjustment.")]
     pub split_adjusted: bool,
 }
 
@@ -90,70 +90,74 @@ pub struct DilutionProfile {
     description = "Sloan accrual ratio = (Net Income - OCF) / Average Total Assets; high persistent values flag low earnings quality."
 )]
 pub struct SloanProfile {
-#[schemars(description = "Sloan accrual ratio (fraction).")]
+    #[schemars(description = "Sloan accrual ratio (fraction).")]
     pub ratio: f64,
-#[schemars(description = "Latest annual net income (USD).")]
+    #[schemars(description = "Latest annual net income (USD).")]
     pub net_income_usd: f64,
-#[schemars(description = "Latest annual operating cash flow (USD).")]
+    #[schemars(description = "Latest annual operating cash flow (USD).")]
     pub ocf_usd: f64,
-#[schemars(description = "Average total assets across the two annual periods (USD).")]
+    #[schemars(description = "Average total assets across the two annual periods (USD).")]
     pub avg_total_assets_usd: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
-#[schemars(description = "Piotroski F-Score boolean components (each None when its input is missing).")]
+#[schemars(
+    description = "Piotroski F-Score boolean components (each None when its input is missing)."
+)]
 pub struct PiotroskiComponents {
-#[schemars(description = "ROA positive in the latest year.")]
+    #[schemars(description = "ROA positive in the latest year.")]
     pub roa_positive: Option<bool>,
-#[schemars(description = "Operating cash flow positive in the latest year.")]
+    #[schemars(description = "Operating cash flow positive in the latest year.")]
     pub cfo_positive: Option<bool>,
-#[schemars(description = "ROA improved versus the prior year.")]
+    #[schemars(description = "ROA improved versus the prior year.")]
     pub roa_improving: Option<bool>,
-#[schemars(description = "OCF exceeds net income (earnings quality).")]
+    #[schemars(description = "OCF exceeds net income (earnings quality).")]
     pub accruals_quality: Option<bool>,
-#[schemars(description = "Long-term debt leverage decreased.")]
+    #[schemars(description = "Long-term debt leverage decreased.")]
     pub leverage_decreasing: Option<bool>,
-#[schemars(description = "Current ratio improved.")]
+    #[schemars(description = "Current ratio improved.")]
     pub liquidity_improving: Option<bool>,
-#[schemars(description = "Gross margin improved.")]
+    #[schemars(description = "Gross margin improved.")]
     pub margin_improving: Option<bool>,
-#[schemars(description = "Asset turnover improved.")]
+    #[schemars(description = "Asset turnover improved.")]
     pub turnover_improving: Option<bool>,
-#[schemars(description = "Diluted share count did not increase.")]
+    #[schemars(description = "Diluted share count did not increase.")]
     pub no_dilution: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(description = "Piotroski F-Score 0-9 with the full boolean breakdown preserved.")]
 pub struct PiotroskiProfile {
-#[schemars(description = "Boolean component breakdown.")]
+    #[schemars(description = "Boolean component breakdown.")]
     pub components: PiotroskiComponents,
-#[schemars(description = "Piotroski F-Score, 0-9.")]
+    #[schemars(description = "Piotroski F-Score, 0-9.")]
     pub score: i64,
-#[schemars(description = "Period end of the latest annual row.")]
+    #[schemars(description = "Period end of the latest annual row.")]
     pub latest_period_end: String,
-#[schemars(description = "Period end of the prior-year annual row.")]
+    #[schemars(description = "Period end of the prior-year annual row.")]
     pub prior_period_end: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
-#[schemars(description = "Beneish M-Score 8-variable components; each None when its input is missing.")]
+#[schemars(
+    description = "Beneish M-Score 8-variable components; each None when its input is missing."
+)]
 pub struct BeneishComponents {
-#[schemars(description = "Days sales in receivables index.")]
+    #[schemars(description = "Days sales in receivables index.")]
     pub dsri: Option<f64>,
-#[schemars(description = "Gross margin index.")]
+    #[schemars(description = "Gross margin index.")]
     pub gmi: Option<f64>,
-#[schemars(description = "Asset quality index.")]
+    #[schemars(description = "Asset quality index.")]
     pub aqi: Option<f64>,
-#[schemars(description = "Sales growth index.")]
+    #[schemars(description = "Sales growth index.")]
     pub sgi: Option<f64>,
-#[schemars(description = "Depreciation index.")]
+    #[schemars(description = "Depreciation index.")]
     pub depi: Option<f64>,
-#[schemars(description = "SGA expense index.")]
+    #[schemars(description = "SGA expense index.")]
     pub sgai: Option<f64>,
-#[schemars(description = "Leverage index.")]
+    #[schemars(description = "Leverage index.")]
     pub lvgi: Option<f64>,
-#[schemars(description = "Total accruals to total assets.")]
+    #[schemars(description = "Total accruals to total assets.")]
     pub tata: Option<f64>,
 }
 
@@ -162,11 +166,11 @@ pub struct BeneishComponents {
     description = "Beneish M-Score with component breakdown; m_score is None until all 8 components are available. M > -1.49 historically flags manipulation window."
 )]
 pub struct BeneishProfile {
-#[schemars(description = "8-variable component breakdown.")]
+    #[schemars(description = "8-variable component breakdown.")]
     pub components: BeneishComponents,
-#[schemars(description = "Beneish M-Score; None until all 8 components are available.")]
+    #[schemars(description = "Beneish M-Score; None until all 8 components are available.")]
     pub m_score: Option<f64>,
-#[schemars(description = "Names of components that could not be computed.")]
+    #[schemars(description = "Names of components that could not be computed.")]
     pub missing_components: Vec<String>,
 }
 
@@ -175,11 +179,11 @@ pub struct BeneishProfile {
     description = "Working-capital divergence: YoY growth spread of AR vs revenue and inventory vs revenue/COGS (pp)."
 )]
 pub struct WorkingCapitalDivergenceProfile {
-#[schemars(description = "YoY AR growth minus revenue growth (pp).")]
+    #[schemars(description = "YoY AR growth minus revenue growth (pp).")]
     pub ar_growth_minus_revenue_pp: f64,
-#[schemars(description = "YoY inventory growth minus revenue growth (pp).")]
+    #[schemars(description = "YoY inventory growth minus revenue growth (pp).")]
     pub inventory_growth_minus_revenue_pp: Option<f64>,
-#[schemars(description = "YoY inventory growth minus COGS growth (pp).")]
+    #[schemars(description = "YoY inventory growth minus COGS growth (pp).")]
     pub inventory_growth_minus_cogs_pp: Option<f64>,
 }
 
@@ -188,15 +192,15 @@ pub struct WorkingCapitalDivergenceProfile {
     description = "Capital efficiency: annual ROIC series (NOPAT proxy / invested capital), 5y median, and incremental ROIC over rolling 3y/5y windows."
 )]
 pub struct RoicProfile {
-#[schemars(description = "Annual (fiscal year, ROIC pct) series.")]
+    #[schemars(description = "Annual (fiscal year, ROIC pct) series.")]
     pub annual: Vec<(String, f64)>,
-#[schemars(description = "Median annual ROIC over 5 years (pct).")]
+    #[schemars(description = "Median annual ROIC over 5 years (pct).")]
     pub roic_5y_median_pct: Option<f64>,
-#[schemars(description = "Incremental ROIC over the trailing 3-year window (pct).")]
+    #[schemars(description = "Incremental ROIC over the trailing 3-year window (pct).")]
     pub roiic_3y_pct: Option<f64>,
-#[schemars(description = "Incremental ROIC over the trailing 5-year window (pct).")]
+    #[schemars(description = "Incremental ROIC over the trailing 5-year window (pct).")]
     pub roiic_5y_pct: Option<f64>,
-#[schemars(description = "Methodology note for the ROIC approximation.")]
+    #[schemars(description = "Methodology note for the ROIC approximation.")]
     pub note: String,
 }
 
@@ -219,23 +223,38 @@ struct FactMetaLite {
 const FIELD_TAGS: &[(&str, &str)] = &[
     ("revenue", "us-gaap:Revenues"),
     ("ocf", "us-gaap:NetCashProvidedByUsedInOperatingActivities"),
-    ("capex", "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment"),
+    (
+        "capex",
+        "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment",
+    ),
     ("sbc", "us-gaap:ShareBasedCompensation"),
     ("net_income", "us-gaap:NetIncomeLoss"),
     ("da", "us-gaap:DepreciationDepletionAndAmortization"),
     ("operating_income", "us-gaap:OperatingIncomeLoss"),
-    ("diluted_shares", "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding"),
+    (
+        "diluted_shares",
+        "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding",
+    ),
     ("total_assets", "us-gaap:Assets"),
     ("current_assets", "us-gaap:AssetsCurrent"),
     ("current_liabilities", "us-gaap:LiabilitiesCurrent"),
-    ("accounts_receivable", "us-gaap:AccountsReceivableNetCurrent"),
+    (
+        "accounts_receivable",
+        "us-gaap:AccountsReceivableNetCurrent",
+    ),
     ("inventory", "us-gaap:InventoryNet"),
     ("ppe_net", "us-gaap:PropertyPlantAndEquipmentNet"),
     ("goodwill_intangibles", "us-gaap:Goodwill"),
-    ("operating_lease_liability", "us-gaap:OperatingLeaseLiability"),
+    (
+        "operating_lease_liability",
+        "us-gaap:OperatingLeaseLiability",
+    ),
     ("total_liabilities", "us-gaap:Liabilities"),
     ("total_debt", "us-gaap:LongTermDebtNoncurrent"),
-    ("cash_st_inv", "us-gaap:CashCashEquivalentsAndShortTermInvestments"),
+    (
+        "cash_st_inv",
+        "us-gaap:CashCashEquivalentsAndShortTermInvestments",
+    ),
     ("cogs", "us-gaap:CostOfGoodsAndServicesSold"),
     ("sga", "us-gaap:SellingGeneralAndAdministrationExpense"),
     ("buybacks", "us-gaap:PaymentsForRepurchaseOfCommonStock"),
@@ -244,14 +263,25 @@ const FIELD_TAGS: &[(&str, &str)] = &[
     ("dividends_paid", "us-gaap:PaymentsOfDividendsCommonStock"),
     ("acquisitions", "us-gaap:PaymentsToAcquireBusinessesGross"),
     ("debt_repayment", "us-gaap:RepaymentsOfLongTermDebt"),
-    ("debt_issuance", "us-gaap:ProceedsFromIssuanceOfLongTermDebt"),
-    ("cash_change", "us-gaap:NetIncreaseDecreaseInCashCashEquivalentsAndRestrictedCash"),
+    (
+        "debt_issuance",
+        "us-gaap:ProceedsFromIssuanceOfLongTermDebt",
+    ),
+    (
+        "cash_change",
+        "us-gaap:NetIncreaseDecreaseInCashCashEquivalentsAndRestrictedCash",
+    ),
 ];
 
 fn missing_tags(fields: &[&str]) -> Vec<String> {
     fields
         .iter()
-        .filter_map(|f| FIELD_TAGS.iter().find(|(k, _)| k == f).map(|(_, t)| (*t).to_string()))
+        .filter_map(|f| {
+            FIELD_TAGS
+                .iter()
+                .find(|(k, _)| k == f)
+                .map(|(_, t)| (*t).to_string())
+        })
         .collect()
 }
 
@@ -267,10 +297,8 @@ pub(crate) fn unavailable_fields<T>(fields: &[&str]) -> MetricValue<T> {
 pub fn ttm_fcf_usd(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
     let fq = quarterly_rows(rows);
     let (ocf, capex) = if fq.is_empty() {
-        let mut fy_rows: Vec<&SecXbrlQuarterRecord> = rows
-            .iter()
-            .filter(|r| r.fiscal_period == "FY")
-            .collect();
+        let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
+            rows.iter().filter(|r| r.fiscal_period == "FY").collect();
         fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
         let f = fy(&fy_rows, 0)?;
         (f.ocf_usd, f.capex_usd)
@@ -288,10 +316,8 @@ pub fn ttm_fcf_usd(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
 /// fiscal years, rounded to 4 decimals; `None` when either endpoint is missing or
 /// not strictly positive (CAGR is undefined for negative bases).
 pub fn fcf_cagr_5y(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
-    let mut fy_rows: Vec<&SecXbrlQuarterRecord> = rows
-        .iter()
-        .filter(|r| r.fiscal_period == "FY")
-        .collect();
+    let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
+        rows.iter().filter(|r| r.fiscal_period == "FY").collect();
     fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
     let fcf = |r: &SecXbrlQuarterRecord| {
         let v = r.ocf_usd? - r.capex_usd?;
@@ -315,10 +341,8 @@ pub fn fcf_provenance(rows: &[SecXbrlQuarterRecord], cik: Option<&str>) -> Optio
     let rec = match fq.last() {
         Some(l) => *l,
         None => {
-            let mut fy_rows: Vec<&SecXbrlQuarterRecord> = rows
-                .iter()
-                .filter(|r| r.fiscal_period == "FY")
-                .collect();
+            let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
+                rows.iter().filter(|r| r.fiscal_period == "FY").collect();
             fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
             fy(&fy_rows, 0)?
         }
@@ -351,10 +375,8 @@ pub fn compute_forensics(input: ForensicsInput) -> ForensicsStats {
 /// trailing window: the first-to-last quarter-end span must cover three quarters
 /// (240..=300 days; a calendar 4-quarter set spans ~273 days).
 pub(crate) fn quarterly_rows(rows: &[SecXbrlQuarterRecord]) -> Vec<&SecXbrlQuarterRecord> {
-    let mut fq: Vec<&SecXbrlQuarterRecord> = rows
-        .iter()
-        .filter(|r| r.fiscal_period != "FY")
-        .collect();
+    let mut fq: Vec<&SecXbrlQuarterRecord> =
+        rows.iter().filter(|r| r.fiscal_period != "FY").collect();
     fq.sort_by(|a, b| a.period_end.cmp(&b.period_end));
     let n = fq.len();
     let window_ok = n >= 4
@@ -374,7 +396,11 @@ pub(crate) fn fy<'a>(
     back: usize,
 ) -> Option<&'a SecXbrlQuarterRecord> {
     let n = fy_rows.len();
-    if n > back { Some(fy_rows[n - 1 - back]) } else { None }
+    if n > back {
+        Some(fy_rows[n - 1 - back])
+    } else {
+        None
+    }
 }
 
 pub(crate) fn opt(v: Option<f64>) -> bool {
@@ -502,7 +528,10 @@ fn finish_sbc_fcf(
     }
 }
 
-fn compute_dilution(fy_rows: &[&SecXbrlQuarterRecord], cik: Option<&str>) -> MetricValue<DilutionProfile> {
+fn compute_dilution(
+    fy_rows: &[&SecXbrlQuarterRecord],
+    cik: Option<&str>,
+) -> MetricValue<DilutionProfile> {
     let counts: Vec<f64> = fy_rows
         .iter()
         .map(|r| r.diluted_shares)
@@ -568,7 +597,11 @@ fn compute_dilution(fy_rows: &[&SecXbrlQuarterRecord], cik: Option<&str>) -> Met
     }
 }
 
-fn compute_sloan(fy_rows: &[&SecXbrlQuarterRecord], issuer: IssuerClass, cik: Option<&str>) -> MetricValue<SloanProfile> {
+fn compute_sloan(
+    fy_rows: &[&SecXbrlQuarterRecord],
+    issuer: IssuerClass,
+    cik: Option<&str>,
+) -> MetricValue<SloanProfile> {
     if issuer != IssuerClass::GeneralCorporate {
         return MetricValue::not_applicable(issuer, "Sloan accruals");
     }
@@ -578,12 +611,19 @@ fn compute_sloan(fy_rows: &[&SecXbrlQuarterRecord], issuer: IssuerClass, cik: Op
     let Some(prev) = fy(fy_rows, 1) else {
         return unavailable_fields(&["total_assets"]);
     };
-    let (ni, ocf, ta, ta_prev) = (latest.net_income_usd, latest.ocf_usd, latest.total_assets_usd, prev.total_assets_usd);
+    let (ni, ocf, ta, ta_prev) = (
+        latest.net_income_usd,
+        latest.ocf_usd,
+        latest.total_assets_usd,
+        prev.total_assets_usd,
+    );
     let missing: Vec<&str> = [
         ni.is_none_or(|v| !v.is_finite()).then_some("net_income"),
         ocf.is_none_or(|v| !v.is_finite()).then_some("ocf"),
         ta.is_none_or(|v| !v.is_finite()).then_some("total_assets"),
-        ta_prev.is_none_or(|v| !v.is_finite()).then_some("total_assets"),
+        ta_prev
+            .is_none_or(|v| !v.is_finite())
+            .then_some("total_assets"),
     ]
     .into_iter()
     .flatten()
@@ -629,10 +669,11 @@ fn compute_piotroski(
         },
         _ => None,
     };
-    let current_ratio = |r: &SecXbrlQuarterRecord| match (r.current_assets_usd, r.current_liabilities_usd) {
-        (Some(ca), Some(cl)) if cl.is_finite() && cl.abs() > 1.0 => Some(ca / cl),
-        _ => None,
-    };
+    let current_ratio =
+        |r: &SecXbrlQuarterRecord| match (r.current_assets_usd, r.current_liabilities_usd) {
+            (Some(ca), Some(cl)) if cl.is_finite() && cl.abs() > 1.0 => Some(ca / cl),
+            _ => None,
+        };
     let gross_margin = |r: &SecXbrlQuarterRecord| match (r.revenue_usd, r.cogs_usd) {
         (Some(rev), Some(cogs)) if rev.is_finite() && rev.abs() > 1.0 => Some((rev - cogs) / rev),
         _ => None,
@@ -676,7 +717,13 @@ fn compute_piotroski(
     .filter(|v| v.is_some())
     .count();
     if available < 6 {
-        return unavailable_fields(&["net_income", "ocf", "total_assets", "cogs", "diluted_shares"]);
+        return unavailable_fields(&[
+            "net_income",
+            "ocf",
+            "total_assets",
+            "cogs",
+            "diluted_shares",
+        ]);
     }
     let score = [
         components.roa_positive,
@@ -699,11 +746,25 @@ fn compute_piotroski(
             latest_period_end: t.period_end.clone(),
             prior_period_end: p.period_end.clone(),
         },
-        provenance: provenance(t, &["net_income", "ocf", "total_assets", "cogs", "diluted_shares"], cik),
+        provenance: provenance(
+            t,
+            &[
+                "net_income",
+                "ocf",
+                "total_assets",
+                "cogs",
+                "diluted_shares",
+            ],
+            cik,
+        ),
     }
 }
 
-fn compute_beneish(fy_rows: &[&SecXbrlQuarterRecord], issuer: IssuerClass, cik: Option<&str>) -> MetricValue<BeneishProfile> {
+fn compute_beneish(
+    fy_rows: &[&SecXbrlQuarterRecord],
+    issuer: IssuerClass,
+    cik: Option<&str>,
+) -> MetricValue<BeneishProfile> {
     if issuer != IssuerClass::GeneralCorporate {
         return MetricValue::not_applicable(issuer, "Beneish M-Score");
     }
@@ -719,7 +780,11 @@ fn compute_beneish(fy_rows: &[&SecXbrlQuarterRecord], issuer: IssuerClass, cik: 
         (Some(rev), Some(cogs)) if rev.is_finite() && rev.abs() > 1.0 => Some((rev - cogs) / rev),
         _ => None,
     };
-    let soft_assets = |r: &SecXbrlQuarterRecord| match (r.total_assets_usd, r.current_assets_usd, r.ppe_net_usd) {
+    let soft_assets = |r: &SecXbrlQuarterRecord| match (
+        r.total_assets_usd,
+        r.current_assets_usd,
+        r.ppe_net_usd,
+    ) {
         (Some(ta), Some(ca), Some(ppe)) if ta.is_finite() && ta.abs() > 1.0 => {
             Some(1.0 - (ca + ppe) / ta)
         }
@@ -739,7 +804,9 @@ fn compute_beneish(fy_rows: &[&SecXbrlQuarterRecord], issuer: IssuerClass, cik: 
         _ => None,
     };
     let tata = |r: &SecXbrlQuarterRecord| match (r.net_income_usd, r.ocf_usd, r.total_assets_usd) {
-        (Some(ni), Some(ocf), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some((ni - ocf) / ta),
+        (Some(ni), Some(ocf), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => {
+            Some((ni - ocf) / ta)
+        }
         _ => None,
     };
     let mut missing: Vec<String> = Vec::new();
@@ -793,7 +860,8 @@ fn compute_beneish(fy_rows: &[&SecXbrlQuarterRecord], issuer: IssuerClass, cik: 
     let m_score = if present == 8 {
         let c = &components;
         Some(round4(
-            -4.84 + 0.920 * c.dsri.unwrap()
+            -4.84
+                + 0.920 * c.dsri.unwrap()
                 + 0.528 * c.gmi.unwrap()
                 + 0.404 * c.aqi.unwrap()
                 + 0.892 * c.sgi.unwrap()
@@ -813,7 +881,17 @@ fn compute_beneish(fy_rows: &[&SecXbrlQuarterRecord], issuer: IssuerClass, cik: 
         },
         provenance: provenance(
             t,
-            &["accounts_receivable", "revenue", "total_assets", "cogs", "sga", "da", "ppe_net", "net_income", "ocf"],
+            &[
+                "accounts_receivable",
+                "revenue",
+                "total_assets",
+                "cogs",
+                "sga",
+                "da",
+                "ppe_net",
+                "net_income",
+                "ocf",
+            ],
             cik,
         ),
     }
@@ -831,7 +909,9 @@ fn compute_wc_divergence(
         return unavailable_fields(&["accounts_receivable", "revenue"]);
     };
     let growth = |now: Option<f64>, prior: Option<f64>| match (now, prior) {
-        (Some(n), Some(pr)) if pr.is_finite() && pr > 0.0 && n.is_finite() => Some((n - pr) / pr * 100.0),
+        (Some(n), Some(pr)) if pr.is_finite() && pr > 0.0 && n.is_finite() => {
+            Some((n - pr) / pr * 100.0)
+        }
         _ => None,
     };
     let ar_g = growth(t.accounts_receivable_usd, p.accounts_receivable_usd);
@@ -850,11 +930,19 @@ fn compute_wc_divergence(
             inventory_growth_minus_revenue_pp: inv_g.map(|g| round2(g - rev_g)),
             inventory_growth_minus_cogs_pp: inv_g.zip(cogs_g).map(|(g, cg)| round2(g - cg)),
         },
-        provenance: provenance(t, &["accounts_receivable", "inventory", "revenue", "cogs"], cik),
+        provenance: provenance(
+            t,
+            &["accounts_receivable", "inventory", "revenue", "cogs"],
+            cik,
+        ),
     }
 }
 
-fn compute_roic(fy_rows: &[&SecXbrlQuarterRecord], issuer: IssuerClass, cik: Option<&str>) -> MetricValue<RoicProfile> {
+fn compute_roic(
+    fy_rows: &[&SecXbrlQuarterRecord],
+    issuer: IssuerClass,
+    cik: Option<&str>,
+) -> MetricValue<RoicProfile> {
     if issuer != IssuerClass::GeneralCorporate {
         return MetricValue::not_applicable(issuer, "ROIC");
     }
@@ -877,12 +965,7 @@ fn compute_roic(fy_rows: &[&SecXbrlQuarterRecord], issuer: IssuerClass, cik: Opt
     if annual.len() < 2 {
         return unavailable_fields(&["operating_income", "equity", "total_debt"]);
     }
-    let last5: Vec<f64> = annual
-        .iter()
-        .rev()
-        .take(5)
-        .map(|(_, v)| *v)
-        .collect();
+    let last5: Vec<f64> = annual.iter().rev().take(5).map(|(_, v)| *v).collect();
     let roic_5y_median = median(&last5).map(round2);
     let roiic = |back: usize| -> Option<f64> {
         let n = fy_rows.len();
@@ -909,9 +992,19 @@ fn compute_roic(fy_rows: &[&SecXbrlQuarterRecord], issuer: IssuerClass, cik: Opt
             roiic_5y_pct: roiic(5),
             note: NOPAT_PROXY_NOTE.to_string(),
         },
-        provenance: fy_rows
-            .last()
-            .and_then(|r| provenance(r, &["operating_income", "equity", "total_debt", "cash_st_inv", "operating_lease_liability"], cik)),
+        provenance: fy_rows.last().and_then(|r| {
+            provenance(
+                r,
+                &[
+                    "operating_income",
+                    "equity",
+                    "total_debt",
+                    "cash_st_inv",
+                    "operating_lease_liability",
+                ],
+                cik,
+            )
+        }),
     }
 }
 
@@ -1013,7 +1106,10 @@ mod tests {
             cik: None,
         });
         assert!(matches!(stats.sbc_fcf, MetricValue::NotApplicable { .. }));
-        assert!(matches!(stats.sloan_accruals, MetricValue::NotApplicable { .. }));
+        assert!(matches!(
+            stats.sloan_accruals,
+            MetricValue::NotApplicable { .. }
+        ));
         assert!(matches!(stats.piotroski, MetricValue::NotApplicable { .. }));
         assert!(matches!(stats.beneish, MetricValue::NotApplicable { .. }));
         assert!(matches!(stats.roic, MetricValue::NotApplicable { .. }));
@@ -1096,28 +1192,41 @@ mod tests {
         zero_ocf.sbc_usd = Some(5.0);
         zero_ocf.revenue_usd = Some(100.0);
         assert!(matches!(
-            compute_sbc_fcf(&[&zero_ocf], &[], IssuerClass::GeneralCorporate, Some("0000320193")),
+            compute_sbc_fcf(
+                &[&zero_ocf],
+                &[],
+                IssuerClass::GeneralCorporate,
+                Some("0000320193")
+            ),
             MetricValue::Unavailable { .. }
         ));
 
         let prov_json = r#"{"ocf":{"accession_no":"0000320193-25-000001","form":"10-Q","filed":"2025-11-01","concept":"us-gaap:NetCashProvidedByUsedInOperatingActivities"}}"#;
-        let q_rows: Vec<SecXbrlQuarterRecord> = ["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, pe)| {
-                let mut r = rec(pe, &format!("Q{}", i + 1));
-                r.ocf_usd = Some(50.0);
-                r.capex_usd = Some(10.0);
-                r.sbc_usd = Some(15.0);
-                r.revenue_usd = Some(100.0);
-                r.fact_provenance_json = Some(prov_json.into());
-                r
-            })
-            .collect();
+        let q_rows: Vec<SecXbrlQuarterRecord> =
+            ["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, pe)| {
+                    let mut r = rec(pe, &format!("Q{}", i + 1));
+                    r.ocf_usd = Some(50.0);
+                    r.capex_usd = Some(10.0);
+                    r.sbc_usd = Some(15.0);
+                    r.revenue_usd = Some(100.0);
+                    r.fact_provenance_json = Some(prov_json.into());
+                    r
+                })
+                .collect();
         let fq: Vec<&SecXbrlQuarterRecord> = q_rows.iter().collect();
         match compute_sbc_fcf(&[], &fq, IssuerClass::GeneralCorporate, Some("0000320193")) {
-            MetricValue::Computed { provenance: Some(p), .. } => {
-                assert!(p.edgar_url.contains("320193"), "missing edgar_url: {:?}", p.edgar_url);
+            MetricValue::Computed {
+                provenance: Some(p),
+                ..
+            } => {
+                assert!(
+                    p.edgar_url.contains("320193"),
+                    "missing edgar_url: {:?}",
+                    p.edgar_url
+                );
             }
             other => panic!("expected Computed with provenance, got {other:?}"),
         }
@@ -1137,7 +1246,11 @@ mod tests {
             r.ppe_net_usd = Some(500.0);
             rows.push(r);
         }
-        let stats = compute_beneish(&rows.iter().collect::<Vec<_>>(), IssuerClass::GeneralCorporate, None);
+        let stats = compute_beneish(
+            &rows.iter().collect::<Vec<_>>(),
+            IssuerClass::GeneralCorporate,
+            None,
+        );
         match stats {
             MetricValue::Computed { value, .. } => {
                 assert!(value.m_score.is_none());
@@ -1158,9 +1271,16 @@ mod tests {
             r#"{"net_income":{"accession_no":"0001","form":"10-K","filed":"2024-02-10","concept":"us-gaap:NetIncomeLoss"},"ocf":{"accession_no":"0001","form":"10-K","filed":"2024-02-10","concept":"us-gaap:NetCashProvidedByUsedInOperatingActivities"},"total_assets":{"accession_no":"0001","form":"10-K","filed":"2024-02-10","concept":"us-gaap:Assets"}}"#.into(),
         );
         let rows = [r.clone(), r];
-        let stats = compute_sloan(&rows.iter().collect::<Vec<_>>(), IssuerClass::GeneralCorporate, Some("0000320193"));
+        let stats = compute_sloan(
+            &rows.iter().collect::<Vec<_>>(),
+            IssuerClass::GeneralCorporate,
+            Some("0000320193"),
+        );
         match stats {
-            MetricValue::Computed { provenance: Some(p), .. } => {
+            MetricValue::Computed {
+                provenance: Some(p),
+                ..
+            } => {
                 assert_eq!(p.accession_no, "0001");
                 assert_eq!(p.xbrl_tags.len(), 3);
                 assert!(p.edgar_url.contains("320193"));

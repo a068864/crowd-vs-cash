@@ -13,7 +13,7 @@ use crate::db::repo::{
 use crate::error::{CvcError, Result};
 use crate::sources::{FetchSpec, SourceClients, clean_snippet, evidence_id, parse_source_json};
 use crate::stats::{
-    ANNUAL_REPORT_SECTIONS, PROXY_SECTIONS, FilingText, compute_filing_text_diffs,
+    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, compute_filing_text_diffs,
     new_priority_8k_items,
 };
 
@@ -25,10 +25,11 @@ use super::filings::{
 use super::form4::{dedup_form4_transactions, normalize_cik_10, parse_form4_xml_strict};
 use super::xbrl::parse_xbrl_company_facts_json;
 use super::{
-    FilingIndexEntry, MAX_8K_SUMMARIES_PER_SYNC, MAX_EX99_1_SLICE_BYTES, MAX_FILING_TEXT_DOCS_PER_SYNC,
-    MAX_FORM4_XML_FETCHES, MAX_ISSUER_FORM4_FILINGS, MAX_OVERFLOW_SUBMISSION_FILES, RecentFilings,
-    SEC_TICKERS_URL, SubmissionsResp, TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_SUBMISSIONS_SECS,
-    TTL_TICKERS_SECS, TTL_XBRL_SECS, flatten_recent_filings, sec_path_filename,
+    FilingIndexEntry, MAX_8K_SUMMARIES_PER_SYNC, MAX_EX99_1_SLICE_BYTES,
+    MAX_FILING_TEXT_DOCS_PER_SYNC, MAX_FORM4_XML_FETCHES, MAX_ISSUER_FORM4_FILINGS,
+    MAX_OVERFLOW_SUBMISSION_FILES, RecentFilings, SEC_TICKERS_URL, SubmissionsResp,
+    TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_SUBMISSIONS_SECS, TTL_TICKERS_SECS, TTL_XBRL_SECS,
+    flatten_recent_filings, sec_path_filename,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -507,12 +508,17 @@ pub async fn fetch_filing_text_diffs(
     let existing_diffs = if force_refresh {
         Vec::new()
     } else {
-        db.list_filing_text_diffs(symbol, 30).await.unwrap_or_default()
+        db.list_filing_text_diffs(symbol, 30)
+            .await
+            .unwrap_or_default()
     };
     let mut rows = Vec::new();
     let mut doc_budget = MAX_FILING_TEXT_DOCS_PER_SYNC;
 
-    for (form, specs) in [("10-K", ANNUAL_REPORT_SECTIONS), ("DEF 14A", PROXY_SECTIONS)] {
+    for (form, specs) in [
+        ("10-K", ANNUAL_REPORT_SECTIONS),
+        ("DEF 14A", PROXY_SECTIONS),
+    ] {
         let mut filings: Vec<&FilingIndexEntry> =
             entries.iter().filter(|e| e.form == form).collect();
         filings.sort_by(|a, b| b.filing_date.cmp(&a.filing_date));
@@ -538,13 +544,16 @@ pub async fn fetch_filing_text_diffs(
         };
         doc_budget -= 2;
         rows.extend(compute_filing_text_diffs(
-            symbol, form, specs, &cur_text, Some(&prev_text),
+            symbol,
+            form,
+            specs,
+            &cur_text,
+            Some(&prev_text),
         ));
     }
 
     // 8-K watcher: priority items on the latest 8-K that no older 8-K reported.
-    let mut eight_ks: Vec<&FilingIndexEntry> =
-        entries.iter().filter(|e| e.form == "8-K").collect();
+    let mut eight_ks: Vec<&FilingIndexEntry> = entries.iter().filter(|e| e.form == "8-K").collect();
     eight_ks.sort_by(|a, b| b.filing_date.cmp(&a.filing_date));
     if let (Some(latest), Some(rest)) = (eight_ks.first(), eight_ks.get(1..)) {
         let historical: Vec<&[String]> = rest.iter().map(|e| e.items.as_slice()).collect();

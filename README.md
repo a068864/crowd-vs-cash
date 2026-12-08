@@ -135,6 +135,7 @@ CLI news sections (in `analyze` and `macro`) share one deduplicated format: `[H0
 | `cvc watch <add\|remove\|list>` | Manage tickers in your local SQLite watchlist |
 | `cvc search-markets <QUERY>` | Search live Polymarket and Kalshi prediction markets |
 | `cvc link <SYMBOL> ...` | Attach a Polymarket or Kalshi contract to a ticker |
+| `cvc unlink <SYMBOL> <CONTRACT_ID>` | Remove a linked contract from a ticker |
 | `cvc sync [SYMBOLS...]` | Batch-refresh cached data for your watchlist (or specific symbols) |
 | `cvc status` | Inspect the local DB path, cache stats, and configured headers/keys offline |
 | `cvc mcp` | Start the stdio MCP server for AI assistants |
@@ -262,6 +263,15 @@ Links a Polymarket or Kalshi contract to a stock so it appears in future `cvc an
 
 ```bash
 cvc link NVDA <CONTRACT_ID> --relation bullish
+```
+
+#### `cvc unlink <SYMBOL> <CONTRACT_ID>`
+Deactivates a previously linked contract so it no longer appears in `cvc analyze` or `cvc sync` reports. Runs completely offline—the link is matched by symbol and contract ID, and cached snapshots are kept. Exits with an error message when no active link matches.
+
+* `--json` — Output the unlink result (`unlinked` is `null` when nothing matched).
+
+```bash
+cvc unlink NVDA <CONTRACT_ID>
 ```
 
 ---

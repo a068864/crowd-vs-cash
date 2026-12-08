@@ -15,6 +15,7 @@ use crate::cli_style::{
 };
 use crate::db::repo::{EventLinkRecord, TickerRecord};
 use crate::error::{SourceErrorRecord, format_source_warning};
+use crate::service::FundamentalContext;
 use crate::service::{
     FredSeriesSummary, MacroRegimeReport, MacroSection, SyncStatusReport, TickerDossier,
     WatchlistScanRow,
@@ -23,7 +24,6 @@ use crate::sources::polymarket::{MACRO_MARKET_CATEGORIES, PredictionMarketCandid
 use crate::sources::{
     canonicalize_news_url, clean_snippet, is_duplicate_headline, normalize_headline_tokens,
 };
-use crate::service::FundamentalContext;
 use crate::stats::{
     CompactTable, DiffSeverity, EarningsStats, FinraShortStats, InsiderStats, IssuerClass,
     LinkedMarketStats, MarketQuoteStats, MetricMove, MetricMoveKind, MetricStatus, MetricValue,
@@ -698,9 +698,7 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         let rows: Vec<(&str, String)> = vec![
             (
                 "Market cap",
-                v.market_cap_usd
-                    .map(fmt_compact_usd)
-                    .unwrap_or_default(),
+                v.market_cap_usd.map(fmt_compact_usd).unwrap_or_default(),
             ),
             (
                 "Enterprise value",
@@ -723,9 +721,7 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             ),
             (
                 "Operating margin",
-                v.operating_margin_ttm_pct
-                    .map(fmt_pct)
-                    .unwrap_or_default(),
+                v.operating_margin_ttm_pct.map(fmt_pct).unwrap_or_default(),
             ),
             (
                 "Net cash / cap",
@@ -888,7 +884,8 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         18,
         "Last 3 days",
         join_present(&[
-            nv.unique_clusters_3d.map(|n| plural(n, "cluster", "clusters")),
+            nv.unique_clusters_3d
+                .map(|n| plural(n, "cluster", "clusters")),
             nv.raw_articles_3d.map(|n| plural(n, "article", "articles")),
             nv.distinct_publishers_3d
                 .map(|n| plural(n, "publisher", "publishers")),
@@ -938,7 +935,8 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
                 .map(|v| format!("{} (10d avg)", fmt_pct(v))),
             f.median_90d_short_pct
                 .map(|v| format!("{} (90d median)", fmt_pct(v))),
-            f.latest_short_pct.map(|v| format!("{} (latest)", fmt_pct(v))),
+            f.latest_short_pct
+                .map(|v| format!("{} (latest)", fmt_pct(v))),
         ]),
         theme,
     );
@@ -1182,9 +1180,7 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
         );
     }
     if let MetricValue::Computed { value: v, .. } = &f.dilution {
-        let cagr = v
-            .diluted_share_cagr_5y_pct
-            .or(v.diluted_share_cagr_3y_pct);
+        let cagr = v.diluted_share_cagr_5y_pct.or(v.diluted_share_cagr_3y_pct);
         let styled = match cagr {
             Some(c) => {
                 let text = format!(
@@ -1991,10 +1987,7 @@ pub(crate) fn render_markets(
         if let Some(spread) = m.signals.bid_ask_spread
             && spread > 0.10
         {
-            signals.push(theme.warning(&format!(
-                "Wide spread {:.1} pp",
-                spread * 100.0
-            )));
+            signals.push(theme.warning(&format!("Wide spread {:.1} pp", spread * 100.0)));
         }
         if let Some(days) = m.signals.days_to_close {
             let close_txt = format!("closes in {days}d");
@@ -2195,6 +2188,24 @@ pub(crate) fn render_watch_removed(symbol: &str, removed: bool, theme: &Theme) -
                 "{symbol} is not on your watchlist; nothing was removed."
             ))
         )
+    }
+}
+
+pub(crate) fn render_unlink(link: Option<&EventLinkRecord>, theme: &Theme) -> String {
+    match link {
+        Some(link) => format!(
+            "{}\n",
+            theme.positive(&format!(
+                "Unlinked {} contract {} from {}.",
+                link.venue, link.external_id, link.symbol
+            ))
+        ),
+        None => format!(
+            "{}\n",
+            theme.warning(
+                "No active link matches that symbol and contract ID; nothing was changed."
+            )
+        ),
     }
 }
 
@@ -3273,6 +3284,15 @@ fn render_prediction_markets(
                 style_signed_change(delta, &delta_str, theme)
             )
             .unwrap();
+            writeln!(
+                out,
+                "    {}",
+                theme.muted(&format!(
+                    "Contract ID: {}",
+                    json_str(tbl.cell(row, "external_id"))
+                ))
+            )
+            .unwrap();
             append_url_line(
                 out,
                 "    ",
@@ -3531,10 +3551,7 @@ fn append_data_status(
     writeln!(
         out,
         "{}",
-        theme.warning(&format!(
-            "Data status: PARTIAL — {}",
-            parts.join(", ")
-        ))
+        theme.warning(&format!("Data status: PARTIAL — {}", parts.join(", ")))
     )
     .unwrap();
 }
@@ -3846,7 +3863,9 @@ pub(crate) fn human_flag(flag: &str) -> String {
         }
         "valuation_cheap_falling_estimates" => "Low valuation with falling estimates".to_string(),
         "valuation_rich_falling_estimates" => "High valuation with falling estimates".to_string(),
-        "sloan_accruals_high" => "Sloan accruals high (earnings run ahead of cash flow)".to_string(),
+        "sloan_accruals_high" => {
+            "Sloan accruals high (earnings run ahead of cash flow)".to_string()
+        }
         "sloan_accruals_elevated" => "Sloan accruals elevated".to_string(),
         "beneish_m_manipulation_window" => "Beneish M-score in manipulation window".to_string(),
         "beneish_m_grey_zone" => "Beneish M-score in grey zone".to_string(),
@@ -4193,7 +4212,10 @@ mod tests {
         ] {
             assert!(fmt_pctl(value).starts_with(expected));
         }
-        assert_eq!(fmt_timestamp("2026-02-14T15:30:00Z"), "2026-02-14 15:30 UTC");
+        assert_eq!(
+            fmt_timestamp("2026-02-14T15:30:00Z"),
+            "2026-02-14 15:30 UTC"
+        );
         assert_eq!(fmt_timestamp("2026-02-14"), "2026-02-14");
         assert_eq!(
             fmt_timestamp("2026-02-14T15:30:00+02:00"),
@@ -4638,7 +4660,10 @@ mod tests {
             human_flag("sloan_accruals_high"),
             "Sloan accruals high (earnings run ahead of cash flow)"
         );
-        assert_eq!(human_flag("shrine_dilution"), "Chronic share dilution (5y CAGR at least 5%)");
+        assert_eq!(
+            human_flag("shrine_dilution"),
+            "Chronic share dilution (5y CAGR at least 5%)"
+        );
         assert_eq!(
             human_flag("insider_exercise_financed_selling"),
             "Sells financed by option exercises"
@@ -4838,6 +4863,7 @@ mod tests {
         let mut output = String::new();
         render_prediction_markets(&mut output, &stats, false, &Theme::plain());
         assert!(output.contains("    Kalshi · Macro · YES 50.0%"));
+        assert!(output.contains("    Contract ID: KXTEST\n"));
         assert!(!output.contains("URL:"));
 
         output.clear();
@@ -4977,9 +5003,9 @@ mod tests {
             }],
             &Theme::plain(),
         );
-        assert!(
-            out.contains("Data status: PARTIAL — 1 source warning(s); available cached values retained")
-        );
+        assert!(out.contains(
+            "Data status: PARTIAL — 1 source warning(s); available cached values retained"
+        ));
     }
 
     #[test]

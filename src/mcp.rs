@@ -159,7 +159,7 @@ impl CvcMcpServer {
 
     #[tool(
         name = "get_fundamental_forensics",
-        description = "Read-only (no network) fundamental forensics for a tracked ticker: XBRL accounting forensics (SBC-adjusted FCF, 5y dilution, Sloan accruals, Piotroski F-score, Beneish M-score, working-capital divergence, ROIC), reverse-DCF implied-growth sensitivity grid vs realized 5y FCF CAGR, capital deployment waterfall / buyback efficiency / refinancing stress with FRED credit spreads, issuer class from SEC SIC, and YoY 10-K/DEF 14A section diffs plus new-priority 8-K item events.",
+        description = "Read-only (no network) fundamental forensics for a tracked ticker: XBRL accounting forensics (SBC-adjusted FCF, 5y dilution, Sloan accruals, Piotroski F-score, Beneish M-score, working-capital divergence, ROIC), reverse-DCF implied-growth sensitivity grid vs realized 5y FCF CAGR, capital deployment waterfall / buyback efficiency / refinancing stress with FRED credit spreads, issuer class from SEC SIC, and YoY 10-K/DEF 14A section diffs plus new-priority 8-K item events."
     )]
     async fn get_fundamental_forensics(
         &self,

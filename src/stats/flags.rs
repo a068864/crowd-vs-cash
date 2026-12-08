@@ -217,8 +217,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
             if v.ar_growth_minus_revenue_pp >= 10.0 {
                 flags.push("ar_outpacing_revenue".to_string());
             }
-            if v
-                .inventory_growth_minus_revenue_pp
+            if v.inventory_growth_minus_revenue_pp
                 .is_some_and(|g| g >= 10.0)
             {
                 flags.push("inventory_outpacing_revenue".to_string());
@@ -238,8 +237,8 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
 mod tests {
     use super::*;
     use crate::db::repo::SecXbrlQuarterRecord;
-    use crate::stats::issuers::IssuerClass;
     use crate::stats::ForensicsInput;
+    use crate::stats::issuers::IssuerClass;
 
     fn fy_row(pe: &str, ni: f64, ocf: f64, ta: f64, rev: f64) -> SecXbrlQuarterRecord {
         SecXbrlQuarterRecord {

@@ -9,7 +9,7 @@ use crate::error::SourceErrorRecord;
 use crate::sources::fred::FredSeriesSpec;
 use crate::sources::polymarket::PredictionMarketCandidate;
 use crate::stats::{
-    AnalystRatingStats, CftcCotStats, CapitalStats, CompactTable, CopperGoldMetric,
+    AnalystRatingStats, CapitalStats, CftcCotStats, CompactTable, CopperGoldMetric,
     CrossVenueMacroMarket, EarningsStats, EpsRevisionStats, ExpectationsStats, FinraShortStats,
     ForensicsStats, ImpliedFedMeetingPath, InsiderStats, IssuerClass, MacroCatalystDate,
     MacroDiffWindow, MacroHistoricalDiff, MacroNewsVelocityStats, MacroRegimeSynthesis,
@@ -229,15 +229,23 @@ pub struct FilingTextDiffSummary {
     description = "Fundamental forensics: XBRL accounting-quality forensics (SBC/FCF, dilution, accruals, Piotroski, Beneish, ROIC), reverse-DCF implied growth, capital deployment waterfall/buyback efficiency/refinancing stress, and YoY filing text diffs."
 )]
 pub struct FundamentalContext {
-    #[schemars(description = "Issuer class derived from SEC SIC codes: general_corporate, bank_or_insurer, or reit.")]
+    #[schemars(
+        description = "Issuer class derived from SEC SIC codes: general_corporate, bank_or_insurer, or reit."
+    )]
     pub issuer_class: IssuerClass,
     #[schemars(description = "Accounting forensics and value-trap defense metrics.")]
     pub forensics: ForensicsStats,
-    #[schemars(description = "Reverse DCF expectations profile; typed NotApplicable for banks/insurers/REITs.")]
+    #[schemars(
+        description = "Reverse DCF expectations profile; typed NotApplicable for banks/insurers/REITs."
+    )]
     pub expectations: MetricValue<ExpectationsStats>,
-    #[schemars(description = "Capital deployment waterfall, buyback efficiency, and refinancing stress.")]
+    #[schemars(
+        description = "Capital deployment waterfall, buyback efficiency, and refinancing stress."
+    )]
     pub capital: CapitalStats,
-    #[schemars(description = "Most recent filing text diffs and 8-K priority-item events (newest first).")]
+    #[schemars(
+        description = "Most recent filing text diffs and 8-K priority-item events (newest first)."
+    )]
     pub filing_text_diffs: Vec<FilingTextDiffSummary>,
 }
 

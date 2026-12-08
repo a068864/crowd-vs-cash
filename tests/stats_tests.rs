@@ -1400,9 +1400,17 @@ async fn snapshot_metric_extractors_compute_insider_filings_and_log_mad_z() {
     ];
     let insiders = compute_insider_stats(&txs, true, 30);
     assert_eq!(insiders.net_30d_usd, Some(400_000.0));
-    assert_eq!(insiders.latest_accession_no.as_deref(), Some("0001-26-000003"));
+    assert_eq!(
+        insiders.latest_accession_no.as_deref(),
+        Some("0001-26-000003")
+    );
 
-    let wiki = compute_wiki_stats(&synthetic_daily_rows(60), Some("Nvidia".into()), "NVDA", "Nvidia");
+    let wiki = compute_wiki_stats(
+        &synthetic_daily_rows(60),
+        Some("Nvidia".into()),
+        "NVDA",
+        "Nvidia",
+    );
     assert!(wiki.log_mad_z.is_some_and(|z| z > 0.0));
 
     let flat_rows: Vec<DailyMetricRow> = (0..40)
@@ -1455,15 +1463,24 @@ async fn snapshot_metric_extractors_compute_insider_filings_and_log_mad_z() {
     let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
     let dossier = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
     assert_eq!(
-        dossier.market_context.recent_filings.latest_10q_accession.as_deref(),
+        dossier
+            .market_context
+            .recent_filings
+            .latest_10q_accession
+            .as_deref(),
         Some("sec_filing:acc-10q")
     );
     assert_eq!(
-        dossier.market_context.recent_filings.latest_10k_accession.as_deref(),
+        dossier
+            .market_context
+            .recent_filings
+            .latest_10k_accession
+            .as_deref(),
         Some("sec_filing:acc-10k")
     );
-    let stored = TickerSnapshot::from_record(db.get_latest_snapshot("ACME").await.unwrap().unwrap())
-        .unwrap();
+    let stored =
+        TickerSnapshot::from_record(db.get_latest_snapshot("ACME").await.unwrap().unwrap())
+            .unwrap();
     assert_eq!(
         stored.metrics.latest_10q_accession.as_deref(),
         Some("sec_filing:acc-10q")
@@ -5264,31 +5281,32 @@ fn vix_vix3m_ratio_and_labor_freeze_synthesis_flags_trigger_cleanly() {
 #[test]
 fn form4_noise_classification_flags_exercise_financed_selling_and_net30d_excludes_noise_codes() {
     use crowd_vs_cash::stats::evaluate_empirical_flags;
-    let mk = |acc: &str, date: &str, name: &str, code: &str, usd: f64, plan: bool| InsiderTxRecord {
-        accession_no: acc.into(),
-        line_idx: 0,
-        symbol: "NOIZ".into(),
-        filing_date: date.into(),
-        trade_date: date.into(),
-        insider_name: name.into(),
-        insider_title: "Chief Executive Officer".into(),
-        tx_code: code.into(),
-        shares: if usd > 0.0 { usd / 50.0 } else { 100.0 },
-        price: 50.0,
-        usd_value: usd,
-        is_10b5_1: plan,
-        is_corporate_insider: true,
-        is_ten_pct_owner: false,
-        ownership_type: "D".into(),
-        nature_of_ownership: None,
-        post_tx_shares: Some(10_000.0),
-        rpt_owner_cik: None,
-        is_amendment: false,
-        pre_tx_shares: Some(10_000.0),
-        is_plan_flagged: plan,
-        is_footnote_10b5_1: false,
-        is_tax_withholding: code == "F",
-    };
+    let mk =
+        |acc: &str, date: &str, name: &str, code: &str, usd: f64, plan: bool| InsiderTxRecord {
+            accession_no: acc.into(),
+            line_idx: 0,
+            symbol: "NOIZ".into(),
+            filing_date: date.into(),
+            trade_date: date.into(),
+            insider_name: name.into(),
+            insider_title: "Chief Executive Officer".into(),
+            tx_code: code.into(),
+            shares: if usd > 0.0 { usd / 50.0 } else { 100.0 },
+            price: 50.0,
+            usd_value: usd,
+            is_10b5_1: plan,
+            is_corporate_insider: true,
+            is_ten_pct_owner: false,
+            ownership_type: "D".into(),
+            nature_of_ownership: None,
+            post_tx_shares: Some(10_000.0),
+            rpt_owner_cik: None,
+            is_amendment: false,
+            pre_tx_shares: Some(10_000.0),
+            is_plan_flagged: plan,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: code == "F",
+        };
 
     let txs = vec![
         mk("acc-1", "2026-01-10", "CEO", "M", 200_000.0, false), // option exercise
@@ -5312,7 +5330,9 @@ fn form4_noise_classification_flags_exercise_financed_selling_and_net30d_exclude
         ..EmpiricalFlagInputs::default()
     });
     assert!(
-        flags.iter().any(|f| f == "insider_exercise_financed_selling"),
+        flags
+            .iter()
+            .any(|f| f == "insider_exercise_financed_selling"),
         "financed sells are 2/3 of discretionary sells and tx_count >= 2: {flags:?}"
     );
     assert!(
@@ -5343,14 +5363,21 @@ fn fixture_rows(name: &str) -> Vec<SecXbrlQuarterRecord> {
 #[test]
 fn golden_saas_high_sbc_flags_burn_and_dilution() {
     let rows = fixture_rows("saas_high_sbc");
-    let stats = compute_forensics(compute_forensics_input(&rows, IssuerClass::GeneralCorporate));
+    let stats = compute_forensics(compute_forensics_input(
+        &rows,
+        IssuerClass::GeneralCorporate,
+    ));
 
     let sbc = match &stats.sbc_fcf {
         MetricValue::Computed { value, .. } => value,
         other => panic!("sbc_fcf must be computed: {other:?}"),
     };
     assert!((sbc.fcf_ttm_usd - 480_000_000.0).abs() < 1.0);
-    assert!(sbc.sbc_pct_ocf >= 50.0, "sbc/ocf must flag burn: {}", sbc.sbc_pct_ocf);
+    assert!(
+        sbc.sbc_pct_ocf >= 50.0,
+        "sbc/ocf must flag burn: {}",
+        sbc.sbc_pct_ocf
+    );
     assert!(sbc.sbc_pct_revenue >= 15.0);
 
     let dilution = match &stats.dilution {
@@ -5375,8 +5402,14 @@ fn golden_saas_high_sbc_flags_burn_and_dilution() {
     });
     assert!(flags.contains(&"high_sbc_burn".to_string()), "{flags:?}");
     assert!(flags.contains(&"shrine_dilution".to_string()), "{flags:?}");
-    assert!(!flags.contains(&"sloan_accruals_high".to_string()), "{flags:?}");
-    assert!(!flags.contains(&"compounding_moat".to_string()), "{flags:?}");
+    assert!(
+        !flags.contains(&"sloan_accruals_high".to_string()),
+        "{flags:?}"
+    );
+    assert!(
+        !flags.contains(&"compounding_moat".to_string()),
+        "{flags:?}"
+    );
 
     // TTM FCF from the quarterly window; realized FCF CAGR from annual rows.
     assert!((ttm_fcf_usd(&rows).unwrap() - 480_000_000.0).abs() < 1.0);
@@ -5408,7 +5441,10 @@ fn golden_saas_high_sbc_flags_burn_and_dilution() {
 #[test]
 fn golden_industrial_is_benign_and_shows_buyback_efficiency() {
     let rows = fixture_rows("industrial");
-    let stats = compute_forensics(compute_forensics_input(&rows, IssuerClass::GeneralCorporate));
+    let stats = compute_forensics(compute_forensics_input(
+        &rows,
+        IssuerClass::GeneralCorporate,
+    ));
 
     let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
         forensics: Some(&stats),
@@ -5455,13 +5491,19 @@ fn golden_industrial_is_benign_and_shows_buyback_efficiency() {
         other => panic!("buyback efficiency must be computed: {other:?}"),
     };
     assert!(efficiency.shares_retired_ttm > 0.0);
-    assert!(efficiency.efficiency_pct < 100.0, "avg repurchase price 200 vs price 50");
+    assert!(
+        efficiency.efficiency_pct < 100.0,
+        "avg repurchase price 200 vs price 50"
+    );
 }
 
 #[test]
 fn golden_retailer_leases_keeps_lease_liability_and_stays_benign() {
     let rows = fixture_rows("retailer_leases");
-    let stats = compute_forensics(compute_forensics_input(&rows, IssuerClass::GeneralCorporate));
+    let stats = compute_forensics(compute_forensics_input(
+        &rows,
+        IssuerClass::GeneralCorporate,
+    ));
 
     let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
         forensics: Some(&stats),
@@ -5482,7 +5524,10 @@ fn golden_retailer_leases_keeps_lease_liability_and_stays_benign() {
         .inventory_growth_minus_revenue_pp
         .expect("inventory growth gap");
     assert!(inv_gap.abs() < 5.0, "{wc:?}");
-    assert!(rows.iter().any(|r| r.operating_lease_liability_usd.is_some()));
+    assert!(
+        rows.iter()
+            .any(|r| r.operating_lease_liability_usd.is_some())
+    );
 
     let capital = compute_capital(capital_input(&rows, IssuerClass::GeneralCorporate, None));
     assert!(capital.waterfall_ttm.is_computed());
@@ -5506,7 +5551,10 @@ fn golden_bank_is_not_applicable_across_fcf_frameworks() {
     assert_na!(stats.sloan_accruals, "sloan_accruals");
     assert_na!(stats.piotroski, "piotroski");
     assert_na!(stats.beneish, "beneish");
-    assert_na!(stats.working_capital_divergence, "working_capital_divergence");
+    assert_na!(
+        stats.working_capital_divergence,
+        "working_capital_divergence"
+    );
     assert_na!(stats.roic, "roic");
 
     let expectations = compute_expectations(

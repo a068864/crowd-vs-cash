@@ -22,22 +22,28 @@ use super::round2;
     description = "Capital allocation engine output for one issuer; each metric is a typed MetricValue."
 )]
 pub struct CapitalStats {
-#[schemars(description = "Issuer class derived from SEC SIC codes.")]
+    #[schemars(description = "Issuer class derived from SEC SIC codes.")]
     pub issuer_class: IssuerClass,
-#[schemars(description = "TTM (or latest FY) ordered capital-deployment waterfall.")]
+    #[schemars(description = "TTM (or latest FY) ordered capital-deployment waterfall.")]
     pub waterfall_ttm: MetricValue<Vec<WaterfallStep>>,
-#[schemars(description = "Buyback efficiency versus the current market price.")]
+    #[schemars(description = "Buyback efficiency versus the current market price.")]
     pub buyback_efficiency: MetricValue<BuybackEfficiency>,
-#[schemars(description = "Refinancing stress combining leverage, coverage, and credit spreads.")]
+    #[schemars(
+        description = "Refinancing stress combining leverage, coverage, and credit spreads."
+    )]
     pub refinancing: MetricValue<RefinancingStress>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[schemars(description = "One ordered capital-deployment line; usd is None when the XBRL tag is absent.")]
+#[schemars(
+    description = "One ordered capital-deployment line; usd is None when the XBRL tag is absent."
+)]
 pub struct WaterfallStep {
-#[schemars(description = "Ordered line label (ocf, capex, fcf, sbc, dividends_paid, buybacks, acquisitions, debt_repayment, debt_issuance, net_cash_change).")]
+    #[schemars(
+        description = "Ordered line label (ocf, capex, fcf, sbc, dividends_paid, buybacks, acquisitions, debt_repayment, debt_issuance, net_cash_change)."
+    )]
     pub label: String,
-#[schemars(description = "Line amount (USD); None when the XBRL tag is absent.")]
+    #[schemars(description = "Line amount (USD); None when the XBRL tag is absent.")]
     pub usd: Option<f64>,
 }
 
@@ -46,15 +52,15 @@ pub struct WaterfallStep {
     description = "Buyback efficiency: average repurchase price over the trailing window vs. the current market price. efficiency_pct > 100 means shares were retired below today's price."
 )]
 pub struct BuybackEfficiency {
-#[schemars(description = "Total buyback dollars over the window (USD).")]
+    #[schemars(description = "Total buyback dollars over the window (USD).")]
     pub buybacks_ttm_usd: f64,
-#[schemars(description = "Net shares retired (diluted-share delta) over the window.")]
+    #[schemars(description = "Net shares retired (diluted-share delta) over the window.")]
     pub shares_retired_ttm: f64,
-#[schemars(description = "Average price paid per share retired (USD).")]
+    #[schemars(description = "Average price paid per share retired (USD).")]
     pub avg_repurchase_price_usd: f64,
-#[schemars(description = "Current market price (USD).")]
+    #[schemars(description = "Current market price (USD).")]
     pub current_price_usd: f64,
-#[schemars(description = "Current price as a percentage of the average repurchase price.")]
+    #[schemars(description = "Current price as a percentage of the average repurchase price.")]
     pub efficiency_pct: f64,
 }
 
@@ -63,15 +69,15 @@ pub struct BuybackEfficiency {
     description = "Refinancing stress: debt/EBITDA and interest coverage from XBRL, combined with the latest FRED credit spreads (percent). tier: comfortable | elevated | stressed."
 )]
 pub struct RefinancingStress {
-#[schemars(description = "Total debt / EBITDA proxy (operating income + D&A).")]
+    #[schemars(description = "Total debt / EBITDA proxy (operating income + D&A).")]
     pub debt_ebitda: Option<f64>,
-#[schemars(description = "EBITDA proxy / interest expense.")]
+    #[schemars(description = "EBITDA proxy / interest expense.")]
     pub interest_coverage: Option<f64>,
-#[schemars(description = "Latest US high-yield OAS (pct, FRED BAMLH0A0HYM2).")]
+    #[schemars(description = "Latest US high-yield OAS (pct, FRED BAMLH0A0HYM2).")]
     pub hy_oas_pct: Option<f64>,
-#[schemars(description = "Latest US IG corporate OAS (pct, FRED BAMLC0A0CM).")]
+    #[schemars(description = "Latest US IG corporate OAS (pct, FRED BAMLC0A0CM).")]
     pub ig_oas_pct: Option<f64>,
-#[schemars(description = "comfortable | elevated | stressed.")]
+    #[schemars(description = "comfortable | elevated | stressed.")]
     pub tier: String,
 }
 
@@ -247,7 +253,11 @@ fn compute_buyback_efficiency(
                 }
                 _ => None,
             };
-            (curr.buybacks_usd.filter(|v| v.is_finite()), sh, vec![prev, curr])
+            (
+                curr.buybacks_usd.filter(|v| v.is_finite()),
+                sh,
+                vec![prev, curr],
+            )
         } else {
             (None, None, Vec::new())
         };
@@ -296,7 +306,10 @@ fn compute_refinancing(
     // EBITDA proxy = operating income + D&A; prefer complete TTM quarterly window,
     // falling back to latest FY when any quarterly EBITDA/debt input is absent.
     let q_res = if fq.len() == 4 {
-        let oi: Option<f64> = fq.iter().map(|r| r.operating_income_usd).sum::<Option<f64>>();
+        let oi: Option<f64> = fq
+            .iter()
+            .map(|r| r.operating_income_usd)
+            .sum::<Option<f64>>();
         let da: Option<f64> = fq.iter().map(|r| r.da_usd).sum::<Option<f64>>();
         let ix: Option<f64> = fq
             .iter()
@@ -343,9 +356,7 @@ fn compute_refinancing(
     }
 
     let debt_ebitda = round2(total_debt / ebitda);
-    let interest_coverage = interest
-        .filter(|i| *i > 0.0)
-        .map(|i| round2(ebitda / i));
+    let interest_coverage = interest.filter(|i| *i > 0.0).map(|i| round2(ebitda / i));
 
     // Tier: leverage and coverage guardrails, relaxed when credit spreads are wide.
     let stress_debt = debt_ebitda > 5.0 || interest_coverage.is_some_and(|c| c < 2.5);
@@ -387,7 +398,12 @@ mod tests {
             symbol: "CAPL".into(),
             period_end: period_end.into(),
             fiscal_period: fiscal_period.into(),
-            form: if fiscal_period == "FY" { "10-K" } else { "10-Q" }.into(),
+            form: if fiscal_period == "FY" {
+                "10-K"
+            } else {
+                "10-Q"
+            }
+            .into(),
             ..SecXbrlQuarterRecord::default()
         }
     }
@@ -450,7 +466,10 @@ mod tests {
             None
         );
         // Bank issuer is NotApplicable for the whole waterfall.
-        assert!(matches!(bank.waterfall_ttm, MetricValue::NotApplicable { .. }));
+        assert!(matches!(
+            bank.waterfall_ttm,
+            MetricValue::NotApplicable { .. }
+        ));
     }
 
     #[test]
@@ -524,7 +543,10 @@ mod tests {
             hy_oas_pct: None,
             ig_oas_pct: None,
         });
-        assert!(matches!(nq.buyback_efficiency, MetricValue::Unavailable { .. }));
+        assert!(matches!(
+            nq.buyback_efficiency,
+            MetricValue::Unavailable { .. }
+        ));
 
         // Bank issuer -> NotApplicable.
         let b = compute_capital(CapitalInput {
@@ -594,7 +616,10 @@ mod tests {
             hy_oas_pct: None,
             ig_oas_pct: None,
         });
-        assert!(matches!(reit.refinancing, MetricValue::NotApplicable { .. }));
+        assert!(matches!(
+            reit.refinancing,
+            MetricValue::NotApplicable { .. }
+        ));
     }
 
     #[test]
@@ -616,7 +641,10 @@ mod tests {
             hy_oas_pct: None,
             ig_oas_pct: None,
         });
-        assert!(matches!(no_fy.waterfall_ttm, MetricValue::Unavailable { .. }));
+        assert!(matches!(
+            no_fy.waterfall_ttm,
+            MetricValue::Unavailable { .. }
+        ));
         assert!(matches!(no_fy.refinancing, MetricValue::Unavailable { .. }));
 
         let mut fy_row = row("2025-12-31", "FY");
@@ -633,9 +661,14 @@ mod tests {
             hy_oas_pct: None,
             ig_oas_pct: None,
         });
-        let wf = with_fy.waterfall_ttm.as_value().expect("FY fallback waterfall");
+        let wf = with_fy
+            .waterfall_ttm
+            .as_value()
+            .expect("FY fallback waterfall");
         assert_eq!(
-            wf.iter().find(|s| s.label == "free_cash_flow").and_then(|s| s.usd),
+            wf.iter()
+                .find(|s| s.label == "free_cash_flow")
+                .and_then(|s| s.usd),
             Some(400.0)
         );
         assert!(with_fy.refinancing.is_computed());

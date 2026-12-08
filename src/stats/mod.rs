@@ -20,21 +20,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use capital::{
-    BuybackEfficiency, CapitalInput, CapitalStats, RefinancingStress, WaterfallStep, compute_capital,
-};
 pub use attention::{
     WikiSpikeContext, WikiStats, apply_wiki_spike_filter, compute_wiki_stats,
     detect_financial_co_movement, verify_wiki_slug,
 };
+pub use capital::{
+    BuybackEfficiency, CapitalInput, CapitalStats, RefinancingStress, WaterfallStep,
+    compute_capital,
+};
 pub use diff::{
     DiffSeverity, DiffThresholds, MetricMove, MetricMoveKind, PrimaryEventChange, SnapshotDiff,
     SnapshotDiffReport, SnapshotDiffStatus, diff_snapshots, diff_snapshots_with_thresholds,
-};
-pub use forensics::{
-    BeneishComponents, BeneishProfile, DilutionProfile, ForensicsInput, ForensicsStats,
-    PiotroskiComponents, PiotroskiProfile, RoicProfile, SloanProfile, SbcFcfProfile,
-    WorkingCapitalDivergenceProfile, compute_forensics, fcf_cagr_5y, fcf_provenance, ttm_fcf_usd,
 };
 pub use eps_revisions::{EpsRevisionStats, compute_eps_revision_stats};
 pub use expectations::{
@@ -42,13 +38,19 @@ pub use expectations::{
     implied_fcf_cagr,
 };
 pub use filing_diff::{
-    ANNUAL_REPORT_SECTIONS, PROXY_SECTIONS, RISK_KEYWORDS, SectionDiff, SectionSpec, FilingText,
+    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, RISK_KEYWORDS, SectionDiff, SectionSpec,
     compute_filing_text_diffs, diff_section, extract_section, new_priority_8k_items,
 };
 pub use flags::{
     EmpiricalFlagInputs, MacroRegimeSynthesis, evaluate_empirical_flags,
     evaluate_macro_regime_synthesis,
-};pub use fundamentals::{
+};
+pub use forensics::{
+    BeneishComponents, BeneishProfile, DilutionProfile, ForensicsInput, ForensicsStats,
+    PiotroskiComponents, PiotroskiProfile, RoicProfile, SbcFcfProfile, SloanProfile,
+    WorkingCapitalDivergenceProfile, compute_forensics, fcf_cagr_5y, fcf_provenance, ttm_fcf_usd,
+};
+pub use fundamentals::{
     AnalystRatingStats, EarningsStats, MarketQuoteStats, RecentFilingsStats, SecFundamentalsStats,
     UpcomingEarningsSummary, compute_analyst_rating_stats, compute_earnings_stats,
     compute_quote_stats, compute_sec_fundamentals_stats, find_prior_year_period,

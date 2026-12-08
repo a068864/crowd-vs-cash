@@ -1,5 +1,5 @@
 use chrono::Utc;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::db::Db;
 use crate::error::Result;
@@ -42,6 +42,32 @@ impl Db {
                 params![symbol, venue, external_id],
                 row_to_event_link,
             )
+        })
+        .await
+    }
+
+    pub async fn deactivate_event_link(
+        &self,
+        symbol: &str,
+        external_id: &str,
+    ) -> Result<Option<EventLinkRecord>> {
+        let symbol = symbol.to_string();
+        let external_id = external_id.to_string();
+        self.with_conn(move |conn| {
+            let record = conn
+                .query_row(
+                    "SELECT id, symbol, venue, external_id, title, relation, url, active FROM ticker_event_links WHERE symbol = ?1 AND external_id = ?2 AND active = 1",
+                    params![symbol, external_id],
+                    row_to_event_link,
+                )
+                .optional()?;
+            if record.is_some() {
+                conn.execute(
+                    "UPDATE ticker_event_links SET active = 0 WHERE symbol = ?1 AND external_id = ?2 AND active = 1",
+                    params![symbol, external_id],
+                )?;
+            }
+            Ok(record)
         })
         .await
     }

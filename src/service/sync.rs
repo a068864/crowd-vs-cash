@@ -21,9 +21,9 @@ use crate::stats::{
     DERIVED_VIX_VIX3M_SPEC, IssuerClass, MetricStatus, build_upcoming_macro_catalysts,
     compute_cftc_cot_stats, compute_copper_gold_metric, compute_hy_ig_spread_series,
     compute_implied_fed_path_as_of, compute_macro_historical_diff, compute_macro_news_velocity,
-    compute_net_liquidity_series, compute_sofr_iorb_spread_series,
-    compute_vix_vix3m_ratio_series, compute_wiki_stats, compute_yield_curve_states,
-    evaluate_macro_regime_synthesis, merge_cross_venue_macro_markets,
+    compute_net_liquidity_series, compute_sofr_iorb_spread_series, compute_vix_vix3m_ratio_series,
+    compute_wiki_stats, compute_yield_curve_states, evaluate_macro_regime_synthesis,
+    merge_cross_venue_macro_markets,
 };
 
 use super::{
@@ -1386,7 +1386,7 @@ mod tests {
                     updated_at: now,
                 },
                 material_filings: Vec::new(),
-            sic_code: None,
+                sic_code: None,
             },
         )
         .await
@@ -1426,7 +1426,7 @@ mod tests {
                     updated_at: now,
                 },
                 material_filings: Vec::new(),
-            sic_code: None,
+                sic_code: None,
             },
         )
         .await

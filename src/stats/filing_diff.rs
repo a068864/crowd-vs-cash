@@ -41,7 +41,10 @@ pub const ANNUAL_REPORT_SECTIONS: &[SectionSpec] = &[
     },
     SectionSpec {
         item_code: "critical_accounting",
-        headings: &["critical accounting estimates", "critical accounting policies"],
+        headings: &[
+            "critical accounting estimates",
+            "critical accounting policies",
+        ],
     },
 ];
 
@@ -49,7 +52,10 @@ pub const ANNUAL_REPORT_SECTIONS: &[SectionSpec] = &[
 pub const PROXY_SECTIONS: &[SectionSpec] = &[
     SectionSpec {
         item_code: "executive_comp",
-        headings: &["compensation discussion and analysis", "executive compensation"],
+        headings: &[
+            "compensation discussion and analysis",
+            "executive compensation",
+        ],
     },
     SectionSpec {
         item_code: "say_on_pay",
@@ -186,11 +192,7 @@ fn truncate_utf8(s: &str, max: usize) -> String {
 }
 
 /// Diffs one section between the previous and current filing text.
-pub fn diff_section(
-    item_code: &'static str,
-    prev: &[String],
-    curr: &[String],
-) -> SectionDiff {
+pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -> SectionDiff {
     let prev_set: BTreeSet<String> = prev.iter().map(|p| normalize_paragraph(p)).collect();
     let curr_set: BTreeSet<String> = curr.iter().map(|p| normalize_paragraph(p)).collect();
     let added: Vec<&String> = curr_set.difference(&prev_set).collect();
@@ -206,12 +208,10 @@ pub fn diff_section(
         .filter(|kw| added.iter().any(|p| p.contains(*kw)))
         .copied()
         .collect();
-    let excerpt = added
-        .iter()
-        .find_map(|p| {
-            let snippet = clean_snippet(p, 240);
-            (!snippet.is_empty()).then(|| truncate_utf8(&snippet, 240))
-        });
+    let excerpt = added.iter().find_map(|p| {
+        let snippet = clean_snippet(p, 240);
+        (!snippet.is_empty()).then(|| truncate_utf8(&snippet, 240))
+    });
     SectionDiff {
         item_code,
         added_paragraphs: added.len(),
@@ -276,9 +276,7 @@ pub fn compute_filing_text_diffs(
             added_paragraphs: diff.added_paragraphs as i64,
             removed_paragraphs: diff.removed_paragraphs as i64,
             jaccard_churn: Some(diff.jaccard_churn),
-            risk_keywords: (!diff.risk_keywords.is_empty())
-                .then(|| diff.risk_keywords.join(","))
-            ,
+            risk_keywords: (!diff.risk_keywords.is_empty()).then(|| diff.risk_keywords.join(",")),
             excerpt: diff.excerpt,
             extraction_confidence: "full".to_string(),
             provenance_json: provenance,
@@ -303,7 +301,10 @@ pub fn new_priority_8k_items(
     for items in historical_8k_items {
         historical.extend(items.iter().map(|c| c.trim()));
     }
-    current.difference(&historical).map(|c| c.to_string()).collect()
+    current
+        .difference(&historical)
+        .map(|c| c.to_string())
+        .collect()
 }
 
 #[cfg(test)]
@@ -357,11 +358,15 @@ mod tests {
 
     #[test]
     fn diff_section_counts_added_removed_and_churn() {
-        let prev = lines(&["Steady paragraph about operations and normal course of business.",
-                           "Paragraph that got removed in the newer filing entirely."]);
-        let curr = lines(&["Steady paragraph about operations and normal course of business.",
-                           "Brand new paragraph mentioning a material weakness in controls.",
-                           "Another brand new paragraph about the going concern doubt."]);
+        let prev = lines(&[
+            "Steady paragraph about operations and normal course of business.",
+            "Paragraph that got removed in the newer filing entirely.",
+        ]);
+        let curr = lines(&[
+            "Steady paragraph about operations and normal course of business.",
+            "Brand new paragraph mentioning a material weakness in controls.",
+            "Another brand new paragraph about the going concern doubt.",
+        ]);
         let d = diff_section("mda", &prev, &curr);
         assert_eq!(d.added_paragraphs, 2);
         assert_eq!(d.removed_paragraphs, 1);
@@ -387,19 +392,25 @@ mod tests {
         let prev = FilingText {
             accession_no: "0001".into(),
             filing_date: "2024-02-15".into(),
-            lines: lines(&["Item 1A. Risk Factors",
-                           "Old risk paragraph about supply chain constraints and tariffs."]),
+            lines: lines(&[
+                "Item 1A. Risk Factors",
+                "Old risk paragraph about supply chain constraints and tariffs.",
+            ]),
         };
         let curr = FilingText {
             accession_no: "0002".into(),
             filing_date: "2025-02-15".into(),
-            lines: lines(&["Item 1A. Risk Factors",
-                           "New risk paragraph discussing a cybersecurity incident last quarter."]),
+            lines: lines(&[
+                "Item 1A. Risk Factors",
+                "New risk paragraph discussing a cybersecurity incident last quarter.",
+            ]),
         };
-        let no_prior = compute_filing_text_diffs("ACME", "10-K", ANNUAL_REPORT_SECTIONS, &curr, None);
+        let no_prior =
+            compute_filing_text_diffs("ACME", "10-K", ANNUAL_REPORT_SECTIONS, &curr, None);
         assert!(no_prior.is_empty());
 
-        let rows = compute_filing_text_diffs("acme", "10-K", ANNUAL_REPORT_SECTIONS, &curr, Some(&prev));
+        let rows =
+            compute_filing_text_diffs("acme", "10-K", ANNUAL_REPORT_SECTIONS, &curr, Some(&prev));
         assert_eq!(rows.len(), 1);
         let r = &rows[0];
         assert_eq!(r.symbol, "ACME");

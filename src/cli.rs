@@ -307,6 +307,20 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Remove a previously linked prediction-market contract from a ticker
+    #[command(
+        after_help = "Example:\n  cvc unlink <SYMBOL> <CONTRACT_ID>\n\nRedirected output remains JSON for compatibility; use --json to request it explicitly."
+    )]
+    Unlink {
+        /// US ticker symbol the contract is linked to
+        symbol: String,
+        /// Contract ID from cvc search-markets
+        contract_id: String,
+        /// Print structured unlink result
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Manage the local watchlist
     Watch {
         #[command(subcommand)]
@@ -544,6 +558,26 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
                     "{}",
                     output::render_link(&link, snap.as_ref(), &errors, &theme)
                 );
+            }
+            Ok(())
+        }
+        Commands::Unlink {
+            symbol,
+            contract_id,
+            json,
+        } => {
+            let removed = service
+                .unlink_prediction_market(&symbol, &contract_id)
+                .await?;
+            if json || !io::stdout().is_terminal() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "unlinked": removed,
+                    }))?
+                );
+            } else {
+                print!("{}", output::render_unlink(removed.as_ref(), &theme));
             }
             Ok(())
         }
@@ -951,5 +985,9 @@ mod tests {
         let ok_link =
             Cli::try_parse_from(["cvc", "link", "NVDA", "mkt-1", "--relation", "bullish"]).unwrap();
         ok_link.validate().unwrap();
+        Cli::try_parse_from(["cvc", "unlink", "NVDA", "mkt-1"])
+            .unwrap()
+            .validate()
+            .unwrap();
     }
 }

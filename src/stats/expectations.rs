@@ -17,7 +17,9 @@ pub enum TerminalValue {
     ExitMultiple(f64),
     /// Perpetuity growth beyond year N (`Gordon { growth }`, must be < hurdle rate).
     Gordon {
-        #[schemars(description = "Perpetual FCF growth rate beyond the explicit window (fraction).")]
+        #[schemars(
+            description = "Perpetual FCF growth rate beyond the explicit window (fraction)."
+        )]
         growth: f64,
     },
 }
@@ -121,7 +123,9 @@ pub fn implied_fcf_cagr(
 /// One sensitivity-matrix cell: implied FCF CAGR under (hurdle rate, terminal assumption).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ImpliedGrowthCell {
-    #[schemars(description = "Discount rate applied to explicit FCF and terminal value (fraction).")]
+    #[schemars(
+        description = "Discount rate applied to explicit FCF and terminal value (fraction)."
+    )]
     pub hurdle_rate: f64,
     #[schemars(description = "Terminal-value label, e.g. 'exit_18x' or 'gordon_2.5pct'.")]
     pub terminal: String,
@@ -207,7 +211,10 @@ pub fn compute_expectations(
         .iter()
         .find(|c| (c.hurdle_rate - 0.10).abs() < f64::EPSILON && c.terminal == "exit_18x")
         .and_then(|c| c.implied_fcf_cagr.as_value().copied());
-    let gap = match (base_implied, historical_fcf_cagr_5y.filter(|v| v.is_finite())) {
+    let gap = match (
+        base_implied,
+        historical_fcf_cagr_5y.filter(|v| v.is_finite()),
+    ) {
         (Some(implied), Some(historical)) => MetricValue::Computed {
             value: round4(implied - historical),
             provenance: provenance.clone(),
@@ -320,10 +327,7 @@ mod tests {
         );
         let stats = out.as_value().unwrap();
         assert_eq!(stats.cells.len(), 6);
-        assert!(stats
-            .cells
-            .iter()
-            .all(|c| c.implied_fcf_cagr.is_computed()));
+        assert!(stats.cells.iter().all(|c| c.implied_fcf_cagr.is_computed()));
         match &stats.expectations_gap {
             MetricValue::Computed { value, .. } => {
                 assert!(value.is_finite());
@@ -334,13 +338,20 @@ mod tests {
 
     #[test]
     fn bank_issuer_is_not_applicable_not_computed() {
-        let out = compute_expectations(Some(1.0e6), Some(50.0), Some(0.1), IssuerClass::BankOrInsurer, None);
+        let out = compute_expectations(
+            Some(1.0e6),
+            Some(50.0),
+            Some(0.1),
+            IssuerClass::BankOrInsurer,
+            None,
+        );
         assert!(matches!(out, MetricValue::NotApplicable { .. }));
     }
 
     #[test]
     fn missing_ev_fcf_reports_unavailable_inputs() {
-        let out = compute_expectations(None, Some(100.0), None, IssuerClass::GeneralCorporate, None);
+        let out =
+            compute_expectations(None, Some(100.0), None, IssuerClass::GeneralCorporate, None);
         match out {
             MetricValue::Unavailable { missing_inputs } => {
                 assert!(missing_inputs.iter().any(|m| m == "enterprise_value_usd"));

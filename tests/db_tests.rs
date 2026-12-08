@@ -352,8 +352,12 @@ async fn filing_text_diffs_upsert_overwrites_on_pk_and_cascade_deletes() {
         updated_at: Utc::now().timestamp(),
     };
 
-    db.upsert_filing_text_diffs(&[row("0001", 3)]).await.unwrap();
-    db.upsert_filing_text_diffs(&[row("0002", 5)]).await.unwrap();
+    db.upsert_filing_text_diffs(&[row("0001", 3)])
+        .await
+        .unwrap();
+    db.upsert_filing_text_diffs(&[row("0002", 5)])
+        .await
+        .unwrap();
     let rows = db.list_filing_text_diffs("ACME", 10).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].accession_no, "0002");
@@ -362,7 +366,12 @@ async fn filing_text_diffs_upsert_overwrites_on_pk_and_cascade_deletes() {
 
     // FK cascade: deleting the ticker removes its diff rows.
     assert!(db.delete_ticker("ACME").await.unwrap());
-    assert!(db.list_filing_text_diffs("ACME", 10).await.unwrap().is_empty());
+    assert!(
+        db.list_filing_text_diffs("ACME", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -565,6 +574,16 @@ async fn version_three_event_links_gain_nullable_urls_without_data_loss() {
         .unwrap();
     assert_eq!(unchanged.url, linked.url);
     assert_eq!(db.list_event_links("NVDA").await.unwrap().len(), 1);
+
+    let unlinked = db.deactivate_event_link("NVDA", "KXNVDA").await.unwrap();
+    assert!(unlinked.is_some());
+    assert_eq!(db.list_event_links("NVDA").await.unwrap().len(), 0);
+    assert!(
+        db.deactivate_event_link("NVDA", "KXNVDA")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     drop(db);
     let _ = std::fs::remove_file(&path);

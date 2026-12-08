@@ -68,7 +68,9 @@ pub struct Provenance {
     pub period_end: String,
     #[schemars(description = "XBRL tags (taxonomy:concept) used as inputs.")]
     pub xbrl_tags: Vec<String>,
-    #[schemars(description = "EDGAR archive URL for the source filing (may be empty when CIK unknown).")]
+    #[schemars(
+        description = "EDGAR archive URL for the source filing (may be empty when CIK unknown)."
+    )]
     pub edgar_url: String,
 }
 
@@ -82,7 +84,11 @@ impl Provenance {
         }
         let dominant = present
             .iter()
-            .max_by(|a, b| a.filed_date.cmp(&b.filed_date).then(a.period_end.cmp(&b.period_end)))
+            .max_by(|a, b| {
+                a.filed_date
+                    .cmp(&b.filed_date)
+                    .then(a.period_end.cmp(&b.period_end))
+            })
             .copied()
             .unwrap();
         let mut tags: Vec<String> = Vec::new();
@@ -165,11 +171,23 @@ mod tests {
 
     #[test]
     fn sic_ranges_classify_banks_and_reits() {
-        assert_eq!(IssuerClass::from_sic(Some("6022")), IssuerClass::BankOrInsurer);
+        assert_eq!(
+            IssuerClass::from_sic(Some("6022")),
+            IssuerClass::BankOrInsurer
+        );
         assert_eq!(IssuerClass::from_sic(Some("6798")), IssuerClass::Reit);
-        assert_eq!(IssuerClass::from_sic(Some("6800")), IssuerClass::GeneralCorporate);
-        assert_eq!(IssuerClass::from_sic(Some("2836")), IssuerClass::GeneralCorporate);
-        assert_eq!(IssuerClass::from_sic(Some("")), IssuerClass::GeneralCorporate);
+        assert_eq!(
+            IssuerClass::from_sic(Some("6800")),
+            IssuerClass::GeneralCorporate
+        );
+        assert_eq!(
+            IssuerClass::from_sic(Some("2836")),
+            IssuerClass::GeneralCorporate
+        );
+        assert_eq!(
+            IssuerClass::from_sic(Some("")),
+            IssuerClass::GeneralCorporate
+        );
         assert_eq!(IssuerClass::from_sic(None), IssuerClass::GeneralCorporate);
     }
 

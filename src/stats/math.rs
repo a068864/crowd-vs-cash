@@ -118,7 +118,11 @@ pub fn bisect_monotone(f: impl Fn(f64) -> f64, lo: f64, hi: f64) -> Option<f64> 
         }
     }
     // Pick the endpoint whose |f| is smallest (closest to a true root).
-    if f_lo.abs() <= f_hi.abs() { Some(lo) } else { Some(hi) }
+    if f_lo.abs() <= f_hi.abs() {
+        Some(lo)
+    } else {
+        Some(hi)
+    }
 }
 
 pub fn round1(v: f64) -> f64 {

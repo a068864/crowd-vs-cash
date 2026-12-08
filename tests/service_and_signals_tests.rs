@@ -1071,7 +1071,9 @@ async fn fundamental_forensics_reader_computes_from_cached_rows_and_errors_on_un
     })
     .await
     .unwrap();
-    db.set_issuer_class("ACME", Some("general_corporate")).await.unwrap();
+    db.set_issuer_class("ACME", Some("general_corporate"))
+        .await
+        .unwrap();
     db.upsert_market_quote(&MarketQuoteRecord {
         symbol: "ACME".into(),
         source: "finnhub".into(),
@@ -1165,7 +1167,10 @@ async fn fundamental_forensics_reader_computes_from_cached_rows_and_errors_on_un
         ctx.forensics.sbc_fcf
     );
     assert_eq!(ctx.filing_text_diffs.len(), 1);
-    assert_eq!(ctx.filing_text_diffs[0].risk_keywords.as_deref(), Some("material weakness"));
+    assert_eq!(
+        ctx.filing_text_diffs[0].risk_keywords.as_deref(),
+        Some("material weakness")
+    );
     // The quote (105.0 x 100M diluted shares) plus debt/cash derives an EV, so the
     // reverse-DCF expectations compute; forensics and capital (FY fallback) too.
     let expectations = match &ctx.expectations {
