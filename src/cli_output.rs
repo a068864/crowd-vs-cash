@@ -582,6 +582,8 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
     )
     .unwrap();
     // Must mirror the status badges rendered in the section headers below.
+    let identity_unresolved = d.attention.wikipedia.status == MetricStatus::Suspect
+        && d.market_context.sec_fundamentals.status == MetricStatus::Missing;
     append_data_status(
         &mut out,
         &[
@@ -597,6 +599,7 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             d.insiders.status,
         ],
         &d.source_errors,
+        identity_unresolved,
         theme,
     );
     writeln!(out, "{}", theme.divider(78)).unwrap();
@@ -1846,9 +1849,7 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
         );
         writeln!(out, "{line1}").unwrap();
 
-        if r.empirical_flags.is_empty() {
-            writeln!(out, "{}", theme.detail_line(2, &theme.muted(MISSING))).unwrap();
-        } else {
+        if !r.empirical_flags.is_empty() {
             let styled_flags: Vec<String> = r
                 .empirical_flags
                 .iter()
@@ -2335,7 +2336,7 @@ pub(crate) fn render_macro_with_options(
         theme.muted(&format!("As of {}", fmt_timestamp(&r.as_of_utc)))
     )
     .unwrap();
-    append_data_status(&mut out, &[], &r.source_errors, theme);
+    append_data_status(&mut out, &[], &r.source_errors, false, theme);
     writeln!(out, "{}", theme.divider(108)).unwrap();
 
     // Regime & Divergence Synthesis Banner (always shown right below Data status)
@@ -2809,6 +2810,7 @@ pub(crate) fn render_macro_with_options(
 
     if show_news {
         writeln!(out, "\n{}", theme.header("MACRO HEADLINES")).unwrap();
+        let mut wrote_velocity_context = false;
         if let Some(nv) = &r.macro_news_velocity {
             if !nv.theme_surges.is_empty() {
                 let tags = nv
@@ -2822,6 +2824,7 @@ pub(crate) fn render_macro_with_options(
                     .collect::<Vec<_>>()
                     .join(" · ");
                 append_kv_wrapped(&mut out, "Narrative surges (3d)", &tags, 21, theme);
+                wrote_velocity_context = true;
             } else if let Some(reason) = &nv.reason {
                 writeln!(
                     out,
@@ -2829,6 +2832,7 @@ pub(crate) fn render_macro_with_options(
                     theme.muted(&format!("Velocity note: {}", capitalize_first(reason)))
                 )
                 .unwrap();
+                wrote_velocity_context = true;
             }
         }
         let inputs: Vec<HeadlineInput<'_>> = r
@@ -2841,7 +2845,9 @@ pub(crate) fn render_macro_with_options(
                 url: None,
             })
             .collect();
-        if append_formatted_headlines(&mut out, &inputs, None, false, theme) == 0 {
+        if append_formatted_headlines(&mut out, &inputs, None, false, theme) == 0
+            && !wrote_velocity_context
+        {
             writeln!(out, "  {}", theme.muted(MISSING)).unwrap();
         }
     }
@@ -3522,6 +3528,7 @@ fn append_data_status(
     out: &mut String,
     statuses: &[MetricStatus],
     errors: &[SourceErrorRecord],
+    identity_unresolved: bool,
     theme: &Theme,
 ) {
     let count = |want: MetricStatus| statuses.iter().filter(|s| **s == want).count();
@@ -3563,6 +3570,14 @@ fn append_data_status(
         theme.warning(&format!("Data status: PARTIAL — {}", parts.join(", ")))
     )
     .unwrap();
+    if identity_unresolved {
+        writeln!(
+            out,
+            "  {}",
+            theme.muted("No source confirmed this symbol; verify the ticker and wiki slug.")
+        )
+        .unwrap();
+    }
 }
 
 fn append_source_errors(out: &mut String, errors: &[SourceErrorRecord], theme: &Theme) {
@@ -3657,12 +3672,19 @@ fn kv_line(
 ) {
     // The call-site width is advisory; the global standard always wins.
     let width = KV_LABEL_WIDTH.max(visible_width(label) + 2);
-    writeln!(
-        out,
-        "{indent}{}{value}",
-        pad_right(label, width, |s| theme.muted(s))
-    )
-    .unwrap();
+    let prefix = format!("{indent}{}", pad_right(label, width, |s| theme.muted(s)));
+    // Values wrap at the theme width so narrow terminals never get overflowing KV rows.
+    let indent_w = visible_width(indent) + width + 2;
+    let first_w = theme.max_width().saturating_sub(indent_w).max(20);
+    let cont_w = theme.max_width().saturating_sub(indent_w).max(20);
+    let lines = wrap_plain_text(value, first_w, cont_w);
+    for (idx, line) in lines.iter().enumerate() {
+        if idx == 0 {
+            writeln!(out, "{prefix}{line}").unwrap();
+        } else {
+            writeln!(out, "{:indent_w$}{}", "", line, indent_w = indent_w).unwrap();
+        }
+    }
 }
 
 fn append_wrapped_bullet(
@@ -4998,7 +5020,7 @@ mod tests {
         let mut dossier = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
         dossier.attention.wikipedia.status = MetricStatus::Suspect;
         dossier.attention.wikipedia.reason = Some(
-            "possible redirect or wrong article for slug 'Nebius Group N.V.'; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`".into(),
+            "possible redirect or wrong article for slug 'Nebius Group N.V.'; re-link the article with `cvc watch add <SYMBOL> --wiki-slug <SLUG>`".into(),
         );
         dossier.attention.wikipedia.median_90d_views_per_day = Some(0.0);
         dossier.attention.wikipedia.avg_7d_views_per_day = Some(0.29);
@@ -5014,7 +5036,7 @@ mod tests {
         // Rejoin the wrapped note before asserting the advice tail verbatim.
         let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(flat.contains(
-            "Note: Possible redirect or wrong article for slug 'Nebius Group N.V.'; override via manage watchlist(action='update', wiki slug=...)"
+            "Note: Possible redirect or wrong article for slug 'Nebius Group N.V.'; re-link the article with `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
         ));
     }
 
@@ -5031,12 +5053,13 @@ mod tests {
                 MetricStatus::Suspect,
             ],
             &[],
+            false,
             &Theme::plain(),
         );
         assert!(out.contains("Data status: PARTIAL — 2 unavailable, 1 limited, 1 check source"));
 
         out.clear();
-        append_data_status(&mut out, &[MetricStatus::Ok], &[], &Theme::plain());
+        append_data_status(&mut out, &[MetricStatus::Ok], &[], false, &Theme::plain());
         assert!(out.contains("Data status: READY — no source warnings"));
 
         out.clear();
@@ -5047,6 +5070,7 @@ mod tests {
                 source: "wikipedia".into(),
                 message: "boom".into(),
             }],
+            false,
             &Theme::plain(),
         );
         assert!(out.contains(
@@ -5996,5 +6020,106 @@ mod tests {
         for line in narrow_fred_out.lines() {
             assert!(visible_width(line) <= 80, "narrow FRED overflow: {line}");
         }
+    }
+
+    #[test]
+    fn data_status_flags_unresolved_identity() {
+        let mut out = String::new();
+        append_data_status(
+            &mut out,
+            &[
+                MetricStatus::Missing,
+                MetricStatus::Missing,
+                MetricStatus::Suspect,
+            ],
+            &[],
+            true,
+            &Theme::plain(),
+        );
+        assert!(out.contains("Data status: PARTIAL — 2 unavailable, 1 check source"));
+        assert!(out.contains("No source confirmed this symbol; verify the ticker and wiki slug."));
+    }
+
+    #[test]
+    fn scan_row_without_flags_has_no_dash_branch() {
+        let rendered = render_scan(
+            &[WatchlistScanRow {
+                symbol: "AAPL".into(),
+                name: "Apple".into(),
+                flag_count: 0,
+                empirical_flags: Vec::new(),
+                wiki_status: MetricStatus::Missing,
+                wiki_90d_pctl: None,
+                wiki_7d_vs_90d_ratio: None,
+                finra_short_90d_pctl: None,
+                finra_short_10d_avg_pct: None,
+                insider_discretionary_buys_usd_90d: None,
+                insider_other_sells_usd_90d: None,
+                insider_10b5_1_sells_usd_90d: None,
+                analyst_buy_pct: None,
+                analyst_count: None,
+                news_vel_90d_pctl: None,
+                retail_chatter_rank: None,
+                pe_ttm: None,
+                fcf_yield_pct: None,
+                max_odds_delta_7d_pp: None,
+            }],
+            "flag_count",
+            &Theme::plain(),
+        );
+        assert!(
+            !rendered.contains("└─ —"),
+            "empty-flag row still renders a dash branch: {rendered}"
+        );
+    }
+
+    #[test]
+    fn macro_headlines_drops_dangling_dash_after_velocity_note() {
+        let report = MacroRegimeReport {
+            as_of_utc: "2026-12-06T12:00:00Z".into(),
+            synthesis: Default::default(),
+            implied_fed_path: vec![],
+            cross_venue_markets: vec![],
+            polymarket_macro: vec![],
+            kalshi_macro: vec![],
+            cftc_macro_cot: vec![],
+            fred_macro: vec![],
+            treasury_daily: vec![],
+            yield_curve_states: vec![],
+            copper_gold: None,
+            macro_news_velocity: Some(crate::stats::MacroNewsVelocityStats {
+                status: MetricStatus::Missing,
+                reason: Some("no macro headlines cached for velocity baseline".into()),
+                sample_days: 0,
+                total_clusters_3d: 0,
+                theme_surges: vec![],
+            }),
+            historical_diff: None,
+            upcoming_catalysts: vec![],
+            trust_boundary: String::new(),
+            macro_headlines: vec![],
+            source_errors: vec![],
+            optional_enhancers_inactive: vec![],
+        };
+        let rendered = render_macro_with_options(
+            &report,
+            false,
+            Some(MacroSection::News),
+            false,
+            &Theme::plain(),
+        );
+        assert!(rendered.contains("Velocity note:"));
+        let headlines_section = rendered
+            .split("MACRO HEADLINES")
+            .nth(1)
+            .unwrap_or_default()
+            .lines()
+            .take(6)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !headlines_section.lines().any(|l| l.trim() == "—"),
+            "dangling dash after velocity note: {headlines_section}"
+        );
     }
 }

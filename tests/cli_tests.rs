@@ -220,3 +220,42 @@ fn root_and_help_output_show_boot_banner() {
         assert!(!text.contains('\x1b'), "unexpected ANSI in: {text}");
     }
 }
+
+#[test]
+fn degenerate_ticker_symbols_are_rejected() {
+    let dir = TestDir::new("degenerate");
+    // "--" and "-." are consumed by clap as flag-like tokens (usage error, exit 2),
+    // so they never reach ticker validation.
+    for symbol in ["-", ".", "$"] {
+        let output = cvc(&dir).args(["analyze", symbol]).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "symbol {symbol:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("invalid ticker symbol"),
+            "symbol {symbol:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let output = cvc(&dir).args(["analyze", "--", "-."]).output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "\"-- -.\" reaches validation"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid ticker symbol '-.'"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn empty_search_query_is_rejected() {
+    let dir = TestDir::new("empty-query");
+    let output = cvc(&dir).args(["search-markets", ""]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Empty search query"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

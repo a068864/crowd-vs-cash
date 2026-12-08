@@ -95,7 +95,7 @@ pub fn verify_wiki_slug(
         return (
             false,
             Some(format!(
-                "slug '{raw}' contains percent-encoding artifact; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
+                "slug '{raw}' contains percent-encoding artifact; re-link the article with `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
             )),
         );
     }
@@ -112,7 +112,7 @@ pub fn verify_wiki_slug(
         return (
             false,
             Some(format!(
-                "generic fallback slug '{raw}' does not represent {symbol}; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
+                "generic fallback slug '{raw}' does not represent {symbol}; re-link the article with `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
             )),
         );
     }
@@ -121,7 +121,7 @@ pub fn verify_wiki_slug(
         return (
             false,
             Some(format!(
-                "possible redirect or wrong article for slug '{raw}'; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
+                "possible redirect or wrong article for slug '{raw}'; re-link the article with `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
             )),
         );
     }
@@ -136,7 +136,7 @@ pub fn verify_wiki_slug(
         return (
             false,
             Some(format!(
-                "legal-entity slug '{raw}' with low traffic (median {}/day) suggests redirect; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`",
+                "legal-entity slug '{raw}' with low traffic (median {}/day) suggests redirect; re-link the article with `cvc watch add <SYMBOL> --wiki-slug <SLUG>`",
                 round2(median_90d_views)
             )),
         );
@@ -158,7 +158,7 @@ pub fn verify_wiki_slug(
             return (
                 false,
                 Some(format!(
-                    "slug '{raw}' tokens do not match ticker '{symbol}' / '{name}'; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
+                    "slug '{raw}' tokens do not match ticker '{symbol}' / '{name}'; re-link the article with `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
                 )),
             );
         }
@@ -417,7 +417,7 @@ pub fn apply_wiki_spike_filter(
             wiki.percentile_90d = None;
             wiki.spike_context = Some(WikiSpikeContext::UnconfirmedCulturalOrBrand);
             wiki.reason = Some(format!(
-                "Wikipedia article '{}' categorized as non-company/media/disambiguation page; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`",
+                "Wikipedia article '{}' categorized as non-company/media/disambiguation page; re-link the article with `cvc watch add <SYMBOL> --wiki-slug <SLUG>`",
                 a.slug
             ));
             return;

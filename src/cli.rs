@@ -30,7 +30,7 @@ const SORT_FIELDS: &[&str] = &[
     version,
     arg_required_else_help = true,
     about = "Compare market attention with real-money positioning for US stocks",
-    after_help = "Get started:\n  cvc watch add <SYMBOL>\n  cvc sync <SYMBOL>\n  cvc analyze <SYMBOL>\n\nEveryday commands:\n  watch add/list/remove   Manage your local watchlist\n  sync                    Update cached watchlist data\n  scan                    Compare cached watchlist signals\n  analyze                 Inspect one company\n  search-markets          Find prediction markets\n  macro                   Review US macro positioning\n\nUse --json on research commands for machine-readable output.\nRun cvc <COMMAND> --help for arguments and examples."
+    after_help = "Get started:\n  cvc watch add <SYMBOL>\n  cvc sync <SYMBOL>\n  cvc analyze <SYMBOL>\n\nEveryday commands:\n  watch add/list/remove   Manage your local watchlist\n  sync                    Update cached watchlist data\n  scan                    Compare cached watchlist signals\n  analyze                 Inspect one company\n  search-markets          Find prediction markets\n  macro                   Review US macro positioning\n\nUse --json on research commands for machine-readable output.\nRun cvc <COMMAND> --help for arguments and examples.\n\nSet NO_COLOR=1 to disable colored output."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -64,6 +64,7 @@ impl Cli {
                 validate_snapshot_since(Some(since))?;
             }
             Commands::SearchMarkets {
+                query,
                 venue,
                 limit,
                 sort,
@@ -75,6 +76,11 @@ impl Cli {
                 max_spread,
                 ..
             } => {
+                if query.trim().is_empty() {
+                    return Err(CvcError::InvalidArg(
+                        "Empty search query. Enter a ticker, company, or topic.".to_string(),
+                    ));
+                }
                 if !matches!(
                     venue.trim().to_lowercase().as_str(),
                     "all" | "polymarket" | "kalshi"
@@ -172,6 +178,14 @@ fn normalize_sort(sort_by: &str) -> String {
     }
 }
 
+/// One-line fetch notice on stderr so TTY users know why output is delayed;
+/// piped and JSON output stay clean.
+fn notify_fetch(theme: &Theme, message: &str) {
+    if theme.is_tty() {
+        eprintln!("{}", theme.muted(message));
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Args)]
 pub struct UrlOutputArgs {
     /// Include source URLs in human-readable output
@@ -237,7 +251,9 @@ pub enum Commands {
 
     /// Compare the latest stored snapshot with a prior trading day or lookback baseline
     Diff {
+        /// US ticker symbol, such as NVDA
         symbol: String,
+        /// Baseline for the comparison: last, 7d, 30d, or YYYY-MM-DD
         #[arg(long, default_value = "last")]
         since: String,
         #[arg(long)]
@@ -413,6 +429,14 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             url_output,
             json,
         } => {
+            if refresh {
+                notify_fetch(
+                    &theme,
+                    &format!(
+                        "Fetching upstream data for {symbol} — slow sources can take a minute."
+                    ),
+                );
+            }
             let d = Box::pin(service.analyze_ticker(&symbol, refresh)).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&d)?);
@@ -643,6 +667,12 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             url_output,
             json,
         } => {
+            if refresh {
+                notify_fetch(
+                    &theme,
+                    "Fetching upstream macro data — slow sources can take a minute.",
+                );
+            }
             let diff_window = diff.as_deref().and_then(MacroDiffWindow::parse);
             let parsed_section = section.as_deref().and_then(MacroSection::parse);
             let r = service
@@ -670,6 +700,10 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Sync { symbols, json } => {
+            notify_fetch(
+                &theme,
+                "Updating watchlist caches — slow sources can take a minute.",
+            );
             let r = service
                 .sync_and_status(
                     if symbols.is_empty() {

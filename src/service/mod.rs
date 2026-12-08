@@ -117,6 +117,7 @@ pub fn normalize_symbol(raw: &str) -> Result<String> {
     let cleaned = raw.trim().trim_start_matches('$').to_uppercase();
     if cleaned.is_empty()
         || cleaned.len() > 12
+        || !cleaned.chars().any(|c| c.is_ascii_alphanumeric())
         || !cleaned
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
@@ -174,4 +175,24 @@ fn clean_company_name(sec_title: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_symbol;
+
+    #[test]
+    fn degenerate_symbols_are_rejected() {
+        for bad in ["-", ".", "--", "-.", "$", "   "] {
+            assert!(normalize_symbol(bad).is_err(), "accepted {bad:?}");
+        }
+        for (raw, want) in [
+            (" aapl ", "AAPL"),
+            ("$BRK.b", "BRK.B"),
+            ("BF-b", "BF-B"),
+            ("AAPL", "AAPL"),
+        ] {
+            assert_eq!(normalize_symbol(raw).unwrap(), want, "rejected {raw:?}");
+        }
+    }
 }

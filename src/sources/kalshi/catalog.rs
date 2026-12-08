@@ -113,7 +113,7 @@ pub(super) async fn load_series_catalog(
                 }
             }
             Err(e) => {
-                tracing::warn!(error = %e, "Kalshi series category fetch failed");
+                tracing::debug!(error = %e, "Kalshi series category fetch failed");
                 last_err = Some(e);
             }
         }

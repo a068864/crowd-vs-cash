@@ -7,9 +7,13 @@ use unicode_width::UnicodeWidthStr;
 
 pub const DEFAULT_MAX_WIDTH: usize = 116;
 
+/// Lower layout bound for narrow terminals: KV/wrapped output honors it, while
+/// fixed-width tables may still exceed it (they keep their column geometry).
+pub const MIN_WIDTH: usize = 40;
+
 fn detect_max_width() -> usize {
     terminal_size::terminal_size()
-        .map(|(cols, _)| (cols.0 as usize).clamp(80, DEFAULT_MAX_WIDTH))
+        .map(|(cols, _)| (cols.0 as usize).clamp(MIN_WIDTH, DEFAULT_MAX_WIDTH))
         .unwrap_or(DEFAULT_MAX_WIDTH)
 }
 
@@ -71,7 +75,7 @@ impl Theme {
 
     pub fn with_max_width(self, width: usize) -> Self {
         Self {
-            max_width: width.clamp(80, DEFAULT_MAX_WIDTH),
+            max_width: width.clamp(MIN_WIDTH, DEFAULT_MAX_WIDTH),
             ..self
         }
     }
@@ -127,22 +131,23 @@ impl Theme {
         format!("{pad}{branch}{text}")
     }
 
-    /// Muted horizontal rule of `width` box-drawing characters (`─`).
+    /// Muted horizontal rule of `width` box-drawing characters (`─`), clamped
+    /// to the theme width so narrow terminals never get overflowing rules.
     pub fn divider(&self, width: usize) -> String {
-        self.muted(&"─".repeat(width))
+        self.muted(&"─".repeat(width.min(self.max_width)))
     }
 }
 
 /// Evaluate whether color should be enabled given TTY status and `NO_COLOR`.
 /// `CLICOLOR_FORCE=1` or `FORCE_COLOR` forces color even for redirected output.
 pub fn should_enable_color(is_tty: bool, no_color: Option<&OsStr>) -> bool {
-    let clicolor_force = std::env::var_os("CLICOLOR_FORCE");
-    let force_color = std::env::var_os("FORCE_COLOR");
     color_decision(
         is_tty,
         no_color,
-        clicolor_force.as_deref(),
-        force_color.as_deref(),
+        std::env::var_os("CLICOLOR_FORCE").as_deref(),
+        std::env::var_os("FORCE_COLOR").as_deref(),
+        std::env::var_os("CLICOLOR").as_deref(),
+        std::env::var_os("TERM").as_deref(),
     )
 }
 
@@ -151,12 +156,17 @@ fn color_decision(
     no_color: Option<&OsStr>,
     clicolor_force: Option<&OsStr>,
     force_color: Option<&OsStr>,
+    clicolor: Option<&OsStr>,
+    term: Option<&OsStr>,
 ) -> bool {
     let forced = [clicolor_force, force_color]
         .into_iter()
         .flatten()
         .any(|v| !v.is_empty() && v != "0");
-    (is_tty || forced) && no_color.is_none_or(|v| v.is_empty())
+    let no_color_wins = no_color.is_some_and(|v| !v.is_empty());
+    let clicolor_off = clicolor.is_some_and(|v| v == "0");
+    let dumb_term = term.is_some_and(|v| v.eq_ignore_ascii_case("dumb"));
+    !no_color_wins && ((is_tty && !clicolor_off && !dumb_term) || forced)
 }
 
 /// Compute visible display width (in terminal display columns), ignoring ANSI CSI escape sequences.
@@ -324,26 +334,156 @@ mod tests {
 
     #[test]
     fn color_detection_respects_tty_and_no_color() {
-        assert!(!color_decision(false, None, None, None));
-        assert!(color_decision(true, None, None, None));
-        assert!(color_decision(true, Some(OsStr::new("")), None, None));
-        assert!(!color_decision(true, Some(OsStr::new("1")), None, None));
-        assert!(!color_decision(true, Some(OsStr::new("true")), None, None));
+        assert!(!color_decision(false, None, None, None, None, None));
+        assert!(color_decision(true, None, None, None, None, None));
+        assert!(color_decision(
+            true,
+            Some(OsStr::new("")),
+            None,
+            None,
+            None,
+            None
+        ));
+        assert!(!color_decision(
+            true,
+            Some(OsStr::new("1")),
+            None,
+            None,
+            None,
+            None
+        ));
+        assert!(!color_decision(
+            true,
+            Some(OsStr::new("true")),
+            None,
+            None,
+            None,
+            None
+        ));
     }
 
     #[test]
     fn forced_color_is_explicit_and_no_color_still_wins() {
-        assert!(color_decision(false, None, Some(OsStr::new("1")), None));
-        assert!(color_decision(false, None, None, Some(OsStr::new("1"))));
-        assert!(color_decision(false, None, None, Some(OsStr::new("true"))));
-        assert!(!color_decision(false, None, Some(OsStr::new("0")), None));
-        assert!(!color_decision(false, None, None, Some(OsStr::new(""))));
+        assert!(color_decision(
+            false,
+            None,
+            Some(OsStr::new("1")),
+            None,
+            None,
+            None
+        ));
+        assert!(color_decision(
+            false,
+            None,
+            None,
+            Some(OsStr::new("1")),
+            None,
+            None
+        ));
+        assert!(color_decision(
+            false,
+            None,
+            None,
+            Some(OsStr::new("true")),
+            None,
+            None
+        ));
+        assert!(!color_decision(
+            false,
+            None,
+            Some(OsStr::new("0")),
+            None,
+            None,
+            None
+        ));
+        assert!(!color_decision(
+            false,
+            None,
+            None,
+            Some(OsStr::new("")),
+            None,
+            None
+        ));
         assert!(!color_decision(
             false,
             Some(OsStr::new("1")),
             Some(OsStr::new("1")),
             Some(OsStr::new("1")),
+            None,
+            None,
         ));
+    }
+
+    #[test]
+    fn color_detection_respects_clicolor_zero_and_dumb_term() {
+        assert!(!color_decision(
+            true,
+            None,
+            None,
+            None,
+            Some(OsStr::new("0")),
+            None,
+        ));
+        assert!(!color_decision(
+            true,
+            None,
+            None,
+            None,
+            None,
+            Some(OsStr::new("dumb")),
+        ));
+        assert!(!color_decision(
+            true,
+            None,
+            None,
+            None,
+            None,
+            Some(OsStr::new("DUMB")),
+        ));
+        assert!(color_decision(
+            true,
+            None,
+            None,
+            None,
+            Some(OsStr::new("1")),
+            Some(OsStr::new("xterm-256color")),
+        ));
+        // CLICOLOR_FORCE overrides CLICOLOR=0 and TERM=dumb, but NO_COLOR still wins.
+        assert!(color_decision(
+            true,
+            None,
+            Some(OsStr::new("1")),
+            None,
+            Some(OsStr::new("0")),
+            Some(OsStr::new("dumb")),
+        ));
+        assert!(!color_decision(
+            true,
+            Some(OsStr::new("1")),
+            Some(OsStr::new("1")),
+            None,
+            Some(OsStr::new("0")),
+            None,
+        ));
+    }
+
+    #[test]
+    fn max_width_accepts_narrow_terminals_and_divider_clamps() {
+        assert_eq!(Theme::plain().with_max_width(40).max_width(), MIN_WIDTH);
+        assert_eq!(Theme::plain().with_max_width(30).max_width(), MIN_WIDTH);
+        assert_eq!(
+            Theme::plain().with_max_width(400).max_width(),
+            DEFAULT_MAX_WIDTH
+        );
+        assert_eq!(Theme::plain().divider(113).chars().count(), 113);
+        assert_eq!(
+            Theme::plain()
+                .with_max_width(40)
+                .divider(113)
+                .chars()
+                .count(),
+            MIN_WIDTH
+        );
     }
 
     #[test]

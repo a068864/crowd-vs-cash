@@ -5638,7 +5638,7 @@ fn wiki_slug_near_zero_message_states_hypothesis_without_pageview_stats() {
     assert_eq!(
         reason.as_deref(),
         Some(
-            "possible redirect or wrong article for slug 'Nebius Group N.V.'; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
+            "possible redirect or wrong article for slug 'Nebius Group N.V.'; re-link the article with `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
         )
     );
 }

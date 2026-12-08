@@ -26,7 +26,9 @@ async fn main() {
 
 async fn run() -> anyhow::Result<()> {
     // CRT boot plate precedes clap's help on root `cvc` and `cvc --help`.
-    let cmd = Cli::command().before_help(cli_banner::render(&Theme::detect()));
+    let cmd = Cli::command()
+        .bin_name("cvc")
+        .before_help(cli_banner::render(&Theme::detect()));
     let cli = Cli::from_arg_matches(&cmd.get_matches()).expect("clap validated arguments");
     cli.validate()?;
     let config = AppConfig::load();
