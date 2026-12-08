@@ -120,10 +120,15 @@ fn is_section_boundary(line: &str) -> bool {
         || low == "table of contents"
 }
 
+/// Maximum raw body lines read from one section. Longer sections are compared
+/// head-first and the caller labels the row `truncated_head`.
+const SECTION_LINE_CAP: usize = 4_000;
+
 /// Extracts one section body (lines between its heading and the next heading).
-/// Returns `None` when no heading match yields at least one substantive paragraph;
-/// TOC entries produce empty bodies and the search continues past them.
-pub fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<Vec<String>> {
+/// Returns `None` when no heading match yields at least one substantive
+/// paragraph; TOC entries produce empty bodies and the search continues past
+/// them. On success returns `(substantive lines, truncated)`.
+pub fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<(Vec<String>, bool)> {
     let mut start = 0usize;
     while start < lines.len() {
         let rel = lines[start..]
@@ -132,6 +137,7 @@ pub fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<Vec<Strin
         let head = start + rel;
         let mut body = Vec::new();
         let mut end = head + 1;
+        let mut truncated = false;
         while end < lines.len() {
             if is_section_boundary(&lines[end])
                 || ANNUAL_REPORT_SECTIONS
@@ -143,7 +149,9 @@ pub fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<Vec<Strin
             }
             body.push(lines[end].clone());
             end += 1;
-            if body.len() >= 400 {
+            if body.len() >= SECTION_LINE_CAP {
+                // Head-first extraction: only truncated when lines remain.
+                truncated = end < lines.len();
                 break;
             }
         }
@@ -152,7 +160,7 @@ pub fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<Vec<Strin
             .filter(|l| l.chars().count() >= 40)
             .collect();
         if !substantive.is_empty() {
-            return Some(substantive);
+            return Some((substantive, truncated));
         }
         start = end;
     }
@@ -252,18 +260,23 @@ pub fn compute_filing_text_diffs(
     let now = chrono::Utc::now().timestamp();
     let mut rows = Vec::new();
     for spec in specs {
-        let Some(curr_body) = extract_section(&current.lines, spec) else {
+        let Some((curr_body, curr_truncated)) = extract_section(&current.lines, spec) else {
             continue;
         };
         // zero-fill: an absent prior section diffs as all-new lines
-        let prev_body = extract_section(&previous.lines, spec).unwrap_or_default();
+        let (prev_body, prev_truncated) =
+            extract_section(&previous.lines, spec).unwrap_or((Vec::new(), false));
         let diff = diff_section(spec.item_code, &prev_body, &curr_body);
+        let truncated_head = curr_truncated || prev_truncated;
         let provenance = serde_json::json!({
             "accession_no": current.accession_no,
             "prev_accession_no": previous.accession_no,
             "form": form,
             "filed_date": current.filing_date,
             "prev_filed_date": previous.filing_date,
+            "lines_examined_curr": curr_body.len(),
+            "lines_examined_prev": prev_body.len(),
+            "truncated_head": truncated_head,
         })
         .to_string();
         rows.push(FilingTextDiffRecord {
@@ -279,7 +292,11 @@ pub fn compute_filing_text_diffs(
             jaccard_churn: Some(diff.jaccard_churn),
             risk_keywords: (!diff.risk_keywords.is_empty()).then(|| diff.risk_keywords.join(",")),
             excerpt: diff.excerpt,
-            extraction_confidence: "full".to_string(),
+            extraction_confidence: if truncated_head {
+                "truncated_head".to_string()
+            } else {
+                "full".to_string()
+            },
             provenance_json: provenance,
             updated_at: now,
         });
@@ -330,10 +347,12 @@ mod tests {
         ]);
         // The TOC hit yields no substantive body and the real section is absent: None.
         assert!(extract_section(&ls, &ANNUAL_REPORT_SECTIONS[0]).is_none());
-        let mda = extract_section(&ls, &ANNUAL_REPORT_SECTIONS[2]).expect("mda");
+        let (mda, mda_truncated) =
+            extract_section(&ls, &ANNUAL_REPORT_SECTIONS[2]).expect("mda");
         assert_eq!(mda.len(), 1);
+        assert!(!mda_truncated);
         assert!(mda[0].starts_with("Overview of the business"));
-        let liq = extract_section(&ls, &ANNUAL_REPORT_SECTIONS[3]).expect("liquidity");
+        let (liq, _) = extract_section(&ls, &ANNUAL_REPORT_SECTIONS[3]).expect("liquidity");
         assert!(liq[0].starts_with("We believe our existing cash"));
     }
 
@@ -346,7 +365,8 @@ mod tests {
             "Item 1A. Risk Factors",
             "Competition in our industry is intense and any failure to compete could hurt us.",
         ]);
-        let risk = extract_section(&ls, &ANNUAL_REPORT_SECTIONS[0]).expect("risk factors");
+        let (risk, _) =
+            extract_section(&ls, &ANNUAL_REPORT_SECTIONS[0]).expect("risk factors");
         assert_eq!(risk.len(), 1);
         assert!(risk[0].starts_with("Competition in our industry"));
     }
@@ -448,5 +468,89 @@ mod tests {
             "Risk factors include many conditions beyond our control that could hurt results",
             "risk factors"
         ));
+    }
+
+    #[test]
+    fn long_section_diffs_read_past_400_lines() {
+        // 3,000 substantive paragraphs with the only change deep in the filing:
+        // the old 400-line cap compared just the first 400 lines and missed it
+        // while still claiming "full" extraction.
+        let heading = "Item 1A. Risk Factors".to_string();
+        let mut prev_lines = vec![heading.clone()];
+        let mut curr_lines = vec![heading];
+        for i in 0..3_000 {
+            let p = format!(
+                "Risk factor number {i} involves regulatory proceedings and supply chains."
+            );
+            prev_lines.push(p.clone());
+            curr_lines.push(p);
+        }
+        // A new risk paragraph at depth ~2,500, far past the old cap.
+        curr_lines.insert(
+            2_500,
+            "A completely new risk of material weakness and restatement of prior filings emerged."
+                .to_string(),
+        );
+        let prev = FilingText {
+            accession_no: "prev".into(),
+            filing_date: "2025-02-01".into(),
+            lines: prev_lines,
+        };
+        let curr = FilingText {
+            accession_no: "curr".into(),
+            filing_date: "2026-02-01".into(),
+            lines: curr_lines,
+        };
+        let rows = compute_filing_text_diffs(
+            "TST",
+            "10-K",
+            &ANNUAL_REPORT_SECTIONS[..1],
+            &curr,
+            Some(&prev),
+        );
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert!(
+            row.added_paragraphs >= 1,
+            "deep-section paragraph missed: {row:?}"
+        );
+        assert!(
+            row.risk_keywords
+                .as_deref()
+                .is_some_and(|k| k.contains("restatement")),
+            "risk keywords missed: {row:?}"
+        );
+        assert_eq!(row.extraction_confidence, "full");
+    }
+
+    #[test]
+    fn sections_longer_than_the_cap_are_labeled_truncated_head() {
+        // 4,100 paragraphs exceed the 4,000-line cap: the confidence label
+        // must say the extraction was truncated, not "full".
+        let mut lines = vec!["Item 1A. Risk Factors".to_string()];
+        for i in 0..4_100 {
+            lines.push(format!(
+                "Risk factor number {i} involves regulatory proceedings and supply chains."
+            ));
+        }
+        let prev = FilingText {
+            accession_no: "prev".into(),
+            filing_date: "2025-02-01".into(),
+            lines: lines.clone(),
+        };
+        let curr = FilingText {
+            accession_no: "curr".into(),
+            filing_date: "2026-02-01".into(),
+            lines,
+        };
+        let rows = compute_filing_text_diffs(
+            "TST",
+            "10-K",
+            &ANNUAL_REPORT_SECTIONS[..1],
+            &curr,
+            Some(&prev),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].extraction_confidence, "truncated_head");
     }
 }

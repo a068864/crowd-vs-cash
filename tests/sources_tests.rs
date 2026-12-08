@@ -1487,6 +1487,54 @@ fn form4_amendment_supersedes_share_count_correction_without_dropping_other_tran
 }
 
 #[test]
+fn joint_indirect_dedup_keeps_distinct_insiders_reporting_identical_lines() {
+    use crowd_vs_cash::db::repo::InsiderTxRecord;
+    let mk = |acc: &str, cik: &str, name: &str| InsiderTxRecord {
+        accession_no: acc.into(),
+        line_idx: 0,
+        symbol: "NOIZ".into(),
+        filing_date: "2026-11-14".into(),
+        trade_date: "2026-11-10".into(),
+        insider_name: name.into(),
+        insider_title: "Chief Executive Officer".into(),
+        tx_code: "S".into(),
+        shares: 10_000.0,
+        price: 50.0,
+        usd_value: 500_000.0,
+        is_10b5_1: false,
+        is_corporate_insider: true,
+        is_ten_pct_owner: false,
+        ownership_type: "I".into(),
+        nature_of_ownership: Some("Family Trust".into()),
+        post_tx_shares: Some(100_000.0),
+        rpt_owner_cik: Some(cik.into()),
+        is_amendment: false,
+        pre_tx_shares: Some(110_000.0),
+        is_plan_flagged: false,
+        is_footnote_10b5_1: false,
+        is_tax_withholding: false,
+    };
+    // Two different co-trustees sell the same-size indirect line from an
+    // identically-named trust on the same day: both lines must survive.
+    let deduped = edgar::dedup_form4_transactions(vec![
+        mk("acc-a", "0001111111", "JANE DOE"),
+        mk("acc-b", "0002222222", "JOHN ROE"),
+    ]);
+    assert_eq!(
+        deduped.len(),
+        2,
+        "distinct owners must not collapse into one joint-filing line"
+    );
+    // The genuine joint-filing case (the same owner re-reported under another
+    // accession) still collapses.
+    let joint = edgar::dedup_form4_transactions(vec![
+        mk("acc-a", "0001111111", "JANE DOE"),
+        mk("acc-b", "0001111111", "JANE DOE"),
+    ]);
+    assert_eq!(joint.len(), 1);
+}
+
+#[test]
 fn rss_parser_ignores_namespaced_and_nested_tags_inside_item() {
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/" xmlns:atom="http://www.w3.org/2005/Atom">

@@ -125,6 +125,11 @@ pub struct InsiderStats {
         description = "Net open-market purchases minus sales over the latest cached 30-calendar-day Form 4 window (USD)."
     )]
     pub net_30d_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Trade date (YYYY-MM-DD) the 30-day net window is anchored to; compare against the reference date to judge staleness."
+    )]
+    pub net_30d_window_end: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Accession number of the latest cached Form 4 filing.")]
     pub latest_accession_no: Option<String>,
@@ -462,6 +467,7 @@ pub fn compute_insider_stats(
             reason: Some("SEC CIK unresolved".to_string()),
             as_of: None,
             net_30d_usd: None,
+            net_30d_window_end: None,
             latest_accession_no: None,
             window_days: 90,
             confidence_flag: None,
@@ -631,11 +637,15 @@ pub fn compute_insider_stats(
                 .then_with(|| a.line_idx.cmp(&b.line_idx))
         })
         .map(|tx| tx.accession_no.clone());
-    let net_30d_usd = if has_cik {
-        let latest_trade_date = txs
-            .iter()
+    let latest_trade_date = if has_cik {
+        txs.iter()
             .filter_map(|tx| NaiveDate::parse_from_str(&tx.trade_date, "%Y-%m-%d").ok())
-            .max();
+            .max()
+    } else {
+        None
+    };
+    let net_30d_window_end = latest_trade_date.map(|d| d.format("%Y-%m-%d").to_string());
+    let net_30d_usd = if has_cik {
         let net = latest_trade_date
             .map(|latest| {
                 let start = latest - chrono::Duration::days(29);
@@ -700,6 +710,7 @@ pub fn compute_insider_stats(
         reason,
         as_of,
         net_30d_usd,
+        net_30d_window_end,
         latest_accession_no,
         window_days: 90,
         confidence_flag,

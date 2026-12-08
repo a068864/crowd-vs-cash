@@ -92,6 +92,7 @@ struct GammaMarket {
     id: Option<String>,
     slug: Option<String>,
     question: Option<String>,
+    outcomes: Option<serde_json::Value>,
     outcome_prices: Option<serde_json::Value>,
     clob_token_ids: Option<serde_json::Value>,
     volume_num: Option<f64>,
@@ -800,8 +801,11 @@ fn parse_gamma_market_metadata(
         serde_json::from_str(body)?
     };
 
-    let token_id = extract_first_string(&mkt.clob_token_ids).unwrap_or_default();
-    let prob = extract_yes_prob(&mkt.outcome_prices);
+    let yes_idx = yes_index(&mkt.outcomes);
+    let token_id = yes_idx
+        .and_then(|idx| extract_indexed_string(&mkt.clob_token_ids, idx))
+        .unwrap_or_default();
+    let prob = yes_idx.and_then(|idx| extract_yes_prob(&mkt.outcome_prices, idx));
     let vol = extract_volume(&mkt);
     let spread = extract_gamma_spread(&mkt);
     let event_slug = mkt.events.as_ref().and_then(|events| {
@@ -1009,8 +1013,17 @@ fn market_to_candidate(
     if title.is_empty() {
         return None;
     }
-    // Prefer CLOB YES token_id if present, else slug or numeric id
-    let external_id = extract_first_string(&m.clob_token_ids)
+    // Prefer the CLOB YES token_id (resolved from the outcomes labels), else
+    // slug or numeric id
+    let yes_idx = yes_index(&m.outcomes);
+    if m.outcomes.is_none() {
+        tracing::warn!(
+            market = ?m.slug,
+            "Polymarket outcomes missing; assuming first-position YES"
+        );
+    }
+    let external_id = yes_idx
+        .and_then(|idx| extract_indexed_string(&m.clob_token_ids, idx))
         .or_else(|| m.slug.clone())
         .or_else(|| m.id.clone())?;
     let event_slug = event_slug.or_else(|| {
@@ -1020,12 +1033,15 @@ fn market_to_candidate(
             .find_map(|event| event.slug.as_deref())
     });
     let url = polymarket_event_url(event_slug, m.slug.as_deref());
-    let yes_prob = extract_yes_prob(&m.outcome_prices).map(crate::stats::round4);
+    let yes_prob = yes_idx
+        .and_then(|idx| extract_yes_prob(&m.outcome_prices, idx))
+        .map(crate::stats::round4);
     let spread = extract_gamma_spread(&m);
     let signals = MarketSignals {
         implied_probability: yes_prob,
         bid_ask_spread: spread,
-        price_change_24h: parse_json_f64(m.one_day_price_change.as_ref()),
+        price_change_24h: parse_json_f64(m.one_day_price_change.as_ref())
+            .filter(|v| v.is_finite() && (-1.0..=1.0).contains(v)),
         volume_24h: parse_json_f64(m.volume24hr.as_ref()),
         days_to_close: days_to_close(m.end_date.as_deref()),
     };
@@ -1051,25 +1067,56 @@ fn polymarket_event_url(event_slug: Option<&str>, market_slug: Option<&str>) -> 
         .map(|slug| format!("https://polymarket.com/event/{slug}"))
 }
 
-fn extract_yes_prob(val: &Option<serde_json::Value>) -> Option<f64> {
+/// Resolves the "Yes" outcome index from the `outcomes` label array.
+/// - No labels at all: historical first-position convention (Gamma orders
+///   [Yes, No] today; the caller warns when the field is absent).
+/// - Binary labels without a "Yes" side: `None` — the first price is not a
+///   YES probability.
+/// - Multi-outcome labels without "Yes": first position kept (legacy).
+fn yes_index(outcomes: &Option<serde_json::Value>) -> Option<usize> {
+    let labels: Vec<String> = match outcomes {
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+            .collect(),
+        Some(serde_json::Value::String(s)) => serde_json::from_str::<Vec<String>>(s)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect(),
+        _ => Vec::new(),
+    };
+    if labels.is_empty() {
+        return Some(0);
+    }
+    match labels.iter().position(|l| l == "yes") {
+        Some(idx) => Some(idx),
+        None if labels.len() == 2 => None,
+        None => Some(0),
+    }
+}
+
+fn extract_yes_prob(val: &Option<serde_json::Value>, idx: usize) -> Option<f64> {
     match val {
         Some(serde_json::Value::Array(arr)) => arr
-            .first()
+            .get(idx)
             .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok())),
         Some(serde_json::Value::String(s)) => {
             let parsed: Vec<String> = serde_json::from_str(s).ok()?;
-            parsed.first()?.parse::<f64>().ok()
+            parsed.get(idx)?.parse::<f64>().ok()
         }
         _ => None,
     }
 }
 
-fn extract_first_string(val: &Option<serde_json::Value>) -> Option<String> {
+fn extract_indexed_string(val: &Option<serde_json::Value>, idx: usize) -> Option<String> {
     match val {
-        Some(serde_json::Value::Array(arr)) => arr.first()?.as_str().map(|s| s.to_string()),
+        Some(serde_json::Value::Array(arr)) => {
+            arr.get(idx)?.as_str().map(|s| s.to_string())
+        }
         Some(serde_json::Value::String(s)) => {
             let parsed: Vec<String> = serde_json::from_str(s).ok()?;
-            parsed.into_iter().next()
+            parsed.into_iter().nth(idx)
         }
         _ => None,
     }
@@ -1216,5 +1263,63 @@ mod delta_tests {
         let (_, _, _, spread) =
             parse_gamma_market_quote_json(zero_book_with_zero_spread, "z").unwrap();
         assert_eq!(spread, None);
+    }
+
+    #[test]
+    fn reordered_outcomes_resolve_the_yes_side() {
+        // outcomes ["No", "Yes"] with prices ["0.75", "0.25"]: the crowd is
+        // 75% YES, so the YES probability is 0.25 and the YES token is second.
+        let ((token_id, prob, _, _), _, _) = parse_gamma_market_metadata(
+            r#"{
+                "slug":"fed-cut",
+                "question":"Will the Fed cut rates in June?",
+                "outcomes":["No","Yes"],
+                "outcomePrices":["0.75","0.25"],
+                "clobTokenIds":["tok-no","tok-yes"]
+            }"#,
+            "test",
+        )
+        .unwrap();
+        assert!((prob.unwrap() - 0.25).abs() < 1e-9);
+        assert_eq!(token_id, "tok-yes");
+    }
+
+    #[test]
+    fn binary_outcomes_without_a_yes_side_yield_no_probability() {
+        let ((_, prob, _, _), _, _) = parse_gamma_market_metadata(
+            r#"{
+                "slug":"up-or-down",
+                "question":"Up or down?",
+                "outcomes":["Up","Down"],
+                "outcomePrices":["0.60","0.40"],
+                "clobTokenIds":["tok-up","tok-down"]
+            }"#,
+            "test",
+        )
+        .unwrap();
+        assert!(
+            prob.is_none(),
+            "a first-position price is not a YES probability"
+        );
+    }
+
+    #[test]
+    fn one_day_price_change_outside_unit_range_is_dropped() {
+        let body = r#"[{"slug":"ev","title":"Test event","markets":[{
+            "slug":"m","question":"Will the test pass?",
+            "outcomes":["Yes","No"],
+            "outcomePrices":["0.50","0.50"],
+            "oneDayPriceChange":"105",
+            "volume24hr":"1000",
+            "active":true,
+            "closed":false
+        }]}]"#;
+        let out = super::parse_gamma_events_filtered(body, "").unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].signals.price_change_24h.is_none(),
+            "105 is not a valid daily probability change: {:?}",
+            out[0].signals.price_change_24h
+        );
     }
 }

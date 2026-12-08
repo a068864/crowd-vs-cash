@@ -3963,6 +3963,75 @@ fn implied_fed_path_normalizes_cut_hold_hike_and_merges_cross_venue_spreads() {
 }
 
 #[test]
+fn cross_venue_merge_never_fuses_distinct_fomc_meetings() {
+    use crowd_vs_cash::sources::polymarket::{MarketSignals, PredictionMarketCandidate};
+    use crowd_vs_cash::stats::merge_cross_venue_macro_markets;
+    let mk = |venue: &str, id: &str, title: &str, prob: f64, vol: f64| {
+        PredictionMarketCandidate {
+            venue: venue.into(),
+            external_id: id.into(),
+            title: title.into(),
+            yes_prob: Some(prob),
+            volume_usd: Some(vol),
+            end_date: Some("2026-09-16T18:00:00Z".into()),
+            url: Some(format!("https://{venue}.example/{id}")),
+            matched_query: Some("Rates".into()),
+            signals: MarketSignals::default(),
+            sibling_count: 0,
+        }
+    };
+    // Same action, different meetings: a June cut and a September cut are
+    // different questions and must never fuse into one "consensus" row.
+    let poly = vec![mk(
+        "polymarket",
+        "fed-june",
+        "Will the Fed cut rates in June 2026?",
+        0.40,
+        1_000_000.0,
+    )];
+    let kalshi = vec![mk(
+        "kalshi",
+        "KXFEDDECISION-26SEP-C25",
+        "Will the Fed cut rates in September 2026?",
+        0.20,
+        500_000.0,
+    )];
+    let merged = merge_cross_venue_macro_markets(&poly, &kalshi);
+    assert_eq!(
+        merged.len(),
+        2,
+        "distinct FOMC meetings must stay separate rows: {merged:?}"
+    );
+    assert!(
+        merged.iter().all(|m| m.spread_pp.is_none()),
+        "no cross-venue spread may be reported between different meetings"
+    );
+
+    // Same month, different qualifier: "by June" is cumulative through June
+    // and must not fuse with the June-meeting contract.
+    let poly_by = vec![mk(
+        "polymarket",
+        "fed-by-june",
+        "Will the Fed cut rates by June 2026?",
+        0.55,
+        800_000.0,
+    )];
+    let kalshi_in = vec![mk(
+        "kalshi",
+        "KXFEDDECISION-26JUN-C25",
+        "Will the Fed cut rates in June 2026?",
+        0.35,
+        400_000.0,
+    )];
+    let merged_q = merge_cross_venue_macro_markets(&poly_by, &kalshi_in);
+    assert_eq!(
+        merged_q.len(),
+        2,
+        "in-June vs by-June are different questions: {merged_q:?}"
+    );
+}
+
+#[test]
 fn macro_news_velocity_detects_narrative_surges_with_baseline_guard() {
     use crowd_vs_cash::stats::compute_macro_news_velocity;
 

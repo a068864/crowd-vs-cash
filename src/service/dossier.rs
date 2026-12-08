@@ -515,6 +515,7 @@ impl CvcService {
         );
         apply_wiki_spike_filter(&mut wiki, wiki_audit.as_ref(), has_fin_comove);
 
+        let insider_flag_reference = daily.last().map(|row| row.trade_date.clone());
         let empirical_flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
             wiki: Some(&wiki),
             finra: Some(&short_volume),
@@ -526,6 +527,7 @@ impl CvcService {
             valuation: Some(&valuation),
             eps_revisions: Some(&eps_revisions),
             forensics: Some(&forensics),
+            as_of: insider_flag_reference.as_deref(),
         });
 
         Ok(ComputedTickerState {

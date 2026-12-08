@@ -1,3 +1,4 @@
+use chrono::NaiveDate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,9 @@ pub struct EmpiricalFlagInputs<'a> {
     pub valuation: Option<&'a ValuationStats>,
     pub eps_revisions: Option<&'a EpsRevisionStats>,
     pub forensics: Option<&'a ForensicsStats>,
+    /// Reference date (YYYY-MM-DD, typically the latest market-data date) used
+    /// to suppress stale-window insider flags; `None` keeps legacy behavior.
+    pub as_of: Option<&'a str>,
 }
 
 /// Unified entry point for emitting purely factual, sample-guarded empirical flags across
@@ -64,7 +68,22 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         if insiders.discretionary_buys.distinct_insiders >= 2 {
             flags.push("insider_cluster_buying".to_string());
         }
-        if insiders.other_sells.tx_count >= 3 && insiders.discretionary_buys.tx_count == 0 {
+        // Suppress heavy selling when the 30-day window closed long before
+        // the reference date: the "latest" trades may be months stale.
+        let stale_window = insiders
+            .net_30d_window_end
+            .as_deref()
+            .zip(inputs.as_of)
+            .and_then(|(end, as_of)| {
+                let end = NaiveDate::parse_from_str(end, "%Y-%m-%d").ok()?;
+                let as_of = NaiveDate::parse_from_str(as_of, "%Y-%m-%d").ok()?;
+                Some((as_of - end).num_days() > 14)
+            })
+            .unwrap_or(false);
+        if insiders.other_sells.tx_count >= 3
+            && insiders.discretionary_buys.tx_count == 0
+            && !stale_window
+        {
             flags.push("insider_heavy_selling".to_string());
         }
         // Discretionary sales that mostly re-finance option exercises are noise, not conviction.

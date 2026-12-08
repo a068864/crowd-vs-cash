@@ -617,6 +617,8 @@ fn extract_kalshi_previous_prob(m: &KalshiMarket) -> Option<f64> {
 }
 
 fn cents_or_prob(v: f64) -> f64 {
+    // shortcut: Kalshi numeric price fields are whole cents (1-99); if the API
+    // ever switches to probability decimals, update this — a 1 must stay 1 cent.
     (v / 100.0).clamp(0.0, 1.0)
 }
 
@@ -677,6 +679,29 @@ fn compute_kalshi_candle_deltas(
 #[cfg(test)]
 mod source_url_tests {
     use super::{KalshiMarket, extract_kalshi_prob, parse_kalshi_markets_json};
+
+    #[test]
+    fn numeric_prices_are_whole_cents_even_at_the_edges() {
+        // Pins the cents contract: numeric 1 is one cent (0.01), never a 100%
+        // probability — a range-check heuristic would silently invert it.
+        let markets = parse_kalshi_markets_json(
+            r#"{"markets":[{
+                "ticker":"KXTEST",
+                "yes_bid":1,
+                "yes_ask":99,
+                "last_price":55,
+                "previous_price":1,
+                "close_time":"2999-01-01T00:00:00Z"
+            }]}"#,
+            "",
+        )
+        .unwrap();
+        let market = &markets[0];
+        // Wide 1/99 book falls back to last price: 55 cents -> 0.55.
+        assert_eq!(market.signals.implied_probability, Some(0.55));
+        // previous_price 1 is one cent (0.01), never a 100% probability.
+        assert_eq!(market.signals.price_change_24h, Some(0.54));
+    }
 
     #[test]
     fn cent_only_wide_spread_uses_last_price_and_preserves_objective_signals() {

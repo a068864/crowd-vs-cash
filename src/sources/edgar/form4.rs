@@ -442,6 +442,10 @@ fn classify_footnote_10b5_1(text: &str) -> Footnote10b51 {
 
 /// Deduplicates Form `4/A` amendments (superseding older Form `4` rows by same owner)
 /// and joint indirect filings (`ownership_type == "I"` sharing trade/shares/price/nature).
+/// Joint-indirect dedup key: trade date, tx code, size, price, ownership and
+/// owner CIK — owner identity keeps distinct insiders from collapsing.
+type IndirectDedupKey = (String, String, i64, i64, String, Option<String>);
+
 pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxRecord> {
     if txs.len() <= 1 {
         return txs;
@@ -561,7 +565,7 @@ pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxR
             .then_with(|| a.accession_no.cmp(&b.accession_no))
     });
 
-    let mut seen_indirect: HashMap<(String, String, i64, i64, String), String> = HashMap::new();
+    let mut seen_indirect: HashMap<IndirectDedupKey, String> = HashMap::new();
     let mut out = Vec::with_capacity(after_amend.len());
     for tx in after_amend {
         if tx.ownership_type == "I" {
@@ -573,12 +577,16 @@ pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxR
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
+            // Owner identity is part of the key: two different insiders
+            // reporting the same-size indirect line must both survive; only
+            // the same owner re-reported under another accession collapses.
             let ikey = (
                 tx.trade_date.clone(),
                 tx.tx_code.clone(),
                 tx.shares.round() as i64,
                 (tx.price * 10_000.0).round() as i64,
                 norm_nature,
+                tx.rpt_owner_cik.clone(),
             );
             if let Some(prev_acc) = seen_indirect.get(&ikey) {
                 if prev_acc != &tx.accession_no {

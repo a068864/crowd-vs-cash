@@ -470,40 +470,41 @@ fn classify_fed_action(title: &str, external_id: &str) -> Option<FedActionBucket
     None
 }
 
-fn extract_meeting_year_month(m: &PredictionMarketCandidate) -> Option<(i32, u32)> {
-    const MONTHS: &[(&str, u32)] = &[
-        ("january", 1),
-        ("jan", 1),
-        ("february", 2),
-        ("feb", 2),
-        ("march", 3),
-        ("mar", 3),
-        ("april", 4),
-        ("apr", 4),
-        ("may", 5),
-        ("june", 6),
-        ("jun", 6),
-        ("july", 7),
-        ("jul", 7),
-        ("august", 8),
-        ("aug", 8),
-        ("september", 9),
-        ("sept", 9),
-        ("sep", 9),
-        ("october", 10),
-        ("oct", 10),
-        ("november", 11),
-        ("nov", 11),
-        ("december", 12),
-        ("dec", 12),
-    ];
+/// Month words shared by meeting-title extraction (Kalshi and Polymarket).
+const MONTH_WORDS: &[(&str, u32)] = &[
+    ("january", 1),
+    ("jan", 1),
+    ("february", 2),
+    ("feb", 2),
+    ("march", 3),
+    ("mar", 3),
+    ("april", 4),
+    ("apr", 4),
+    ("may", 5),
+    ("june", 6),
+    ("jun", 6),
+    ("july", 7),
+    ("jul", 7),
+    ("august", 8),
+    ("aug", 8),
+    ("september", 9),
+    ("sept", 9),
+    ("sep", 9),
+    ("october", 10),
+    ("oct", 10),
+    ("november", 11),
+    ("nov", 11),
+    ("december", 12),
+    ("dec", 12),
+];
 
+fn extract_meeting_year_month(m: &PredictionMarketCandidate) -> Option<(i32, u32)> {
     let lower = m.title.to_ascii_lowercase();
     let tokens: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect();
-    let title_month = MONTHS
+    let title_month = MONTH_WORDS
         .iter()
         .find_map(|(name, num)| tokens.contains(name).then_some(*num));
     let title_year = tokens
@@ -520,7 +521,7 @@ fn extract_meeting_year_month(m: &PredictionMarketCandidate) -> Option<(i32, u32
         if seg.len() == 5
             && let Ok(yy) = seg[..2].parse::<i32>()
             && (24..=35).contains(&yy)
-            && let Some(&(_, mo)) = MONTHS.iter().find(|&&(name, _)| name == &seg[2..])
+            && let Some(&(_, mo)) = MONTH_WORDS.iter().find(|&&(name, _)| name == &seg[2..])
         {
             return Some((2000 + yy, mo));
         }
@@ -720,6 +721,10 @@ struct MacroEventSignature {
     tokens: BTreeSet<String>,
     year: Option<i32>,
     topic: Option<&'static str>,
+    /// Meeting month named in the title, if any.
+    month: Option<u32>,
+    /// "in" (that meeting) vs "by"/"before" (cumulative) before the month word.
+    month_qualifier: Option<&'static str>,
 }
 
 fn macro_event_signature(title: &str, end_date: Option<&str>) -> MacroEventSignature {
@@ -745,6 +750,27 @@ fn macro_event_signature(title: &str, end_date: Option<&str>) -> MacroEventSigna
                     dt.year()
                 })
         });
+    let (month, month_qualifier) = raw_tokens
+        .iter()
+        .enumerate()
+        .find_map(|(i, t)| {
+            MONTH_WORDS
+                .iter()
+                .find(|&&(name, _)| name == t.as_str())
+                .map(|&(_, mo)| {
+                    let qual = if i > 0 {
+                        match raw_tokens[i - 1].as_str() {
+                            "by" | "before" => Some("by"),
+                            "in" | "during" => Some("in"),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    (Some(mo), qual)
+                })
+        })
+        .unwrap_or((None, None));
     let tokens: BTreeSet<String> = raw_tokens
         .into_iter()
         .filter(|t| !STOP.contains(&t.as_str()))
@@ -770,6 +796,8 @@ fn macro_event_signature(title: &str, end_date: Option<&str>) -> MacroEventSigna
         tokens,
         year,
         topic,
+        month,
+        month_qualifier,
     }
 }
 
@@ -778,6 +806,19 @@ fn macro_event_match_score(a: &MacroEventSignature, b: &MacroEventSignature) -> 
         return None;
     }
     if a.topic.is_some() && b.topic.is_some() && a.topic != b.topic {
+        return None;
+    }
+    // Fed/GDP/recession meeting contracts must agree on the meeting month:
+    // a June cut and a September cut are different questions and must never
+    // fuse into one consensus row.
+    if let (Some(ta), Some(tb)) = (a.topic, b.topic)
+        && matches!(ta, "fed" | "gdp" | "recession")
+        && ta == tb
+        && let (Some(ma), Some(mb)) = (a.month, b.month)
+        && (ma != mb || a.month_qualifier != b.month_qualifier)
+    {
+        // Same month but "in June" (that meeting) vs "by June" (cumulative
+        // through June) are different questions and must not fuse either.
         return None;
     }
     let (jaccard, containment) = crate::sources::token_overlap(&a.tokens, &b.tokens);
