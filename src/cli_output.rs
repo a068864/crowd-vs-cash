@@ -1409,12 +1409,18 @@ pub(crate) fn render_watchlist_diff(reports: &[SnapshotDiffReport], theme: &Them
         }
     }
     if quiet > 0 {
-        writeln!(out, "{quiet} tickers: no material change").unwrap();
+        writeln!(
+            out,
+            "{}: no material change",
+            plural(quiet, "ticker", "tickers")
+        )
+        .unwrap();
     }
     if no_baseline > 0 {
         writeln!(
             out,
-            "{no_baseline} tickers: no comparison baseline (analyze again on a later date)"
+            "{}: no comparison baseline (analyze again on a later date)",
+            plural(no_baseline, "ticker", "tickers")
         )
         .unwrap();
     }
@@ -1585,12 +1591,24 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
     }
     let mut out = String::new();
     writeln!(out, "{}", theme.header("WATCHLIST SCAN")).unwrap();
+    let sort_label = match sort_by {
+        "flag_count" => "Flag count",
+        "wiki_pct_desc" => "Wiki attention",
+        "news_vel_desc" => "News attention",
+        "short_pct_desc" => "Short volume",
+        "insider_buys_desc" => "Insider buys",
+        "odds_move_desc" => "Odds move",
+        "analyst_buy_desc" | "analyst_buy_asc" => "Buy ratings",
+        "pe_asc" => "P/E",
+        "fcf_yield_desc" => "FCF yield",
+        _ => sort_by,
+    };
     writeln!(
         out,
         "{}\n",
         theme.muted(&format!(
-            "{} companies · Sorted by {sort_by} · Cached data only",
-            rows.len()
+            "{} · Sorted by {sort_label} · Cached data only",
+            plural(rows.len(), "company", "companies")
         ))
     )
     .unwrap();
@@ -1613,7 +1631,7 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
             writeln!(out).unwrap();
         }
         let signals_raw = r.flag_count.to_string();
-        let attention_raw = fmt_wiki_pctl(r.wiki_90d_pctl, r.wiki_status);
+        let attention_raw = fmt_opt_pctl_short(r.wiki_90d_pctl);
         let news_raw = fmt_opt_pctl_short(r.news_vel_90d_pctl);
         let short_raw = fmt_opt_pctl_short(r.finra_short_90d_pctl);
         let buys_raw = fmt_opt_compact_usd(r.insider_discretionary_buys_usd_90d);
@@ -2042,7 +2060,7 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
         out,
         "{} {}",
         theme.header("WATCHLIST"),
-        theme.muted(&format!("— {} companies", list.len()))
+        theme.muted(&plural(list.len(), "company", "companies"))
     )
     .unwrap();
     writeln!(out).unwrap();
@@ -2782,11 +2800,18 @@ fn append_catalysts_footer(
         .iter()
         .map(|c| {
             let est = if c.source == "estimated_schedule" {
-                " est."
+                " (estimated)"
             } else {
                 ""
             };
-            let item = format!("{} {} ({}d{est})", c.event, c.date, c.days_away);
+            let day = if c.days_away == 1 { "day" } else { "days" };
+            let item = format!(
+                "{} · {} · {} {}{est}",
+                c.event,
+                fmt_timestamp(&c.date),
+                c.days_away,
+                day
+            );
             if c.days_away <= 7 {
                 theme.warning(&item)
             } else {
@@ -2909,7 +2934,7 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
         "  ",
         22,
         "Watchlist",
-        &format!("{} companies", r.tracked_tickers),
+        &plural(r.tracked_tickers, "company", "companies"),
         theme,
     );
     kv_line(
@@ -3014,7 +3039,7 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
         let env_path = db_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.join(".env").display().to_string())
+            .map(|p| p.join(".env").display().to_string().replace('\\', "/"))
             .unwrap_or_else(|| "~/.crowd-vs-cash/.env".to_string());
         writeln!(out, "\n{}", theme.header("How to fix:")).unwrap();
         if !finnhub {
@@ -3721,7 +3746,7 @@ fn fmt_opt_signed_pct(value: Option<f64>) -> String {
 fn fmt_opt_pp(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
-        .map(|v| format!("{v:+.2} pp"))
+        .map(|v| format!("{v:+.1} pp"))
         .unwrap_or_else(|| MISSING.to_string())
 }
 
@@ -3824,18 +3849,6 @@ fn fmt_pctl_bar(value: Option<f64>) -> String {
     )
 }
 
-fn fmt_wiki_pctl(value: Option<f64>, status: MetricStatus) -> String {
-    if value.is_some() {
-        return fmt_opt_pctl_short(value);
-    }
-    match status {
-        MetricStatus::Thin => "Limited history".to_string(),
-        MetricStatus::Missing => MISSING.to_string(),
-        MetricStatus::Suspect => "Check source".to_string(),
-        MetricStatus::Ok => MISSING.to_string(),
-    }
-}
-
 fn fmt_pctl(value: f64) -> String {
     if !value.is_finite() {
         return MISSING.to_string();
@@ -3903,7 +3916,9 @@ fn fmt_compact_usd(value: f64) -> String {
         return MISSING.to_string();
     }
     let abs = value.abs();
-    let (divisor, suffix) = if abs >= 1_000_000_000.0 {
+    let (divisor, suffix) = if abs >= 1_000_000_000_000.0 {
+        (1_000_000_000_000.0, "T")
+    } else if abs >= 1_000_000_000.0 {
         (1_000_000_000.0, "B")
     } else if abs >= 1_000_000.0 {
         (1_000_000.0, "M")
@@ -3933,18 +3948,18 @@ pub(crate) fn fmt_timestamp(raw: &str) -> String {
     if let Ok(value) = DateTime::parse_from_rfc3339(raw) {
         return value
             .with_timezone(&Utc)
-            .format("%d %b %Y, %H:%M UTC")
+            .format("%Y-%m-%d %H:%M UTC")
             .to_string();
     }
     if let Ok(value) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        return value.format("%d %b %Y").to_string();
+        return value.format("%Y-%m-%d").to_string();
     }
     raw.to_string()
 }
 
 fn fmt_unix_timestamp(timestamp: i64) -> String {
     DateTime::<Utc>::from_timestamp(timestamp, 0)
-        .map(|v| v.format("%d %b %Y, %H:%M UTC").to_string())
+        .map(|v| v.format("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_else(|| MISSING.to_string())
 }
 
@@ -3967,10 +3982,12 @@ mod tests {
     #[test]
     fn formats_finance_values_and_missing_states() {
         assert_eq!(fmt_compact_usd(1_250_000.0), "$1.25M");
+        assert_eq!(fmt_compact_usd(1.68e12), "$1.68T");
+        assert_eq!(fmt_compact_usd(1684.2e9), "$1.68T");
         assert_eq!(fmt_compact_usd(-1_250_000.0), "-$1.25M");
         assert_eq!(fmt_opt_signed_usd(Some(-2.29)), "-$2.29");
         assert_eq!(fmt_opt_probability(Some(0.62)), "62.0%");
-        assert_eq!(fmt_opt_pp(Some(-2.4)), "-2.40 pp");
+        assert_eq!(fmt_opt_pp(Some(-2.4)), "-2.4 pp");
         assert_eq!(fmt_opt_f64(Some(f64::NAN), 2), "—");
         assert_eq!(fmt_opt_f64(None, 2), "—");
     }
@@ -3987,14 +4004,11 @@ mod tests {
         ] {
             assert!(fmt_pctl(value).starts_with(expected));
         }
-        assert_eq!(
-            fmt_timestamp("2026-02-14T15:30:00Z"),
-            "14 Feb 2026, 15:30 UTC"
-        );
-        assert_eq!(fmt_timestamp("2026-02-14"), "14 Feb 2026");
+        assert_eq!(fmt_timestamp("2026-02-14T15:30:00Z"), "2026-02-14 15:30 UTC");
+        assert_eq!(fmt_timestamp("2026-02-14"), "2026-02-14");
         assert_eq!(
             fmt_timestamp("2026-02-14T15:30:00+02:00"),
-            "14 Feb 2026, 13:30 UTC"
+            "2026-02-14 13:30 UTC"
         );
     }
 
@@ -4084,7 +4098,7 @@ mod tests {
         };
         let mut output = String::new();
         append_market_quote(&mut output, &quote, &Theme::plain());
-        assert!(output.contains("MARKET [OK] · 13 Feb 2026, 20:00 UTC"));
+        assert!(output.contains("MARKET [OK] · 2026-02-13 20:00 UTC"));
 
         output.clear();
         append_insider_stats(
@@ -4099,10 +4113,8 @@ mod tests {
     }
 
     #[test]
-    fn scan_distinguishes_limited_history_from_missing_data() {
-        assert_eq!(fmt_wiki_pctl(None, MetricStatus::Thin), "Limited history");
-        assert_eq!(fmt_wiki_pctl(None, MetricStatus::Missing), "—");
-        assert_eq!(fmt_wiki_pctl(None, MetricStatus::Ok), "—");
+    fn scan_missing_attention_renders_em_dash() {
+        assert_eq!(fmt_opt_pctl_short(None), "—");
     }
 
     #[test]
@@ -4669,7 +4681,7 @@ mod tests {
         assert!(full.contains("-10,000"));
         assert!(full.contains("[██████████]  96%"));
         assert!(full.contains("UPCOMING MACRO CATALYSTS"));
-        assert!(full.contains("FOMC 2026-12-09"));
+        assert!(full.contains("FOMC · 2026-12-09 · 3 days (estimated)"));
 
         let compact = render_macro_with_options(&report, false, None, true, &Theme::plain());
         assert!(compact.contains("REGIME & DIVERGENCE BANNER"));
