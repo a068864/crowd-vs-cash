@@ -24,11 +24,11 @@ use crate::sources::{
 };
 use crate::service::FundamentalContext;
 use crate::stats::{
-    CompactTable, DiffSeverity, InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats,
-    MetricMove, MetricMoveKind, MetricStatus, MetricValue, PredictionMarketsStats,
-    RecentFilingsStats, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus,
+    CompactTable, DiffSeverity, EarningsStats, FinraShortStats, InsiderStats, IssuerClass,
+    LinkedMarketStats, MarketQuoteStats, MetricMove, MetricMoveKind, MetricStatus, MetricValue,
+    PredictionMarketsStats, RecentFilingsStats, RetailChatterStats, SecFundamentalsStats,
+    SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus, ValuationStats, WikiStats,
 };
-
 const MISSING: &str = "—";
 const UNKNOWN_DATE: &str = "unknown-date";
 
@@ -613,7 +613,7 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "  ",
         18,
         "Crowd attention",
-        &attention_signal(d, theme),
+        &attention_signal(&d.attention.wikipedia, theme),
         theme,
     );
     kv_line(
@@ -621,7 +621,7 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "  ",
         18,
         "Positioning",
-        &positioning_signal(d, theme),
+        &positioning_signal(&d.short_volume, theme),
         theme,
     );
     kv_line(
@@ -637,7 +637,7 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "  ",
         18,
         "Valuation",
-        &valuation_signal(d, theme),
+        &valuation_signal(&d.market_context.valuation, theme),
         theme,
     );
 
@@ -828,98 +828,14 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         append_reason(&mut out, r.reason.as_deref(), theme);
     }
 
-    let rev = &d.market_context.eps_revisions;
-    append_section_header(
+    append_earnings_section(
         &mut out,
-        "EARNINGS REVISIONS",
-        Some(rev.status),
-        None,
+        &d.market_context.eps_revisions,
+        &d.market_context.earnings,
         theme,
     );
-    if rev.status == MetricStatus::Missing {
-        append_reason(&mut out, rev.reason.as_deref(), theme);
-    } else {
-        let eps_row = join_present(&[
-            rev.eps_current_usd
-                .map(|x| style_missing_or_plain(&fmt_opt_usd(Some(x)), false, theme)),
-            rev.rev_30d_pct
-                .map(|x| format!("30d {}", fmt_opt_signed_pct(Some(x)))),
-            rev.rev_90d_pct
-                .map(|x| format!("90d {}", fmt_opt_signed_pct(Some(x)))),
-        ]);
-        let eps_display = if eps_row.is_empty() {
-            theme.muted(MISSING)
-        } else {
-            eps_row
-        };
-        kv_line(&mut out, "  ", 18, "EPS estimate", &eps_display, theme);
-        append_reason(&mut out, rev.reason.as_deref(), theme);
-    }
 
-    if let Some(u) = &d.market_context.earnings.upcoming {
-        writeln!(out, "\n{}", theme.header("UPCOMING EARNINGS")).unwrap();
-        let estimates = join_present(&[
-            u.eps_estimate_usd
-                .map(|x| format!("EPS estimate {}", fmt_opt_usd(Some(x)))),
-            u.revenue_estimate_usd
-                .map(|x| format!("revenue estimate {}", fmt_opt_compact_usd(Some(x)))),
-        ]);
-        if estimates.is_empty() {
-            writeln!(out, "  {}", theme.symbol(&fmt_timestamp(&u.date))).unwrap();
-        } else {
-            writeln!(
-                out,
-                "  {} · {estimates}",
-                theme.symbol(&fmt_timestamp(&u.date))
-            )
-            .unwrap();
-        }
-    }
-    let earnings = &d.market_context.earnings;
-    if earnings.beats_count.is_some() || earnings.misses_count.is_some() {
-        writeln!(
-            out,
-            "\n{} · {} beats · {} misses",
-            theme.header("EARNINGS HISTORY"),
-            fmt_opt_usize(earnings.beats_count),
-            fmt_opt_usize(earnings.misses_count)
-        )
-        .unwrap();
-        // The earnings note belongs to this section; never orphaned under the
-        // preceding section when the beats/misses header is absent.
-        append_reason(&mut out, earnings.reason.as_deref(), theme);
-    }
-
-    let f = &d.market_context.sec_fundamentals;
-    append_section_header(&mut out, "SEC FUNDAMENTALS", Some(f.status), None, theme);
-    if f.status == MetricStatus::Missing {
-        append_reason(&mut out, f.reason.as_deref(), theme);
-    } else {
-        let rev = f.latest_quarterly_revenue_usd.map(fmt_compact_usd);
-        let eps = f
-            .latest_quarterly_eps_diluted_usd
-            .map(|x| fmt_opt_usd(Some(x)));
-        let rev_eps = match (&rev, &eps) {
-            (Some(a), Some(b)) => format!("{a} / {b}"),
-            (Some(a), None) => a.clone(),
-            (None, Some(b)) => b.clone(),
-            (None, None) => theme.muted(MISSING),
-        };
-        kv_line(&mut out, "  ", 18, "Revenue / EPS", &rev_eps, theme);
-        kv_line(
-            &mut out,
-            "  ",
-            18,
-            "Revenue growth",
-            &style_signed_change(
-                f.yoy_revenue_growth_pct,
-                &fmt_opt_signed_pct(f.yoy_revenue_growth_pct),
-                theme,
-            ),
-            theme,
-        );
-        append_reason(&mut out, f.reason.as_deref(), theme);
-    }
+    append_sec_fundamentals_section(&mut out, &d.market_context.sec_fundamentals, theme);
 
     let w = &d.attention.wikipedia;
     append_section_header(
@@ -995,43 +911,7 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
     );
     append_reason(&mut out, nv.reason.as_deref(), theme);
 
-    let rc = &d.attention.retail_chatter;
-    append_section_header(
-        &mut out,
-        "RETAIL CHATTER",
-        Some(rc.status),
-        rc.as_of.as_deref(),
-        theme,
-    );
-    kv_present(
-        &mut out,
-        "  ",
-        18,
-        "Rank",
-        join_present(&[
-            rc.rank
-                .map(|n| style_missing_or_plain(&fmt_opt_i64(Some(n)), false, theme)),
-            rc.rank_24h_ago
-                .map(|n| format!("previous {}", fmt_opt_i64(Some(n)))),
-        ]),
-        theme,
-    );
-    kv_present(
-        &mut out,
-        "  ",
-        18,
-        "Mentions",
-        join_present(&[
-            rc.mentions_24h
-                .map(|n| style_missing_or_plain(&fmt_opt_i64(Some(n)), false, theme)),
-            rc.mentions_24h_ago
-                .map(|n| format!("previous {}", fmt_opt_i64(Some(n)))),
-            rc.percentile_90d
-                .map(|p| style_attention_pctl(Some(p), &fmt_pctl(p), theme)),
-        ]),
-        theme,
-    );
-    append_reason(&mut out, rc.reason.as_deref(), theme);
+    append_retail_chatter_section(&mut out, &d.attention.retail_chatter, theme);
 
     let f = &d.short_volume;
     append_section_header(
@@ -1089,6 +969,176 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
     render_fundamental_context(&mut out, &d.fundamental_context, theme);
     append_source_errors(&mut out, &d.source_errors, theme);
     out
+}
+
+fn append_earnings_section(
+    out: &mut String,
+    rev: &crate::stats::EpsRevisionStats,
+    earnings: &EarningsStats,
+    theme: &Theme,
+) {
+    // One EARNINGS section: estimates/revisions, next report, and beat/miss
+    // history share a single header so no EPS estimate prints twice and no
+    // header renders with an empty body.
+    append_section_header(
+        out,
+        "EARNINGS",
+        Some(rev.status),
+        earnings.as_of.as_deref(),
+        theme,
+    );
+    if rev.status == MetricStatus::Missing {
+        append_reason(out, rev.reason.as_deref(), theme);
+    } else {
+        let estimates = join_present(&[
+            rev.eps_current_usd
+                .map(|x| format!("EPS est {}", fmt_opt_usd(Some(x)))),
+            rev.rev_30d_pct
+                .map(|x| format!("30d {}", fmt_opt_signed_pct(Some(x)))),
+            rev.rev_90d_pct
+                .map(|x| format!("90d {}", fmt_opt_signed_pct(Some(x)))),
+        ]);
+        let estimates_display = if estimates.is_empty() {
+            theme.muted(MISSING)
+        } else {
+            estimates
+        };
+        kv_line(out, "  ", 20, "Estimates", &estimates_display, theme);
+        append_reason(out, rev.reason.as_deref(), theme);
+    }
+    if let Some(u) = &earnings.upcoming {
+        // The EPS estimate already appears in the Estimates row when the
+        // revisions data carries it; show it here only otherwise.
+        let eps_leg = if rev.eps_current_usd.is_none() {
+            u.eps_estimate_usd
+                .map(|x| format!("EPS est {}", fmt_opt_usd(Some(x))))
+        } else {
+            None
+        };
+        let estimates = join_present(&[
+            eps_leg,
+            u.revenue_estimate_usd
+                .map(|x| format!("rev est {}", fmt_opt_compact_usd(Some(x)))),
+        ]);
+        let next = if estimates.is_empty() {
+            fmt_timestamp(&u.date)
+        } else {
+            format!("{} · {estimates}", fmt_timestamp(&u.date))
+        };
+        kv_line(out, "  ", 20, "Next report", &next, theme);
+    }
+    if earnings.beats_count.is_some() || earnings.misses_count.is_some() {
+        let history = format!(
+            "{} · {}",
+            earnings
+                .beats_count
+                .map(|b| plural(b, "beat", "beats"))
+                .unwrap_or_else(|| MISSING.to_string()),
+            earnings
+                .misses_count
+                .map(|m| plural(m, "miss", "misses"))
+                .unwrap_or_else(|| MISSING.to_string()),
+        );
+        kv_line(out, "  ", 20, "History", &history, theme);
+    }
+    // The earnings note belongs to this section; never orphaned under the
+    // preceding section.
+    append_reason(out, earnings.reason.as_deref(), theme);
+}
+
+fn append_sec_fundamentals_section(out: &mut String, f: &SecFundamentalsStats, theme: &Theme) {
+    append_section_header(
+        out,
+        "SEC FUNDAMENTALS",
+        Some(f.status),
+        f.as_of.as_deref(),
+        theme,
+    );
+    if f.status == MetricStatus::Missing {
+        append_reason(out, f.reason.as_deref(), theme);
+        return;
+    }
+    // Reporting basis for the Revenue / EPS row below (e.g. Q3 single
+    // quarter, or the latest annual FY filing).
+    if let Some(tbl) = &f.recent_periods
+        && let Some(row) = tbl.rows.first()
+    {
+        let basis = match json_str(tbl.cell(row, "fiscal_period")) {
+            "FY" => "FY (annual)".to_string(),
+            fp if fp.is_empty() => String::new(),
+            fp => format!("{fp} (single quarter)"),
+        };
+        kv_present(out, "  ", 20, "Basis", basis, theme);
+    }
+    let rev = f.latest_quarterly_revenue_usd.map(fmt_compact_usd);
+    let eps = f
+        .latest_quarterly_eps_diluted_usd
+        .map(|x| fmt_opt_usd(Some(x)));
+    let rev_eps = match (&rev, &eps) {
+        (Some(a), Some(b)) => format!("{a} / {b}"),
+        (Some(a), None) => a.clone(),
+        (None, Some(b)) => b.clone(),
+        (None, None) => theme.muted(MISSING),
+    };
+    kv_line(out, "  ", 20, "Revenue / EPS", &rev_eps, theme);
+    kv_line(
+        out,
+        "  ",
+        20,
+        "Revenue growth YoY",
+        &style_signed_change(
+            f.yoy_revenue_growth_pct,
+            &fmt_opt_signed_pct(f.yoy_revenue_growth_pct),
+            theme,
+        ),
+        theme,
+    );
+    append_reason(out, f.reason.as_deref(), theme);
+}
+
+fn append_retail_chatter_section(out: &mut String, rc: &RetailChatterStats, theme: &Theme) {
+    append_section_header(
+        out,
+        "RETAIL CHATTER",
+        Some(rc.status),
+        rc.as_of.as_deref(),
+        theme,
+    );
+    kv_present(
+        out,
+        "  ",
+        20,
+        "Rank",
+        join_present(&[
+            rc.rank
+                .map(|n| style_missing_or_plain(&fmt_opt_i64(Some(n)), false, theme)),
+            rc.rank_24h_ago
+                .map(|n| format!("previous {}", fmt_opt_i64(Some(n)))),
+        ]),
+        theme,
+    );
+    kv_present(
+        out,
+        "  ",
+        20,
+        "Mentions",
+        join_present(&[
+            rc.mentions_24h
+                .map(|n| style_missing_or_plain(&fmt_opt_i64(Some(n)), false, theme)),
+            rc.mentions_24h_ago.map(|n| match (rc.mentions_24h, n > 0) {
+                (Some(cur), true) => format!(
+                    "previous {} ({})",
+                    fmt_opt_i64(Some(n)),
+                    fmt_ratio(cur as f64 / n as f64)
+                ),
+                _ => format!("previous {}", fmt_opt_i64(Some(n))),
+            }),
+            rc.percentile_90d
+                .map(|p| style_attention_pctl(Some(p), &fmt_pctl(p), theme)),
+        ]),
+        theme,
+    );
+    append_reason(out, rc.reason.as_deref(), theme);
 }
 
 fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: &Theme) {
@@ -1181,6 +1231,24 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
             None => MISSING.to_string(),
         };
         kv_line(out, "  ", 20, "Beneish M", &styled, theme);
+    }
+    if let MetricValue::Computed { value: v, .. } = &f.working_capital_divergence {
+        // Backs the Receivables/Inventory outpacing-revenue flags with the
+        // growth-vs-revenue deltas behind them.
+        let legs = join_present(&[
+            Some(format!("AR {:+.1} pp", v.ar_growth_minus_revenue_pp)),
+            v.inventory_growth_minus_revenue_pp
+                .map(|g| format!("inv {g:+.1} pp")),
+        ]);
+        let styled = if v.ar_growth_minus_revenue_pp >= 10.0
+            || v.inventory_growth_minus_revenue_pp
+                .is_some_and(|g| g >= 10.0)
+        {
+            theme.warning(&legs)
+        } else {
+            legs
+        };
+        kv_line(out, "  ", 20, "AR / inv vs rev", &styled, theme);
     }
     if let MetricValue::Computed { value: v, .. } = &f.roic {
         let text = fmt_opt_pct(v.roic_5y_median_pct);
@@ -3301,36 +3369,41 @@ fn human_filing_summary(summary: &str) -> String {
     )
 }
 
-fn attention_signal(d: &TickerDossier, theme: &Theme) -> String {
-    let w = &d.attention.wikipedia;
+fn attention_signal(w: &WikiStats, theme: &Theme) -> String {
     if w.status == MetricStatus::Suspect {
         return theme.warning(&format!("Suspect — {}", unavailable(w.reason.as_deref())));
     }
-    match (w.percentile_90d, w.ratio_7d_to_90d_median) {
-        (Some(p), _) => {
-            let text = format!("Wikipedia views: {} of 90-day history", fmt_pctl(p));
-            style_attention_pctl(Some(p), &text, theme)
+    match (w.ratio_7d_to_90d_median, w.percentile_90d) {
+        (None, None) => theme.muted(&unavailable(w.reason.as_deref())),
+        (ratio, pctl) => {
+            let text = format!(
+                "Wikipedia views {}",
+                join_present(&[
+                    ratio.map(fmt_ratio),
+                    pctl.map(|p| format!("{} (90d)", fmt_pctl(p))),
+                ])
+            );
+            style_attention_pctl(w.percentile_90d, &text, theme)
         }
-        (None, Some(r)) => format!("Wikipedia 7d / 90d median: {}", fmt_ratio(r)),
-        _ => theme.muted(&unavailable(w.reason.as_deref())),
     }
 }
 
-fn positioning_signal(d: &TickerDossier, theme: &Theme) -> String {
-    let f = &d.short_volume;
+fn positioning_signal(f: &FinraShortStats, theme: &Theme) -> String {
     if f.status == MetricStatus::Suspect {
         return theme.warning(&format!("Suspect — {}", unavailable(f.reason.as_deref())));
     }
-    match (f.percentile_90d, f.avg_10d_short_pct) {
-        (Some(p), _) => {
+    match (f.avg_10d_short_pct, f.percentile_90d) {
+        (None, None) => theme.muted(&unavailable(f.reason.as_deref())),
+        (avg, pctl) => {
             let text = format!(
-                "FINRA short-volume share: {} of 90-day history",
-                fmt_pctl(p)
+                "FINRA short-volume share {}",
+                join_present(&[
+                    avg.map(|v| format!("{} (10d avg)", fmt_pct(v))),
+                    pctl.map(|p| format!("{} (90d)", fmt_pctl(p))),
+                ])
             );
-            style_short_pctl(Some(p), &text, theme)
+            style_short_pctl(f.percentile_90d, &text, theme)
         }
-        (None, Some(v)) => format!("FINRA short-volume share: {} (10d avg)", fmt_pct(v)),
-        _ => theme.muted(&unavailable(f.reason.as_deref())),
     }
 }
 
@@ -3370,21 +3443,22 @@ fn insider_signal(d: &TickerDossier, theme: &Theme) -> String {
     }
 }
 
-fn valuation_signal(d: &TickerDossier, theme: &Theme) -> String {
-    let v = &d.market_context.valuation;
+fn valuation_signal(v: &ValuationStats, theme: &Theme) -> String {
     if v.status == MetricStatus::Suspect {
         return theme.warning(&format!("Suspect — {}", unavailable(v.reason.as_deref())));
     }
-    match (v.pe_ttm_5y_pctl, v.pe_ttm) {
-        (Some(p), _) => {
-            let text = format!("P/E: {} of 5-year history", fmt_pctl(p));
-            style_valuation_pctl(Some(p), &text, theme)
-        }
-        (None, Some(pe)) => format!("P/E: {}", fmt_f64(pe, 1)),
-        _ => match v.status {
+    match (v.pe_ttm, v.pe_ttm_5y_pctl) {
+        (None, None) => match v.status {
             MetricStatus::Thin => theme.warning("Limited — P/E missing"),
             _ => theme.muted(&unavailable(v.reason.as_deref())),
         },
+        (pe, pctl) => {
+            let text = join_present(&[
+                pe.map(|x| format!("P/E {}", fmt_f64(x, 1))),
+                pctl.map(|p| format!("{} (5y)", fmt_pctl(p))),
+            ]);
+            style_valuation_pctl(v.pe_ttm_5y_pctl, &text, theme)
+        }
     }
 }
 
@@ -3812,12 +3886,6 @@ fn fmt_i64(value: i64) -> String {
     if negative { format!("-{out}") } else { out }
 }
 
-fn fmt_opt_usize(value: Option<usize>) -> String {
-    value
-        .map(|v| fmt_i64(v as i64))
-        .unwrap_or_else(|| MISSING.to_string())
-}
-
 fn fmt_opt_count_f64(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
@@ -4219,6 +4287,223 @@ mod tests {
     #[test]
     fn scan_missing_attention_renders_em_dash() {
         assert_eq!(fmt_opt_pctl_short(None), "—");
+    }
+
+    fn wiki_fixture(ratio: Option<f64>, pctl: Option<f64>) -> WikiStats {
+        WikiStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: None,
+            slug: None,
+            slug_verified: false,
+            spike_context: None,
+            avg_7d_views_per_day: None,
+            median_90d_views_per_day: None,
+            ratio_7d_to_90d_median: ratio,
+            percentile_90d: pctl,
+            log_mad_z: None,
+            sample_days: 90,
+        }
+    }
+
+    #[test]
+    fn key_signals_carry_headline_figures_alongside_percentiles() {
+        let attention = attention_signal(&wiki_fixture(Some(3.94), Some(74.0)), &Theme::plain());
+        assert!(
+            attention.contains("Wikipedia views 3.94x · 74th percentile (90d)"),
+            "self-contained signal: {attention}"
+        );
+        // Ratio-only and pctl-only still read as one line.
+        assert!(
+            attention_signal(&wiki_fixture(Some(3.94), None), &Theme::plain())
+                .contains("Wikipedia views 3.94x")
+        );
+        assert!(
+            attention_signal(&wiki_fixture(None, None), &Theme::plain()).contains("Not available")
+        );
+
+        let finra = FinraShortStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: None,
+            avg_10d_short_pct: Some(43.2),
+            median_90d_short_pct: None,
+            latest_short_pct: None,
+            latest_vs_10d_avg_pp: None,
+            latest_short_vol_shares: None,
+            latest_total_vol_shares: None,
+            percentile_90d: Some(92.0),
+            sample_days: 90,
+        };
+        assert!(
+            positioning_signal(&finra, &Theme::plain())
+                .contains("FINRA short-volume share 43.2% (10d avg) · 92nd percentile (90d)")
+        );
+
+        let valuation = ValuationStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: None,
+            sources: vec![],
+            confidence_flag: None,
+            market_cap_usd: None,
+            enterprise_value_usd: None,
+            pe_ttm: Some(14.8),
+            pe_ttm_5y_median: None,
+            pe_ttm_5y_pctl: Some(0.0),
+            forward_pe: None,
+            pb: None,
+            pb_5y_median: None,
+            pb_5y_pctl: None,
+            ev_ebitda: None,
+            ev_ebitda_5y_median: None,
+            ev_ebitda_5y_pctl: None,
+            fcf_yield_pct: None,
+            operating_margin_ttm_pct: None,
+            net_cash_pct_mcap: None,
+            gross_buyback_yield_pct: None,
+            net_diluted_share_chg_yoy_pct: None,
+            week_52_high_usd: None,
+            week_52_low_usd: None,
+        };
+        assert!(
+            valuation_signal(&valuation, &Theme::plain())
+                .contains("P/E 14.8 · 0th percentile (5y)"),
+            "self-contained valuation signal"
+        );
+    }
+
+    #[test]
+    fn earnings_section_merges_estimates_next_report_and_history() {
+        let rev = crate::stats::EpsRevisionStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: None,
+            target_period: None,
+            eps_current_usd: Some(2.94),
+            rev_30d_pct: Some(-1.2),
+            rev_90d_pct: Some(0.4),
+            confidence_flag: None,
+            snapshot_days: 23,
+        };
+        let earnings = EarningsStats {
+            status: MetricStatus::Ok,
+            reason: Some("Local EPS revision history accumulating (3/23 days)".to_string()),
+            as_of: Some("2026-12-03".to_string()),
+            upcoming: Some(crate::stats::UpcomingEarningsSummary {
+                date: "2027-02-23".to_string(),
+                hour: None,
+                quarter: None,
+                year: None,
+                eps_estimate_usd: Some(2.94),
+                revenue_estimate_usd: Some(133.38e9),
+            }),
+            beats_count: Some(4),
+            misses_count: Some(0),
+            recent_surprises: None,
+        };
+        let mut out = String::new();
+        append_earnings_section(&mut out, &rev, &earnings, &Theme::plain());
+        assert!(out.contains("EARNINGS [OK] · 2026-12-03"));
+        assert!(
+            out.contains("Estimates           EPS est $2.94 · 30d -1.2% · 90d +0.4%"),
+            "estimates row: {out}"
+        );
+        assert!(
+            out.contains("Next report         2027-02-23 · rev est $133.38B"),
+            "EPS estimate must not duplicate the Estimates row: {out}"
+        );
+        assert!(out.contains("History             4 beats · 0 misses"));
+        assert!(out.contains("Note: Local EPS revision history accumulating"));
+        assert_eq!(out.matches("EPS est $2.94").count(), 1, "no duplicate");
+    }
+
+    #[test]
+    fn sec_fundamentals_show_basis_period_end_and_yoy_label() {
+        let f = SecFundamentalsStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-10-25".to_string()),
+            latest_quarterly_revenue_usd: Some(1.0e9),
+            latest_quarterly_eps_diluted_usd: Some(0.45),
+            yoy_revenue_growth_pct: Some(8.0),
+            recent_periods: Some(CompactTable::new(
+                &["fiscal_period"],
+                vec![vec![serde_json::json!("Q3")]],
+            )),
+        };
+        let mut out = String::new();
+        append_sec_fundamentals_section(&mut out, &f, &Theme::plain());
+        assert!(out.contains("SEC FUNDAMENTALS [OK] · 2026-10-25"));
+        assert!(out.contains("Basis               Q3 (single quarter)"));
+        assert!(out.contains("Revenue / EPS       $1.00B / $0.45"));
+        assert!(out.contains("Revenue growth YoY  +8.0%"));
+    }
+
+    #[test]
+    fn retail_chatter_mentions_show_relative_jump() {
+        let rc = RetailChatterStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: None,
+            source: None,
+            sample_days: 30,
+            rank: Some(5),
+            rank_24h_ago: Some(8),
+            mentions_24h: Some(1244),
+            mentions_24h_ago: Some(320),
+            upvotes_24h: None,
+            percentile_90d: None,
+            mentions_log_mad_z: None,
+        };
+        let mut out = String::new();
+        append_retail_chatter_section(&mut out, &rc, &Theme::plain());
+        assert!(
+            out.contains("Mentions            1,244 · previous 320 (3.89x)"),
+            "relative jump inline: {out}"
+        );
+    }
+
+    #[test]
+    fn forensics_backs_working_capital_flags_with_figures() {
+        use crate::stats::{CapitalStats, ForensicsStats, WorkingCapitalDivergenceProfile};
+        let fc = FundamentalContext {
+            issuer_class: IssuerClass::GeneralCorporate,
+            forensics: ForensicsStats {
+                issuer_class: IssuerClass::GeneralCorporate,
+                sbc_fcf: MetricValue::unavailable(&["ocf"]),
+                dilution: MetricValue::unavailable(&["diluted_shares"]),
+                sloan_accruals: MetricValue::unavailable(&["current_assets"]),
+                piotroski: MetricValue::unavailable(&["net_income"]),
+                beneish: MetricValue::unavailable(&["revenue"]),
+                working_capital_divergence: MetricValue::computed(
+                    WorkingCapitalDivergenceProfile {
+                        ar_growth_minus_revenue_pp: 12.4,
+                        inventory_growth_minus_revenue_pp: Some(15.2),
+                        inventory_growth_minus_cogs_pp: None,
+                    },
+                    None,
+                ),
+                roic: MetricValue::unavailable(&["operating_income"]),
+            },
+            expectations: MetricValue::not_applicable(
+                IssuerClass::GeneralCorporate,
+                "expectations",
+            ),
+            capital: CapitalStats {
+                issuer_class: IssuerClass::GeneralCorporate,
+                waterfall_ttm: MetricValue::unavailable(&["ocf"]),
+                buyback_efficiency: MetricValue::unavailable(&["buybacks"]),
+                refinancing: MetricValue::unavailable(&["total_debt"]),
+            },
+            filing_text_diffs: vec![],
+        };
+        let mut out = String::new();
+        render_fundamental_context(&mut out, &fc, &Theme::plain());
+        assert!(
+            out.contains("AR / inv vs rev     AR +12.4 pp · inv +15.2 pp"),
+            "flags are never orphaned: {out}"
+        );
     }
 
     #[test]
