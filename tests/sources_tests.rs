@@ -1453,6 +1453,62 @@ fn xbrl_parser_extracts_preferred_stock_and_minority_interest() {
 }
 
 #[test]
+fn xbrl_same_period_prefers_the_newest_filing() {
+    // The same FY reported twice: the 10-K/A refile must win over the original
+    // 10-K (the vintage rule behind the restated_inputs disclosure).
+    let json = r#"{
+      "entityName": "REST CO",
+      "facts": {
+        "us-gaap": {
+          "Revenue": {"units": {"USD": [
+            {"start":"2025-01-01","end":"2025-12-31","val":1000000000,"fp":"FY","form":"10-K","filed":"2026-02-01"},
+            {"start":"2025-01-01","end":"2025-12-31","val":1100000000,"fp":"FY","form":"10-K/A","filed":"2026-03-01"}
+          ]}}
+        }
+      }
+    }"#;
+    let rows = edgar::parse_xbrl_company_facts_json(json, "REST").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].revenue_usd, Some(1_100_000_000.0));
+    assert_eq!(rows[0].form, "10-K/A");
+}
+
+#[test]
+fn xbrl_transition_period_form_10k_t_is_excluded_from_fy_windows() {
+    // 10-K/T transition reports cover a short non-annual period; the parser's
+    // accepted-forms allowlist must keep them out of FY buckets.
+    let json = r#"{
+      "entityName": "TRANS CO",
+      "facts": {
+        "us-gaap": {
+          "Revenue": {"units": {"USD": [
+            {"start":"2025-01-01","end":"2025-03-31","val":500000000,"fp":"FY","form":"10-K/T","filed":"2026-02-01"}
+          ]}}
+        }
+      }
+    }"#;
+    let rows = edgar::parse_xbrl_company_facts_json(json, "TRANS").unwrap();
+    assert!(
+        rows.is_empty(),
+        "10-K/T transition facts must not enter FY windows: {rows:?}"
+    );
+}
+
+#[test]
+fn fred_and_treasury_scale_divisors_pin_net_liquidity_units() {
+    // WALCL/WTREGEN arrive in USD millions and normalize to billions; the RRP
+    // series is already billions; Treasury DTS TGA rows are millions -> billions.
+    assert_eq!(fred::fred_scale_divisor("WALCL"), 1_000.0);
+    assert_eq!(fred::fred_scale_divisor("WTREGEN"), 1_000.0);
+    assert_eq!(fred::fred_scale_divisor("RRPONTSYD"), 1.0);
+    let tga_json = r#"{"data":[{"record_date":"2026-01-05","account_type":"Treasury General Account (Closing)","close_today_bal":"800,000"}]}"#;
+    let tga = crowd_vs_cash::sources::treasury::parse_treasury_tga_json(tga_json, 0).unwrap();
+    assert_eq!(tga.len(), 1);
+    // $800bn stated in millions (800,000) -> 800.0 USD billions.
+    assert!((tga[0].value - 800.0).abs() < 1e-6);
+}
+
+#[test]
 fn form4_amendment_supersedes_share_count_correction_without_dropping_other_tranches() {
     let make = |acc: &str, line: i64, filed: &str, shares: f64, price: f64, is_amend: bool| {
         crowd_vs_cash::db::repo::InsiderTxRecord {

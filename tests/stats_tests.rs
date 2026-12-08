@@ -3842,6 +3842,84 @@ fn equity_p_fcf_ttm_backs_the_fcf_yield_fallback() {
 }
 
 #[test]
+fn percentiles_probabilities_and_poisson_tails_stay_in_range() {
+    // Boundary/corrupt inputs: every bounded output keeps its bounds.
+    let series = [
+        vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        vec![f64::NAN, f64::INFINITY, 1.0, 2.0],
+        vec![-1e300, 1e300],
+    ];
+    for s in &series {
+        if let Some(p) = empirical_percentile(s, 5.0) {
+            assert!((0.0..=100.0).contains(&p), "percentile out of range: {p}");
+        }
+    }
+    assert!(empirical_percentile(&[], 5.0).is_none());
+    // Poisson upper tails are probabilities, never outside [0, 1].
+    for (k, lam) in [(0_usize, 0.15), (50, 3.0), (500, 250.0), (800, 750.0)] {
+        let p = poisson_upper_tail(k, lam);
+        assert!((0.0..=1.0).contains(&p), "poisson tail out of range: {p}");
+    }
+    // log_mad_z never leaks NaN for extreme but valid counts.
+    let z = crowd_vs_cash::stats::log_mad_z(&[1.0, 2.0, 3.0], 1e12);
+    assert!(z.is_none_or(|v| v.is_finite()));
+}
+
+#[test]
+fn earnings_surprise_uses_absolute_estimate_and_nulls_penny_estimates() {
+    let mk = |period: &str, actual: Option<f64>, est: Option<f64>| EarningsRecord {
+        symbol: "NEG".into(),
+        period: period.into(),
+        record_type: "surprise".into(),
+        quarter: Some(1),
+        year: Some(2025),
+        actual_eps: actual,
+        estimate_eps: est,
+        surprise: None,
+        surprise_pct: None,
+        revenue_estimate: None,
+        revenue_actual: None,
+        hour: None,
+        updated_at: 1_796_300_000,
+    };
+    let rows = vec![
+        // Beat on a negative estimate stays positive: (0.10 - (-0.50)) / |−0.50| = +120%.
+        mk("2025-06-30", Some(0.10), Some(-0.50)),
+        // Penny estimate (|est| < $0.01): the percentage surprise is undefined;
+        // the signed surprise still counts as a miss.
+        mk("2025-03-31", Some(-0.05), Some(0.005)),
+    ];
+    let stats = compute_earnings_stats(&rows);
+    assert_eq!(stats.beats_count, Some(1));
+    assert_eq!(stats.misses_count, Some(1));
+}
+
+#[test]
+fn finra_zero_volume_days_fall_back_to_the_stored_ratio() {
+    // Zero total volume would divide by zero: the cached ratio must carry the
+    // day instead of producing inf/NaN.
+    let mut rows = synthetic_daily_rows(60);
+    for r in &mut rows {
+        r.finra_short_vol = Some(0.0);
+        r.finra_total_vol = Some(0.0);
+    }
+    let stats = compute_finra_short_stats(&rows);
+    assert!(
+        stats
+            .latest_short_pct
+            .is_some_and(|p| p.is_finite() && (0.0..=100.0).contains(&p)),
+        "zero-volume day must fall back to the stored ratio: {:?}",
+        stats.latest_short_pct
+    );
+    assert!((stats.latest_short_pct.unwrap() - 68.0).abs() < 0.01);
+    assert!(
+        stats
+            .median_90d_short_pct
+            .is_some_and(|p| p.is_finite() && (0.0..=100.0).contains(&p))
+    );
+}
+
+#[test]
 fn valuation_mcap_fallback_eps_neg_zero_word_boundaries_and_insider_meta() {
     // 1. Implied XBRL mcap fallback flags single-class / 1:1 ADS assumption.
     let quote = MarketQuoteRecord {
