@@ -91,6 +91,48 @@ pub fn id_tail(id: &str) -> String {
     format!("…{}", chars[start..].iter().collect::<String>())
 }
 
+/// Signed number with zero sign-normalization: `fmt_signed_f64(0.004, 2)` is
+/// `"0.00"`, never `"+0.00"` or `"-0.00"`.
+pub fn fmt_signed_f64(value: f64, decimals: usize) -> String {
+    let scale = 10f64.powi(decimals as i32);
+    let rounded = (value * scale).round() / scale;
+    if rounded == 0.0 {
+        format!("{:.*}", decimals, 0.0)
+    } else {
+        format!("{value:.decimals$}")
+    }
+}
+
+/// Strips upstream Markdown markers and noisy venue outcome suffixes from
+/// prediction-market titles at render time; `--json` keeps raw titles.
+pub fn sanitize_market_title(title: &str) -> String {
+    let mut text = title.replace("**", "").trim().to_string();
+    while let Some(open) = text.rfind('(').filter(|_| text.ends_with(')')) {
+        let inner = &text[open + 1..text.len() - 1];
+        let is_outcome_marker = inner == "Yes"
+            || inner == "No"
+            || inner == "NO"
+            || (inner.contains("::") && inner.ends_with("bps"));
+        if !is_outcome_marker {
+            break;
+        }
+        text = text[..open].trim_end().to_string();
+    }
+    text
+}
+
+/// Cleans raw CFTC contract market labels for display; raw names stay in
+/// `--json` and the COT `Code` column keeps the raw contract code.
+pub fn fmt_cot_market_name(raw: &str) -> String {
+    match raw {
+        "E-MINI S&P 500" => "E-Mini S&P 500".to_string(),
+        "COPPER- #1" => "Copper".to_string(),
+        "WTI-PHYSICAL" => "WTI Crude".to_string(),
+        "SOFR-3M" => "SOFR 3M".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Human market reference resolved against linked/cached market titles
 /// (keys are the raw `venue:external_id` metric keys). Falls back to the
 /// shortened-id form when the title is unknown.
@@ -104,6 +146,39 @@ pub fn fmt_market_ref_resolved(raw: &str, titles: &BTreeMap<String, String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_market_title_strips_markdown_and_outcome_suffixes() {
+        assert_eq!(
+            sanitize_market_title("**real GDP** beats forecast"),
+            "real GDP beats forecast"
+        );
+        assert_eq!(
+            sanitize_market_title("Will the Fed cut rates? (0:: 0 bps)"),
+            "Will the Fed cut rates?"
+        );
+        assert_eq!(
+            sanitize_market_title("Recession by March? (Yes)"),
+            "Recession by March?"
+        );
+        // Meaningful parentheticals survive.
+        assert_eq!(
+            sanitize_market_title("Fed decision (March 2026)"),
+            "Fed decision (March 2026)"
+        );
+    }
+
+    #[test]
+    fn cot_market_names_and_signed_numbers_follow_display_rules() {
+        assert_eq!(fmt_cot_market_name("E-MINI S&P 500"), "E-Mini S&P 500");
+        assert_eq!(fmt_cot_market_name("COPPER- #1"), "Copper");
+        assert_eq!(fmt_cot_market_name("WTI-PHYSICAL"), "WTI Crude");
+        assert_eq!(fmt_cot_market_name("SOFR-3M"), "SOFR 3M");
+        assert_eq!(fmt_cot_market_name("GOLD"), "GOLD");
+        assert_eq!(fmt_signed_f64(0.004, 2), "0.00");
+        assert_eq!(fmt_signed_f64(-0.001, 2), "0.00");
+        assert_eq!(fmt_signed_f64(3.94, 2), "3.94");
+    }
 
     #[test]
     fn join_present_drops_absent_legs_and_never_leaves_dangling_separators() {

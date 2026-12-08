@@ -1,6 +1,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::cli_format::{fmt_cot_market_name, fmt_signed_f64};
+
 use super::{
     AnalystRatingStats, EpsRevisionStats, FinraShortStats, ForensicsStats, InsiderStats,
     MetricStatus, MetricValue, NewsVelocityStats, PredictionMarketsStats, RetailChatterStats,
@@ -343,6 +345,8 @@ fn fmt_flag_value(value: f64, unit: &str) -> String {
         } else {
             format!("{out} {unit}")
         }
+    } else if unit == "%" {
+        format!("{value:.2}%")
     } else if unit == "USD bn" || unit == "bps" {
         format!("{value:.1} {unit}")
     } else {
@@ -397,14 +401,14 @@ pub fn evaluate_macro_regime_synthesis(
             if pctl >= 90.0 {
                 extreme_flags.push(format!(
                     "COT {}: crowded long ({} 52w pctl, {:+.1}% OI)",
-                    c.market_name,
+                    fmt_cot_market_name(&c.market_name),
                     fmt_ordinal(pctl),
                     c.noncomm_net_pct_oi.unwrap_or(0.0)
                 ));
             } else if pctl <= 10.0 {
                 extreme_flags.push(format!(
                     "COT {}: washed-out / crowded short ({} 52w pctl, {:+.1}% OI)",
-                    c.market_name,
+                    fmt_cot_market_name(&c.market_name),
                     fmt_ordinal(pctl),
                     c.noncomm_net_pct_oi.unwrap_or(0.0)
                 ));
@@ -429,7 +433,10 @@ pub fn evaluate_macro_regime_synthesis(
                 let slow_lbl = c.slow_money_label.as_deref().unwrap_or("Slow money");
                 divergence_flags.push(format!(
                     "COT {} split: {fast_lbl} {:+.1}% OI vs. {slow_lbl} {:+.1}% OI (Δ {:+.1} pp)",
-                    c.market_name, fast_pct, slow_pct, div_pp
+                    fmt_cot_market_name(&c.market_name),
+                    fast_pct,
+                    slow_pct,
+                    div_pp
                 ));
             }
         }
@@ -588,13 +595,17 @@ pub fn evaluate_macro_regime_synthesis(
             .iter()
             .map(|c| {
                 let inv = if c.inverted { " [inverted]" } else { "" };
+                let chg = c
+                    .change_4w_pp
+                    .map(|v| format!(" · 4w {} pp", fmt_signed_f64(v, 2)))
+                    .unwrap_or_default();
                 format!(
-                    "{} {:+.2}% ({}){inv}",
+                    "{} {:+.2}%{chg} ({}){inv}",
                     c.curve, c.latest_spread_pct, c.regime_label
                 )
             })
             .collect::<Vec<_>>()
-            .join(" | ");
+            .join(" · ");
         banner_lines.push(format!("Yield Curve (4w): {curve_summary}"));
     }
 
@@ -611,11 +622,11 @@ pub fn evaluate_macro_regime_synthesis(
             .iter()
             .take(3)
             .map(|s| match s.ratio_to_30d_avg {
-                Some(r) => format!("{}: {r:.1}x 30d avg", s.theme),
-                None => format!("{}: {} stories (3d)", s.theme, s.clusters_3d),
+                Some(r) => format!("{} {r:.1}x 30d avg", s.theme),
+                None => format!("{} {}", s.theme, s.clusters_3d),
             })
             .collect::<Vec<_>>()
-            .join(" | ");
+            .join(" · ");
         banner_lines.push(format!("Narrative Velocity: {tags}"));
     }
 

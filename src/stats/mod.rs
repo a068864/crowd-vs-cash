@@ -69,8 +69,8 @@ pub use markets::{
     merge_cross_venue_macro_markets,
 };
 pub use math::{
-    bisect_monotone, empirical_percentile, log_mad_z, mean, median, rolling_dated_means, round2,
-    round4,
+    bisect_monotone, empirical_percentile, log_mad_z, mean, median, rolling_dated_means, round1,
+    round2, round4,
 };
 pub use news_velocity::{
     EventBreakdown3d, MacroNarrativeSurge, MacroNewsVelocityStats, NewsVelocityStats,

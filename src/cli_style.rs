@@ -22,6 +22,7 @@ fn detect_max_width() -> usize {
 pub struct Theme {
     color: bool,
     max_width: usize,
+    tty: bool,
 }
 
 impl Theme {
@@ -32,6 +33,7 @@ impl Theme {
         Self {
             color: should_enable_color(is_tty, no_color.as_deref()),
             max_width: detect_max_width(),
+            tty: is_tty,
         }
     }
 
@@ -40,6 +42,7 @@ impl Theme {
         Self {
             color: false,
             max_width: DEFAULT_MAX_WIDTH,
+            tty: false,
         }
     }
 
@@ -48,6 +51,7 @@ impl Theme {
         Self {
             color: true,
             max_width: DEFAULT_MAX_WIDTH,
+            tty: false,
         }
     }
 
@@ -57,6 +61,12 @@ impl Theme {
 
     pub const fn max_width(&self) -> usize {
         self.max_width
+    }
+
+    /// True when stdout is an interactive terminal; decorative spacing
+    /// (e.g. the macro dashboard's leading blank line) is TTY-only.
+    pub const fn is_tty(&self) -> bool {
+        self.tty
     }
 
     pub fn with_max_width(self, width: usize) -> Self {

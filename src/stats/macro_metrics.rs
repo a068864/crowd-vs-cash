@@ -8,7 +8,7 @@ use crate::db::repo::{CftcCotRecord, MacroSeriesObservationRecord};
 use crate::service::FredSeriesSummary;
 use crate::sources::fred::FredSeriesSpec;
 
-use super::{CftcCotStats, round2};
+use super::{CftcCotStats, round1, round2};
 
 pub const DERIVED_NET_LIQUIDITY_SPEC: FredSeriesSpec = FredSeriesSpec {
     id: "DERIVED_NET_LIQUIDITY",
@@ -335,12 +335,17 @@ pub fn compute_copper_gold_metric(
         return None;
     }
 
+    // Displayed arithmetic rule: round each operand to its display precision
+    // (1 decimal) before deriving the spread, so the printed spread always
+    // equals the printed operands. round2 of a 1dp difference is exact.
     let spread = match (copper_pct, gold_pct) {
-        (Some(c), Some(g)) => Some(round2(c - g)),
+        (Some(c), Some(g)) => Some(round2(round1(c) - round1(g))),
         _ => None,
     };
     let c_pctl = copper.and_then(|c| c.percentile_52w);
     let g_pctl = gold.and_then(|g| g.percentile_52w);
+    let copper_display = copper_pct.map(round1);
+    let gold_display = gold_pct.map(round1);
 
     let growth_signal = spread.is_some_and(|s| s >= 10.0)
         || (c_pctl.is_some_and(|c| c >= 70.0) && g_pctl.is_some_and(|g| g <= 30.0));
@@ -352,7 +357,7 @@ pub fn compute_copper_gold_metric(
         _ => "balanced",
     };
 
-    let summary = match (copper_pct, gold_pct, spread) {
+    let summary = match (copper_display, gold_display, spread) {
         (Some(c), Some(g), Some(s)) => format!(
             "Copper {c:+.1}% OI vs. Gold {g:+.1}% OI (spread {s:+.1} pp; {})",
             stance.replace('_', " ")

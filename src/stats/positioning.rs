@@ -9,7 +9,7 @@ use crate::db::repo::{CftcCotRecord, DailyMetricRow, InsiderSyncMetaRecord, Insi
 
 use super::{
     CFTC_MIN_SAMPLE_WEEKS, CompactTable, FINRA_MIN_SAMPLE_DAYS, MetricStatus, empirical_percentile,
-    mean, median, rolling_dated_means, round2,
+    mean, median, rolling_dated_means, round1, round2,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1042,7 +1042,9 @@ pub fn compute_cftc_cot_stats(
         }
     });
     let fast_vs_slow_divergence_pp = match (fast_money_net_pct_oi, slow_money_net_pct_oi) {
-        (Some(f), Some(s)) => Some(round2(f - s)),
+        // Displayed-arithmetic rule: derive the divergence from the operands at
+        // their displayed 1-decimal precision so the split line adds up.
+        (Some(f), Some(s)) => Some(round2(round1(f) - round1(s))),
         _ => None,
     };
 

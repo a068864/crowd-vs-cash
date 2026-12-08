@@ -4100,6 +4100,22 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
     assert_eq!(cg.stance, "fear_favored");
     assert_eq!(cg.positioning_spread_pp, Some(-36.0));
 
+    // Displayed-arithmetic rule: the spread is derived from the operands at
+    // their displayed 1-decimal precision, so the printed sum always adds up.
+    let cot_rounding = vec![
+        mk_cot("085692", "COPPER", 2.36, 50.0),
+        mk_cot("088691", "GOLD", 28.34, 50.0),
+    ];
+    let cg_rounding = compute_copper_gold_metric(&cot_rounding, None, None).unwrap();
+    assert_eq!(cg_rounding.positioning_spread_pp, Some(-25.9));
+    assert!(
+        cg_rounding
+            .summary
+            .contains("Copper +2.4% OI vs. Gold +28.3% OI (spread -25.9 pp;"),
+        "displayed operands and spread agree: {}",
+        cg_rounding.summary
+    );
+
     let markets = vec![CrossVenueMacroMarket {
         category: "Recession".into(),
         title: "US Recession in 2026?".into(),
