@@ -1778,12 +1778,7 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
         writeln!(out, "{line1}").unwrap();
 
         if r.empirical_flags.is_empty() {
-            writeln!(
-                out,
-                "{}",
-                theme.detail_line(2, &theme.muted("Not reported"))
-            )
-            .unwrap();
+            writeln!(out, "{}", theme.detail_line(2, &theme.muted(MISSING))).unwrap();
         } else {
             let styled_flags: Vec<String> = r
                 .empirical_flags
@@ -2016,7 +2011,7 @@ pub(crate) fn render_link(
             .as_of_utc
             .as_deref()
             .map(fmt_timestamp)
-            .unwrap_or_else(|| "Not available".to_string());
+            .unwrap_or_else(|| MISSING.to_string());
         kv_line(&mut out, "  ", 13, "Updated", &theme.muted(&updated), theme);
     } else {
         kv_line(
@@ -2766,7 +2761,7 @@ pub(crate) fn render_macro_with_options(
             })
             .collect();
         if append_formatted_headlines(&mut out, &inputs, None, false, theme) == 0 {
-            writeln!(out, "  {}", theme.muted("Not reported.")).unwrap();
+            writeln!(out, "  {}", theme.muted(MISSING)).unwrap();
         }
     }
 
@@ -3742,7 +3737,7 @@ fn fmt_f64(value: f64, decimals: usize) -> String {
         let value = if value == 0.0 { 0.0 } else { value };
         format!("{value:.decimals$}")
     } else {
-        "Not available".to_string()
+        MISSING.to_string()
     }
 }
 
@@ -3784,7 +3779,7 @@ fn fmt_pct(value: f64) -> String {
     if value.is_finite() {
         format!("{:.1}%", value)
     } else {
-        "Not available".to_string()
+        MISSING.to_string()
     }
 }
 
@@ -3812,7 +3807,7 @@ fn fmt_signed_i64(value: i64) -> String {
 
 fn fmt_f64_commas(value: f64, decimals: usize) -> String {
     if !value.is_finite() {
-        return "Not available".to_string();
+        return MISSING.to_string();
     }
     let negative = value < 0.0;
     let formatted = format!("{:.decimals$}", value.abs());
@@ -3835,7 +3830,7 @@ fn fmt_f64_commas(value: f64, decimals: usize) -> String {
 
 fn fmt_signed_f64_commas(value: f64, decimals: usize) -> String {
     if !value.is_finite() {
-        return "Not available".to_string();
+        return MISSING.to_string();
     }
     let rounded_zero = format!("{:.decimals$}", value.abs())
         .chars()
@@ -3911,7 +3906,7 @@ fn fmt_wiki_pctl(value: Option<f64>, status: MetricStatus) -> String {
     }
     match status {
         MetricStatus::Thin => "Limited history".to_string(),
-        MetricStatus::Missing => "Not available".to_string(),
+        MetricStatus::Missing => MISSING.to_string(),
         MetricStatus::Suspect => "Check source".to_string(),
         MetricStatus::Ok => MISSING.to_string(),
     }
@@ -3919,7 +3914,7 @@ fn fmt_wiki_pctl(value: Option<f64>, status: MetricStatus) -> String {
 
 fn fmt_pctl(value: f64) -> String {
     if !value.is_finite() {
-        return "Not available".to_string();
+        return MISSING.to_string();
     }
     let rounded = value.clamp(0.0, 100.0).round() as i64;
     let suffix = if (11..=13).contains(&(rounded % 100)) {
@@ -3943,7 +3938,7 @@ fn fmt_ratio(value: f64) -> String {
     if value.is_finite() {
         format!("{value:.2}x")
     } else {
-        "Not available".to_string()
+        MISSING.to_string()
     }
 }
 
@@ -3981,7 +3976,7 @@ fn fmt_opt_compact_usd(value: Option<f64>) -> String {
 
 fn fmt_compact_usd(value: f64) -> String {
     if !value.is_finite() {
-        return "Not available".to_string();
+        return MISSING.to_string();
     }
     let abs = value.abs();
     let (divisor, suffix) = if abs >= 1_000_000_000.0 {
@@ -4026,7 +4021,7 @@ pub(crate) fn fmt_timestamp(raw: &str) -> String {
 fn fmt_unix_timestamp(timestamp: i64) -> String {
     DateTime::<Utc>::from_timestamp(timestamp, 0)
         .map(|v| v.format("%d %b %Y, %H:%M UTC").to_string())
-        .unwrap_or_else(|| "Not available".to_string())
+        .unwrap_or_else(|| MISSING.to_string())
 }
 
 #[cfg(test)]
@@ -4052,7 +4047,7 @@ mod tests {
         assert_eq!(fmt_opt_signed_usd(Some(-2.29)), "-$2.29");
         assert_eq!(fmt_opt_probability(Some(0.62)), "62.0%");
         assert_eq!(fmt_opt_pp(Some(-2.4)), "-2.40 pp");
-        assert_eq!(fmt_opt_f64(Some(f64::NAN), 2), "Not available");
+        assert_eq!(fmt_opt_f64(Some(f64::NAN), 2), "—");
         assert_eq!(fmt_opt_f64(None, 2), "—");
     }
 
@@ -4182,7 +4177,7 @@ mod tests {
     #[test]
     fn scan_distinguishes_limited_history_from_missing_data() {
         assert_eq!(fmt_wiki_pctl(None, MetricStatus::Thin), "Limited history");
-        assert_eq!(fmt_wiki_pctl(None, MetricStatus::Missing), "Not available");
+        assert_eq!(fmt_wiki_pctl(None, MetricStatus::Missing), "—");
         assert_eq!(fmt_wiki_pctl(None, MetricStatus::Ok), "—");
     }
 
