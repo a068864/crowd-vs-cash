@@ -76,6 +76,51 @@ pub fn rolling_dated_means(values: &[(&str, f64)], window: usize, max_gap_days: 
         .collect()
 }
 
+/// Bisection root of a monotone-increasing `f` on `[lo, hi]` where `f(lo) <= 0 <= f(hi)`.
+/// Returns `None` when the sign change is absent or the function is non-finite at an endpoint.
+pub fn bisect_monotone(f: impl Fn(f64) -> f64, lo: f64, hi: f64) -> Option<f64> {
+    let mut lo = lo;
+    let mut hi = hi;
+    let mut f_lo = f(lo);
+    if !f_lo.is_finite() || !f(hi).is_finite() || f_lo > 0.0 {
+        return None;
+    }
+    if f_lo == 0.0 {
+        return Some(lo);
+    }
+    let mut f_hi = f(hi);
+    if f_hi < 0.0 {
+        return None;
+    }
+    if f_hi == 0.0 {
+        return Some(hi);
+    }
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        let f_mid = f(mid);
+        if !f_mid.is_finite() {
+            return None;
+        }
+        if f_mid == 0.0 {
+            return Some(mid);
+        } else if f_mid < 0.0 {
+            lo = mid;
+            f_lo = f_mid;
+        } else {
+            hi = mid;
+            f_hi = f_mid;
+        }
+        if hi - lo <= 1e-12_f64.max(1e-12 * hi.abs()) {
+            break;
+        }
+    }
+    // Pick the endpoint whose |f| is smallest (closest to a true root).
+    if f_lo.abs() <= f_hi.abs() { Some(lo) } else { Some(hi) }
+}
+
 pub fn round2(v: f64) -> f64 {
     let r = (v * 100.0).round() / 100.0;
     if r == 0.0 { 0.0 } else { r }

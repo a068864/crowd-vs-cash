@@ -93,7 +93,7 @@ pub(super) fn extract_material_filings_from_entries(
     out
 }
 
-pub(super) fn is_priority_8k_item(code: &str) -> bool {
+pub fn is_priority_8k_item(code: &str) -> bool {
     matches!(
         code.trim(),
         "4.02"

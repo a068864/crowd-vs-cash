@@ -12,6 +12,7 @@ struct XbrlFactEntry {
     start: Option<String>,
     end: Option<String>,
     val: Option<f64>,
+    accn: Option<String>,
     fp: Option<String>,
     form: Option<String>,
     filed: Option<String>,
@@ -35,6 +36,8 @@ struct FlowPoint {
     fiscal_period: String,
     form: String,
     filed: String,
+    accn: String,
+    concept: String,
     priority: usize,
     val: f64,
 }
@@ -42,6 +45,9 @@ struct FlowPoint {
 #[derive(Debug, Clone)]
 struct InstantPoint {
     filed: String,
+    accn: String,
+    form: String,
+    concept: String,
     priority: usize,
     val: f64,
 }
@@ -151,6 +157,98 @@ const EQUITY_CONCEPTS: &[&str] = &[
     "EquityAttributableToOwnersOfParent",
     "PartnersCapital",
 ];
+const TOTAL_ASSETS_CONCEPTS: &[&str] = &["Assets"];
+const CURRENT_ASSETS_CONCEPTS: &[&str] = &["AssetsCurrent"];
+const CURRENT_LIABILITIES_CONCEPTS: &[&str] = &["LiabilitiesCurrent"];
+const AR_CONCEPTS: &[&str] = &[
+    "AccountsReceivableNetCurrent",
+    "ReceivablesNetCurrentReceivables",
+    "AccountsAndOtherReceivablesNetCurrent",
+    "TradeAndOtherReceivablesWithCompanies",
+];
+const INVENTORY_CONCEPTS: &[&str] = &["InventoryNet", "Inventories", "InventoryGross"];
+const PPE_CONCEPTS: &[&str] = &[
+    "PropertyPlantAndEquipmentNet",
+    "PropertyPlantAndEquipment",
+    "InvestmentPropertyNet",
+    "RealEstateHeldForInvestment",
+];
+const GOODWILL_CONCEPTS: &[&str] = &["Goodwill"];
+const INTANGIBLES_CONCEPTS: &[&str] = &[
+    "FiniteLivedIntangibleAssetsNet",
+    "IntangibleAssetsNetExcludingGoodwill",
+    "IndefiniteLivedIntangibleAssets",
+    "IntangibleAssetsNet",
+];
+const OPERATING_LEASE_LIAB_CONCEPTS: &[&str] = &[
+    "OperatingLeaseLiability",
+    "OperatingLeaseLiabilityNoncurrent",
+    "OperatingLeaseLiabilitiesNoncurrent",
+];
+const SBC_CONCEPTS: &[&str] = &[
+    "ShareBasedCompensation",
+    "AllocatedShareBasedCompensationExpense",
+];
+const INTEREST_EXPENSE_CONCEPTS: &[&str] = &[
+    "InterestExpense",
+    "InterestExpenseDebt",
+    "InterestExpenseNonoperating",
+    "InterestExpenseLongTermDebt",
+];
+const DIVIDENDS_PAID_CONCEPTS: &[&str] = &[
+    "PaymentsOfDividendsCommonStock",
+    "PaymentsOfDividends",
+    "PaymentsOfDividendsPreferredStock",
+];
+const ACQUISITIONS_CONCEPTS: &[&str] = &[
+    "PaymentsToAcquireBusinessesGross",
+    "PaymentsToAcquireBusinessesNetOfCashAcquired",
+    "PaymentsToAcquireBusinesses",
+];
+const DEBT_REPAYMENT_CONCEPTS: &[&str] = &[
+    "RepaymentsOfLongTermDebt",
+    "RepaymentsOfDebt",
+    "RepaymentsOfShortTermDebt",
+];
+const DEBT_ISSUANCE_CONCEPTS: &[&str] = &[
+    "ProceedsFromIssuanceOfLongTermDebt",
+    "ProceedsFromIssuanceOfDebt",
+    "ProceedsFromIssuanceOfNotes",
+];
+const CASH_CHANGE_CONCEPTS: &[&str] = &[
+    "NetIncreaseDecreaseInCashCashEquivalentsAndRestrictedCash",
+    "NetIncreaseDecreaseInCashAndCashEquivalents",
+];
+const COGS_CONCEPTS: &[&str] = &[
+    "CostOfGoodsAndServicesSold",
+    "CostOfRevenue",
+    "CostOfGoodsSold",
+];
+const SGA_CONCEPTS: &[&str] = &[
+    "SellingGeneralAndAdministrationExpense",
+    "SellingGeneralAndAdministrativeExpense",
+];
+const TOTAL_LIABILITIES_CONCEPTS: &[&str] = &["Liabilities"];
+
+/// Per-fact provenance captured while parsing: the filing and XBRL tag that produced
+/// each bucket value (serialized into `fact_provenance_json`).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct FactMeta {
+    accession_no: String,
+    form: String,
+    filed: String,
+    concept: String,
+}
+
+/// A resolved flow bucket value carrying its source filing + XBRL tag.
+#[derive(Debug, Clone)]
+struct ResolvedFlow {
+    form: String,
+    filed: String,
+    accn: String,
+    concept: String,
+    val: f64,
+}
 
 #[derive(Debug, Default)]
 struct XbrlPeriodBucket {
@@ -168,6 +266,26 @@ struct XbrlPeriodBucket {
     total_debt: Option<f64>,
     equity: Option<f64>,
     diluted_shares: Option<f64>,
+    total_assets: Option<f64>,
+    current_assets: Option<f64>,
+    current_liabilities: Option<f64>,
+    accounts_receivable: Option<f64>,
+    inventory: Option<f64>,
+    ppe_net: Option<f64>,
+    goodwill_intangibles: Option<f64>,
+    operating_lease_liability: Option<f64>,
+    sbc: Option<f64>,
+    interest_expense: Option<f64>,
+    cogs: Option<f64>,
+    sga: Option<f64>,
+    total_liabilities: Option<f64>,
+    dividends_paid: Option<f64>,
+    acquisitions: Option<f64>,
+    debt_repayment: Option<f64>,
+    debt_issuance: Option<f64>,
+    cash_change: Option<f64>,
+    accession_no: String,
+    fact_meta: HashMap<String, FactMeta>,
 }
 
 /// Pure parser for SEC EDGAR XBRL `companyfacts` JSON.
@@ -198,6 +316,15 @@ pub fn parse_xbrl_company_facts_json(
     let ocf_flows = collect_flow_points(facts, OCF_CONCEPTS, &ccy_slice, false);
     let capex_flows = collect_flow_points(facts, CAPEX_CONCEPTS, &ccy_slice, true);
     let buyback_flows = collect_flow_points(facts, BUYBACK_CONCEPTS, &ccy_slice, true);
+    let sbc_flows = collect_flow_points(facts, SBC_CONCEPTS, &ccy_slice, false);
+    let interest_flows = collect_flow_points(facts, INTEREST_EXPENSE_CONCEPTS, &ccy_slice, true);
+    let dividends_flows = collect_flow_points(facts, DIVIDENDS_PAID_CONCEPTS, &ccy_slice, true);
+    let acquisitions_flows = collect_flow_points(facts, ACQUISITIONS_CONCEPTS, &ccy_slice, true);
+    let debt_repay_flows = collect_flow_points(facts, DEBT_REPAYMENT_CONCEPTS, &ccy_slice, true);
+    let debt_issue_flows = collect_flow_points(facts, DEBT_ISSUANCE_CONCEPTS, &ccy_slice, false);
+    let cash_change_flows = collect_flow_points(facts, CASH_CHANGE_CONCEPTS, &ccy_slice, false);
+    let cogs_flows = collect_flow_points(facts, COGS_CONCEPTS, &ccy_slice, true);
+    let sga_flows = collect_flow_points(facts, SGA_CONCEPTS, &ccy_slice, true);
 
     // Resolve standalone quarters (including derived Q2/Q3/Q4 from YTD & FY) + FY
     let rev_resolved = resolve_flow_series(&rev_flows, true);
@@ -210,6 +337,15 @@ pub fn parse_xbrl_company_facts_json(
     let ocf_resolved = resolve_flow_series(&ocf_flows, true);
     let capex_resolved = resolve_flow_series(&capex_flows, true);
     let buyback_resolved = resolve_flow_series(&buyback_flows, true);
+    let sbc_resolved = resolve_flow_series(&sbc_flows, true);
+    let interest_resolved = resolve_flow_series(&interest_flows, true);
+    let dividends_resolved = resolve_flow_series(&dividends_flows, true);
+    let acquisitions_resolved = resolve_flow_series(&acquisitions_flows, true);
+    let debt_repay_resolved = resolve_flow_series(&debt_repay_flows, true);
+    let debt_issue_resolved = resolve_flow_series(&debt_issue_flows, true);
+    let cash_change_resolved = resolve_flow_series(&cash_change_flows, true);
+    let cogs_resolved = resolve_flow_series(&cogs_flows, true);
+    let sga_resolved = resolve_flow_series(&sga_flows, true);
 
     // Balance-sheet instant snapshots keyed by `end` date
     let cash_combined = collect_instant_points(facts, CASH_COMBINED_CONCEPTS, &ccy_slice);
@@ -222,17 +358,39 @@ pub fn parse_xbrl_company_facts_json(
     let st_debt_borrow = collect_instant_points(facts, ST_DEBT_BORROWINGS_CONCEPTS, &ccy_slice);
     let debt_fallback = collect_instant_points(facts, TOTAL_DEBT_FALLBACK_CONCEPTS, &ccy_slice);
     let equity_inst = collect_instant_points(facts, EQUITY_CONCEPTS, &ccy_slice);
+    let total_assets_inst = collect_instant_points(facts, TOTAL_ASSETS_CONCEPTS, &ccy_slice);
+    let current_assets_inst = collect_instant_points(facts, CURRENT_ASSETS_CONCEPTS, &ccy_slice);
+    let current_liabilities_inst =
+        collect_instant_points(facts, CURRENT_LIABILITIES_CONCEPTS, &ccy_slice);
+    let ar_inst = collect_instant_points(facts, AR_CONCEPTS, &ccy_slice);
+    let inventory_inst = collect_instant_points(facts, INVENTORY_CONCEPTS, &ccy_slice);
+    let ppe_inst = collect_instant_points(facts, PPE_CONCEPTS, &ccy_slice);
+    let goodwill_inst = collect_instant_points(facts, GOODWILL_CONCEPTS, &ccy_slice);
+    let intangibles_inst = collect_instant_points(facts, INTANGIBLES_CONCEPTS, &ccy_slice);
+    let lease_liab_inst = collect_instant_points(facts, OPERATING_LEASE_LIAB_CONCEPTS, &ccy_slice);
+    let total_liabilities_inst =
+        collect_instant_points(facts, TOTAL_LIABILITIES_CONCEPTS, &ccy_slice);
 
     let mut buckets: HashMap<(String, String), XbrlPeriodBucket> = HashMap::new();
 
     macro_rules! merge_series {
         ($series:expr, $field:ident) => {
-            for ((end_str, fp), (form, filed, val)) in $series {
+            for ((end_str, fp), rf) in $series {
                 let b = buckets.entry((end_str, fp)).or_default();
-                b.$field = Some(val);
-                if b.filed_date.is_empty() || filed >= b.filed_date {
-                    b.form = form;
-                    b.filed_date = filed;
+                b.$field = Some(rf.val);
+                b.fact_meta.insert(
+                    stringify!($field).to_string(),
+                    FactMeta {
+                        accession_no: rf.accn.clone(),
+                        form: rf.form.clone(),
+                        filed: rf.filed.clone(),
+                        concept: rf.concept.clone(),
+                    },
+                );
+                if b.filed_date.is_empty() || rf.filed >= b.filed_date {
+                    b.form = rf.form.clone();
+                    b.filed_date = rf.filed.clone();
+                    b.accession_no = rf.accn.clone();
                 }
             }
         };
@@ -247,6 +405,15 @@ pub fn parse_xbrl_company_facts_json(
     merge_series!(ocf_resolved, ocf);
     merge_series!(capex_resolved, capex);
     merge_series!(buyback_resolved, buybacks);
+    merge_series!(sbc_resolved, sbc);
+    merge_series!(interest_resolved, interest_expense);
+    merge_series!(dividends_resolved, dividends_paid);
+    merge_series!(acquisitions_resolved, acquisitions);
+    merge_series!(debt_repay_resolved, debt_repayment);
+    merge_series!(debt_issue_resolved, debt_issuance);
+    merge_series!(cash_change_resolved, cash_change);
+    merge_series!(cogs_resolved, cogs);
+    merge_series!(sga_resolved, sga);
 
     // Attach balance-sheet instant snapshots to every bucket matching `period_end`
     for ((end_str, _), b) in buckets.iter_mut() {
@@ -278,6 +445,49 @@ pub fn parse_xbrl_company_facts_json(
         };
 
         b.equity = equity_inst.get(end_str).map(|e| e.val);
+
+        let set = |b: &mut XbrlPeriodBucket,
+                   field: &str,
+                   series: &HashMap<String, InstantPoint>|
+         -> Option<f64> {
+            series.get(end_str).map(|pt| {
+                attach_instant_meta(b, field, pt);
+                pt.val
+            })
+        };
+        b.total_assets = set(b, "total_assets", &total_assets_inst);
+        b.current_assets = set(b, "current_assets", &current_assets_inst);
+        b.current_liabilities = set(b, "current_liabilities", &current_liabilities_inst);
+        b.accounts_receivable = set(b, "accounts_receivable", &ar_inst);
+        b.inventory = set(b, "inventory", &inventory_inst);
+        b.ppe_net = set(b, "ppe_net", &ppe_inst);
+        b.operating_lease_liability = set(b, "operating_lease_liability", &lease_liab_inst);
+        b.total_liabilities = set(b, "total_liabilities", &total_liabilities_inst);
+
+        // Goodwill + intangibles: sum whichever tags exist; provenance keeps both tags.
+        let g_pt = goodwill_inst.get(end_str);
+        let i_pt = intangibles_inst.get(end_str);
+        b.goodwill_intangibles = match (g_pt, i_pt) {
+            (Some(g), Some(i)) => Some(g.val + i.val),
+            (Some(g), None) => Some(g.val),
+            (None, Some(i)) => Some(i.val),
+            (None, None) => None,
+        };
+        let gi = match (g_pt, i_pt) {
+            (Some(g), Some(i)) => Some((
+                if g.filed >= i.filed { g } else { i },
+                format!("{},{}", g.concept, i.concept),
+            )),
+            (Some(g), None) => Some((g, g.concept.clone())),
+            (None, Some(i)) => Some((i, i.concept.clone())),
+            (None, None) => None,
+        };
+        if let Some((pt, concept)) = gi {
+            attach_instant_meta(b, "goodwill_intangibles", pt);
+            if let Some(meta) = b.fact_meta.get_mut("goodwill_intangibles") {
+                meta.concept = concept;
+            }
+        }
     }
 
     let now = Utc::now().timestamp();
@@ -303,6 +513,34 @@ pub fn parse_xbrl_company_facts_json(
             total_debt_usd: b.total_debt,
             equity_usd: b.equity,
             diluted_shares: b.diluted_shares,
+            total_assets_usd: b.total_assets,
+            current_assets_usd: b.current_assets,
+            current_liabilities_usd: b.current_liabilities,
+            accounts_receivable_usd: b.accounts_receivable,
+            inventory_usd: b.inventory,
+            ppe_net_usd: b.ppe_net,
+            goodwill_intangibles_usd: b.goodwill_intangibles,
+            operating_lease_liability_usd: b.operating_lease_liability,
+            sbc_usd: b.sbc,
+            interest_expense_usd: b.interest_expense,
+            cogs_usd: b.cogs,
+            sga_usd: b.sga,
+            total_liabilities_usd: b.total_liabilities,
+            dividends_paid_usd: b.dividends_paid,
+            acquisitions_usd: b.acquisitions,
+            debt_repayment_usd: b.debt_repayment,
+            debt_issuance_usd: b.debt_issuance,
+            cash_change_usd: b.cash_change,
+            accession_no: if b.accession_no.is_empty() {
+                None
+            } else {
+                Some(b.accession_no)
+            },
+            fact_provenance_json: if b.fact_meta.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&b.fact_meta).ok()
+            },
             currency: Some(primary_ccy.clone()),
             filed_date: if b.filed_date.is_empty() {
                 None
@@ -321,7 +559,7 @@ pub fn parse_xbrl_company_facts_json(
     quarterly.sort_by(|a, b| b.period_end.cmp(&a.period_end));
     quarterly.truncate(20); // 5 full years of quarterly history
     annual.sort_by(|a, b| b.period_end.cmp(&a.period_end));
-    annual.truncate(5);
+    annual.truncate(6); // 6 annual points needed for 5-year CAGRs and ROIIC
 
     let mut combined = quarterly;
     combined.extend(annual);
@@ -383,7 +621,9 @@ fn collect_flow_points(
                 continue;
             };
             for e in entries {
-                let Some(mut pt) = classify_flow_entry(&e, priority) else {
+                let Some(mut pt) =
+                    classify_flow_entry(&e, priority, format!("{taxonomy}:{concept}"))
+                else {
                     continue;
                 };
                 if take_abs {
@@ -450,6 +690,9 @@ fn collect_instant_points(
                 let filed = e.filed.clone().unwrap_or_default();
                 let pt = InstantPoint {
                     filed,
+                    accn: e.accn.clone().unwrap_or_default(),
+                    form: form.to_string(),
+                    concept: format!("{taxonomy}:{concept}"),
                     priority,
                     val,
                 };
@@ -476,8 +719,8 @@ fn collect_instant_points(
 fn resolve_flow_series(
     points: &[FlowPoint],
     derive_from_ytd: bool,
-) -> HashMap<(String, String), (String, String, f64)> {
-    let mut out: HashMap<(String, String), (String, String, f64)> = HashMap::new();
+) -> HashMap<(String, String), ResolvedFlow> {
+    let mut out: HashMap<(String, String), ResolvedFlow> = HashMap::new();
     let mut q3m_list: Vec<&FlowPoint> = Vec::new();
     let mut ytd6_list: Vec<&FlowPoint> = Vec::new();
     let mut ytd9_list: Vec<&FlowPoint> = Vec::new();
@@ -488,9 +731,18 @@ fn resolve_flow_series(
             FlowSpan::Q3m => {
                 q3m_list.push(p);
                 let key = (p.end_str.clone(), p.fiscal_period.clone());
-                let replace = out.get(&key).map(|(_, f, _)| p.filed > *f).unwrap_or(true);
+                let replace = out.get(&key).map(|rf| p.filed > rf.filed).unwrap_or(true);
                 if replace {
-                    out.insert(key, (p.form.clone(), p.filed.clone(), p.val));
+                    out.insert(
+                        key,
+                        ResolvedFlow {
+                            form: p.form.clone(),
+                            filed: p.filed.clone(),
+                            accn: p.accn.clone(),
+                            concept: p.concept.clone(),
+                            val: p.val,
+                        },
+                    );
                 }
             }
             FlowSpan::Ytd6m => ytd6_list.push(p),
@@ -498,9 +750,18 @@ fn resolve_flow_series(
             FlowSpan::Fy12m => {
                 fy_list.push(p);
                 let key = (p.end_str.clone(), "FY".to_string());
-                let replace = out.get(&key).map(|(_, f, _)| p.filed > *f).unwrap_or(true);
+                let replace = out.get(&key).map(|rf| p.filed > rf.filed).unwrap_or(true);
                 if replace {
-                    out.insert(key, (p.form.clone(), p.filed.clone(), p.val));
+                    out.insert(
+                        key,
+                        ResolvedFlow {
+                            form: p.form.clone(),
+                            filed: p.filed.clone(),
+                            accn: p.accn.clone(),
+                            concept: p.concept.clone(),
+                            val: p.val,
+                        },
+                    );
                 }
             }
         }
@@ -521,14 +782,7 @@ fn resolve_flow_series(
         if let Some(q1) = q3m_list.iter().find(|q| {
             same_fy_start(q.start, y6.start) && (60..=115).contains(&(y6.end - q.end).num_days())
         }) {
-            out.insert(
-                (y6.end_str.clone(), "Q2".to_string()),
-                (
-                    y6.form.clone(),
-                    y6.filed.clone(),
-                    clean_diff(y6.val - q1.val),
-                ),
-            );
+            out.insert((y6.end_str.clone(), "Q2".to_string()), derived_diff(y6, q1));
         }
     }
 
@@ -541,14 +795,7 @@ fn resolve_flow_series(
         if let Some(y6) = ytd6_list.iter().find(|y| {
             same_fy_start(y.start, y9.start) && (60..=115).contains(&(y9.end - y.end).num_days())
         }) {
-            out.insert(
-                (y9.end_str.clone(), "Q3".to_string()),
-                (
-                    y9.form.clone(),
-                    y9.filed.clone(),
-                    clean_diff(y9.val - y6.val),
-                ),
-            );
+            out.insert((y9.end_str.clone(), "Q3".to_string()), derived_diff(y9, y6));
         }
     }
 
@@ -561,18 +808,40 @@ fn resolve_flow_series(
         if let Some(y9) = ytd9_list.iter().find(|y| {
             same_fy_start(y.start, fy.start) && (60..=115).contains(&(fy.end - y.end).num_days())
         }) {
-            out.insert(
-                (fy.end_str.clone(), "Q4".to_string()),
-                (
-                    fy.form.clone(),
-                    fy.filed.clone(),
-                    clean_diff(fy.val - y9.val),
-                ),
-            );
+            out.insert((fy.end_str.clone(), "Q4".to_string()), derived_diff(fy, y9));
         }
     }
 
     out
+}
+
+/// Derived YTD-diff value: provenance carries both component tags and the later-filed
+/// filing so derived numbers remain auditable.
+fn derived_diff(minuend: &FlowPoint, subtrahend: &FlowPoint) -> ResolvedFlow {
+    let dominant = if minuend.filed >= subtrahend.filed {
+        minuend
+    } else {
+        subtrahend
+    };
+    ResolvedFlow {
+        form: minuend.form.clone(),
+        filed: dominant.filed.clone(),
+        accn: dominant.accn.clone(),
+        concept: format!("{} - {}", minuend.concept, subtrahend.concept),
+        val: clean_diff(minuend.val - subtrahend.val),
+    }
+}
+
+fn attach_instant_meta(b: &mut XbrlPeriodBucket, field: &str, pt: &InstantPoint) {
+    b.fact_meta.insert(
+        field.to_string(),
+        FactMeta {
+            accession_no: pt.accn.clone(),
+            form: pt.form.clone(),
+            filed: pt.filed.clone(),
+            concept: pt.concept.clone(),
+        },
+    );
 }
 
 fn clean_diff(v: f64) -> f64 {
@@ -600,7 +869,7 @@ fn extract_unit_entries(
     None
 }
 
-fn classify_flow_entry(e: &XbrlFactEntry, priority: usize) -> Option<FlowPoint> {
+fn classify_flow_entry(e: &XbrlFactEntry, priority: usize, concept: String) -> Option<FlowPoint> {
     let val = e.val.filter(|v| v.is_finite())?;
     let form = e.form.as_deref()?.trim();
     if !matches!(form, "10-Q" | "10-K" | "10-Q/A" | "10-K/A" | "20-F") {
@@ -648,6 +917,8 @@ fn classify_flow_entry(e: &XbrlFactEntry, priority: usize) -> Option<FlowPoint> 
         fiscal_period,
         form: form.to_string(),
         filed: e.filed.clone().unwrap_or_default(),
+        accn: e.accn.clone().unwrap_or_default(),
+        concept,
         priority,
         val,
     })

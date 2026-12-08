@@ -7,23 +7,28 @@ use serde::Deserialize;
 
 use crate::db::Db;
 use crate::db::repo::{
-    InsiderSyncMetaRecord, InsiderTxRecord, SecXbrlQuarterRecord, TextEvidenceRecord,
+    FilingTextDiffRecord, InsiderSyncMetaRecord, InsiderTxRecord, SecXbrlQuarterRecord,
+    TextEvidenceRecord,
 };
 use crate::error::{CvcError, Result};
 use crate::sources::{FetchSpec, SourceClients, clean_snippet, evidence_id, parse_source_json};
+use crate::stats::{
+    ANNUAL_REPORT_SECTIONS, PROXY_SECTIONS, FilingText, compute_filing_text_diffs,
+    new_priority_8k_items,
+};
 
 use super::filings::{
     extract_8k_one_line_summary, extract_exhibit_99_1_headline,
-    extract_material_filings_from_entries, find_exhibit_99_1_href, is_priority_8k_item,
-    truncate_utf8_bytes,
+    extract_material_filings_from_entries, find_exhibit_99_1_href, html_to_clean_lines,
+    is_priority_8k_item, truncate_utf8_bytes,
 };
 use super::form4::{dedup_form4_transactions, normalize_cik_10, parse_form4_xml_strict};
 use super::xbrl::parse_xbrl_company_facts_json;
 use super::{
-    FilingIndexEntry, MAX_8K_SUMMARIES_PER_SYNC, MAX_EX99_1_SLICE_BYTES, MAX_FORM4_XML_FETCHES,
-    MAX_ISSUER_FORM4_FILINGS, MAX_OVERFLOW_SUBMISSION_FILES, RecentFilings, SEC_TICKERS_URL,
-    SubmissionsResp, TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_SUBMISSIONS_SECS, TTL_TICKERS_SECS,
-    TTL_XBRL_SECS, flatten_recent_filings, sec_path_filename,
+    FilingIndexEntry, MAX_8K_SUMMARIES_PER_SYNC, MAX_EX99_1_SLICE_BYTES, MAX_FILING_TEXT_DOCS_PER_SYNC,
+    MAX_FORM4_XML_FETCHES, MAX_ISSUER_FORM4_FILINGS, MAX_OVERFLOW_SUBMISSION_FILES, RecentFilings,
+    SEC_TICKERS_URL, SubmissionsResp, TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_SUBMISSIONS_SECS,
+    TTL_TICKERS_SECS, TTL_XBRL_SECS, flatten_recent_filings, sec_path_filename,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,6 +120,8 @@ pub struct Form4SyncData {
     pub transactions: Vec<InsiderTxRecord>,
     pub sync_meta: InsiderSyncMetaRecord,
     pub material_filings: Vec<TextEvidenceRecord>,
+    /// SEC SIC classification code from the submissions metadata.
+    pub sic_code: Option<String>,
 }
 
 /// Fetches and parses Form 4 open-market insider transactions (`P` and `S` codes) from the last 90 days
@@ -309,6 +316,7 @@ pub async fn fetch_form4_transactions(
         transactions: deduped,
         sync_meta,
         material_filings,
+        sic_code: subs.sic,
     })
 }
 
@@ -457,6 +465,146 @@ pub async fn fetch_xbrl_company_facts(
         .await?;
 
     Ok(records)
+}
+
+/// Fetches the primary documents needed for filing text forensics and computes
+/// deterministic YoY section diffs (10-K, DEF 14A) plus 8-K priority-item watcher rows.
+/// Rows are ready to persist into `edgar_filing_text_diffs`. Empty when a form has
+/// fewer than two filings in the submissions window or docs are unreadable.
+pub async fn fetch_filing_text_diffs(
+    clients: &SourceClients,
+    db: &Db,
+    symbol: &str,
+    cik_padded: &str,
+    force_refresh: bool,
+) -> Result<Vec<FilingTextDiffRecord>> {
+    let cik_num: u64 = cik_padded
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| CvcError::InvalidArg(format!("invalid SEC CIK '{cik_padded}'")))?;
+    let url = format!("https://data.sec.gov/submissions/CIK{cik_padded}.json");
+    let cache_key = format!("sec:submissions:{cik_padded}");
+    let (subs, _) = clients
+        .cached_get(
+            db,
+            &clients.sec_http,
+            Some(&clients.sec_limiter),
+            FetchSpec::new(
+                "edgar",
+                &cache_key,
+                &url,
+                TTL_SUBMISSIONS_SECS,
+                force_refresh,
+            ),
+            |body| parse_source_json::<SubmissionsResp>("edgar", "submissions JSON", body),
+        )
+        .await?;
+    let entries = flatten_recent_filings(&subs.filings.recent);
+
+    let now = Utc::now().timestamp();
+    let existing_diffs = if force_refresh {
+        Vec::new()
+    } else {
+        db.list_filing_text_diffs(symbol, 30).await.unwrap_or_default()
+    };
+    let mut rows = Vec::new();
+    let mut doc_budget = MAX_FILING_TEXT_DOCS_PER_SYNC;
+
+    for (form, specs) in [("10-K", ANNUAL_REPORT_SECTIONS), ("DEF 14A", PROXY_SECTIONS)] {
+        let mut filings: Vec<&FilingIndexEntry> =
+            entries.iter().filter(|e| e.form == form).collect();
+        filings.sort_by(|a, b| b.filing_date.cmp(&a.filing_date));
+        if filings.len() < 2 {
+            continue;
+        }
+        if !force_refresh
+            && existing_diffs
+                .iter()
+                .any(|r| r.form == form && r.accession_no == filings[0].accession_number)
+        {
+            continue;
+        }
+        if doc_budget < 2 {
+            break;
+        }
+        let (Some(cur_text), Some(prev_text)) = (
+            fetch_filing_lines(clients, cik_num, filings[0]).await,
+            fetch_filing_lines(clients, cik_num, filings[1]).await,
+        ) else {
+            tracing::warn!(symbol, form, "skipping filing text diff; docs unreadable");
+            continue;
+        };
+        doc_budget -= 2;
+        rows.extend(compute_filing_text_diffs(
+            symbol, form, specs, &cur_text, Some(&prev_text),
+        ));
+    }
+
+    // 8-K watcher: priority items on the latest 8-K that no older 8-K reported.
+    let mut eight_ks: Vec<&FilingIndexEntry> =
+        entries.iter().filter(|e| e.form == "8-K").collect();
+    eight_ks.sort_by(|a, b| b.filing_date.cmp(&a.filing_date));
+    if let (Some(latest), Some(rest)) = (eight_ks.first(), eight_ks.get(1..)) {
+        let historical: Vec<&[String]> = rest.iter().map(|e| e.items.as_slice()).collect();
+        for code in new_priority_8k_items(&latest.items, &historical) {
+            rows.push(FilingTextDiffRecord {
+                symbol: symbol.to_uppercase(),
+                form: "8-K".to_string(),
+                period_key: latest.filing_date.clone(),
+                item_code: code.clone(),
+                accession_no: latest.accession_number.clone(),
+                prev_accession: None,
+                filing_date: latest.filing_date.clone(),
+                added_paragraphs: 1,
+                removed_paragraphs: 0,
+                jaccard_churn: None,
+                risk_keywords: None,
+                excerpt: None,
+                extraction_confidence: "items_only".to_string(),
+                provenance_json: serde_json::json!({
+                    "accession_no": latest.accession_number,
+                    "form": "8-K",
+                    "filed_date": latest.filing_date,
+                    "new_item": code,
+                })
+                .to_string(),
+                updated_at: now,
+            });
+        }
+    }
+
+    Ok(rows)
+}
+
+async fn fetch_filing_lines(
+    clients: &SourceClients,
+    cik_num: u64,
+    entry: &FilingIndexEntry,
+) -> Option<FilingText> {
+    let acc_nodashes = entry.accession_number.replace('-', "");
+    let doc = sec_path_filename(&entry.primary_document)?;
+    let url = format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{doc}");
+    let retry_key = format!("sec:filing_text:{}", entry.accession_number);
+    // Fetch uncached: 10-K/DEF 14A iXBRL documents can be 10-25 MB each and the
+    // computed diffs are already persisted in `edgar_filing_text_diffs`.
+    let html = clients
+        .fetch_optional_text_with_retry(
+            &clients.sec_http,
+            Some(&clients.sec_limiter),
+            "edgar_filing_text",
+            &retry_key,
+            &url,
+        )
+        .await
+        .ok()
+        .flatten()?;
+    Some(FilingText {
+        accession_no: entry.accession_number.clone(),
+        filing_date: entry.filing_date.clone(),
+        lines: html_to_clean_lines(&html),
+    })
 }
 
 #[cfg(test)]

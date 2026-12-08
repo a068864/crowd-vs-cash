@@ -35,7 +35,7 @@ pub struct DailyMetricRow {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SecXbrlQuarterRecord {
     pub symbol: String,
     pub period_end: String,
@@ -53,6 +53,26 @@ pub struct SecXbrlQuarterRecord {
     pub total_debt_usd: Option<f64>,
     pub equity_usd: Option<f64>,
     pub diluted_shares: Option<f64>,
+    pub total_assets_usd: Option<f64>,
+    pub current_assets_usd: Option<f64>,
+    pub current_liabilities_usd: Option<f64>,
+    pub accounts_receivable_usd: Option<f64>,
+    pub inventory_usd: Option<f64>,
+    pub ppe_net_usd: Option<f64>,
+    pub goodwill_intangibles_usd: Option<f64>,
+    pub operating_lease_liability_usd: Option<f64>,
+    pub sbc_usd: Option<f64>,
+    pub interest_expense_usd: Option<f64>,
+    pub cogs_usd: Option<f64>,
+    pub sga_usd: Option<f64>,
+    pub total_liabilities_usd: Option<f64>,
+    pub dividends_paid_usd: Option<f64>,
+    pub acquisitions_usd: Option<f64>,
+    pub debt_repayment_usd: Option<f64>,
+    pub debt_issuance_usd: Option<f64>,
+    pub cash_change_usd: Option<f64>,
+    pub accession_no: Option<String>,
+    pub fact_provenance_json: Option<String>,
     pub currency: Option<String>,
     pub filed_date: Option<String>,
     pub updated_at: i64,
@@ -159,6 +179,14 @@ pub struct InsiderTxRecord {
     pub post_tx_shares: Option<f64>,
     pub rpt_owner_cik: Option<String>,
     pub is_amendment: bool,
+    /// Shares held immediately before the transaction (post_tx_shares minus shares) when computable.
+    pub pre_tx_shares: Option<f64>,
+    /// Line is flagged as part of a Rule 10b5-1 pre-scheduled plan (any transaction code).
+    pub is_plan_flagged: bool,
+    /// Line explicitly links an affirmative Rule 10b5-1 footnote (stronger evidence than document-level).
+    pub is_footnote_10b5_1: bool,
+    /// Code F: shares withheld by the issuer to satisfy tax-withholding obligations (non-signal noise).
+    pub is_tax_withholding: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +271,27 @@ pub struct TextEvidenceRecord {
     pub published_at: i64,
     pub title_or_text: String,
     pub url: Option<String>,
+}
+
+/// One row of `edgar_filing_text_diffs`: a section-level YoY filing text diff,
+/// a DEF 14A section excerpt, or an 8-K priority-item watcher event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilingTextDiffRecord {
+    pub symbol: String,
+    pub form: String,
+    pub period_key: String,
+    pub item_code: String,
+    pub accession_no: String,
+    pub prev_accession: Option<String>,
+    pub filing_date: String,
+    pub added_paragraphs: i64,
+    pub removed_paragraphs: i64,
+    pub jaccard_churn: Option<f64>,
+    pub risk_keywords: Option<String>,
+    pub excerpt: Option<String>,
+    pub extraction_confidence: String,
+    pub provenance_json: String,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -199,6 +199,10 @@ async fn scan_watchlist_sorts_all_modes_clamps_limit_and_rejects_invalid_sort() 
             post_tx_shares: Some(50_000.0),
             rpt_owner_cik: Some("000999".into()),
             is_amendment: false,
+            pre_tx_shares: None,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
         }],
     )
     .await
@@ -294,6 +298,7 @@ async fn scan_watchlist_sorts_all_modes_clamps_limit_and_rejects_invalid_sort() 
             currency: Some("USD".into()),
             filed_date: Some(fy_end.clone()),
             updated_at: now_ts,
+            ..Default::default()
         },
         SecXbrlQuarterRecord {
             symbol: "ZZZ".into(),
@@ -315,6 +320,7 @@ async fn scan_watchlist_sorts_all_modes_clamps_limit_and_rejects_invalid_sort() 
             currency: Some("USD".into()),
             filed_date: Some(fy_end),
             updated_at: now_ts,
+            ..Default::default()
         },
     ])
     .await
@@ -913,6 +919,7 @@ async fn scan_watchlist_sorts_extreme_negative_fcf_yield_before_missing() {
         currency: Some("USD".into()),
         filed_date: Some(fy_end),
         updated_at: now_ts,
+        ..Default::default()
     }])
     .await
     .unwrap();
@@ -1039,4 +1046,136 @@ fn fred_52w_percentile_enforces_calendar_span_and_flags_prevent_contradictions()
     assert!(!flags.contains(&"valuation_rich_falling_estimates".to_string()));
     assert!(!flags.contains(&"valuation_cheap_falling_estimates".to_string()));
     assert!(!flags.contains(&"retail_chatter_spike".to_string()));
+}
+
+#[tokio::test]
+async fn fundamental_forensics_reader_computes_from_cached_rows_and_errors_on_unknown() {
+    use crowd_vs_cash::db::repo::FilingTextDiffRecord;
+    use crowd_vs_cash::stats::{IssuerClass, MetricValue};
+
+    let db = Db::open_in_memory().await.unwrap();
+    let config = test_service_config();
+    let svc = CvcService::from_parts(
+        config.clone(),
+        db.clone(),
+        SourceClients::new(&config).unwrap(),
+    );
+    let now_ts = Utc::now().timestamp();
+
+    db.upsert_ticker(&TickerRecord {
+        symbol: "ACME".into(),
+        name: "Acme".into(),
+        cik: Some("0000123456".into()),
+        wiki_slug: Some("Acme".into()),
+        added_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.set_issuer_class("ACME", Some("general_corporate")).await.unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "ACME".into(),
+        source: "finnhub".into(),
+        price: 105.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+
+    let row = |period_end: &str, ocf: f64, capex: f64, ni: f64| SecXbrlQuarterRecord {
+        symbol: "ACME".into(),
+        period_end: period_end.into(),
+        fiscal_period: "FY".into(),
+        form: "10-K".into(),
+        revenue_usd: Some(1_000_000_000.0),
+        eps_diluted: None,
+        operating_income_usd: Some(200_000_000.0),
+        da_usd: Some(80_000_000.0),
+        net_income_usd: Some(ni),
+        ocf_usd: Some(ocf),
+        capex_usd: Some(capex),
+        buybacks_usd: None,
+        cash_st_inv_usd: Some(300_000_000.0),
+        total_debt_usd: Some(400_000_000.0),
+        equity_usd: Some(900_000_000.0),
+        diluted_shares: Some(100_000_000.0),
+        total_assets_usd: Some(2_000_000_000.0),
+        current_assets_usd: Some(800_000_000.0),
+        current_liabilities_usd: Some(400_000_000.0),
+        accounts_receivable_usd: Some(150_000_000.0),
+        inventory_usd: None,
+        ppe_net_usd: Some(500_000_000.0),
+        goodwill_intangibles_usd: Some(200_000_000.0),
+        operating_lease_liability_usd: None,
+        sbc_usd: Some(40_000_000.0),
+        interest_expense_usd: Some(20_000_000.0),
+        cogs_usd: Some(500_000_000.0),
+        sga_usd: Some(300_000_000.0),
+        total_liabilities_usd: Some(1_100_000_000.0),
+        dividends_paid_usd: None,
+        acquisitions_usd: None,
+        debt_repayment_usd: None,
+        debt_issuance_usd: None,
+        cash_change_usd: None,
+        accession_no: Some("0000123456-25-000001".into()),
+        fact_provenance_json: None,
+        currency: Some("USD".into()),
+        filed_date: Some("2025-02-15".into()),
+        updated_at: now_ts,
+    };
+    db.upsert_sec_xbrl_quarters(&[
+        row("2023-12-31", 200_000_000.0, 50_000_000.0, 90_000_000.0),
+        row("2024-12-31", 220_000_000.0, 55_000_000.0, 100_000_000.0),
+        row("2025-12-31", 250_000_000.0, 60_000_000.0, 110_000_000.0),
+    ])
+    .await
+    .unwrap();
+
+    db.upsert_filing_text_diffs(&[FilingTextDiffRecord {
+        symbol: "ACME".into(),
+        form: "10-K".into(),
+        period_key: "FY2025".into(),
+        item_code: "risk_factors".into(),
+        accession_no: "0000123456-26-000001".into(),
+        prev_accession: Some("0000123456-25-000001".into()),
+        filing_date: "2026-02-15".into(),
+        added_paragraphs: 3,
+        removed_paragraphs: 1,
+        jaccard_churn: Some(0.25),
+        risk_keywords: Some("material weakness".into()),
+        excerpt: Some("A new risk factor paragraph.".into()),
+        extraction_confidence: "full".into(),
+        provenance_json: "{}".into(),
+        updated_at: now_ts,
+    }])
+    .await
+    .unwrap();
+
+    let ctx = svc.get_fundamental_forensics("ACME").await.unwrap();
+    assert_eq!(ctx.issuer_class, IssuerClass::GeneralCorporate);
+    assert!(
+        ctx.forensics.sbc_fcf.is_computed(),
+        "{:?}",
+        ctx.forensics.sbc_fcf
+    );
+    assert_eq!(ctx.filing_text_diffs.len(), 1);
+    assert_eq!(ctx.filing_text_diffs[0].risk_keywords.as_deref(), Some("material weakness"));
+    // The quote (105.0 x 100M diluted shares) plus debt/cash derives an EV, so the
+    // reverse-DCF expectations compute; forensics and capital (FY fallback) too.
+    let expectations = match &ctx.expectations {
+        MetricValue::Computed { value, .. } => value,
+        other => panic!("expectations must compute from the cached quote: {other:?}"),
+    };
+    assert!(!expectations.cells.is_empty());
+    assert!(ctx.capital.waterfall_ttm.is_computed());
+    assert!(ctx.capital.refinancing.is_computed());
+
+    let err = svc.get_fundamental_forensics("ZZZZ").await.unwrap_err();
+    assert!(err.to_string().contains("unknown ticker"));
 }

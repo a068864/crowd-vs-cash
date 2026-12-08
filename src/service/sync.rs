@@ -18,11 +18,12 @@ use crate::sources::{
 };
 use crate::stats::{
     DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC, DERIVED_SOFR_IORB_SPEC,
-    DERIVED_VIX_VIX3M_SPEC, MetricStatus, build_upcoming_macro_catalysts, compute_cftc_cot_stats,
-    compute_copper_gold_metric, compute_hy_ig_spread_series, compute_implied_fed_path_as_of,
-    compute_macro_historical_diff, compute_macro_news_velocity, compute_net_liquidity_series,
-    compute_sofr_iorb_spread_series, compute_vix_vix3m_ratio_series, compute_wiki_stats,
-    compute_yield_curve_states, evaluate_macro_regime_synthesis, merge_cross_venue_macro_markets,
+    DERIVED_VIX_VIX3M_SPEC, IssuerClass, MetricStatus, build_upcoming_macro_catalysts,
+    compute_cftc_cot_stats, compute_copper_gold_metric, compute_hy_ig_spread_series,
+    compute_implied_fed_path_as_of, compute_macro_historical_diff, compute_macro_news_velocity,
+    compute_net_liquidity_series, compute_sofr_iorb_spread_series,
+    compute_vix_vix3m_ratio_series, compute_wiki_stats, compute_yield_curve_states,
+    evaluate_macro_regime_synthesis, merge_cross_venue_macro_markets,
 };
 
 use super::{
@@ -907,7 +908,17 @@ impl CvcService {
             format!("{} stock", ticker.symbol)
         };
 
-        let (wiki_res, edgar_res, xbrl_res, gnews_res, yahoo_res, sa_res, ape_res, finnhub_data) = tokio::join!(
+        let (
+            wiki_res,
+            edgar_res,
+            xbrl_res,
+            filing_diff_res,
+            gnews_res,
+            yahoo_res,
+            sa_res,
+            ape_res,
+            finnhub_data,
+        ) = tokio::join!(
             async {
                 let Some(slug) = &ticker.wiki_slug else {
                     return None;
@@ -1019,6 +1030,26 @@ impl CvcService {
                     .await,
                 )
             },
+            async {
+                let Some(cik) = &ticker.cik else {
+                    return None;
+                };
+                Some(
+                    with_source_deadline(
+                        SOURCE_FETCH_DEADLINE,
+                        "edgar_filing_diff",
+                        &ticker.symbol,
+                        edgar::fetch_filing_text_diffs(
+                            &self.clients,
+                            &self.db,
+                            &ticker.symbol,
+                            cik,
+                            force_refresh,
+                        ),
+                    )
+                    .await,
+                )
+            },
             with_source_deadline(
                 SOURCE_FETCH_DEADLINE,
                 "google_news",
@@ -1107,6 +1138,16 @@ impl CvcService {
                 Err(e) => errors.push(SourceErrorRecord::new("edgar_xbrl", e.to_string())),
             }
         }
+        if let Some(res) = filing_diff_res {
+            match res {
+                Ok(rows) => {
+                    if let Err(e) = self.db.upsert_filing_text_diffs(&rows).await {
+                        errors.push(SourceErrorRecord::new("edgar_filing_diff", e.to_string()));
+                    }
+                }
+                Err(e) => errors.push(SourceErrorRecord::new("edgar_filing_diff", e.to_string())),
+            }
+        }
         self.persist_text_items("google_news", gnews_res, errors)
             .await;
         self.persist_text_items("yahoo", yahoo_res, errors).await;
@@ -1138,6 +1179,12 @@ impl CvcService {
             .replace_insider_transactions_for_symbol(symbol, &data.cutoff_date, &data.transactions)
             .await?;
         self.db.upsert_insider_sync_meta(&data.sync_meta).await?;
+        self.db
+            .set_issuer_class(
+                symbol,
+                Some(IssuerClass::from_sic(data.sic_code.as_deref()).as_str()),
+            )
+            .await?;
         if !data.material_filings.is_empty() {
             self.db.upsert_text_evidence(&data.material_filings).await?;
         }
@@ -1298,6 +1345,10 @@ mod tests {
                 post_tx_shares: Some(1_000.0),
                 rpt_owner_cik: Some("0000999999".into()),
                 is_amendment: false,
+                pre_tx_shares: None,
+                is_plan_flagged: false,
+                is_footnote_10b5_1: false,
+                is_tax_withholding: false,
             }],
             sync_meta: InsiderSyncMetaRecord {
                 symbol: "ACME".into(),
@@ -1305,6 +1356,7 @@ mod tests {
                 truncated_by_fetch_cap: false,
                 updated_at: now,
             },
+            sic_code: None,
             material_filings: vec![TextEvidenceRecord {
                 id: "sec_8k_1".into(),
                 symbol: "ACME".into(),
@@ -1334,6 +1386,7 @@ mod tests {
                     updated_at: now,
                 },
                 material_filings: Vec::new(),
+            sic_code: None,
             },
         )
         .await
@@ -1373,6 +1426,7 @@ mod tests {
                     updated_at: now,
                 },
                 material_filings: Vec::new(),
+            sic_code: None,
             },
         )
         .await

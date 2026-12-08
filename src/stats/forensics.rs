@@ -1,0 +1,1171 @@
+//! Accounting forensics & value-trap defense (Phase 1).
+//!
+//! All arithmetic is deterministic and offline: inputs are persisted SEC XBRL facts
+//! (`SecXbrlQuarterRecord`). Sector-sensitive metrics are typed as
+//! `MetricValue<T>` and structurally return `NotApplicable` for
+//! `IssuerClass::BankOrInsurer` / `Reit` where the accounting makes them meaningless.
+//! Missing facts never coerce to `0.0`.
+use std::collections::HashMap;
+
+use chrono::NaiveDate;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::db::repo::SecXbrlQuarterRecord;
+
+use super::issuers::{IssuerClass, MetricValue, Provenance};
+use super::{median, round2, round4};
+
+/// NOPAT proxy: operating income (pre-tax). Tax expense is not reliably tagged in
+/// `companyfacts`; documented simplification.
+const NOPAT_PROXY_NOTE: &str = "nopat proxy = operating income (pre-tax); cash taxes not tagged";
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Forensic fundamental engine output for one issuer; each metric is a typed MetricValue."
+)]
+pub struct ForensicsStats {
+#[schemars(description = "Issuer class derived from SEC SIC codes.")]
+    pub issuer_class: IssuerClass,
+#[schemars(description = "TTM SBC-adjusted free-cash-flow profile.")]
+    pub sbc_fcf: MetricValue<SbcFcfProfile>,
+#[schemars(description = "Dilution profile: share CAGR and net share change.")]
+    pub dilution: MetricValue<DilutionProfile>,
+#[schemars(description = "Sloan accrual ratio profile.")]
+    pub sloan_accruals: MetricValue<SloanProfile>,
+#[schemars(description = "Piotroski F-Score profile.")]
+    pub piotroski: MetricValue<PiotroskiProfile>,
+#[schemars(description = "Beneish M-Score profile.")]
+    pub beneish: MetricValue<BeneishProfile>,
+#[schemars(description = "AR/inventory growth divergence versus revenue.")]
+    pub working_capital_divergence: MetricValue<WorkingCapitalDivergenceProfile>,
+#[schemars(description = "ROIC series and incremental returns profile.")]
+    pub roic: MetricValue<RoicProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "TTM cash flow quality: FCF = OCF - CapEx; SBC-adjusted FCF = OCF - CapEx - SBC."
+)]
+pub struct SbcFcfProfile {
+#[schemars(description = "TTM operating cash flow (USD).")]
+    pub ocf_ttm_usd: f64,
+#[schemars(description = "TTM capital expenditure, positive magnitude (USD).")]
+    pub capex_ttm_usd: f64,
+#[schemars(description = "TTM share-based compensation expense (USD).")]
+    pub sbc_ttm_usd: f64,
+#[schemars(description = "TTM revenue (USD).")]
+    pub revenue_ttm_usd: f64,
+#[schemars(description = "TTM free cash flow: OCF minus capex (USD).")]
+    pub fcf_ttm_usd: f64,
+#[schemars(description = "TTM FCF minus SBC (USD).")]
+    pub sbc_adjusted_fcf_ttm_usd: f64,
+#[schemars(description = "SBC as a percent of OCF (0-100).")]
+    pub sbc_pct_ocf: f64,
+#[schemars(description = "SBC as a percent of revenue (0-100).")]
+    pub sbc_pct_revenue: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "True dilution: diluted share CAGR over 3y/5y (split-consistent), net share change vs. gross buyback spend."
+)]
+pub struct DilutionProfile {
+#[schemars(description = "3-year diluted-share CAGR (percent, 0-100), split-adjusted.")]
+    pub diluted_share_cagr_3y_pct: Option<f64>,
+#[schemars(description = "5-year diluted-share CAGR (percent, 0-100), split-adjusted.")]
+    pub diluted_share_cagr_5y_pct: Option<f64>,
+#[schemars(description = "Net share count change over 5 years (percent, 0-100).")]
+    pub net_share_change_5y_pct: Option<f64>,
+#[schemars(description = "Total buyback dollars spent over 5 years (USD).")]
+    pub gross_buybacks_5y_usd: Option<f64>,
+#[schemars(description = "Average dollars spent per share actually retired (USD).")]
+    pub net_cost_per_share_retired_usd: Option<f64>,
+#[schemars(description = "Whether the share series required split adjustment.")]
+    pub split_adjusted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Sloan accrual ratio = (Net Income - OCF) / Average Total Assets; high persistent values flag low earnings quality."
+)]
+pub struct SloanProfile {
+#[schemars(description = "Sloan accrual ratio (fraction).")]
+    pub ratio: f64,
+#[schemars(description = "Latest annual net income (USD).")]
+    pub net_income_usd: f64,
+#[schemars(description = "Latest annual operating cash flow (USD).")]
+    pub ocf_usd: f64,
+#[schemars(description = "Average total assets across the two annual periods (USD).")]
+    pub avg_total_assets_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[schemars(description = "Piotroski F-Score boolean components (each None when its input is missing).")]
+pub struct PiotroskiComponents {
+#[schemars(description = "ROA positive in the latest year.")]
+    pub roa_positive: Option<bool>,
+#[schemars(description = "Operating cash flow positive in the latest year.")]
+    pub cfo_positive: Option<bool>,
+#[schemars(description = "ROA improved versus the prior year.")]
+    pub roa_improving: Option<bool>,
+#[schemars(description = "OCF exceeds net income (earnings quality).")]
+    pub accruals_quality: Option<bool>,
+#[schemars(description = "Long-term debt leverage decreased.")]
+    pub leverage_decreasing: Option<bool>,
+#[schemars(description = "Current ratio improved.")]
+    pub liquidity_improving: Option<bool>,
+#[schemars(description = "Gross margin improved.")]
+    pub margin_improving: Option<bool>,
+#[schemars(description = "Asset turnover improved.")]
+    pub turnover_improving: Option<bool>,
+#[schemars(description = "Diluted share count did not increase.")]
+    pub no_dilution: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Piotroski F-Score 0-9 with the full boolean breakdown preserved.")]
+pub struct PiotroskiProfile {
+#[schemars(description = "Boolean component breakdown.")]
+    pub components: PiotroskiComponents,
+#[schemars(description = "Piotroski F-Score, 0-9.")]
+    pub score: i64,
+#[schemars(description = "Period end of the latest annual row.")]
+    pub latest_period_end: String,
+#[schemars(description = "Period end of the prior-year annual row.")]
+    pub prior_period_end: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[schemars(description = "Beneish M-Score 8-variable components; each None when its input is missing.")]
+pub struct BeneishComponents {
+#[schemars(description = "Days sales in receivables index.")]
+    pub dsri: Option<f64>,
+#[schemars(description = "Gross margin index.")]
+    pub gmi: Option<f64>,
+#[schemars(description = "Asset quality index.")]
+    pub aqi: Option<f64>,
+#[schemars(description = "Sales growth index.")]
+    pub sgi: Option<f64>,
+#[schemars(description = "Depreciation index.")]
+    pub depi: Option<f64>,
+#[schemars(description = "SGA expense index.")]
+    pub sgai: Option<f64>,
+#[schemars(description = "Leverage index.")]
+    pub lvgi: Option<f64>,
+#[schemars(description = "Total accruals to total assets.")]
+    pub tata: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Beneish M-Score with component breakdown; m_score is None until all 8 components are available. M > -1.49 historically flags manipulation window."
+)]
+pub struct BeneishProfile {
+#[schemars(description = "8-variable component breakdown.")]
+    pub components: BeneishComponents,
+#[schemars(description = "Beneish M-Score; None until all 8 components are available.")]
+    pub m_score: Option<f64>,
+#[schemars(description = "Names of components that could not be computed.")]
+    pub missing_components: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Working-capital divergence: YoY growth spread of AR vs revenue and inventory vs revenue/COGS (pp)."
+)]
+pub struct WorkingCapitalDivergenceProfile {
+#[schemars(description = "YoY AR growth minus revenue growth (pp).")]
+    pub ar_growth_minus_revenue_pp: f64,
+#[schemars(description = "YoY inventory growth minus revenue growth (pp).")]
+    pub inventory_growth_minus_revenue_pp: Option<f64>,
+#[schemars(description = "YoY inventory growth minus COGS growth (pp).")]
+    pub inventory_growth_minus_cogs_pp: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Capital efficiency: annual ROIC series (NOPAT proxy / invested capital), 5y median, and incremental ROIC over rolling 3y/5y windows."
+)]
+pub struct RoicProfile {
+#[schemars(description = "Annual (fiscal year, ROIC pct) series.")]
+    pub annual: Vec<(String, f64)>,
+#[schemars(description = "Median annual ROIC over 5 years (pct).")]
+    pub roic_5y_median_pct: Option<f64>,
+#[schemars(description = "Incremental ROIC over the trailing 3-year window (pct).")]
+    pub roiic_3y_pct: Option<f64>,
+#[schemars(description = "Incremental ROIC over the trailing 5-year window (pct).")]
+    pub roiic_5y_pct: Option<f64>,
+#[schemars(description = "Methodology note for the ROIC approximation.")]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ForensicsInput<'a> {
+    pub rows: &'a [SecXbrlQuarterRecord],
+    pub issuer: IssuerClass,
+    pub cik: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FactMetaLite {
+    accession_no: String,
+    form: String,
+    filed: String,
+    concept: String,
+}
+
+/// Primary XBRL tags per bucket field, used in `Unavailable.missing_inputs`.
+const FIELD_TAGS: &[(&str, &str)] = &[
+    ("revenue", "us-gaap:Revenues"),
+    ("ocf", "us-gaap:NetCashProvidedByUsedInOperatingActivities"),
+    ("capex", "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment"),
+    ("sbc", "us-gaap:ShareBasedCompensation"),
+    ("net_income", "us-gaap:NetIncomeLoss"),
+    ("da", "us-gaap:DepreciationDepletionAndAmortization"),
+    ("operating_income", "us-gaap:OperatingIncomeLoss"),
+    ("diluted_shares", "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding"),
+    ("total_assets", "us-gaap:Assets"),
+    ("current_assets", "us-gaap:AssetsCurrent"),
+    ("current_liabilities", "us-gaap:LiabilitiesCurrent"),
+    ("accounts_receivable", "us-gaap:AccountsReceivableNetCurrent"),
+    ("inventory", "us-gaap:InventoryNet"),
+    ("ppe_net", "us-gaap:PropertyPlantAndEquipmentNet"),
+    ("goodwill_intangibles", "us-gaap:Goodwill"),
+    ("operating_lease_liability", "us-gaap:OperatingLeaseLiability"),
+    ("total_liabilities", "us-gaap:Liabilities"),
+    ("total_debt", "us-gaap:LongTermDebtNoncurrent"),
+    ("cash_st_inv", "us-gaap:CashCashEquivalentsAndShortTermInvestments"),
+    ("cogs", "us-gaap:CostOfGoodsAndServicesSold"),
+    ("sga", "us-gaap:SellingGeneralAndAdministrationExpense"),
+    ("buybacks", "us-gaap:PaymentsForRepurchaseOfCommonStock"),
+    ("equity", "us-gaap:StockholdersEquity"),
+    ("interest_expense", "us-gaap:InterestExpense"),
+    ("dividends_paid", "us-gaap:PaymentsOfDividendsCommonStock"),
+    ("acquisitions", "us-gaap:PaymentsToAcquireBusinessesGross"),
+    ("debt_repayment", "us-gaap:RepaymentsOfLongTermDebt"),
+    ("debt_issuance", "us-gaap:ProceedsFromIssuanceOfLongTermDebt"),
+    ("cash_change", "us-gaap:NetIncreaseDecreaseInCashCashEquivalentsAndRestrictedCash"),
+];
+
+fn missing_tags(fields: &[&str]) -> Vec<String> {
+    fields
+        .iter()
+        .filter_map(|f| FIELD_TAGS.iter().find(|(k, _)| k == f).map(|(_, t)| (*t).to_string()))
+        .collect()
+}
+
+/// `Unavailable` with the canonical XBRL tags for each missing bucket field.
+pub(crate) fn unavailable_fields<T>(fields: &[&str]) -> MetricValue<T> {
+    MetricValue::Unavailable {
+        missing_inputs: missing_tags(fields),
+    }
+}
+
+/// TTM free cash flow (OCF minus capex, both positive-magnitude convention) from the
+/// best available window: summed TTM quarterly rows, else the latest annual FY row.
+pub fn ttm_fcf_usd(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
+    let fq = quarterly_rows(rows);
+    let (ocf, capex) = if fq.is_empty() {
+        let mut fy_rows: Vec<&SecXbrlQuarterRecord> = rows
+            .iter()
+            .filter(|r| r.fiscal_period == "FY")
+            .collect();
+        fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+        let f = fy(&fy_rows, 0)?;
+        (f.ocf_usd, f.capex_usd)
+    } else {
+        (
+            fq.iter().map(|r| r.ocf_usd).sum::<Option<f64>>(),
+            fq.iter().map(|r| r.capex_usd).sum::<Option<f64>>(),
+        )
+    };
+    let fcf = ocf? - capex?;
+    fcf.is_finite().then_some(fcf)
+}
+
+/// Realized free-cash-flow CAGR (fraction) from annual rows spanning at least three
+/// fiscal years, rounded to 4 decimals; `None` when either endpoint is missing or
+/// not strictly positive (CAGR is undefined for negative bases).
+pub fn fcf_cagr_5y(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
+    let mut fy_rows: Vec<&SecXbrlQuarterRecord> = rows
+        .iter()
+        .filter(|r| r.fiscal_period == "FY")
+        .collect();
+    fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    let fcf = |r: &SecXbrlQuarterRecord| {
+        let v = r.ocf_usd? - r.capex_usd?;
+        v.is_finite().then_some(v).filter(|v| *v > 0.0)
+    };
+    let latest = fcf(fy_rows.last()?)?;
+    let earliest = fcf(fy_rows.first()?)?;
+    let years = (NaiveDate::parse_from_str(&fy_rows.last()?.period_end, "%Y-%m-%d").ok()?
+        - NaiveDate::parse_from_str(&fy_rows.first()?.period_end, "%Y-%m-%d").ok()?)
+    .num_days() as f64
+        / 365.25;
+    if years < 3.0 {
+        return None;
+    }
+    Some(round4((latest / earliest).powf(1.0 / years) - 1.0))
+}
+
+/// Audit-trail provenance for the FCF base: OCF + capex provenance of the latest row.
+pub fn fcf_provenance(rows: &[SecXbrlQuarterRecord], cik: Option<&str>) -> Option<Provenance> {
+    let fq = quarterly_rows(rows);
+    let rec = match fq.last() {
+        Some(l) => *l,
+        None => {
+            let mut fy_rows: Vec<&SecXbrlQuarterRecord> = rows
+                .iter()
+                .filter(|r| r.fiscal_period == "FY")
+                .collect();
+            fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+            fy(&fy_rows, 0)?
+        }
+    };
+    provenance(rec, &["ocf", "capex"], cik)
+}
+
+pub fn compute_forensics(input: ForensicsInput) -> ForensicsStats {
+    let mut fy = input
+        .rows
+        .iter()
+        .filter(|r| r.fiscal_period == "FY")
+        .collect::<Vec<_>>();
+    fy.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    let fq = quarterly_rows(input.rows);
+
+    ForensicsStats {
+        issuer_class: input.issuer,
+        sbc_fcf: compute_sbc_fcf(&fy, &fq, input.issuer, input.cik),
+        dilution: compute_dilution(&fy, input.cik),
+        sloan_accruals: compute_sloan(&fy, input.issuer, input.cik),
+        piotroski: compute_piotroski(&fy, input.issuer, input.cik),
+        beneish: compute_beneish(&fy, input.issuer, input.cik),
+        working_capital_divergence: compute_wc_divergence(&fy, input.issuer, input.cik),
+        roic: compute_roic(&fy, input.issuer, input.cik),
+    }
+}
+
+/// Quarterly rows sorted ascending, filtered to the most recent complete 4-quarter
+/// trailing window: the first-to-last quarter-end span must cover three quarters
+/// (240..=300 days; a calendar 4-quarter set spans ~273 days).
+pub(crate) fn quarterly_rows(rows: &[SecXbrlQuarterRecord]) -> Vec<&SecXbrlQuarterRecord> {
+    let mut fq: Vec<&SecXbrlQuarterRecord> = rows
+        .iter()
+        .filter(|r| r.fiscal_period != "FY")
+        .collect();
+    fq.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    let n = fq.len();
+    let window_ok = n >= 4
+        && NaiveDate::parse_from_str(&fq[n - 4].period_end, "%Y-%m-%d")
+            .ok()
+            .zip(NaiveDate::parse_from_str(&fq[n - 1].period_end, "%Y-%m-%d").ok())
+            .is_some_and(|(first, last)| (240..=300).contains(&(last - first).num_days()));
+    if !window_ok {
+        return Vec::new();
+    }
+    fq.drain(..n - 4);
+    fq
+}
+
+pub(crate) fn fy<'a>(
+    fy_rows: &[&'a SecXbrlQuarterRecord],
+    back: usize,
+) -> Option<&'a SecXbrlQuarterRecord> {
+    let n = fy_rows.len();
+    if n > back { Some(fy_rows[n - 1 - back]) } else { None }
+}
+
+pub(crate) fn opt(v: Option<f64>) -> bool {
+    v.is_some_and(|x| x.is_finite())
+}
+
+fn edgar_url(cik: Option<&str>, accn: &str) -> String {
+    match cik {
+        Some(cik) if !cik.is_empty() && !accn.is_empty() => format!(
+            "https://www.sec.gov/Archives/edgar/data/{}/{}/",
+            cik.trim_start_matches('0'),
+            accn.replace('-', "")
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Builds a `Provenance` for a set of bucket-field provenance keys of one record.
+pub(crate) fn provenance(
+    rec: &SecXbrlQuarterRecord,
+    fields: &[&str],
+    cik: Option<&str>,
+) -> Option<Provenance> {
+    let map: HashMap<String, FactMetaLite> =
+        serde_json::from_str(rec.fact_provenance_json.as_deref()?).ok()?;
+    let built: Vec<Option<Provenance>> = fields
+        .iter()
+        .filter_map(|f| map.get(*f))
+        .map(|m| {
+            Some(Provenance {
+                accession_no: m.accession_no.clone(),
+                form: m.form.clone(),
+                filed_date: m.filed.clone(),
+                period_end: rec.period_end.clone(),
+                xbrl_tags: vec![m.concept.clone()],
+                edgar_url: edgar_url(cik, &m.accession_no),
+            })
+        })
+        .collect();
+    let parts: Vec<Option<&Provenance>> = built.iter().map(|o| o.as_ref()).collect();
+    Provenance::merge(&parts)
+}
+
+fn sum_window(series: &[&[Option<f64>]], picks: &[usize]) -> Option<Vec<f64>> {
+    series
+        .iter()
+        .map(|s| {
+            if picks.iter().any(|&i| i >= s.len()) {
+                None
+            } else {
+                picks.iter().map(|&i| s[i]).sum::<Option<f64>>()
+            }
+        })
+        .collect()
+}
+
+fn compute_sbc_fcf(
+    fy_rows: &[&SecXbrlQuarterRecord],
+    fq: &[&SecXbrlQuarterRecord],
+    issuer: IssuerClass,
+    cik: Option<&str>,
+) -> MetricValue<SbcFcfProfile> {
+    if matches!(issuer, IssuerClass::BankOrInsurer | IssuerClass::Reit) {
+        return MetricValue::not_applicable(issuer, "FCF");
+    }
+    let ocf_series: Vec<Option<f64>> = fq.iter().map(|r| r.ocf_usd).collect();
+    let capex_series: Vec<Option<f64>> = fq.iter().map(|r| r.capex_usd).collect();
+    let sbc_series: Vec<Option<f64>> = fq.iter().map(|r| r.sbc_usd).collect();
+    let rev_series: Vec<Option<f64>> = fq.iter().map(|r| r.revenue_usd).collect();
+    let picks: Vec<usize> = (0..4).collect();
+    let Some(vals) = sum_window(
+        &[&ocf_series, &capex_series, &sbc_series, &rev_series],
+        &picks,
+    ) else {
+        // Fall back to the latest FY figures when the quarterly window is incomplete.
+        let Some(latest) = fy(fy_rows, 0) else {
+            return unavailable_fields(&["ocf", "capex", "sbc", "revenue"]);
+        };
+        if !(opt(latest.ocf_usd)
+            && opt(latest.capex_usd)
+            && opt(latest.revenue_usd)
+            && opt(latest.sbc_usd))
+        {
+            return unavailable_fields(&["ocf", "capex", "sbc", "revenue"]);
+        }
+        return finish_sbc_fcf(
+            latest.ocf_usd.unwrap(),
+            latest.capex_usd.unwrap(),
+            latest.sbc_usd.unwrap(),
+            latest.revenue_usd.unwrap(),
+            provenance(latest, &["ocf", "capex", "sbc", "revenue"], cik),
+        );
+    };
+    let (ocf, capex, sbc, rev) = (vals[0], vals[1], vals[2], vals[3]);
+    let last = fq.last().copied();
+    let prov = last.and_then(|r| provenance(r, &["ocf", "capex", "sbc", "revenue"], cik));
+    finish_sbc_fcf(ocf, capex, sbc, rev, prov)
+}
+
+fn finish_sbc_fcf(
+    ocf: f64,
+    capex: f64,
+    sbc: f64,
+    revenue: f64,
+    provenance: Option<Provenance>,
+) -> MetricValue<SbcFcfProfile> {
+    if !(ocf.is_finite() && ocf.abs() > f64::EPSILON && revenue.is_finite() && revenue > 0.0) {
+        return unavailable_fields(&["ocf", "revenue"]);
+    }
+    let fcf = ocf - capex;
+    let sbc_pct_ocf = sbc / ocf * 100.0;
+    let sbc_pct_revenue = sbc / revenue * 100.0;
+    MetricValue::Computed {
+        value: SbcFcfProfile {
+            ocf_ttm_usd: round2(ocf),
+            capex_ttm_usd: round2(capex),
+            sbc_ttm_usd: round2(sbc),
+            revenue_ttm_usd: round2(revenue),
+            fcf_ttm_usd: round2(fcf),
+            sbc_adjusted_fcf_ttm_usd: round2(fcf - sbc),
+            sbc_pct_ocf: round2(sbc_pct_ocf),
+            sbc_pct_revenue: round2(sbc_pct_revenue),
+        },
+        provenance,
+    }
+}
+
+fn compute_dilution(fy_rows: &[&SecXbrlQuarterRecord], cik: Option<&str>) -> MetricValue<DilutionProfile> {
+    let counts: Vec<f64> = fy_rows
+        .iter()
+        .map(|r| r.diluted_shares)
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    if counts.len() < 3 {
+        return unavailable_fields(&["diluted_shares"]);
+    }
+    // Split handling: a >8x jump between consecutive annual counts means an unadjusted
+    // split boundary; restrict CAGR windows to the consistent post-jump tail.
+    let mut split_adjusted = false;
+    let mut base = 0usize;
+    for i in 1..counts.len() {
+        if counts[i] >= counts[i - 1] * 2.0 || counts[i] <= counts[i - 1] / 2.0 {
+            base = i;
+            split_adjusted = true;
+        }
+    }
+    let tail = &counts[base..];
+    let latest = *tail.last().unwrap();
+    let cagr = |back: usize| -> Option<f64> {
+        if back + 1 > tail.len() || latest <= 0.0 {
+            return None;
+        }
+        let prior = tail[tail.len() - 1 - back];
+        if prior <= 0.0 {
+            return None;
+        }
+        Some(((latest / prior).powf(1.0 / back as f64) - 1.0) * 100.0)
+    };
+    // 5-year net share change and buybacks require 6 split-free annual points
+    // (year 0 through year 5) so the 5 annual buyback flows match the 5-year share delta.
+    let (net_change, gross_buybacks, cost_per_share) = if tail.len() >= 6 {
+        let prior = tail[tail.len() - 6];
+        let net = (prior > 0.0).then_some((latest - prior) / prior * 100.0);
+        let gross: Option<f64> = fy_rows[fy_rows.len() - 5..]
+            .iter()
+            .map(|r| r.buybacks_usd)
+            .sum::<Option<f64>>();
+        let cost = match (gross, net) {
+            (Some(g), Some(n)) if n < -0.5 && g > 0.0 => {
+                let retired = prior - latest;
+                Some(round2(g / retired)).filter(|c| *c > 0.0)
+            }
+            _ => None,
+        };
+        (net.map(round2), gross.map(|g| round2(g.abs())), cost)
+    } else {
+        (None, None, None)
+    };
+    MetricValue::Computed {
+        value: DilutionProfile {
+            diluted_share_cagr_3y_pct: cagr(3).map(round2),
+            diluted_share_cagr_5y_pct: cagr(5).map(round2),
+            net_share_change_5y_pct: net_change,
+            gross_buybacks_5y_usd: gross_buybacks,
+            net_cost_per_share_retired_usd: cost_per_share,
+            split_adjusted,
+        },
+        provenance: fy_rows
+            .last()
+            .and_then(|r| provenance(r, &["diluted_shares", "buybacks"], cik)),
+    }
+}
+
+fn compute_sloan(fy_rows: &[&SecXbrlQuarterRecord], issuer: IssuerClass, cik: Option<&str>) -> MetricValue<SloanProfile> {
+    if issuer != IssuerClass::GeneralCorporate {
+        return MetricValue::not_applicable(issuer, "Sloan accruals");
+    }
+    let Some(latest) = fy(fy_rows, 0) else {
+        return unavailable_fields(&["net_income", "ocf", "total_assets"]);
+    };
+    let Some(prev) = fy(fy_rows, 1) else {
+        return unavailable_fields(&["total_assets"]);
+    };
+    let (ni, ocf, ta, ta_prev) = (latest.net_income_usd, latest.ocf_usd, latest.total_assets_usd, prev.total_assets_usd);
+    let missing: Vec<&str> = [
+        ni.is_none_or(|v| !v.is_finite()).then_some("net_income"),
+        ocf.is_none_or(|v| !v.is_finite()).then_some("ocf"),
+        ta.is_none_or(|v| !v.is_finite()).then_some("total_assets"),
+        ta_prev.is_none_or(|v| !v.is_finite()).then_some("total_assets"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !missing.is_empty() {
+        return unavailable_fields(&missing);
+    }
+    let avg_ta = (ta.unwrap() + ta_prev.unwrap()) / 2.0;
+    if avg_ta.abs() < 1.0 {
+        return unavailable_fields(&["total_assets"]);
+    }
+    MetricValue::Computed {
+        value: SloanProfile {
+            ratio: round4((ni.unwrap() - ocf.unwrap()) / avg_ta),
+            net_income_usd: round2(ni.unwrap()),
+            ocf_usd: round2(ocf.unwrap()),
+            avg_total_assets_usd: round2(avg_ta),
+        },
+        provenance: provenance(latest, &["net_income", "ocf", "total_assets"], cik),
+    }
+}
+
+fn compute_piotroski(
+    fy_rows: &[&SecXbrlQuarterRecord],
+    issuer: IssuerClass,
+    cik: Option<&str>,
+) -> MetricValue<PiotroskiProfile> {
+    if issuer != IssuerClass::GeneralCorporate {
+        return MetricValue::not_applicable(issuer, "Piotroski F-Score");
+    }
+    let (Some(t), Some(p)) = (fy(fy_rows, 0), fy(fy_rows, 1)) else {
+        return unavailable_fields(&["net_income", "ocf", "total_assets"]);
+    };
+    let roa = |r: &SecXbrlQuarterRecord| match (r.net_income_usd, r.total_assets_usd) {
+        (Some(ni), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some(ni / ta),
+        _ => None,
+    };
+    let leverage = |r: &SecXbrlQuarterRecord| match (r.total_liabilities_usd, r.total_assets_usd) {
+        (Some(tl), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some(tl / ta),
+        (None, _) => match (r.total_debt_usd, r.total_assets_usd) {
+            (Some(td), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some(td / ta),
+            _ => None,
+        },
+        _ => None,
+    };
+    let current_ratio = |r: &SecXbrlQuarterRecord| match (r.current_assets_usd, r.current_liabilities_usd) {
+        (Some(ca), Some(cl)) if cl.is_finite() && cl.abs() > 1.0 => Some(ca / cl),
+        _ => None,
+    };
+    let gross_margin = |r: &SecXbrlQuarterRecord| match (r.revenue_usd, r.cogs_usd) {
+        (Some(rev), Some(cogs)) if rev.is_finite() && rev.abs() > 1.0 => Some((rev - cogs) / rev),
+        _ => None,
+    };
+    let turnover = |r: &SecXbrlQuarterRecord| match (r.revenue_usd, r.total_assets_usd) {
+        (Some(rev), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some(rev / ta),
+        _ => None,
+    };
+    let cmp_up = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(a, b)| a > b);
+    let cmp_down = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(a, b)| a < b);
+    let no_dilution = match (t.diluted_shares, p.diluted_shares) {
+        (Some(a), Some(b)) if a.is_finite() && b.is_finite() && b > 0.0 => Some(a <= b * 1.005),
+        _ => None,
+    };
+    let components = PiotroskiComponents {
+        roa_positive: t.net_income_usd.map(|v| v > 0.0),
+        cfo_positive: t.ocf_usd.map(|v| v > 0.0),
+        roa_improving: cmp_up(roa(t), roa(p)),
+        accruals_quality: match (t.ocf_usd, t.net_income_usd) {
+            (Some(o), Some(n)) if o.is_finite() && n.is_finite() => Some(o > n),
+            _ => None,
+        },
+        leverage_decreasing: cmp_down(leverage(t), leverage(p)),
+        liquidity_improving: cmp_up(current_ratio(t), current_ratio(p)),
+        margin_improving: cmp_up(gross_margin(t), gross_margin(p)),
+        turnover_improving: cmp_up(turnover(t), turnover(p)),
+        no_dilution,
+    };
+    let available = [
+        components.roa_positive,
+        components.cfo_positive,
+        components.roa_improving,
+        components.accruals_quality,
+        components.leverage_decreasing,
+        components.liquidity_improving,
+        components.margin_improving,
+        components.turnover_improving,
+        components.no_dilution,
+    ]
+    .into_iter()
+    .filter(|v| v.is_some())
+    .count();
+    if available < 6 {
+        return unavailable_fields(&["net_income", "ocf", "total_assets", "cogs", "diluted_shares"]);
+    }
+    let score = [
+        components.roa_positive,
+        components.cfo_positive,
+        components.roa_improving,
+        components.accruals_quality,
+        components.leverage_decreasing,
+        components.liquidity_improving,
+        components.margin_improving,
+        components.turnover_improving,
+        components.no_dilution,
+    ]
+    .into_iter()
+    .map(|v| i64::from(v == Some(true)))
+    .sum();
+    MetricValue::Computed {
+        value: PiotroskiProfile {
+            components,
+            score,
+            latest_period_end: t.period_end.clone(),
+            prior_period_end: p.period_end.clone(),
+        },
+        provenance: provenance(t, &["net_income", "ocf", "total_assets", "cogs", "diluted_shares"], cik),
+    }
+}
+
+fn compute_beneish(fy_rows: &[&SecXbrlQuarterRecord], issuer: IssuerClass, cik: Option<&str>) -> MetricValue<BeneishProfile> {
+    if issuer != IssuerClass::GeneralCorporate {
+        return MetricValue::not_applicable(issuer, "Beneish M-Score");
+    }
+    let (Some(t), Some(p)) = (fy(fy_rows, 0), fy(fy_rows, 1)) else {
+        return unavailable_fields(&["accounts_receivable", "revenue", "total_assets"]);
+    };
+    let ratio = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(x), Some(y)) if y.is_finite() && y.abs() > f64::EPSILON => Some(x / y),
+        _ => None,
+    };
+    let ar_rev = |r: &SecXbrlQuarterRecord| ratio(r.accounts_receivable_usd, r.revenue_usd);
+    let gm = |r: &SecXbrlQuarterRecord| match (r.revenue_usd, r.cogs_usd) {
+        (Some(rev), Some(cogs)) if rev.is_finite() && rev.abs() > 1.0 => Some((rev - cogs) / rev),
+        _ => None,
+    };
+    let soft_assets = |r: &SecXbrlQuarterRecord| match (r.total_assets_usd, r.current_assets_usd, r.ppe_net_usd) {
+        (Some(ta), Some(ca), Some(ppe)) if ta.is_finite() && ta.abs() > 1.0 => {
+            Some(1.0 - (ca + ppe) / ta)
+        }
+        _ => None,
+    };
+    let dep_ratio = |r: &SecXbrlQuarterRecord| match (r.da_usd, r.ppe_net_usd) {
+        (Some(da), Some(ppe)) if ppe.is_finite() && ppe.abs() > 1.0 => Some(da / (da + ppe)),
+        _ => None,
+    };
+    let sga_rev = |r: &SecXbrlQuarterRecord| ratio(r.sga_usd, r.revenue_usd);
+    let leverage = |r: &SecXbrlQuarterRecord| match (r.total_liabilities_usd, r.total_assets_usd) {
+        (Some(tl), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some(tl / ta),
+        (None, _) => match (r.total_debt_usd, r.total_assets_usd) {
+            (Some(td), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some(td / ta),
+            _ => None,
+        },
+        _ => None,
+    };
+    let tata = |r: &SecXbrlQuarterRecord| match (r.net_income_usd, r.ocf_usd, r.total_assets_usd) {
+        (Some(ni), Some(ocf), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some((ni - ocf) / ta),
+        _ => None,
+    };
+    let mut missing: Vec<String> = Vec::new();
+    let mut push_missing = |name: &str, v: Option<f64>| {
+        if v.is_none() {
+            missing.push(name.to_string());
+        }
+    };
+    let components = BeneishComponents {
+        dsri: ratio(ar_rev(t), ar_rev(p)),
+        gmi: ratio(gm(p), gm(t)),
+        aqi: ratio(soft_assets(t), soft_assets(p)),
+        sgi: ratio(t.revenue_usd, p.revenue_usd),
+        depi: ratio(dep_ratio(p), dep_ratio(t)),
+        sgai: ratio(sga_rev(t), sga_rev(p)),
+        lvgi: ratio(leverage(t), leverage(p)),
+        tata: tata(t),
+    };
+    push_missing("DSRI", components.dsri);
+    push_missing("GMI", components.gmi);
+    push_missing("AQI", components.aqi);
+    push_missing("SGI", components.sgi);
+    push_missing("DEPI", components.depi);
+    push_missing("SGAI", components.sgai);
+    push_missing("LVGI", components.lvgi);
+    push_missing("TATA", components.tata);
+    let present = [
+        components.dsri,
+        components.gmi,
+        components.aqi,
+        components.sgi,
+        components.depi,
+        components.sgai,
+        components.lvgi,
+        components.tata,
+    ]
+    .into_iter()
+    .filter(|v| v.is_some())
+    .count();
+    if present < 4 {
+        return unavailable_fields(&[
+            "accounts_receivable",
+            "revenue",
+            "total_assets",
+            "cogs",
+            "sga",
+            "da",
+            "ppe_net",
+        ]);
+    }
+    let m_score = if present == 8 {
+        let c = &components;
+        Some(round4(
+            -4.84 + 0.920 * c.dsri.unwrap()
+                + 0.528 * c.gmi.unwrap()
+                + 0.404 * c.aqi.unwrap()
+                + 0.892 * c.sgi.unwrap()
+                + 0.115 * c.depi.unwrap()
+                - 0.172 * c.sgai.unwrap()
+                + 4.679 * c.tata.unwrap()
+                - 0.327 * c.lvgi.unwrap(),
+        ))
+    } else {
+        None
+    };
+    MetricValue::Computed {
+        value: BeneishProfile {
+            components,
+            m_score,
+            missing_components: missing,
+        },
+        provenance: provenance(
+            t,
+            &["accounts_receivable", "revenue", "total_assets", "cogs", "sga", "da", "ppe_net", "net_income", "ocf"],
+            cik,
+        ),
+    }
+}
+
+fn compute_wc_divergence(
+    fy_rows: &[&SecXbrlQuarterRecord],
+    issuer: IssuerClass,
+    cik: Option<&str>,
+) -> MetricValue<WorkingCapitalDivergenceProfile> {
+    if issuer != IssuerClass::GeneralCorporate {
+        return MetricValue::not_applicable(issuer, "working-capital divergence");
+    }
+    let (Some(t), Some(p)) = (fy(fy_rows, 0), fy(fy_rows, 1)) else {
+        return unavailable_fields(&["accounts_receivable", "revenue"]);
+    };
+    let growth = |now: Option<f64>, prior: Option<f64>| match (now, prior) {
+        (Some(n), Some(pr)) if pr.is_finite() && pr > 0.0 && n.is_finite() => Some((n - pr) / pr * 100.0),
+        _ => None,
+    };
+    let ar_g = growth(t.accounts_receivable_usd, p.accounts_receivable_usd);
+    let rev_g = growth(t.revenue_usd, p.revenue_usd);
+    let inv_g = growth(t.inventory_usd, p.inventory_usd);
+    let cogs_g = growth(t.cogs_usd, p.cogs_usd);
+    let Some(ar_g) = ar_g else {
+        return unavailable_fields(&["accounts_receivable", "revenue"]);
+    };
+    let Some(rev_g) = rev_g else {
+        return unavailable_fields(&["revenue"]);
+    };
+    MetricValue::Computed {
+        value: WorkingCapitalDivergenceProfile {
+            ar_growth_minus_revenue_pp: round2(ar_g - rev_g),
+            inventory_growth_minus_revenue_pp: inv_g.map(|g| round2(g - rev_g)),
+            inventory_growth_minus_cogs_pp: inv_g.zip(cogs_g).map(|(g, cg)| round2(g - cg)),
+        },
+        provenance: provenance(t, &["accounts_receivable", "inventory", "revenue", "cogs"], cik),
+    }
+}
+
+fn compute_roic(fy_rows: &[&SecXbrlQuarterRecord], issuer: IssuerClass, cik: Option<&str>) -> MetricValue<RoicProfile> {
+    if issuer != IssuerClass::GeneralCorporate {
+        return MetricValue::not_applicable(issuer, "ROIC");
+    }
+    let invested = |r: &SecXbrlQuarterRecord| -> Option<f64> {
+        let td = r.total_debt_usd.unwrap_or(0.0).max(0.0);
+        let eq = r.equity_usd?;
+        let cash = r.cash_st_inv_usd.unwrap_or(0.0).max(0.0);
+        let ol = r.operating_lease_liability_usd.unwrap_or(0.0).max(0.0);
+        let ic = td + eq + ol - cash;
+        ic.is_finite().then_some(ic).filter(|v| *v > 0.0)
+    };
+    let mut annual: Vec<(String, f64)> = Vec::new();
+    for r in fy_rows {
+        let Some(nopat) = r.operating_income_usd.filter(|v| v.is_finite()) else {
+            continue;
+        };
+        let Some(ic) = invested(r) else { continue };
+        annual.push((r.period_end.clone(), round2(nopat / ic * 100.0)));
+    }
+    if annual.len() < 2 {
+        return unavailable_fields(&["operating_income", "equity", "total_debt"]);
+    }
+    let last5: Vec<f64> = annual
+        .iter()
+        .rev()
+        .take(5)
+        .map(|(_, v)| *v)
+        .collect();
+    let roic_5y_median = median(&last5).map(round2);
+    let roiic = |back: usize| -> Option<f64> {
+        let n = fy_rows.len();
+        if n <= back {
+            return None;
+        }
+        let t = fy_rows[n - 1];
+        let p = fy_rows[n - 1 - back];
+        let nopat_t = t.operating_income_usd.filter(|v| v.is_finite())?;
+        let nopat_p = p.operating_income_usd.filter(|v| v.is_finite())?;
+        let ic_t = invested(t)?;
+        let ic_p = invested(p)?;
+        let d_ic = ic_t - ic_p;
+        if d_ic.abs() < 1.0 {
+            return None;
+        }
+        Some(round2((nopat_t - nopat_p) / d_ic * 100.0))
+    };
+    MetricValue::Computed {
+        value: RoicProfile {
+            annual,
+            roic_5y_median_pct: roic_5y_median,
+            roiic_3y_pct: roiic(3),
+            roiic_5y_pct: roiic(5),
+            note: NOPAT_PROXY_NOTE.to_string(),
+        },
+        provenance: fy_rows
+            .last()
+            .and_then(|r| provenance(r, &["operating_income", "equity", "total_debt", "cash_st_inv", "operating_lease_liability"], cik)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(period_end: &str, fp: &str) -> SecXbrlQuarterRecord {
+        SecXbrlQuarterRecord {
+            symbol: "TEST".into(),
+            period_end: period_end.into(),
+            fiscal_period: fp.into(),
+            form: "10-K".into(),
+            updated_at: 0,
+            ..Default::default()
+        }
+    }
+
+    fn set(r: &mut SecXbrlQuarterRecord, f: impl FnOnce(&mut SecXbrlQuarterRecord)) {
+        f(r);
+    }
+
+    fn three_year_gc_rows() -> Vec<SecXbrlQuarterRecord> {
+        let mut rows = Vec::new();
+        // Three FYs: stable SBC, mild accruals
+        for (i, (pe, ni, ocf, ta, rev)) in [
+            ("2021-12-31", 100.0, 120.0, 1000.0, 500.0),
+            ("2022-12-31", 150.0, 170.0, 1200.0, 600.0),
+            ("2023-12-31", 200.0, 230.0, 1500.0, 700.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut r = rec(pe, "FY");
+            set(&mut r, |r| {
+                r.net_income_usd = Some(ni);
+                r.ocf_usd = Some(ocf);
+                r.total_assets_usd = Some(ta);
+                r.revenue_usd = Some(rev);
+                r.operating_income_usd = Some(ni * 1.2);
+                r.equity_usd = Some(ta * 0.6);
+                r.total_debt_usd = Some(ta * 0.2);
+                r.cash_st_inv_usd = Some(100.0);
+                r.diluted_shares = Some(100.0 + 5.0 * i as f64);
+                r.sbc_usd = Some(30.0);
+                r.capex_usd = Some(60.0);
+                r.current_assets_usd = Some(ta * 0.4);
+                r.current_liabilities_usd = Some(ta * 0.3);
+                r.cogs_usd = Some(rev * 0.5);
+                r.sga_usd = Some(rev * 0.2);
+                r.ppe_net_usd = Some(ta * 0.4);
+                r.accounts_receivable_usd = Some(rev * 0.15);
+                r.inventory_usd = Some(rev * 0.1);
+                r.total_liabilities_usd = Some(ta * 0.45);
+                r.da_usd = Some(80.0);
+            });
+            rows.push(r);
+        }
+        // Ensure YoY improvements across the Piotroski signals (except no_dilution).
+        let last = rows.last_mut().unwrap();
+        last.total_assets_usd = Some(1300.0);
+        last.total_liabilities_usd = Some(546.0);
+        last.current_liabilities_usd = Some(364.0);
+        last.cogs_usd = Some(336.0);
+        rows
+    }
+
+    #[test]
+    fn gc_issuer_computes_all_core_metrics() {
+        let rows = three_year_gc_rows();
+        let stats = compute_forensics(ForensicsInput {
+            rows: &rows,
+            issuer: IssuerClass::GeneralCorporate,
+            cik: Some("0000320193"),
+        });
+        assert!(stats.sbc_fcf.is_computed());
+        assert!(stats.dilution.is_computed());
+        assert!(stats.sloan_accruals.is_computed());
+        assert!(stats.piotroski.is_computed());
+        assert!(stats.beneish.is_computed());
+        assert!(stats.working_capital_divergence.is_computed());
+        assert!(stats.roic.is_computed());
+        let sloan = stats.sloan_accruals.as_value().unwrap();
+        // (200 - 230) / ((1300 + 1200)/2)
+        assert!((sloan.ratio - (-30.0 / 1250.0)).abs() < 1e-4);
+        let pio = stats.piotroski.as_value().unwrap();
+        assert_eq!(pio.score, 8); // all 9 improving except no_dilution (shares grew 105->110)
+        let ben = stats.beneish.as_value().unwrap();
+        assert!(ben.m_score.is_some());
+        assert!(ben.missing_components.is_empty());
+    }
+
+    #[test]
+    fn bank_issuer_gets_not_applicable_not_zero() {
+        let rows = three_year_gc_rows();
+        let stats = compute_forensics(ForensicsInput {
+            rows: &rows,
+            issuer: IssuerClass::BankOrInsurer,
+            cik: None,
+        });
+        assert!(matches!(stats.sbc_fcf, MetricValue::NotApplicable { .. }));
+        assert!(matches!(stats.sloan_accruals, MetricValue::NotApplicable { .. }));
+        assert!(matches!(stats.piotroski, MetricValue::NotApplicable { .. }));
+        assert!(matches!(stats.beneish, MetricValue::NotApplicable { .. }));
+        assert!(matches!(stats.roic, MetricValue::NotApplicable { .. }));
+        assert!(stats.dilution.is_computed()); // share counts valid for banks
+    }
+
+    #[test]
+    fn reit_issuer_gets_not_applicable_fcf() {
+        let rows = three_year_gc_rows();
+        let stats = compute_forensics(ForensicsInput {
+            rows: &rows,
+            issuer: IssuerClass::Reit,
+            cik: None,
+        });
+        assert!(matches!(stats.sbc_fcf, MetricValue::NotApplicable { .. }));
+    }
+
+    #[test]
+    fn missing_tags_yield_unavailable_listing_inputs() {
+        let _rows = three_year_gc_rows();
+        let mut minimal = rec("2023-12-31", "FY");
+        minimal.net_income_usd = Some(10.0);
+        let rows = vec![minimal];
+        let stats = compute_forensics(ForensicsInput {
+            rows: &rows,
+            issuer: IssuerClass::GeneralCorporate,
+            cik: None,
+        });
+        match stats.sloan_accruals {
+            MetricValue::Unavailable { missing_inputs } => {
+                assert_eq!(missing_inputs, vec!["us-gaap:Assets".to_string()]);
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn negative_fcf_is_computed_not_dropped() {
+        let mut r = rec("2023-12-31", "FY");
+        r.ocf_usd = Some(-50.0);
+        r.capex_usd = Some(20.0);
+        r.revenue_usd = Some(100.0);
+        r.sbc_usd = Some(10.0);
+        let stats = compute_sbc_fcf(&[&r], &[], IssuerClass::GeneralCorporate, None);
+        let v = stats.as_value().unwrap();
+        assert_eq!(v.fcf_ttm_usd, -70.0);
+        assert_eq!(v.sbc_adjusted_fcf_ttm_usd, -80.0);
+    }
+
+    #[test]
+    fn split_jump_restricts_cagr_window() {
+        let mut rows: Vec<SecXbrlQuarterRecord> = Vec::new();
+        for (pe, sh) in [
+            ("2020-12-31", 1000.0),
+            ("2021-12-31", 2000.0), // 2:1 split
+            ("2022-12-31", 2020.0),
+            ("2023-12-31", 2030.0),
+            ("2024-12-31", 2040.0),
+            ("2025-12-31", 2050.0),
+        ] {
+            let mut r = rec(pe, "FY");
+            r.diluted_shares = Some(sh);
+            rows.push(r);
+        }
+        let stats = compute_dilution(&rows.iter().collect::<Vec<_>>(), None);
+        let v = stats.as_value().unwrap();
+        assert!(v.split_adjusted);
+        assert!(v.net_share_change_5y_pct.is_none());
+        assert!(v.net_cost_per_share_retired_usd.is_none());
+        let ratio: f64 = 2050.0 / 2020.0;
+        let c3 = v.diluted_share_cagr_3y_pct.unwrap();
+        assert!((c3 - (ratio.powf(1.0 / 3.0) - 1.0) * 100.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn sbc_fcf_annual_fallback_rejects_zero_ocf_and_quarterly_keeps_edgar_url() {
+        let mut zero_ocf = rec("2025-12-31", "FY");
+        zero_ocf.ocf_usd = Some(0.0);
+        zero_ocf.capex_usd = Some(10.0);
+        zero_ocf.sbc_usd = Some(5.0);
+        zero_ocf.revenue_usd = Some(100.0);
+        assert!(matches!(
+            compute_sbc_fcf(&[&zero_ocf], &[], IssuerClass::GeneralCorporate, Some("0000320193")),
+            MetricValue::Unavailable { .. }
+        ));
+
+        let prov_json = r#"{"ocf":{"accession_no":"0000320193-25-000001","form":"10-Q","filed":"2025-11-01","concept":"us-gaap:NetCashProvidedByUsedInOperatingActivities"}}"#;
+        let q_rows: Vec<SecXbrlQuarterRecord> = ["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pe)| {
+                let mut r = rec(pe, &format!("Q{}", i + 1));
+                r.ocf_usd = Some(50.0);
+                r.capex_usd = Some(10.0);
+                r.sbc_usd = Some(15.0);
+                r.revenue_usd = Some(100.0);
+                r.fact_provenance_json = Some(prov_json.into());
+                r
+            })
+            .collect();
+        let fq: Vec<&SecXbrlQuarterRecord> = q_rows.iter().collect();
+        match compute_sbc_fcf(&[], &fq, IssuerClass::GeneralCorporate, Some("0000320193")) {
+            MetricValue::Computed { provenance: Some(p), .. } => {
+                assert!(p.edgar_url.contains("320193"), "missing edgar_url: {:?}", p.edgar_url);
+            }
+            other => panic!("expected Computed with provenance, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn beneish_missing_components_reported() {
+        let mut rows: Vec<SecXbrlQuarterRecord> = Vec::new();
+        for pe in ["2022-12-31", "2023-12-31"] {
+            let mut r = rec(pe, "FY");
+            r.revenue_usd = Some(600.0);
+            r.net_income_usd = Some(50.0);
+            r.ocf_usd = Some(40.0);
+            r.total_assets_usd = Some(1200.0);
+            r.accounts_receivable_usd = Some(90.0);
+            r.current_assets_usd = Some(400.0);
+            r.ppe_net_usd = Some(500.0);
+            rows.push(r);
+        }
+        let stats = compute_beneish(&rows.iter().collect::<Vec<_>>(), IssuerClass::GeneralCorporate, None);
+        match stats {
+            MetricValue::Computed { value, .. } => {
+                assert!(value.m_score.is_none());
+                assert_eq!(value.missing_components.len(), 4);
+                assert!(value.missing_components.contains(&"SGAI".to_string()));
+            }
+            other => panic!("expected Computed partial, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn provenance_uses_fact_provenance_json() {
+        let mut r = rec("2023-12-31", "FY");
+        r.net_income_usd = Some(100.0);
+        r.ocf_usd = Some(120.0);
+        r.total_assets_usd = Some(1000.0);
+        r.fact_provenance_json = Some(
+            r#"{"net_income":{"accession_no":"0001","form":"10-K","filed":"2024-02-10","concept":"us-gaap:NetIncomeLoss"},"ocf":{"accession_no":"0001","form":"10-K","filed":"2024-02-10","concept":"us-gaap:NetCashProvidedByUsedInOperatingActivities"},"total_assets":{"accession_no":"0001","form":"10-K","filed":"2024-02-10","concept":"us-gaap:Assets"}}"#.into(),
+        );
+        let rows = [r.clone(), r];
+        let stats = compute_sloan(&rows.iter().collect::<Vec<_>>(), IssuerClass::GeneralCorporate, Some("0000320193"));
+        match stats {
+            MetricValue::Computed { provenance: Some(p), .. } => {
+                assert_eq!(p.accession_no, "0001");
+                assert_eq!(p.xbrl_tags.len(), 3);
+                assert!(p.edgar_url.contains("320193"));
+            }
+            other => panic!("expected provenance, got {other:?}"),
+        }
+    }
+}

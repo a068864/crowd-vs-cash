@@ -1,0 +1,110 @@
+use rusqlite::params;
+
+use crate::db::Db;
+use crate::error::Result;
+
+use super::FilingTextDiffRecord;
+
+impl Db {
+    pub async fn upsert_filing_text_diffs(&self, rows: &[FilingTextDiffRecord]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let rows = rows.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO edgar_filing_text_diffs (
+                        symbol, form, period_key, item_code, accession_no, prev_accession,
+                        filing_date, added_paragraphs, removed_paragraphs, jaccard_churn,
+                        risk_keywords, excerpt, extraction_confidence, provenance_json, updated_at
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    ON CONFLICT(symbol, form, period_key, item_code) DO UPDATE SET
+                        accession_no = excluded.accession_no,
+                        prev_accession = excluded.prev_accession,
+                        filing_date = excluded.filing_date,
+                        added_paragraphs = excluded.added_paragraphs,
+                        removed_paragraphs = excluded.removed_paragraphs,
+                        jaccard_churn = excluded.jaccard_churn,
+                        risk_keywords = excluded.risk_keywords,
+                        excerpt = excluded.excerpt,
+                        extraction_confidence = excluded.extraction_confidence,
+                        provenance_json = excluded.provenance_json,
+                        updated_at = excluded.updated_at
+                    "#,
+                )?;
+                for r in &rows {
+                    stmt.execute(params![
+                        r.symbol,
+                        r.form,
+                        r.period_key,
+                        r.item_code,
+                        r.accession_no,
+                        r.prev_accession,
+                        r.filing_date,
+                        r.added_paragraphs,
+                        r.removed_paragraphs,
+                        r.jaccard_churn,
+                        r.risk_keywords,
+                        r.excerpt,
+                        r.extraction_confidence,
+                        r.provenance_json,
+                        r.updated_at,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Newest diff rows for a symbol, any form, ordered by filing date desc.
+    pub async fn list_filing_text_diffs(
+        &self,
+        symbol: &str,
+        limit: usize,
+    ) -> Result<Vec<FilingTextDiffRecord>> {
+        let symbol = symbol.to_uppercase();
+        let limit = limit as i64;
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT symbol, form, period_key, item_code, accession_no, prev_accession,
+                       filing_date, added_paragraphs, removed_paragraphs, jaccard_churn,
+                       risk_keywords, excerpt, extraction_confidence, provenance_json, updated_at
+                FROM edgar_filing_text_diffs
+                WHERE symbol = ?1
+                ORDER BY filing_date DESC, form ASC, item_code ASC
+                LIMIT ?2
+                "#,
+            )?;
+            let rows = stmt
+                .query_map(params![symbol, limit], |row| {
+                    Ok(FilingTextDiffRecord {
+                        symbol: row.get(0)?,
+                        form: row.get(1)?,
+                        period_key: row.get(2)?,
+                        item_code: row.get(3)?,
+                        accession_no: row.get(4)?,
+                        prev_accession: row.get(5)?,
+                        filing_date: row.get(6)?,
+                        added_paragraphs: row.get(7)?,
+                        removed_paragraphs: row.get(8)?,
+                        jaccard_churn: row.get(9)?,
+                        risk_keywords: row.get(10)?,
+                        excerpt: row.get(11)?,
+                        extraction_confidence: row.get(12)?,
+                        provenance_json: row.get(13)?,
+                        updated_at: row.get(14)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+}

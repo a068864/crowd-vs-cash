@@ -19,10 +19,11 @@ use crate::sources::polymarket::{MACRO_MARKET_CATEGORIES, PredictionMarketCandid
 use crate::sources::{
     canonicalize_news_url, clean_snippet, is_duplicate_headline, normalize_headline_tokens,
 };
+use crate::service::FundamentalContext;
 use crate::stats::{
-    CompactTable, DiffSeverity, InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricMove,
-    MetricMoveKind, MetricStatus, PredictionMarketsStats, RecentFilingsStats, SnapshotDiff,
-    SnapshotDiffReport, SnapshotDiffStatus,
+    CompactTable, DiffSeverity, InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats,
+    MetricMove, MetricMoveKind, MetricStatus, MetricValue, PredictionMarketsStats,
+    RecentFilingsStats, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus,
 };
 
 const MISSING: &str = "Not reported";
@@ -1167,8 +1168,173 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         show_urls,
         theme,
     );
+    render_fundamental_context(&mut out, &d.fundamental_context, theme);
     append_source_errors(&mut out, &d.source_errors, theme);
     out
+}
+
+fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: &Theme) {
+    append_section_header(out, "FUNDAMENTAL FORENSICS", None, None, theme);
+    let issuer_label = match fc.issuer_class {
+        IssuerClass::GeneralCorporate => "General corporate",
+        IssuerClass::BankOrInsurer => "Bank/Insurer",
+        IssuerClass::Reit => "REIT",
+    };
+    kv_line(
+        out,
+        "  ",
+        20,
+        "Issuer class",
+        &theme.muted(issuer_label),
+        theme,
+    );
+    let f = &fc.forensics;
+    if let MetricValue::Computed { value: v, .. } = &f.sbc_fcf {
+        let fcf = if v.fcf_ttm_usd.is_finite() && v.fcf_ttm_usd < 0.0 {
+            theme.danger(&fmt_compact_usd(v.fcf_ttm_usd))
+        } else {
+            fmt_compact_usd(v.fcf_ttm_usd)
+        };
+        kv_line(
+            out,
+            "  ",
+            20,
+            "FCF / adj FCF",
+            &format!(
+                "{} {}",
+                fcf,
+                theme.muted(&format!(
+                    "-> {} (SBC {:.0}% ocf)",
+                    fmt_compact_usd(v.sbc_adjusted_fcf_ttm_usd),
+                    v.sbc_pct_ocf
+                ))
+            ),
+            theme,
+        );
+    }
+    if let MetricValue::Computed { value: v, .. } = &f.dilution {
+        let cagr = v
+            .diluted_share_cagr_5y_pct
+            .or(v.diluted_share_cagr_3y_pct);
+        let styled = match cagr {
+            Some(c) => {
+                let text = format!(
+                    "{:.1}%{}",
+                    c,
+                    if v.split_adjusted { " (split-adj)" } else { "" }
+                );
+                if c <= -1.0 {
+                    theme.positive(&text)
+                } else if c >= 5.0 {
+                    theme.danger(&text)
+                } else {
+                    text
+                }
+            }
+            None => MISSING.to_string(),
+        };
+        kv_line(out, "  ", 20, "Share CAGR", &styled, theme);
+    }
+    if let MetricValue::Computed { value: v, .. } = &f.sloan_accruals {
+        let text = format!("{:.1}%", v.ratio * 100.0);
+        let styled = if v.ratio >= 0.10 {
+            theme.danger(&text)
+        } else if v.ratio >= 0.05 {
+            theme.warning(&text)
+        } else {
+            text
+        };
+        kv_line(out, "  ", 20, "Sloan accruals", &styled, theme);
+    }
+    if let MetricValue::Computed { value: v, .. } = &f.piotroski {
+        let text = v.score.to_string();
+        let styled = if v.score <= 3 {
+            theme.warning(&text)
+        } else {
+            text
+        };
+        kv_line(out, "  ", 20, "Piotroski F", &styled, theme);
+    }
+    if let MetricValue::Computed { value: v, .. } = &f.beneish {
+        let styled = match v.m_score {
+            Some(m) if m > -1.49 => theme.danger(&format!("{m:.2}")),
+            Some(m) if m > -1.78 => theme.warning(&format!("{m:.2}")),
+            Some(m) => format!("{m:.2}"),
+            None => MISSING.to_string(),
+        };
+        kv_line(out, "  ", 20, "Beneish M", &styled, theme);
+    }
+    if let MetricValue::Computed { value: v, .. } = &f.roic {
+        let text = fmt_opt_pct(v.roic_5y_median_pct);
+        let styled = if v.roic_5y_median_pct.is_some_and(|r| r >= 15.0) {
+            theme.positive(&text)
+        } else {
+            text
+        };
+        kv_line(out, "  ", 20, "ROIC med 5y", &styled, theme);
+    }
+    if let MetricValue::Computed { value: v, .. } = &fc.expectations {
+        let styled = match &v.expectations_gap {
+            MetricValue::Computed { value, .. } => {
+                let text = format!("{:+.1}pp", value * 100.0);
+                if *value > 0.0 {
+                    theme.warning(&text)
+                } else {
+                    theme.positive(&text)
+                }
+            }
+            MetricValue::NotApplicable { .. } => "n/a".to_string(),
+            MetricValue::Unavailable { .. } => theme.muted(MISSING),
+        };
+        kv_line(out, "  ", 20, "Implied-realized", &styled, theme);
+    }
+    if let MetricValue::Computed { value: v, .. } = &fc.capital.refinancing {
+        let styled = match v.tier.as_str() {
+            "comfortable" => theme.positive(&v.tier),
+            "elevated" => theme.warning(&v.tier),
+            "stressed" => theme.danger(&v.tier),
+            other => other.to_string(),
+        };
+        kv_line(out, "  ", 20, "Refinancing", &styled, theme);
+    }
+    for diff in fc.filing_text_diffs.iter().take(3) {
+        let label = if diff.form == "8-K" {
+            format!("8-K {}", diff_item_short_label(&diff.item_code))
+        } else {
+            format!("{} {}", diff.form, diff_item_short_label(&diff.item_code))
+        };
+        let mut summary = format!("+{}/-{}", diff.added_paragraphs, diff.removed_paragraphs);
+        if let Some(kw) = diff.risk_keywords.as_deref() {
+            summary.push_str(&format!(" [{kw}]"));
+        }
+        let styled = if diff.risk_keywords.is_some() {
+            theme.warning(&summary)
+        } else {
+            summary
+        };
+        kv_line(out, "  ", 20, &label, &styled, theme);
+    }
+    if let MetricValue::NotApplicable { reason, .. } = &fc.forensics.sbc_fcf {
+        append_reason(out, Some(reason.as_str()), theme);
+    }
+}
+
+/// Short (<=12 char) filing-diff item label so form + item stays within the 19-char
+/// kv_line label column and never loses its separator.
+fn diff_item_short_label(item_code: &str) -> &str {
+    match item_code {
+        "risk_factors" => "risk factors",
+        "legal_proceedings" => "legal",
+        "mda" => "MD&A",
+        "liquidity" => "liquidity",
+        "critical_accounting" => "critical acctg",
+        "executive_comp" => "exec comp",
+        "say_on_pay" => "say on pay",
+        "golden_parachutes" => "parachute",
+        "clawback" => "clawback",
+        "related_party" => "related",
+        other => other,
+    }
 }
 
 fn append_market_quote(out: &mut String, q: &MarketQuoteStats, theme: &Theme) {
@@ -3401,21 +3567,32 @@ fn style_flag(flag: &str, label: &str, theme: &Theme) -> String {
         | "valuation_ev_ebitda_bottom_quintile_5y"
         | "valuation_bottom_quintile_5y"
         | "valuation_dislocation_positive_revisions"
-        | "analyst_crowded_sell_or_hold" => theme.positive(label),
+        | "analyst_crowded_sell_or_hold"
+        | "compounding_moat" => theme.positive(label),
         "insider_heavy_selling"
         | "finra_short_top_decile"
         | "valuation_pe_top_quintile_5y"
         | "valuation_pb_top_quintile_5y"
         | "valuation_ev_ebitda_top_quintile_5y"
         | "valuation_top_quintile_5y"
-        | "valuation_rich_falling_estimates" => theme.danger(label),
+        | "valuation_rich_falling_estimates"
+        | "sloan_accruals_high"
+        | "beneish_m_manipulation_window"
+        | "high_sbc_burn"
+        | "shrine_dilution"
+        | "insider_exercise_financed_selling" => theme.danger(label),
         "wiki_attention_spike"
         | "analyst_crowded_buy"
         | "news_volume_spike"
         | "news_narrative_spike_no_catalyst"
         | "retail_chatter_spike"
         | "odds_sharp_move"
-        | "valuation_cheap_falling_estimates" => theme.warning(label),
+        | "valuation_cheap_falling_estimates"
+        | "sloan_accruals_elevated"
+        | "beneish_m_grey_zone"
+        | "piotroski_weak"
+        | "ar_outpacing_revenue"
+        | "inventory_outpacing_revenue" => theme.warning(label),
         _ => label.to_string(),
     }
 }
@@ -3471,6 +3648,17 @@ pub(crate) fn human_flag(flag: &str) -> String {
         }
         "valuation_cheap_falling_estimates" => "Low valuation with falling estimates".to_string(),
         "valuation_rich_falling_estimates" => "High valuation with falling estimates".to_string(),
+        "sloan_accruals_high" => "Sloan accruals high (earnings run ahead of cash flow)".to_string(),
+        "sloan_accruals_elevated" => "Sloan accruals elevated".to_string(),
+        "beneish_m_manipulation_window" => "Beneish M-score in manipulation window".to_string(),
+        "beneish_m_grey_zone" => "Beneish M-score in grey zone".to_string(),
+        "piotroski_weak" => "Weak Piotroski F-score".to_string(),
+        "high_sbc_burn" => "High stock-based compensation burn".to_string(),
+        "shrine_dilution" => "Chronic share dilution (5y CAGR at least 5%)".to_string(),
+        "ar_outpacing_revenue" => "Receivables outpacing revenue".to_string(),
+        "inventory_outpacing_revenue" => "Inventory outpacing revenue".to_string(),
+        "compounding_moat" => "Compounding moat (5y ROIC at least 15%)".to_string(),
+        "insider_exercise_financed_selling" => "Sells financed by option exercises".to_string(),
         "bullish" => "Bullish".to_string(),
         "bearish" => "Bearish".to_string(),
         "macro" => "Macro".to_string(),
@@ -4019,6 +4207,21 @@ mod tests {
         assert!(!output.contains("wiki_attention_spike"));
         assert!(!output.contains("pe_ttm"));
         assert!(!output.contains("prediction_probability:"));
+    }
+
+    #[test]
+    fn forensic_flags_have_human_labels_and_colors() {
+        assert_eq!(
+            human_flag("sloan_accruals_high"),
+            "Sloan accruals high (earnings run ahead of cash flow)"
+        );
+        assert_eq!(human_flag("shrine_dilution"), "Chronic share dilution (5y CAGR at least 5%)");
+        assert_eq!(
+            human_flag("insider_exercise_financed_selling"),
+            "Sells financed by option exercises"
+        );
+        // Colored flags are styled (non-empty); unknown flags fall through unchanged.
+        assert_eq!(human_flag("some_unknown_flag"), "some unknown flag");
     }
 
     #[test]
