@@ -4,6 +4,40 @@ Audit of `crowd-vs-cash-fundamentals-forensics` (Rust). Every finding below was 
 
 Method notes: all Pass 1–6 files were read in full (with `cli_output.rs`/`service/sync.rs` audited via targeted tracing of every metric that reaches them); baseline `cargo test` was run before any conclusions; the five XBRL sector fixtures (`tests/fixtures/xbrl/*`) were checked for tag coverage against the parser's concept lists.
 
+## 0. Remediation Status (post-audit)
+
+All ten P1 findings and all remediable P2 findings are FIXED and test-pinned as of the six remediation batches (commits `bb5d910` … `15b825f`). Suite grew 311 -> 346 tests, all green, clippy `-D warnings` clean.
+
+| Finding | Status | Batch / Commit |
+|---|---|---|
+| F-01 EV omits preferred + minority interest | **Fixed** (migration 0010, explicit `enterprise_value` constructor) | 5 / `458da34` |
+| F-02 Piotroski missing components score 0 | **Fixed** (`available_components`, gated `piotroski_weak`) | 2 / `6f7c782` |
+| F-03 leverage cross-basis | **Fixed** (shared `leverage_pair`, one basis both years) | 1 / `bb5d910` |
+| F-04 sbc_pct_ocf sign inversion | **Fixed** (null + `negative_ocf` basis note; explicit burn-magnitude flag branch) | 1 / `bb5d910` |
+| F-05 XBRL restatement vintages | **Interim fixed** (`restated_inputs` on amendment forms; dual-vintage storage deliberately deferred — see below) | 5 / `458da34` |
+| F-06 Polymarket YES-order assumption | **Fixed** (outcomes-label resolution, binary-no-Yes -> null) | 3 / `64652f8` |
+| F-07 cross-venue meeting merge | **Fixed** (month + qualifier equality for fed/gdp/recession) | 3 / `64652f8` |
+| F-08 FINRA silent-zero median | **Fixed** (None propagation; zero-fill annotation invariant) | 1 / `bb5d910` |
+| F-09 filing-diff 400-line cap, "full" | **Fixed** (4,000-line cap, `truncated_head` label, lines_examined in provenance) | 3 / `64652f8` |
+| F-10 negative-TA sign flips | **Fixed** (positive-asset guards incl. Sloan `avg_ta`) | 1 / `bb5d910` |
+| F-11 ev_to_fcf_ttm naming | **Fixed** (migration 0010 rename to `equity_p_fcf_ttm`) | 5 / `458da34` |
+| F-12 Piotroski hardcoded missing list | **Fixed** (runtime field-level detection) | 2 / `6f7c782` |
+| F-13 TTM/FY basis drift | **Fixed** (typed `PeriodBasis` on SbcFcfProfile + waterfall) | 2 / `6f7c782` |
+| F-14 dead `financial_sector_ev_excluded` doc | **Fixed** (removed; exclusion note pinned by test) | 4 / `d18cd88` |
+| F-15 stale CFTC dataset IDs | **Fixed** (comments; detailed-only guard already tested) | 4 / `d18cd88` |
+| F-16 REIT SIC over-capture | **Fixed** (6798-only; 6552/6510 are GeneralCorporate) | 4 / `d18cd88` |
+| F-17 insider window staleness | **Fixed** (`net_30d_window_end` + >14d stale suppression via `as_of`) | 3 / `64652f8` |
+| F-18 Form 4 dedup without owner | **Fixed** (rpt_owner_cik in the dedup key) | 3 / `64652f8` |
+| F-19 one_day_price_change unvalidated | **Fixed** (finite, [-1,1] range) | 3 / `64652f8` |
+| F-20 Kalshi cents contract | **Pinned** (edge-case test incl. the 1-cent case + shortcut note) | 3 / `64652f8` |
+| F-21 log_mad_z NaN leak | **Fixed** (rejects ln(1+x)-undefined inputs) | 1 / `bb5d910` |
+| F-22 flag doc undercount | **Fixed** (all 31 flags documented; both-direction parity test) | 4 / `d18cd88` |
+| F-23 FOMC schedule expiry | **Guarded** (freshness test fails when current-year coverage thins) | 4 / `d18cd88` |
+
+**F-05 deferred scope:** full dual-vintage (`as_reported` vs `latest`) persistence needs a new facts table plus a parallel forensic read path — not clean within one migration, so the pre-agreed interim amendment flag shipped instead. The vintage rule itself (newest filed wins) is now test-pinned.
+
+**Frozen trade-offs:** all 18 methodological assumptions in Section 3 were left untouched except where a finding required a change (Piotroski completeness semantics per the decision locks).
+
 ## 1. Executive Ledger
 
 | Pass | P0 | P1 | P2 | Trade-off/Assumption | Notes |
