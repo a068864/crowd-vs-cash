@@ -3,7 +3,6 @@ use std::io::IsTerminal;
 
 use anstyle::{AnsiColor, Color, Effects, Style};
 use unicode_width::UnicodeWidthChar;
-use unicode_width::UnicodeWidthStr;
 
 pub const DEFAULT_MAX_WIDTH: usize = 116;
 
@@ -164,6 +163,7 @@ fn color_decision(
         .flatten()
         .any(|v| !v.is_empty() && v != "0");
     let no_color_wins = no_color.is_some_and(|v| !v.is_empty());
+    // CLICOLOR=1 never forces color on a piped stream: piped output must stay parseable (MCP JSON).
     let clicolor_off = clicolor.is_some_and(|v| v == "0");
     let dumb_term = term.is_some_and(|v| v.eq_ignore_ascii_case("dumb"));
     !no_color_wins && ((is_tty && !clicolor_off && !dumb_term) || forced)
@@ -214,6 +214,7 @@ where
 
 /// Wrap plain text at whitespace boundaries into lines fitting within `first_width` (line 0)
 /// and `cont_width` (subsequent lines), preserving full text without truncation.
+/// ANSI escape sequences are invisible, so they add nothing to the measured width.
 pub fn wrap_plain_text(text: &str, first_width: usize, cont_width: usize) -> Vec<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -227,7 +228,7 @@ pub fn wrap_plain_text(text: &str, first_width: usize, cont_width: usize) -> Vec
     let mut current_len = 0usize;
 
     for word in trimmed.split_whitespace() {
-        let word_len = word.width();
+        let word_len = visible_width(word);
         let max_w = if lines.is_empty() {
             first_max
         } else {

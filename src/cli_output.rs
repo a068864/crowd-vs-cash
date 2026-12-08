@@ -3674,9 +3674,11 @@ fn kv_line(
     let width = KV_LABEL_WIDTH.max(visible_width(label) + 2);
     let prefix = format!("{indent}{}", pad_right(label, width, |s| theme.muted(s)));
     // Values wrap at the theme width so narrow terminals never get overflowing KV rows.
-    let indent_w = visible_width(indent) + width + 2;
-    let first_w = theme.max_width().saturating_sub(indent_w).max(20);
-    let cont_w = theme.max_width().saturating_sub(indent_w).max(20);
+    // The value column starts right after the padded label, so the continuation
+    // indent is exactly `indent + width` (the pad already provides the gap).
+    let indent_w = visible_width(indent) + width;
+    let first_w = theme.max_width().saturating_sub(indent_w);
+    let cont_w = theme.max_width().saturating_sub(indent_w);
     let lines = wrap_plain_text(value, first_w, cont_w);
     for (idx, line) in lines.iter().enumerate() {
         if idx == 0 {
@@ -6120,6 +6122,56 @@ mod tests {
         assert!(
             !headlines_section.lines().any(|l| l.trim() == "—"),
             "dangling dash after velocity note: {headlines_section}"
+        );
+    }
+
+    #[test]
+    fn kv_line_wraps_long_values_within_theme_width() {
+        let theme = Theme::plain().with_max_width(40);
+        let mut out = String::new();
+        kv_line(
+            &mut out,
+            "  ",
+            18,
+            "Missing",
+            "one two three four five six seven eight nine ten eleven",
+            &theme,
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines.len() > 1, "expected wrapping: {out:?}");
+        for line in &lines {
+            assert!(
+                line.chars().count() <= 40,
+                "line overflows 40 cols: {line:?}"
+            );
+        }
+        let indent_w = 2 + 20; // indent + KV_LABEL_WIDTH
+        for cont in &lines[1..] {
+            assert!(
+                cont.starts_with(&" ".repeat(indent_w)),
+                "misaligned continuation: {cont:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn kv_line_wrap_measures_styled_values_by_visible_width() {
+        let theme = Theme::plain().with_max_width(40);
+        let mut out = String::new();
+        // 17 visible columns inside 9 columns of ANSI escape codes; measuring
+        // the raw string would wrongly wrap this short value.
+        kv_line(
+            &mut out,
+            "  ",
+            18,
+            "Key",
+            "\x1b[90m01234 56789 abcde\x1b[0m",
+            &theme,
+        );
+        assert_eq!(
+            out.lines().count(),
+            1,
+            "styled value should fit one line: {out:?}"
         );
     }
 }
