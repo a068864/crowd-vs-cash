@@ -1147,7 +1147,7 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
     append_section_header(out, "FUNDAMENTAL FORENSICS", None, None, theme);
     let issuer_label = match fc.issuer_class {
         IssuerClass::GeneralCorporate => "General corporate",
-        IssuerClass::BankOrInsurer => "Bank/Insurer",
+        IssuerClass::BankOrInsurer => "Bank / insurer",
         IssuerClass::Reit => "REIT",
     };
     kv_line(
