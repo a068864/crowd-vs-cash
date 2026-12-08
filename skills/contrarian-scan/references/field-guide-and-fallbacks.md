@@ -32,9 +32,45 @@ Different sections report sample depth under different field names (use the matc
 
 ---
 
-## 3. Deterministic `empirical_flags` Reference (20 Factual Flags)
+## 3. Deterministic `empirical_flags` Reference (31 Factual Flags)
 
-All flags are sample-guarded per-source factual triggers (never weighted scores):
-* **Attention (4):** `wiki_attention_spike` (`>=90th` pctl or `>=1.75x` med, financial co-movement verified), `news_volume_spike` (`>=4` clusters, `>=2` pubs, `>=95th` pctl, `log_mad_z >=2.5` or `poisson_tail_p <=0.005`), `news_narrative_spike_no_catalyst` (`catalyst_share_pct <40%`), `retail_chatter_spike` (`>=90th` pctl with `mentions_24h >=5`, or `rank <=25` with `>=2x` 24h mention surge over `max(prev, 10)`).
-* **Positioning (5):** `finra_short_top_decile` / `finra_short_bottom_decile`, `insider_cluster_buying` (`>=2` distinct discretionary buyers in 90d), `insider_heavy_selling` (`>=3` non-`10b5-1` sell txs & `0` discretionary buys), `odds_sharp_move` (`|7d delta| >=10pp`).
-* **Consensus & Valuation (11):** `analyst_crowded_buy` (`buy_pct >=85%`), `analyst_crowded_sell_or_hold` (`buy_pct <=25%`), `valuation_pe_bottom_quintile_5y` / `valuation_pe_top_quintile_5y` (`<=20th` / `>=80th` 5y pctl), `valuation_pb_bottom_quintile_5y` / `valuation_pb_top_quintile_5y`, `valuation_ev_ebitda_bottom_quintile_5y` / `valuation_ev_ebitda_top_quintile_5y`, `valuation_dislocation_positive_revisions` (any bottom quintile + `rev_30d >= +2%`), `valuation_cheap_falling_estimates` (any bottom quintile + `rev_30d <= -3%` or `rev_90d <= -5%`, suppressed if `rev_30d >= +2%`), `valuation_rich_falling_estimates` (any top quintile + falling revisions, suppressed if `rev_30d >= +2%`).
+All flags are sample-guarded per-source factual triggers (never weighted scores). Thresholds are the literal constants in `src/stats/flags.rs`; a parity test keeps this list and the code in sync. Each flag starts its own bullet.
+
+Attention (4):
+* `wiki_attention_spike` — >=90th percentile or >=1.75x median 7d/90d views, financial co-movement verified.
+* `news_volume_spike` — >=4 unique clusters, >=2 publishers, >=95th percentile, and `log_mad_z >=2.5` or `poisson_tail_p <=0.005`.
+* `news_narrative_spike_no_catalyst` — volume spike with `catalyst_share_pct <40%`.
+* `retail_chatter_spike` — >=90th percentile with `mentions_24h >=5`, or rank <=25 with a >=2x 24h mention surge over max(prev, 10).
+
+Positioning (6):
+* `finra_short_top_decile` — FINRA short-volume 90d percentile >=90.
+* `finra_short_bottom_decile` — FINRA short-volume 90d percentile <=10.
+* `insider_cluster_buying` — >=2 distinct discretionary buyers in the 90d window.
+* `insider_heavy_selling` — >=3 non-plan sell transactions and 0 discretionary buys; suppressed when the 30d trade window closed more than 14 days before the reference date.
+* `insider_exercise_financed_selling` — exercise-financed sells are >=50% of discretionary sell dollars across >=2 transactions.
+* `odds_sharp_move` — absolute 7d probability delta >=10pp on a linked prediction market.
+
+Forensic fundamentals (10):
+* `sloan_accruals_high` — Sloan accrual ratio >=0.10.
+* `sloan_accruals_elevated` — Sloan accrual ratio >=0.05.
+* `beneish_m_manipulation_window` — Beneish M-Score > -1.49.
+* `beneish_m_grey_zone` — Beneish M-Score between -1.78 and -1.49.
+* `piotroski_weak` — F-Score <=3 on a complete 9-of-9 profile, or an incomplete profile whose even-best case (score plus missing components) stays <=3.
+* `high_sbc_burn` — SBC >=50% of OCF, or >=15% of revenue, or (cash-burning) SBC >=50% of the burn magnitude.
+* `shrine_dilution` — 5y diluted-share CAGR >=5%.
+* `ar_outpacing_revenue` — receivables growth minus revenue growth >=10pp.
+* `inventory_outpacing_revenue` — inventory growth minus revenue growth >=10pp.
+* `compounding_moat` — ROIC 5y median >=15%.
+
+Consensus & Valuation (11):
+* `analyst_crowded_buy` — buy_pct >=85% (>=5 analysts).
+* `analyst_crowded_sell_or_hold` — buy_pct <=25% (>=5 analysts).
+* `valuation_pe_bottom_quintile_5y` — P/E <=20th 5y percentile.
+* `valuation_pe_top_quintile_5y` — P/E >=80th 5y percentile.
+* `valuation_pb_bottom_quintile_5y` — P/B <=20th 5y percentile.
+* `valuation_pb_top_quintile_5y` — P/B >=80th 5y percentile.
+* `valuation_ev_ebitda_bottom_quintile_5y` — EV/EBITDA <=20th 5y percentile.
+* `valuation_ev_ebitda_top_quintile_5y` — EV/EBITDA >=80th 5y percentile.
+* `valuation_dislocation_positive_revisions` — any bottom quintile and `rev_30d >= +2%`.
+* `valuation_cheap_falling_estimates` — any bottom quintile and `rev_30d <= -3%` or `rev_90d <= -5%`, suppressed if `rev_30d >= +2%`.
+* `valuation_rich_falling_estimates` — any top quintile and falling revisions, suppressed if `rev_30d >= +2%`.

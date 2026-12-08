@@ -28,7 +28,11 @@ impl IssuerClass {
         };
         match code {
             6000..=6499 => Self::BankOrInsurer,
-            6500..=6798 => Self::Reit,
+            // SIC 6798 is the canonical SEC REIT code. The historic 6500-6798
+            // range over-captured non-REIT developers and dealers (e.g. 6552
+            // land subdividers, 6510-6512 operators) and wrongly suppressed
+            // FCF/ROIC/Piotroski for them.
+            6798 => Self::Reit,
             _ => Self::GeneralCorporate,
         }
     }
@@ -191,6 +195,15 @@ mod tests {
             IssuerClass::BankOrInsurer
         );
         assert_eq!(IssuerClass::from_sic(Some("6798")), IssuerClass::Reit);
+        // Non-REIT real-estate SICs are general corporates, not REITs.
+        assert_eq!(
+            IssuerClass::from_sic(Some("6552")),
+            IssuerClass::GeneralCorporate
+        );
+        assert_eq!(
+            IssuerClass::from_sic(Some("6510")),
+            IssuerClass::GeneralCorporate
+        );
         assert_eq!(
             IssuerClass::from_sic(Some("6800")),
             IssuerClass::GeneralCorporate

@@ -762,3 +762,28 @@ fn last_weekday_of_month(year: i32, month: u32, weekday: Weekday) -> NaiveDate {
         .rem_euclid(7);
     last - Duration::days(back)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{SCHEDULED_FOMC, fomc_decision_date_for_month};
+    use chrono::{Datelike, Utc};
+
+    #[test]
+    fn fomc_schedule_covers_the_current_year() {
+        // Calendar-freshness guard: when this fails, SCHEDULED_FOMC has expired
+        // or thinned out. Extend it from federalreserve.gov and update the
+        // estimated-schedule fallback anchor in next_fomc_decision_date.
+        let year = Utc::now().year();
+        let meetings: Vec<u32> = SCHEDULED_FOMC
+            .iter()
+            .filter(|&&(y, _, _)| y == year)
+            .map(|&(_, m, _)| m)
+            .collect();
+        assert!(
+            meetings.len() >= 6,
+            "SCHEDULED_FOMC covers only {} meetings in {year}; extend the published schedule",
+            meetings.len()
+        );
+        assert!(fomc_decision_date_for_month(year, meetings[0]).is_some());
+    }
+}

@@ -3666,6 +3666,126 @@ async fn gapped_history_marks_wiki_and_finra_thin_and_dossier_uses_90d_insider_w
 }
 
 #[test]
+fn financial_sector_label_excludes_ev_ebitda_and_says_so_in_reason() {
+    let val_cache = CompanyValuationRecord {
+        symbol: "BNK".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: Some("Regional Banks".into()),
+        market_cap_usd: Some(5_000_000_000.0),
+        shares_outstanding: Some(100_000_000.0),
+        pe_ttm: Some(10.0),
+        forward_pe: None,
+        pb_annual: Some(1.0),
+        ev_to_fcf_ttm: None,
+        ev_to_ebitda_ttm: Some(19.0),
+        operating_margin_ttm_pct: None,
+        week_52_high: None,
+        week_52_low: None,
+        series_json: Some(r#"{"ev_ebitda":[12.0,14.0,16.0,18.0]}"#.into()),
+        updated_at: 1_796_300_000,
+    };
+    let stats = compute_valuation_stats(None, Some(&val_cache), &[]);
+    assert!(
+        stats.ev_ebitda.is_none(),
+        "financial-sector EV/EBITDA must be excluded"
+    );
+    assert!(
+        stats
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("financial/REIT sector excluded")),
+        "the exclusion must be disclosed in the reason: {:?}",
+        stats.reason
+    );
+}
+
+#[test]
+fn empirical_flags_doc_parity_is_exact() {
+    use std::collections::BTreeSet;
+    let flags_src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/stats/flags.rs"))
+        .expect("flags.rs");
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
+    for line in flags_src.lines() {
+        let mut rest = line;
+        while let Some(i) = rest.find("flags.push(\"") {
+            let after = &rest[i + "flags.push(\"".len()..];
+            if let Some(j) = after.find('"') {
+                emitted.insert(after[..j].to_string());
+            }
+            rest = &rest[i + 1..];
+        }
+    }
+    for name in [
+        "valuation_pe_bottom_quintile_5y",
+        "valuation_pe_top_quintile_5y",
+        "valuation_pb_bottom_quintile_5y",
+        "valuation_pb_top_quintile_5y",
+        "valuation_ev_ebitda_bottom_quintile_5y",
+        "valuation_ev_ebitda_top_quintile_5y",
+    ] {
+        assert!(
+            flags_src.contains(&format!("\"{name}\"")),
+            "quintile flag {name} missing from flags.rs"
+        );
+        emitted.insert(name.to_string());
+    }
+    assert_eq!(
+        emitted.len(),
+        31,
+        "emitted flag count changed ({}); update the field-guide Section 3 and this expectation",
+        emitted.len()
+    );
+
+    let doc = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/skills/contrarian-scan/references/field-guide-and-fallbacks.md"
+    ))
+    .expect("field guide");
+    let section = doc
+        .split("## 3.")
+        .nth(1)
+        .and_then(|s| s.split("\n## ").next())
+        .expect("section 3");
+    let bullet_names: BTreeSet<String> = section
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim().strip_prefix("* `")?;
+            let end = t.find('`')?;
+            let name = &t[..end];
+            (name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
+                && name.contains('_'))
+                .then(|| name.to_string())
+        })
+        .collect();
+    let undocumented: Vec<_> = emitted.difference(&bullet_names).collect();
+    assert!(
+        undocumented.is_empty(),
+        "flags missing from the field-guide: {undocumented:?}"
+    );
+    // Reverse: every backticked identifier in section 3 must exist in flags.rs.
+    let stale: Vec<String> = section
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|t| {
+            t.contains('_')
+                && t
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
+        })
+        .filter(|t| !flags_src.contains(t))
+        .map(str::to_string)
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "field-guide section 3 references unknown identifiers: {stale:?}"
+    );
+}
+
+#[test]
 fn valuation_mcap_fallback_eps_neg_zero_word_boundaries_and_insider_meta() {
     // 1. Implied XBRL mcap fallback flags single-class / 1:1 ADS assumption.
     let quote = MarketQuoteRecord {

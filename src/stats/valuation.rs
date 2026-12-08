@@ -35,7 +35,7 @@ pub struct ValuationStats {
     pub sources: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Categorical hygiene flag ('high', 'share_class_or_adr_mismatch', 'currency_mismatch', 'negative_book_equity', 'xbrl_implied_mcap_fallback', 'financial_sector_ev_excluded')."
+        description = "Categorical hygiene flag ('high', 'share_class_or_adr_mismatch', 'currency_mismatch', 'negative_book_equity', 'xbrl_implied_mcap_fallback')."
     )]
     pub confidence_flag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

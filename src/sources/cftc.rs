@@ -279,7 +279,7 @@ pub fn parse_cftc_cot_json(body: &str) -> Result<Vec<CftcCotRecord>> {
     Ok(out)
 }
 
-/// Pure JSON parser for CFTC Traders in Financial Futures (TFF) Socrata rows (`gpe5-46if`).
+/// Pure JSON parser for CFTC Traders in Financial Futures (TFF) Socrata rows (`yw9f-hn96`).
 pub fn parse_cftc_tff_json(body: &str) -> Result<Vec<CftcCotRecord>> {
     let raw_rows: Vec<CftcTffRow> = parse_source_json("cftc_tff", "CFTC TFF JSON", body)?;
 
@@ -351,7 +351,7 @@ pub fn parse_cftc_tff_json(body: &str) -> Result<Vec<CftcCotRecord>> {
     Ok(out)
 }
 
-/// Pure JSON parser for CFTC Disaggregated COT Socrata rows (`72hh-3qpy`).
+/// Pure JSON parser for CFTC Disaggregated COT Socrata rows (`kh3c-gbw2`).
 pub fn parse_cftc_disaggregated_json(body: &str) -> Result<Vec<CftcCotRecord>> {
     let raw_rows: Vec<CftcDisaggRow> =
         parse_source_json("cftc_disagg", "CFTC Disaggregated JSON", body)?;
