@@ -133,6 +133,7 @@ pub fn compute_retail_chatter_stats(
             by_date
                 .get(d)
                 .and_then(|r| r.mentions_24h)
+                // zero-fill: ApeWisdom absence = 0 mentions by design (rank data)
                 .unwrap_or(0)
                 .max(0) as f64
         })
@@ -141,6 +142,7 @@ pub fn compute_retail_chatter_stats(
     let latest_mentions = by_date
         .get(&latest_date)
         .and_then(|row| row.mentions_24h)
+        // zero-fill: ApeWisdom absence = 0 mentions by design (rank data)
         .unwrap_or(0)
         .max(0) as f64;
     let mentions_log_mad_z = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_any_mentions {

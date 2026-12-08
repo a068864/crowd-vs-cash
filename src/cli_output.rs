@@ -802,13 +802,13 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             (None, None) => String::new(),
         };
         let mut buy_sell = pair;
-        if let Some(total) = r.total_analysts.filter(|n| *n > 0) {
-            if !buy_sell.is_empty() {
-                buy_sell.push_str(&format!(
-                    " ({})",
-                    plural(total as usize, "analyst", "analysts")
-                ));
-            }
+        if let Some(total) = r.total_analysts.filter(|n| *n > 0)
+            && !buy_sell.is_empty()
+        {
+            buy_sell.push_str(&format!(
+                " ({})",
+                plural(total as usize, "analyst", "analysts")
+            ));
         }
         if let Some(d) = r.buy_pct_delta_1m_pp {
             let mom = format!("buy {} MoM", fmt_opt_pp(Some(d)));
@@ -1066,7 +1066,7 @@ fn append_sec_fundamentals_section(out: &mut String, f: &SecFundamentalsStats, t
     {
         let basis = match json_str(tbl.cell(row, "fiscal_period")) {
             "FY" => "FY (annual)".to_string(),
-            fp if fp.is_empty() => String::new(),
+            "" => String::new(),
             fp => format!("{fp} (single quarter)"),
         };
         kv_present(out, "  ", 20, "Basis", basis, theme);
@@ -1173,9 +1173,12 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
                 "{} {}",
                 fcf,
                 theme.muted(&format!(
-                    "→ {} (SBC {:.0}% of OCF)",
+                    "→ {} ({})",
                     fmt_compact_usd(v.sbc_adjusted_fcf_ttm_usd),
-                    v.sbc_pct_ocf
+                    match v.sbc_pct_ocf {
+                        Some(pct) => format!("SBC {pct:.0}% of OCF"),
+                        None => "SBC % of OCF: n/a (negative OCF)".to_string(),
+                    }
                 ))
             ),
             theme,
@@ -2726,19 +2729,19 @@ pub(crate) fn render_macro_with_options(
                     );
                     writeln!(out, "{}", theme.detail_line(2, &split_text)).unwrap();
                 }
-                if !uniform || c.as_of != first.as_of || c.status != MetricStatus::Ok {
-                    if let Some(date) = &c.as_of {
-                        writeln!(
-                            out,
-                            "     {}",
-                            theme.muted(&format!(
-                                "Report date: {} · {}",
-                                fmt_timestamp(date),
-                                metric_status(c.status)
-                            ))
-                        )
-                        .unwrap();
-                    }
+                if (!uniform || c.as_of != first.as_of || c.status != MetricStatus::Ok)
+                    && let Some(date) = &c.as_of
+                {
+                    writeln!(
+                        out,
+                        "     {}",
+                        theme.muted(&format!(
+                            "Report date: {} · {}",
+                            fmt_timestamp(date),
+                            metric_status(c.status)
+                        ))
+                    )
+                    .unwrap();
                 }
                 append_reason(&mut out, c.reason.as_deref(), theme);
             }

@@ -242,6 +242,7 @@ pub fn compute_wiki_stats(
             .last()
             .copied()
     };
+    // zero-fill: unreachable by construction (vals non-empty, sample guard above)
     let baseline_90d_median = median(&vals).unwrap_or(0.0);
     let ratio = match (latest_7d_avg, baseline_90d_median > 0.0) {
         (Some(avg), true) => Some(round2(avg / baseline_90d_median)),
@@ -255,6 +256,7 @@ pub fn compute_wiki_stats(
         baseline_90d_median,
         latest_7d_avg
             .or_else(|| mean(&vals[vals.len().saturating_sub(7)..]))
+            // zero-fill: display/verification fallback for an empty 7d window
             .unwrap_or(0.0),
     );
 
@@ -339,7 +341,7 @@ pub fn detect_financial_co_movement(
     if let (Some(latest), Some(med_vol)) = (latest_vol, median(&vols))
         && NaiveDate::parse_from_str(&latest.trade_date, "%Y-%m-%d").is_ok_and(near_anchor)
         && med_vol > 0.0
-        && latest.finra_total_vol.unwrap_or(0.0) >= 1.5 * med_vol
+        && latest.finra_total_vol.unwrap_or(0.0) >= 1.5 * med_vol // zero-fill: missing volume -> no co-movement
     {
         return true;
     }
@@ -357,7 +359,7 @@ pub fn detect_financial_co_movement(
     // 3. Elevated catalyst-driven financial news velocity (ignore pure obituary/cultural or non-catalyst chatter)
     if news_vel.percentile_90d.map(|p| p >= 85.0).unwrap_or(false)
         && news_vel.dominant_event_type.as_deref() != Some("executive_obituary_cultural")
-        && news_vel.catalyst_share_pct.unwrap_or(0.0) >= 40.0
+        && news_vel.catalyst_share_pct.unwrap_or(0.0) >= 40.0 // zero-fill: missing share -> no catalyst
         && news_vel
             .as_of
             .as_deref()
@@ -400,6 +402,7 @@ pub fn apply_wiki_spike_filter(
     if wiki.status != MetricStatus::Ok {
         return;
     }
+    // zero-fill: missing percentile/ratio means "not spiking"
     let is_spiking = wiki.percentile_90d.unwrap_or(0.0) >= 90.0
         || wiki.ratio_7d_to_90d_median.unwrap_or(0.0) >= 1.75;
     if !is_spiking {
@@ -426,6 +429,7 @@ pub fn apply_wiki_spike_filter(
             wiki.spike_context = Some(WikiSpikeContext::ObituaryOrBiography);
             wiki.reason = Some(format!(
                 "Wikipedia views spiked ({}x median) alongside obituary/biography context ({}) with no volume/price/news co-movement; wiki_attention_spike suppressed",
+                // zero-fill: display-only inside the suppression reason
                 wiki.ratio_7d_to_90d_median.unwrap_or(0.0),
                 a.detail.as_deref().unwrap_or("obituary/biography")
             ));
@@ -435,6 +439,7 @@ pub fn apply_wiki_spike_filter(
             wiki.spike_context = Some(WikiSpikeContext::UnconfirmedCulturalOrBrand);
             wiki.reason = Some(format!(
                 "Wikipedia views spiked ({}x median) alongside cultural/main-page edits with no financial co-movement; wiki_attention_spike suppressed",
+                // zero-fill: display-only inside the suppression reason
                 wiki.ratio_7d_to_90d_median.unwrap_or(0.0)
             ));
             return;
@@ -447,6 +452,7 @@ pub fn apply_wiki_spike_filter(
             wiki.spike_context = Some(WikiSpikeContext::UnconfirmedCulturalOrBrand);
             wiki.reason = Some(format!(
                 "Wikipedia views spiked ({}x median) without trading-volume, price-move, news-spike, 8-K, or earnings co-movement; wiki_attention_spike suppressed",
+                // zero-fill: display-only inside the suppression reason
                 wiki.ratio_7d_to_90d_median.unwrap_or(0.0)
             ));
             return;

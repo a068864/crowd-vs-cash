@@ -62,6 +62,7 @@ pub fn compute_net_liquidity_series(
         .chain(rrpontsyd)
         .map(|r| r.fetched_at)
         .max()
+        // zero-fill: no rows -> epoch 0 marks "unknown fetch time"
         .unwrap_or(0);
 
     let mut out = Vec::new();
@@ -144,6 +145,7 @@ where
         .chain(secondary)
         .map(|r| r.fetched_at)
         .max()
+        // zero-fill: no rows -> epoch 0 marks "unknown fetch time"
         .unwrap_or(0);
 
     let mut out = Vec::new();

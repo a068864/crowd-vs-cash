@@ -39,6 +39,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
             )
         );
         if !suppressed
+            // zero-fill: missing percentile/ratio fails both branches -> no flag
             && (wiki.percentile_90d.unwrap_or(0.0) >= 90.0
                 || wiki.ratio_7d_to_90d_median.unwrap_or(0.0) >= 1.75)
         {
@@ -99,11 +100,11 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
     if let Some(news_vel) = inputs.news_velocity
         && news_vel.status == MetricStatus::Ok
     {
-        let clusters = news_vel.unique_clusters_3d.unwrap_or(0);
-        let pubs = news_vel.distinct_publishers_3d.unwrap_or(0);
-        let pctl = news_vel.percentile_90d.unwrap_or(0.0);
-        let z = news_vel.log_mad_z.unwrap_or(0.0);
-        let pois = news_vel.poisson_tail_p.unwrap_or(1.0);
+        let clusters = news_vel.unique_clusters_3d.unwrap_or(0); // zero-fill: 0 clusters never fires
+        let pubs = news_vel.distinct_publishers_3d.unwrap_or(0); // zero-fill: same
+        let pctl = news_vel.percentile_90d.unwrap_or(0.0); // zero-fill: 0 pctl never fires
+        let z = news_vel.log_mad_z.unwrap_or(0.0); // zero-fill: 0 z never fires
+        let pois = news_vel.poisson_tail_p.unwrap_or(1.0); // zero-fill: tail 1.0 = no surprise
         if clusters >= 4 && pubs >= 2 && pctl >= 95.0 && (z >= 2.5 || pois <= 0.005) {
             flags.push("news_volume_spike".to_string());
             if news_vel.catalyst_share_pct.unwrap_or(100.0) < 40.0 {
@@ -118,7 +119,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         // Require a minimum mention floor (>=5) on percentile triggers so a single mention
         // after 29 zero-mention days cannot fire a false retail chatter spike.
         let pctl_spike = chatter.percentile_90d.map(|p| p >= 90.0).unwrap_or(false)
-            && chatter.mentions_24h.unwrap_or(0) >= 5;
+            && chatter.mentions_24h.unwrap_or(0) >= 5; // zero-fill: no data -> no spike flag
         let rank_surge = match (chatter.rank, chatter.mentions_24h, chatter.mentions_24h_ago) {
             (Some(r), Some(m), Some(prev)) => r <= 25 && m >= (prev.max(10) * 2),
             _ => false,
@@ -204,7 +205,12 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
             flags.push("piotroski_weak".to_string());
         }
         if let MetricValue::Computed { value: ref v, .. } = f.sbc_fcf
-            && (v.sbc_pct_ocf >= 50.0 || v.sbc_pct_revenue >= 15.0)
+            && (v.sbc_pct_ocf.is_some_and(|pct| pct >= 50.0)
+                || v.sbc_pct_revenue >= 15.0
+                || (v.ocf_ttm_usd <= 0.0
+                    && v.sbc_ttm_usd > 0.0
+                    // Cash-burning issuer: SBC >= 50% of the burn magnitude.
+                    && v.sbc_ttm_usd >= 0.5 * v.ocf_ttm_usd.abs()))
         {
             flags.push("high_sbc_burn".to_string());
         }
@@ -402,6 +408,7 @@ pub fn evaluate_macro_regime_synthesis(
                     "COT {}: crowded long ({} 52w pctl, {:+.1}% OI)",
                     fmt_cot_market_name(&c.market_name),
                     fmt_ordinal(pctl),
+                    // zero-fill: display-only fallback; the flag itself is gated above
                     c.noncomm_net_pct_oi.unwrap_or(0.0)
                 ));
             } else if pctl <= 10.0 {
@@ -409,6 +416,7 @@ pub fn evaluate_macro_regime_synthesis(
                     "COT {}: washed-out / crowded short ({} 52w pctl, {:+.1}% OI)",
                     fmt_cot_market_name(&c.market_name),
                     fmt_ordinal(pctl),
+                    // zero-fill: display-only fallback; the flag itself is gated above
                     c.noncomm_net_pct_oi.unwrap_or(0.0)
                 ));
             }
@@ -551,7 +559,7 @@ pub fn evaluate_macro_regime_synthesis(
         divergence_flags.push(format!(
             "Credit vs. funding: tight HY OAS ({:.2}%, {} pctl) despite elevated SOFR-IORB spread ({:+.1} bps)",
             hy.latest_value,
-            fmt_ordinal(hy.percentile_52w.unwrap_or(0.0)),
+            fmt_ordinal(hy.percentile_52w.unwrap_or(0.0)), // zero-fill: display-only
             fund.latest_value
         ));
     }
@@ -596,6 +604,7 @@ pub fn evaluate_macro_regime_synthesis(
                 let inv = if c.inverted { " [inverted]" } else { "" };
                 let chg = c
                     .change_4w_pp
+                    // zero-fill: absent 4w change renders without the suffix
                     .map(|v| format!(" · 4w {} pp", fmt_signed_f64(v, 2)))
                     .unwrap_or_default();
                 format!(

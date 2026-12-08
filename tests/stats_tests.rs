@@ -5279,6 +5279,78 @@ fn vix_vix3m_ratio_and_labor_freeze_synthesis_flags_trigger_cleanly() {
 }
 
 #[test]
+fn finra_stats_never_fabricate_a_median_or_latest_ratio_from_invalid_rows() {
+    // Every stored ratio is non-finite: the series is non-empty but no dated
+    // ratio parses. The 90d median and latest pct must be None, never 0%/NaN.
+    let mut rows = synthetic_daily_rows(60);
+    for r in &mut rows {
+        r.finra_short_ratio = Some(f64::NAN);
+        r.finra_short_vol = None;
+        r.finra_total_vol = None;
+    }
+    let stats = compute_finra_short_stats(&rows);
+    assert_eq!(stats.status, MetricStatus::Thin);
+    assert!(
+        stats.median_90d_short_pct.is_none(),
+        "fabricated median: {:?}",
+        stats.median_90d_short_pct
+    );
+    assert!(
+        stats.latest_short_pct.is_none(),
+        "non-finite latest ratio leaked: {:?}",
+        stats.latest_short_pct
+    );
+}
+
+#[test]
+fn stats_zero_fill_coercions_must_be_annotated() {
+    // Invariant: every `unwrap_or(0.0)` / `unwrap_or(0)` / `unwrap_or(1.0)` /
+    // `unwrap_or_default()` in src/stats must carry a `// zero-fill: <reason>`
+    // annotation within two lines, so silent zero coercion is always a
+    // documented decision, never a regression.
+    let stats_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/stats");
+    let mut checked = 0usize;
+    let mut unannotated: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&stats_dir)
+        .expect("src/stats readable")
+        .flatten()
+    {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let body = std::fs::read_to_string(&path).expect("readable");
+        let lines: Vec<&str> = body.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            if !(line.contains(".unwrap_or(0.0)")
+                || line.contains(".unwrap_or(0)")
+                || line.contains(".unwrap_or(1.0)")
+                || line.contains(".unwrap_or_default()"))
+            {
+                continue;
+            }
+            checked += 1;
+            let annotated = lines[idx.saturating_sub(2)..=idx]
+                .iter()
+                .any(|l| l.contains("zero-fill:"));
+            if !annotated {
+                unannotated.push(format!(
+                    "{}:{}",
+                    path.file_name().unwrap().to_string_lossy(),
+                    idx + 1
+                ));
+            }
+        }
+    }
+    assert!(checked >= 30, "scan must cover the known sites, saw {checked}");
+    assert!(
+        unannotated.is_empty(),
+        "unannotated zero-fill coercions in src/stats:\n{}",
+        unannotated.join("\n")
+    );
+}
+
+#[test]
 fn form4_noise_classification_flags_exercise_financed_selling_and_net30d_excludes_noise_codes() {
     use crowd_vs_cash::stats::evaluate_empirical_flags;
     let mk =
@@ -5374,8 +5446,8 @@ fn golden_saas_high_sbc_flags_burn_and_dilution() {
     };
     assert!((sbc.fcf_ttm_usd - 480_000_000.0).abs() < 1.0);
     assert!(
-        sbc.sbc_pct_ocf >= 50.0,
-        "sbc/ocf must flag burn: {}",
+        sbc.sbc_pct_ocf.is_some_and(|pct| pct >= 50.0),
+        "sbc/ocf must flag burn: {:?}",
         sbc.sbc_pct_ocf
     );
     assert!(sbc.sbc_pct_revenue >= 15.0);

@@ -324,7 +324,7 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
             .last()
             .copied()
     };
-    let med_90d = median(&ratios).unwrap_or(0.0);
+    let med_90d = median(&ratios);
     let Some(last) = series.last() else {
         return FinraShortStats {
             status: MetricStatus::Missing,
@@ -342,10 +342,13 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
     };
 
     let avg_10d_pct = avg_10d.map(|avg| round2(avg * 100.0));
-    let med_90d_pct = round2(med_90d * 100.0);
+    let med_90d_pct = med_90d.map(|med| round2(med * 100.0));
     let latest_short_pct = match (last.finra_short_vol, last.finra_total_vol) {
         (Some(sv), Some(tv)) if tv > 0.0 => Some(round2((sv / tv).clamp(0.0, 1.0) * 100.0)),
-        _ => last.finra_short_ratio.map(|r| round2(r * 100.0)),
+        _ => last
+            .finra_short_ratio
+            .filter(|r| r.is_finite())
+            .map(|r| round2(r * 100.0)),
     };
     let latest_vs_10d_avg_pp = latest_short_pct
         .zip(avg_10d_pct)
@@ -386,7 +389,7 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
         reason,
         as_of: Some(last.trade_date.clone()),
         avg_10d_short_pct: avg_10d_pct,
-        median_90d_short_pct: Some(med_90d_pct),
+        median_90d_short_pct: med_90d_pct,
         latest_short_pct,
         latest_vs_10d_avg_pp,
         latest_short_vol_shares: last.finra_short_vol.map(round2),
@@ -649,6 +652,8 @@ pub fn compute_insider_stats(
                     })
                     .sum::<f64>()
             })
+            // zero-fill: reachable only when no P/S trade parses a date; the
+            // window filter above then sums an empty set
             .unwrap_or(0.0);
         Some(round2(net))
     } else {

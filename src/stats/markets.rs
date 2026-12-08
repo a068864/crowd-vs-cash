@@ -707,7 +707,9 @@ pub fn merge_cross_venue_macro_markets(
     }
 
     out.sort_by(|a, b| {
+        // zero-fill: sort-ordering only; missing volume sorts last
         b.total_volume_usd
+            // zero-fill: same, comparison side
             .unwrap_or(0.0)
             .total_cmp(&a.total_volume_usd.unwrap_or(0.0))
     });

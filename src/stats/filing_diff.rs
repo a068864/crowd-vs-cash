@@ -255,6 +255,7 @@ pub fn compute_filing_text_diffs(
         let Some(curr_body) = extract_section(&current.lines, spec) else {
             continue;
         };
+        // zero-fill: an absent prior section diffs as all-new lines
         let prev_body = extract_section(&previous.lines, spec).unwrap_or_default();
         let diff = diff_section(spec.item_code, &prev_body, &curr_body);
         let provenance = serde_json::json!({

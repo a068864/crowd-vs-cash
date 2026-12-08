@@ -141,6 +141,12 @@ pub fn round4(v: f64) -> f64 {
 }
 
 pub fn log_mad_z(series: &[f64], value: f64) -> Option<f64> {
+    // ln(1 + x) is undefined for x <= -1: reject corrupt inputs up front
+    // instead of leaking NaN or silently shrinking the median basis.
+    let valid = |v: f64| v.is_finite() && v > -1.0;
+    if !valid(value) || !series.iter().copied().all(valid) {
+        return None;
+    }
     let logged: Vec<f64> = series.iter().map(|v| v.ln_1p()).collect();
     let med = median(&logged)?;
     let deviations: Vec<f64> = logged.iter().map(|v| (v - med).abs()).collect();
@@ -149,5 +155,25 @@ pub fn log_mad_z(series: &[f64], value: f64) -> Option<f64> {
         None
     } else {
         Some(0.6745 * (value.ln_1p() - med) / mad)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::log_mad_z;
+
+    #[test]
+    fn log_mad_z_rejects_inputs_where_ln1p_is_undefined() {
+        // ln(1 + x) is undefined for x <= -1: corrupt inputs must yield None,
+        // never a Some(NaN) z-score or a silently shrunken median basis.
+        assert_eq!(log_mad_z(&[1.0, 2.0, 3.0], -2.0), None);
+        assert_eq!(log_mad_z(&[1.0, 2.0, 3.0], -1.0), None);
+        assert!(log_mad_z(&[1.0, 2.0, 3.0], f64::NAN).is_none());
+        assert_eq!(
+            log_mad_z(&[1.0, -2.0, 3.0], 2.0),
+            None,
+            "a series element <= -1 corrupts the whole median basis"
+        );
+        // Valid inputs still compute.
+        assert!(log_mad_z(&[1.0, 2.0, 3.0], 5.0).is_some());
     }
 }

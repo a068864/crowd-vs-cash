@@ -389,6 +389,7 @@ pub fn compute_news_velocity_stats(
         (None, None)
     };
 
+    // zero-fill: baseline_3d is non-empty here; ratio use below requires > 0
     let median_90d = median(&baseline_3d).unwrap_or(0.0);
     let zero_blocks = baseline_3d.iter().filter(|&&v| v == 0.0).count();
     let nonzero_blocks: Vec<f64> = baseline_3d.iter().copied().filter(|&v| v > 0.0).collect();
@@ -448,8 +449,10 @@ pub fn compute_news_velocity_stats(
 
         // Variance-stabilized log-MAD z-score with Iglewicz-Hoaglin zero-MAD fallback
         let y: Vec<f64> = baseline_3d.iter().map(|v| (1.0 + v).ln()).collect();
+        // zero-fill: baseline_3d is non-empty in this branch; scale guard below rejects mad 0
         let med_y = median(&y).unwrap_or(0.0);
         let abs_devs: Vec<f64> = y.iter().map(|v| (v - med_y).abs()).collect();
+        // zero-fill: as above
         let mad_y = median(&abs_devs).unwrap_or(0.0);
         let scale = if mad_y > 1e-9 {
             1.4826 * mad_y
@@ -1021,7 +1024,9 @@ pub fn compute_macro_news_velocity(
     }
 
     surges.sort_by(|a, b| {
+        // zero-fill: sort-ordering only; missing ratios sort last
         b.ratio_to_30d_avg
+            // zero-fill: same, comparison side
             .unwrap_or(0.0)
             .total_cmp(&a.ratio_to_30d_avg.unwrap_or(0.0))
             .then_with(|| b.clusters_3d.cmp(&a.clusters_3d))

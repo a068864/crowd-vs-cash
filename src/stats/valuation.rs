@@ -497,6 +497,7 @@ pub fn compute_valuation_stats(
     let series: FinnhubMetricSeries = val_cache
         .and_then(|v| v.series_json.as_deref())
         .and_then(|s| serde_json::from_str(s).ok())
+        // zero-fill: unparseable series history renders as empty history
         .unwrap_or_default();
 
     let (pe_ttm_5y_median, pe_ttm_5y_pctl) = compute_series_5y_stats(&series.pe, finnhub_pe);

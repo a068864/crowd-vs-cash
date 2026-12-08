@@ -60,10 +60,18 @@ pub struct SbcFcfProfile {
     pub fcf_ttm_usd: f64,
     #[schemars(description = "TTM FCF minus SBC (USD).")]
     pub sbc_adjusted_fcf_ttm_usd: f64,
-    #[schemars(description = "SBC as a percent of OCF (0-100).")]
-    pub sbc_pct_ocf: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "SBC as a percent of OCF (0-100); null when OCF <= 0 (see confidence_flags)."
+    )]
+    pub sbc_pct_ocf: Option<f64>,
     #[schemars(description = "SBC as a percent of revenue (0-100).")]
     pub sbc_pct_revenue: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "Basis notes; 'negative_ocf' marks sbc_pct_ocf null because OCF <= 0."
+    )]
+    pub confidence_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -511,8 +519,15 @@ fn finish_sbc_fcf(
         return unavailable_fields(&["ocf", "revenue"]);
     }
     let fcf = ocf - capex;
-    let sbc_pct_ocf = sbc / ocf * 100.0;
+    // OCF <= 0 makes an SBC/OCF ratio meaningless (sign inversion, near-zero
+    // explosion); report null with an explicit basis note instead.
+    let sbc_pct_ocf = (ocf > 0.0).then(|| round2(sbc / ocf * 100.0));
     let sbc_pct_revenue = sbc / revenue * 100.0;
+    let confidence_flags = if ocf <= 0.0 {
+        vec!["negative_ocf".to_string()]
+    } else {
+        Vec::new()
+    };
     MetricValue::Computed {
         value: SbcFcfProfile {
             ocf_ttm_usd: round2(ocf),
@@ -521,8 +536,9 @@ fn finish_sbc_fcf(
             revenue_ttm_usd: round2(revenue),
             fcf_ttm_usd: round2(fcf),
             sbc_adjusted_fcf_ttm_usd: round2(fcf - sbc),
-            sbc_pct_ocf: round2(sbc_pct_ocf),
+            sbc_pct_ocf,
             sbc_pct_revenue: round2(sbc_pct_revenue),
+            confidence_flags,
         },
         provenance,
     }
@@ -536,6 +552,8 @@ fn compute_dilution(
         .iter()
         .map(|r| r.diluted_shares)
         .collect::<Option<Vec<_>>>()
+        // zero-fill: any missing share count empties the series, which the
+        // len < 3 guard below turns into Unavailable
         .unwrap_or_default();
     if counts.len() < 3 {
         return unavailable_fields(&["diluted_shares"]);
@@ -632,7 +650,9 @@ fn compute_sloan(
         return unavailable_fields(&missing);
     }
     let avg_ta = (ta.unwrap() + ta_prev.unwrap()) / 2.0;
-    if avg_ta.abs() < 1.0 {
+    // Avg TA must be positive and material: a negative average sign-inverts
+    // the accrual ratio (negative book equity).
+    if avg_ta < 1.0 {
         return unavailable_fields(&["total_assets"]);
     }
     MetricValue::Computed {
@@ -643,6 +663,33 @@ fn compute_sloan(
             avg_total_assets_usd: round2(avg_ta),
         },
         provenance: provenance(latest, &["net_income", "ocf", "total_assets"], cik),
+    }
+}
+/// Leverage on one basis for both years: TL/TA when both years report
+/// Liabilities, else Debt/TA for both, else None. Mixing bases across years
+/// decides the comparison on data availability, not economics. Asset
+/// denominators must be positive: negative TA sign-inverts every ratio.
+fn leverage_pair(t: &SecXbrlQuarterRecord, p: &SecXbrlQuarterRecord) -> Option<(f64, f64)> {
+    match (
+        (t.total_liabilities_usd, t.total_assets_usd),
+        (p.total_liabilities_usd, p.total_assets_usd),
+    ) {
+        ((Some(tl), Some(ta)), (Some(pl), Some(pa)))
+            if ta.is_finite() && ta > 1.0 && pa.is_finite() && pa > 1.0 =>
+        {
+            Some((tl / ta, pl / pa))
+        }
+        _ => match (
+            (t.total_debt_usd, t.total_assets_usd),
+            (p.total_debt_usd, p.total_assets_usd),
+        ) {
+            ((Some(td), Some(ta)), (Some(pd), Some(pa)))
+                if ta.is_finite() && ta > 1.0 && pa.is_finite() && pa > 1.0 =>
+            {
+                Some((td / ta, pd / pa))
+            }
+            _ => None,
+        },
     }
 }
 
@@ -658,17 +705,10 @@ fn compute_piotroski(
         return unavailable_fields(&["net_income", "ocf", "total_assets"]);
     };
     let roa = |r: &SecXbrlQuarterRecord| match (r.net_income_usd, r.total_assets_usd) {
-        (Some(ni), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some(ni / ta),
+        (Some(ni), Some(ta)) if ta.is_finite() && ta > 1.0 => Some(ni / ta),
         _ => None,
     };
-    let leverage = |r: &SecXbrlQuarterRecord| match (r.total_liabilities_usd, r.total_assets_usd) {
-        (Some(tl), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some(tl / ta),
-        (None, _) => match (r.total_debt_usd, r.total_assets_usd) {
-            (Some(td), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some(td / ta),
-            _ => None,
-        },
-        _ => None,
-    };
+    // zero-fill: leverage basis handled by the shared `leverage_pair` (one basis, positive TA).
     let current_ratio =
         |r: &SecXbrlQuarterRecord| match (r.current_assets_usd, r.current_liabilities_usd) {
             (Some(ca), Some(cl)) if cl.is_finite() && cl.abs() > 1.0 => Some(ca / cl),
@@ -679,11 +719,10 @@ fn compute_piotroski(
         _ => None,
     };
     let turnover = |r: &SecXbrlQuarterRecord| match (r.revenue_usd, r.total_assets_usd) {
-        (Some(rev), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some(rev / ta),
+        (Some(rev), Some(ta)) if ta.is_finite() && ta > 1.0 => Some(rev / ta),
         _ => None,
     };
     let cmp_up = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(a, b)| a > b);
-    let cmp_down = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(a, b)| a < b);
     let no_dilution = match (t.diluted_shares, p.diluted_shares) {
         (Some(a), Some(b)) if a.is_finite() && b.is_finite() && b > 0.0 => Some(a <= b * 1.005),
         _ => None,
@@ -696,7 +735,7 @@ fn compute_piotroski(
             (Some(o), Some(n)) if o.is_finite() && n.is_finite() => Some(o > n),
             _ => None,
         },
-        leverage_decreasing: cmp_down(leverage(t), leverage(p)),
+        leverage_decreasing: leverage_pair(t, p).map(|(lt, lp)| lt < lp),
         liquidity_improving: cmp_up(current_ratio(t), current_ratio(p)),
         margin_improving: cmp_up(gross_margin(t), gross_margin(p)),
         turnover_improving: cmp_up(turnover(t), turnover(p)),
@@ -785,7 +824,7 @@ fn compute_beneish(
         r.current_assets_usd,
         r.ppe_net_usd,
     ) {
-        (Some(ta), Some(ca), Some(ppe)) if ta.is_finite() && ta.abs() > 1.0 => {
+        (Some(ta), Some(ca), Some(ppe)) if ta.is_finite() && ta > 1.0 => {
             Some(1.0 - (ca + ppe) / ta)
         }
         _ => None,
@@ -795,16 +834,9 @@ fn compute_beneish(
         _ => None,
     };
     let sga_rev = |r: &SecXbrlQuarterRecord| ratio(r.sga_usd, r.revenue_usd);
-    let leverage = |r: &SecXbrlQuarterRecord| match (r.total_liabilities_usd, r.total_assets_usd) {
-        (Some(tl), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some(tl / ta),
-        (None, _) => match (r.total_debt_usd, r.total_assets_usd) {
-            (Some(td), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => Some(td / ta),
-            _ => None,
-        },
-        _ => None,
-    };
+    // zero-fill: leverage basis handled by the shared `leverage_pair` (one basis, positive TA).
     let tata = |r: &SecXbrlQuarterRecord| match (r.net_income_usd, r.ocf_usd, r.total_assets_usd) {
-        (Some(ni), Some(ocf), Some(ta)) if ta.is_finite() && ta.abs() > 1.0 => {
+        (Some(ni), Some(ocf), Some(ta)) if ta.is_finite() && ta > 1.0 => {
             Some((ni - ocf) / ta)
         }
         _ => None,
@@ -822,7 +854,7 @@ fn compute_beneish(
         sgi: ratio(t.revenue_usd, p.revenue_usd),
         depi: ratio(dep_ratio(p), dep_ratio(t)),
         sgai: ratio(sga_rev(t), sga_rev(p)),
-        lvgi: ratio(leverage(t), leverage(p)),
+        lvgi: leverage_pair(t, p).and_then(|(lt, lp)| ratio(Some(lt), Some(lp))),
         tata: tata(t),
     };
     push_missing("DSRI", components.dsri);
@@ -947,8 +979,11 @@ fn compute_roic(
         return MetricValue::not_applicable(issuer, "ROIC");
     }
     let invested = |r: &SecXbrlQuarterRecord| -> Option<f64> {
+        // zero-fill: absent sum components (debt, cash, leases) contribute 0;
+        // the whole result is dropped when IC <= 0
         let td = r.total_debt_usd.unwrap_or(0.0).max(0.0);
         let eq = r.equity_usd?;
+        // zero-fill: same sum-component convention for cash and leases
         let cash = r.cash_st_inv_usd.unwrap_or(0.0).max(0.0);
         let ol = r.operating_lease_liability_usd.unwrap_or(0.0).max(0.0);
         let ic = td + eq + ol - cash;
@@ -1259,6 +1294,226 @@ mod tests {
             }
             other => panic!("expected Computed partial, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sbc_pct_ocf_never_reports_negative_burn_on_cash_burning_ocf() {
+        let mut r = rec("2023-12-31", "FY");
+        set(&mut r, |r| {
+            r.ocf_usd = Some(-50.0);
+            r.capex_usd = Some(10.0);
+            r.sbc_usd = Some(30.0);
+            r.revenue_usd = Some(300.0);
+        });
+        let stats = compute_sbc_fcf(&[&r], &[], IssuerClass::GeneralCorporate, None);
+        let v = stats.as_value().unwrap();
+        // Hand-computed: OCF = -50, SBC = 30 -> the OCF ratio is undefined
+        // (would read -60%); it must be None with an explicit basis note.
+        assert_eq!(v.sbc_pct_ocf, None);
+        assert!(v.confidence_flags.contains(&"negative_ocf".to_string()));
+        assert!((v.sbc_pct_revenue - 10.0).abs() < 1e-9);
+        assert_eq!(v.fcf_ttm_usd, -60.0);
+        assert_eq!(v.sbc_adjusted_fcf_ttm_usd, -90.0);
+    }
+
+    #[test]
+    fn high_sbc_burn_fires_when_sbc_materially_drives_a_cash_burn() {
+        use crate::stats::{EmpiricalFlagInputs, evaluate_empirical_flags};
+        let forensics = ForensicsStats {
+            issuer_class: IssuerClass::GeneralCorporate,
+            // OCF = -50, SBC = 30: SBC covers 60% of the burn magnitude while
+            // the revenue share (10%) stays under the 15% branch.
+            sbc_fcf: MetricValue::Computed {
+                value: SbcFcfProfile {
+                    ocf_ttm_usd: -50.0,
+                    capex_ttm_usd: 10.0,
+                    sbc_ttm_usd: 30.0,
+                    revenue_ttm_usd: 300.0,
+                    fcf_ttm_usd: -60.0,
+                    sbc_adjusted_fcf_ttm_usd: -90.0,
+                    sbc_pct_ocf: None,
+                    sbc_pct_revenue: 10.0,
+                    confidence_flags: vec!["negative_ocf".to_string()],
+                },
+                provenance: None,
+            },
+            dilution: MetricValue::Unavailable {
+                missing_inputs: Vec::new(),
+            },
+            sloan_accruals: MetricValue::Unavailable {
+                missing_inputs: Vec::new(),
+            },
+            piotroski: MetricValue::Unavailable {
+                missing_inputs: Vec::new(),
+            },
+            beneish: MetricValue::Unavailable {
+                missing_inputs: Vec::new(),
+            },
+            working_capital_divergence: MetricValue::Unavailable {
+                missing_inputs: Vec::new(),
+            },
+            roic: MetricValue::Unavailable {
+                missing_inputs: Vec::new(),
+            },
+        };
+        let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+            forensics: Some(&forensics),
+            ..EmpiricalFlagInputs::default()
+        });
+        assert!(
+            flags.contains(&"high_sbc_burn".to_string()),
+            "SBC at 60% of the burn magnitude must fire high_sbc_burn: {flags:?}"
+        );
+    }
+
+    #[test]
+    fn piotroski_leverage_compares_one_basis_across_years() {
+        // t reports both Liabilities (900) and debt (250); the prior year
+        // reports only debt (300). Same basis (debt/TA): 0.25 < 0.30 ->
+        // leverage fell. Cross basis (old behavior): 0.90 vs 0.30 -> "rose".
+        let mut t = rec("2024-12-31", "FY");
+        set(&mut t, |r| {
+            r.total_assets_usd = Some(1000.0);
+            r.total_liabilities_usd = Some(900.0);
+            r.total_debt_usd = Some(250.0);
+        });
+        let mut p = rec("2023-12-31", "FY");
+        set(&mut p, |r| {
+            r.total_assets_usd = Some(1000.0);
+            r.total_debt_usd = Some(300.0);
+        });
+        for r in [&mut t, &mut p] {
+            set(r, |r| {
+                r.net_income_usd = Some(100.0);
+                r.ocf_usd = Some(120.0);
+                r.revenue_usd = Some(500.0);
+                r.cogs_usd = Some(300.0);
+                r.current_assets_usd = Some(400.0);
+                r.current_liabilities_usd = Some(200.0);
+                r.diluted_shares = Some(1000.0);
+            });
+        }
+        // Rows must be ascending (fy(0) = newest FY row): 2023 debt-only, 2024 TL+debt.
+        let rows = [p, t];
+        let stats = compute_piotroski(
+            &rows.iter().collect::<Vec<_>>(),
+            IssuerClass::GeneralCorporate,
+            None,
+        );
+        let v = stats.as_value().unwrap();
+        assert_eq!(
+            v.components.leverage_decreasing,
+            Some(true),
+            "leverage must be judged on one basis (debt/TA): {v:?}"
+        );
+    }
+
+    #[test]
+    fn piotroski_roa_and_turnover_are_none_on_negative_total_assets() {
+        // Negative book equity: TA = -500 in the current year sign-inverts
+        // ROA and asset turnover; the components must be unavailable instead.
+        let mut t = rec("2024-12-31", "FY");
+        set(&mut t, |r| {
+            r.total_assets_usd = Some(-500.0);
+            r.net_income_usd = Some(100.0);
+        });
+        let mut p = rec("2023-12-31", "FY");
+        set(&mut p, |r| {
+            r.total_assets_usd = Some(1000.0);
+            r.net_income_usd = Some(50.0);
+        });
+        for r in [&mut t, &mut p] {
+            set(r, |r| {
+                r.ocf_usd = Some(120.0);
+                r.revenue_usd = Some(500.0);
+                r.cogs_usd = Some(300.0);
+                r.total_liabilities_usd = Some(600.0);
+                r.current_assets_usd = Some(400.0);
+                r.current_liabilities_usd = Some(200.0);
+                r.diluted_shares = Some(1000.0);
+            });
+        }
+        // Ascending order: the 2024 negative-TA row is the "current" year.
+        let rows = [p, t];
+        let stats = compute_piotroski(
+            &rows.iter().collect::<Vec<_>>(),
+            IssuerClass::GeneralCorporate,
+            None,
+        );
+        let v = stats.as_value().unwrap();
+        assert_eq!(v.components.roa_improving, None);
+        assert_eq!(v.components.turnover_improving, None);
+    }
+
+    #[test]
+    fn beneish_refuses_m_score_on_negative_total_assets() {
+        // All 8 components are "present" under the old abs-guard, but the
+        // current year's TA = -500 sign-inverts AQI, TATA and LVGI; the
+        // M-Score basis is corrupt and the components must report missing.
+        let mut rows: Vec<SecXbrlQuarterRecord> = Vec::new();
+        for (pe, ta) in [("2023-12-31", 1000.0), ("2024-12-31", -500.0)] {
+            let mut r = rec(pe, "FY");
+            set(&mut r, |r| {
+                r.revenue_usd = Some(600.0);
+                r.cogs_usd = Some(400.0);
+                r.sga_usd = Some(100.0);
+                r.net_income_usd = Some(50.0);
+                r.ocf_usd = Some(40.0);
+                r.accounts_receivable_usd = Some(90.0);
+                r.current_assets_usd = Some(400.0);
+                r.ppe_net_usd = Some(500.0);
+                r.da_usd = Some(50.0);
+                r.total_assets_usd = Some(ta);
+                r.total_liabilities_usd = Some(900.0);
+            });
+            rows.push(r);
+        }
+        let stats = compute_beneish(
+            &rows.iter().collect::<Vec<_>>(),
+            IssuerClass::GeneralCorporate,
+            None,
+        );
+        match stats {
+            MetricValue::Computed { value, .. } => {
+                assert!(
+                    value.m_score.is_none(),
+                    "negative TA must not produce an M-Score: {:?}",
+                    value.m_score
+                );
+                assert!(value.missing_components.contains(&"TATA".to_string()));
+                assert!(value.missing_components.contains(&"LVGI".to_string()));
+            }
+            other => panic!("expected Computed with missing components, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sloan_rejects_negative_average_total_assets() {
+        // TA: 100 (current) vs -300 (prior) -> avg = -100. The ratio
+        // (NI - OCF)/avg would be sign-inverted; the metric must be
+        // Unavailable, never a fabricated negative accrual ratio.
+        let mut t = rec("2024-12-31", "FY");
+        set(&mut t, |r| {
+            r.net_income_usd = Some(50.0);
+            r.ocf_usd = Some(0.0);
+            r.total_assets_usd = Some(100.0);
+        });
+        let mut p = rec("2023-12-31", "FY");
+        set(&mut p, |r| {
+            r.net_income_usd = Some(50.0);
+            r.ocf_usd = Some(0.0);
+            r.total_assets_usd = Some(-300.0);
+        });
+        let rows = [t, p];
+        let stats = compute_sloan(
+            &rows.iter().collect::<Vec<_>>(),
+            IssuerClass::GeneralCorporate,
+            None,
+        );
+        assert!(
+            matches!(stats, MetricValue::Unavailable { .. }),
+            "negative avg TA must not yield a computed ratio: {stats:?}"
+        );
     }
 
     #[test]
