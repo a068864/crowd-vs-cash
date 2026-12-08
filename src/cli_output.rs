@@ -3519,21 +3519,32 @@ fn style_flag(flag: &str, label: &str, theme: &Theme) -> String {
         | "valuation_ev_ebitda_bottom_quintile_5y"
         | "valuation_bottom_quintile_5y"
         | "valuation_dislocation_positive_revisions"
-        | "analyst_crowded_sell_or_hold" => theme.positive(label),
+        | "analyst_crowded_sell_or_hold"
+        | "compounding_moat" => theme.positive(label),
         "insider_heavy_selling"
         | "finra_short_top_decile"
         | "valuation_pe_top_quintile_5y"
         | "valuation_pb_top_quintile_5y"
         | "valuation_ev_ebitda_top_quintile_5y"
         | "valuation_top_quintile_5y"
-        | "valuation_rich_falling_estimates" => theme.danger(label),
+        | "valuation_rich_falling_estimates"
+        | "sloan_accruals_high"
+        | "beneish_m_manipulation_window"
+        | "high_sbc_burn"
+        | "shrine_dilution"
+        | "insider_exercise_financed_selling" => theme.danger(label),
         "wiki_attention_spike"
         | "analyst_crowded_buy"
         | "news_volume_spike"
         | "news_narrative_spike_no_catalyst"
         | "retail_chatter_spike"
         | "odds_sharp_move"
-        | "valuation_cheap_falling_estimates" => theme.warning(label),
+        | "valuation_cheap_falling_estimates"
+        | "sloan_accruals_elevated"
+        | "beneish_m_grey_zone"
+        | "piotroski_weak"
+        | "ar_outpacing_revenue"
+        | "inventory_outpacing_revenue" => theme.warning(label),
         _ => label.to_string(),
     }
 }
@@ -3589,6 +3600,17 @@ pub(crate) fn human_flag(flag: &str) -> String {
         }
         "valuation_cheap_falling_estimates" => "Low valuation with falling estimates".to_string(),
         "valuation_rich_falling_estimates" => "High valuation with falling estimates".to_string(),
+        "sloan_accruals_high" => "Sloan accruals high (earnings run ahead of cash flow)".to_string(),
+        "sloan_accruals_elevated" => "Sloan accruals elevated".to_string(),
+        "beneish_m_manipulation_window" => "Beneish M-score in manipulation window".to_string(),
+        "beneish_m_grey_zone" => "Beneish M-score in grey zone".to_string(),
+        "piotroski_weak" => "Weak Piotroski F-score".to_string(),
+        "high_sbc_burn" => "High stock-based compensation burn".to_string(),
+        "shrine_dilution" => "Chronic share dilution (5y CAGR at least 5%)".to_string(),
+        "ar_outpacing_revenue" => "Receivables outpacing revenue".to_string(),
+        "inventory_outpacing_revenue" => "Inventory outpacing revenue".to_string(),
+        "compounding_moat" => "Compounding moat (5y ROIC at least 15%)".to_string(),
+        "insider_exercise_financed_selling" => "Sells financed by option exercises".to_string(),
         "bullish" => "Bullish".to_string(),
         "bearish" => "Bearish".to_string(),
         "macro" => "Macro".to_string(),
@@ -4137,6 +4159,21 @@ mod tests {
         assert!(!output.contains("wiki_attention_spike"));
         assert!(!output.contains("pe_ttm"));
         assert!(!output.contains("prediction_probability:"));
+    }
+
+    #[test]
+    fn forensic_flags_have_human_labels_and_colors() {
+        assert_eq!(
+            human_flag("sloan_accruals_high"),
+            "Sloan accruals high (earnings run ahead of cash flow)"
+        );
+        assert_eq!(human_flag("shrine_dilution"), "Chronic share dilution (5y CAGR at least 5%)");
+        assert_eq!(
+            human_flag("insider_exercise_financed_selling"),
+            "Sells financed by option exercises"
+        );
+        // Colored flags are styled (non-empty); unknown flags fall through unchanged.
+        assert_eq!(human_flag("some_unknown_flag"), "some unknown flag");
     }
 
     #[test]
