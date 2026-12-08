@@ -3340,13 +3340,7 @@ fn render_filings_and_headlines(
             .collect();
         let mut section = String::new();
         if append_formatted_headlines(&mut section, &inputs, Some(6), show_urls, theme) > 0 {
-            writeln!(
-                out,
-                "\n{} {}",
-                theme.header("HEADLINES"),
-                theme.muted("· untrusted source text")
-            )
-            .unwrap();
+            writeln!(out, "\n{}", theme.header("HEADLINES")).unwrap();
             out.push_str(&section);
         }
     }
