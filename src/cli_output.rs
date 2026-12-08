@@ -577,7 +577,25 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         theme.muted(&format!("As of {}", fmt_timestamp(&d.as_of_utc)))
     )
     .unwrap();
-    append_data_status(&mut out, &d.source_errors, theme);
+    // Must mirror the status badges rendered in the section headers below.
+    append_data_status(
+        &mut out,
+        &[
+            d.market_context.quote.status,
+            d.market_context.valuation.status,
+            d.market_context.analyst_ratings.status,
+            d.market_context.eps_revisions.status,
+            d.market_context.sec_fundamentals.status,
+            d.attention.wikipedia.status,
+            d.attention.news_velocity.status,
+            d.attention.retail_chatter.status,
+            d.short_volume.status,
+            d.insiders.status,
+            d.prediction_markets.status,
+        ],
+        &d.source_errors,
+        theme,
+    );
     writeln!(out, "{}", theme.divider(78)).unwrap();
 
     writeln!(
@@ -2231,7 +2249,7 @@ pub(crate) fn render_macro_with_options(
         theme.muted(&format!("As of {}", fmt_timestamp(&r.as_of_utc)))
     )
     .unwrap();
-    append_data_status(&mut out, &r.source_errors, theme);
+    append_data_status(&mut out, &[], &r.source_errors, theme);
     writeln!(out, "{}", theme.divider(108)).unwrap();
 
     // Regime & Divergence Synthesis Banner (always shown right below Data status)
@@ -3337,29 +3355,61 @@ fn valuation_signal(d: &TickerDossier, theme: &Theme) -> String {
             style_valuation_pctl(Some(p), &text, theme)
         }
         (None, Some(pe)) => format!("P/E: {}", fmt_f64(pe, 1)),
-        _ => theme.muted(&unavailable(v.reason.as_deref())),
+        _ => match v.status {
+            MetricStatus::Thin => theme.warning("Limited — P/E missing"),
+            _ => theme.muted(&unavailable(v.reason.as_deref())),
+        },
     }
 }
 
-fn append_data_status(out: &mut String, errors: &[SourceErrorRecord], theme: &Theme) {
-    if errors.is_empty() {
+fn append_data_status(
+    out: &mut String,
+    statuses: &[MetricStatus],
+    errors: &[SourceErrorRecord],
+    theme: &Theme,
+) {
+    let count = |want: MetricStatus| statuses.iter().filter(|s| **s == want).count();
+    let mut parts: Vec<String> = Vec::new();
+    let unavailable = count(MetricStatus::Missing);
+    let limited = count(MetricStatus::Thin);
+    let suspect = count(MetricStatus::Suspect);
+    if unavailable > 0 {
+        parts.push(format!("{unavailable} unavailable"));
+    }
+    if limited > 0 {
+        parts.push(format!("{limited} limited"));
+    }
+    if suspect > 0 {
+        parts.push(format!("{suspect} check source"));
+    }
+    if parts.is_empty() && errors.is_empty() {
         writeln!(
             out,
             "{}",
             theme.positive("Data status: READY — no source warnings")
         )
         .unwrap();
-    } else {
-        writeln!(
-            out,
-            "{}",
-            theme.warning(&format!(
-                "Data status: PARTIAL — {} source warning(s); available cached values retained",
-                errors.len()
-            ))
-        )
-        .unwrap();
+        return;
     }
+    if !errors.is_empty() {
+        if parts.is_empty() {
+            parts.push(format!(
+                "{} source warning(s); available cached values retained",
+                errors.len()
+            ));
+        } else {
+            parts.push(format!("{} source warning(s)", errors.len()));
+        }
+    }
+    writeln!(
+        out,
+        "{}",
+        theme.warning(&format!(
+            "Data status: PARTIAL — {}",
+            parts.join(", ")
+        ))
+    )
+    .unwrap();
 }
 
 fn append_source_errors(out: &mut String, errors: &[SourceErrorRecord], theme: &Theme) {
@@ -4512,6 +4562,49 @@ mod tests {
         assert!(rendered.contains("Cash / insiders   Suspect — post-IPO lockup window"));
         assert!(!rendered.contains("Wikipedia 7d / 90d median: 4.20x"));
         assert!(!rendered.contains("discretionary buyers"));
+        // Top-line status derives from section badges; KEY SIGNALS matches the badge.
+        assert!(rendered.contains("Data status: PARTIAL — "));
+        assert!(rendered.contains("2 check source"));
+        dossier.market_context.valuation.status = MetricStatus::Thin;
+        let rendered = render_dossier(&dossier, false, &Theme::plain());
+        assert!(rendered.contains("Valuation         Limited — P/E missing"));
+        assert!(rendered.contains("VALUATION [LIMITED HISTORY]"));
+    }
+
+    #[test]
+    fn data_status_derives_counts_from_section_statuses() {
+        let mut out = String::new();
+        append_data_status(
+            &mut out,
+            &[
+                MetricStatus::Ok,
+                MetricStatus::Missing,
+                MetricStatus::Missing,
+                MetricStatus::Thin,
+                MetricStatus::Suspect,
+            ],
+            &[],
+            &Theme::plain(),
+        );
+        assert!(out.contains("Data status: PARTIAL — 2 unavailable, 1 limited, 1 check source"));
+
+        out.clear();
+        append_data_status(&mut out, &[MetricStatus::Ok], &[], &Theme::plain());
+        assert!(out.contains("Data status: READY — no source warnings"));
+
+        out.clear();
+        append_data_status(
+            &mut out,
+            &[],
+            &[SourceErrorRecord {
+                source: "wikipedia".into(),
+                message: "boom".into(),
+            }],
+            &Theme::plain(),
+        );
+        assert!(
+            out.contains("Data status: PARTIAL — 1 source warning(s); available cached values retained")
+        );
     }
 
     #[test]

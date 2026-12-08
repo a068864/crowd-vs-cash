@@ -516,7 +516,9 @@ pub fn compute_valuation_stats(
         || fcf_yield_pct.is_some()
         || operating_margin_ttm_pct.is_some();
 
-    let status = if !has_any_multiple {
+    // Core P/E absent counts as limited coverage even when secondary fields exist,
+    // so the badge agrees with KEY SIGNALS (which keys on P/E).
+    let status = if !has_any_multiple || pe_ttm.is_none() {
         MetricStatus::Thin
     } else if is_currency_mismatch && val_cache.is_none() {
         MetricStatus::Suspect
