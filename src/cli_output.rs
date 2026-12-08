@@ -26,7 +26,7 @@ use crate::stats::{
     RecentFilingsStats, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus,
 };
 
-const MISSING: &str = "Not reported";
+const MISSING: &str = "—";
 const UNKNOWN_DATE: &str = "unknown-date";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1382,14 +1382,7 @@ fn append_insider_stats(out: &mut String, ins: &InsiderStats, theme: &Theme) {
         theme,
     );
     if ins.status == MetricStatus::Missing {
-        kv_line(
-            out,
-            "  ",
-            19,
-            "Activity",
-            &theme.muted("Not reported"),
-            theme,
-        );
+        kv_line(out, "  ", 19, "Activity", &theme.muted(MISSING), theme);
         append_reason(out, ins.reason.as_deref(), theme);
         return;
     }
@@ -1767,7 +1760,12 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
         writeln!(out, "{line1}").unwrap();
 
         if r.empirical_flags.is_empty() {
-            writeln!(out, "{}", theme.detail_line(2, &theme.muted(MISSING))).unwrap();
+            writeln!(
+                out,
+                "{}",
+                theme.detail_line(2, &theme.muted("Not reported"))
+            )
+            .unwrap();
         } else {
             let styled_flags: Vec<String> = r
                 .empirical_flags
@@ -4005,7 +4003,7 @@ mod tests {
         assert_eq!(fmt_opt_probability(Some(0.62)), "62.0%");
         assert_eq!(fmt_opt_pp(Some(-2.4)), "-2.40 pp");
         assert_eq!(fmt_opt_f64(Some(f64::NAN), 2), "Not available");
-        assert_eq!(fmt_opt_f64(None, 2), "Not reported");
+        assert_eq!(fmt_opt_f64(None, 2), "—");
     }
 
     #[test]
@@ -4125,7 +4123,7 @@ mod tests {
             &crate::stats::compute_insider_stats(&[], false, 0),
             &Theme::plain(),
         );
-        assert!(output.contains("Activity           Not reported"));
+        assert!(output.contains("Activity           —"));
         assert!(output.contains("SEC CIK unresolved"));
         assert!(!output.contains("Discretionary buys 0"));
         assert!(!output.contains("10b5-1 sells       0"));
@@ -4135,7 +4133,7 @@ mod tests {
     fn scan_distinguishes_limited_history_from_missing_data() {
         assert_eq!(fmt_wiki_pctl(None, MetricStatus::Thin), "Limited history");
         assert_eq!(fmt_wiki_pctl(None, MetricStatus::Missing), "Not available");
-        assert_eq!(fmt_wiki_pctl(None, MetricStatus::Ok), "Not reported");
+        assert_eq!(fmt_wiki_pctl(None, MetricStatus::Ok), "—");
     }
 
     #[test]
