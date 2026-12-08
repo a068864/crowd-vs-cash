@@ -121,9 +121,7 @@ pub fn verify_wiki_slug(
         return (
             false,
             Some(format!(
-                "near-zero pageviews (median {}/day, 7d avg {}/day) suggest redirect or wrong article for slug '{raw}'; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`",
-                round2(median_90d_views),
-                round2(avg_7d_views)
+                "possible redirect or wrong article for slug '{raw}'; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
             )),
         );
     }

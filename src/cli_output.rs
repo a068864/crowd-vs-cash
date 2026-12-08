@@ -3418,7 +3418,17 @@ fn human_filing_summary(summary: &str) -> String {
 
 fn attention_signal(w: &WikiStats, theme: &Theme) -> String {
     if w.status == MetricStatus::Suspect {
-        return theme.warning(&format!("Suspect — {}", unavailable(w.reason.as_deref())));
+        // Near-zero-views case: the pageview evidence alone in KEY SIGNALS;
+        // the slug hypothesis and override advice stay in the section note.
+        let summary = match w.reason.as_deref() {
+            Some(r) if r.starts_with("possible redirect") => format!(
+                "near-zero pageviews (median {}/day, 7d avg {}/day)",
+                crate::stats::round2(w.median_90d_views_per_day.unwrap_or(0.0)),
+                crate::stats::round2(w.avg_7d_views_per_day.unwrap_or(0.0)),
+            ),
+            other => other.unwrap_or("not available").to_string(),
+        };
+        return theme.warning(&format!("Suspect — {}", human_reason(&summary)));
     }
     match (w.ratio_7d_to_90d_median, w.percentile_90d) {
         (None, None) => theme.muted(&unavailable(w.reason.as_deref())),
@@ -4970,6 +4980,43 @@ mod tests {
         let rendered = render_dossier(&dossier, false, &Theme::plain());
         assert!(rendered.contains("Valuation           Limited — P/E missing"));
         assert!(rendered.contains("VALUATION [LIMITED HISTORY]"));
+    }
+
+    #[tokio::test]
+    async fn key_signals_suspect_wikipedia_shows_pageview_summary_and_note_hypothesis() {
+        let db = crate::db::Db::open_in_memory().await.unwrap();
+        let rec = TickerRecord {
+            symbol: "SUSP".into(),
+            name: "Suspect Corp".into(),
+            cik: Some("0000000001".into()),
+            wiki_slug: Some("Suspect_Corp".into()),
+            added_at: 1_796_000_000,
+        };
+        db.upsert_ticker(&rec).await.unwrap();
+        let cfg = crate::config::AppConfig::default();
+        let clients = crate::sources::SourceClients::new(&cfg).unwrap();
+        let svc = crate::service::CvcService::from_parts(cfg, db, clients);
+        let mut dossier = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+        dossier.attention.wikipedia.status = MetricStatus::Suspect;
+        dossier.attention.wikipedia.reason = Some(
+            "possible redirect or wrong article for slug 'Nebius Group N.V.'; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`".into(),
+        );
+        dossier.attention.wikipedia.median_90d_views_per_day = Some(0.0);
+        dossier.attention.wikipedia.avg_7d_views_per_day = Some(0.29);
+
+        let rendered = render_dossier(&dossier, false, &Theme::plain());
+        // KEY SIGNALS shows the pageview evidence alone.
+        assert!(rendered.contains(
+            "Crowd attention     Suspect — Near-zero pageviews (median 0/day, 7d avg 0.29/day)"
+        ));
+        assert!(!rendered.contains("suggest redirect"));
+        // The section note carries the slug hypothesis and the override advice.
+        assert!(rendered.contains("Note: Possible redirect or wrong article for slug"));
+        // Rejoin the wrapped note before asserting the advice tail verbatim.
+        let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "Note: Possible redirect or wrong article for slug 'Nebius Group N.V.'; override via manage watchlist(action='update', wiki slug=...)"
+        ));
     }
 
     #[test]

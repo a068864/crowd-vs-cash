@@ -21,7 +21,7 @@ use crowd_vs_cash::stats::{
     compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
     compute_retail_chatter_stats, compute_valuation_stats, compute_wiki_stats, diff_snapshots,
     empirical_percentile, evaluate_empirical_flags, median, poisson_upper_tail,
-    rolling_dated_means, round2, round4,
+    rolling_dated_means, round2, round4, verify_wiki_slug,
 };
 
 fn synthetic_daily_rows(days: usize) -> Vec<DailyMetricRow> {
@@ -5623,4 +5623,22 @@ fn capital_input<'a>(
         hy_oas_pct: Some(3.5),
         ig_oas_pct: Some(1.0),
     }
+}
+
+#[test]
+fn wiki_slug_near_zero_message_states_hypothesis_without_pageview_stats() {
+    let (verified, reason) = verify_wiki_slug(
+        Some("Nebius Group N.V."),
+        "NBIS",
+        "Nebius Group N.V.",
+        0.0,
+        0.29,
+    );
+    assert!(!verified);
+    assert_eq!(
+        reason.as_deref(),
+        Some(
+            "possible redirect or wrong article for slug 'Nebius Group N.V.'; override via manage_watchlist(action='update', wiki_slug=...) or `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
+        )
+    );
 }
