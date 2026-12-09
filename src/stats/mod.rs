@@ -46,9 +46,10 @@ pub use filing_diff::{
     compute_filing_text_diffs, diff_section, extract_section, new_priority_8k_items,
 };
 pub use flags::{
-    ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, COT_SPLIT_MIN_DIV_PP,
-    EmpiricalFlagInputs, MacroRegimeSynthesis, evaluate_empirical_flags,
-    evaluate_macro_regime_synthesis, is_piotroski_weak, is_wiki_spiking,
+    ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, COT_MAX_AGE_DAYS,
+    COT_SPLIT_MIN_DIV_PP, EmpiricalFlagInputs, MacroRegimeSynthesis, evaluate_empirical_flags,
+    evaluate_macro_regime_synthesis, evaluate_macro_regime_synthesis_as_of,
+    fred_series_max_age_days, is_piotroski_weak, is_wiki_spiking,
 };
 pub use forensics::{
     BeneishComponents, BeneishProfile, DilutionProfile, ForensicsInput, ForensicsStats,

@@ -134,6 +134,18 @@ pub(crate) fn render_markets(
             let _ = writeln!(out, "     {}", theme.muted(&format!("Matched via: {via}")));
         }
     }
+    if markets
+        .iter()
+        .any(|m| m.venue.eq_ignore_ascii_case("kalshi"))
+    {
+        let _ = writeln!(
+            out,
+            "\n{}",
+            theme.muted(
+                "Note: Kalshi volumes report payout notional ($1/contract), not cash premium traded."
+            )
+        );
+    }
     append_source_errors(&mut out, errors, theme);
     out
 }
@@ -283,5 +295,9 @@ mod tests {
         assert!(!output.contains("Link a market"));
         assert!(output.contains("Contract ID: contract-1"));
         assert!(output.contains("Contract ID: OAIAGI-26"));
+        assert!(
+            output.contains("payout notional"),
+            "Kalshi search output must disclose payout notional volume semantics: {output}"
+        );
     }
 }

@@ -2949,3 +2949,118 @@ fn audit_rss_pre_dedup_limit_utc_date_and_cftc_and_fred_guards() {
         "FRED error JSON missing release_dates must fail"
     );
 }
+
+#[test]
+fn audit_kalshi_notional_value_scales_payout_volume() {
+    let payload = r#"{
+      "markets": [
+        {
+          "ticker": "KXTEST-STD",
+          "status": "open",
+          "title": "Standard $1 Kalshi contract",
+          "yes_bid_dollars": "0.49",
+          "yes_ask_dollars": "0.51",
+          "volume_fp": "5000",
+          "volume_24h_fp": "1200"
+        },
+        {
+          "ticker": "KXTEST-TEN",
+          "status": "open",
+          "title": "Ten-dollar notional Kalshi contract",
+          "yes_bid_dollars": "0.49",
+          "yes_ask_dollars": "0.51",
+          "notional_value_dollars": "10.00",
+          "volume_fp": "5000",
+          "volume_24h_fp": "1200"
+        },
+        {
+          "ticker": "KXTEST-CENTS",
+          "status": "open",
+          "title": "Five-dollar cents notional Kalshi contract",
+          "yes_bid_dollars": "0.49",
+          "yes_ask_dollars": "0.51",
+          "notional_value": 500,
+          "volume_fp": "1000",
+          "volume_24h_fp": "200"
+        }
+      ]
+    }"#;
+    let list = kalshi::parse_kalshi_markets_json(payload, "").unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0].volume_usd, Some(5_000.0));
+    assert_eq!(list[0].signals.volume_24h, Some(1_200.0));
+    assert_eq!(
+        list[1].volume_usd,
+        Some(50_000.0),
+        "notional_value_dollars=10.00 must scale contract count to payout notional USD"
+    );
+    assert_eq!(list[1].signals.volume_24h, Some(12_000.0));
+    assert_eq!(
+        list[2].volume_usd,
+        Some(5_000.0),
+        "notional_value=500 cents ($5) must scale contract count to payout notional USD"
+    );
+    assert_eq!(list[2].signals.volume_24h, Some(1_000.0));
+}
+
+#[tokio::test]
+async fn audit_edgar_filing_text_diffs_paginates_overflow_files() {
+    use crowd_vs_cash::config::AppConfig;
+    use crowd_vs_cash::db::Db;
+    use crowd_vs_cash::sources::SourceClients;
+
+    let db = Db::open_in_memory().await.unwrap();
+    let clients = SourceClients::new(&AppConfig::default()).unwrap();
+
+    // Mega-filer whose `recent` window is flooded with structured notes and only holds two 8-Ks
+    // (latest has Item 2.02; older in `recent` has Item 8.01), while the historical 8-K that
+    // already reported Item 2.02 lives in `submissions-001.json`.
+    let submissions = serde_json::json!({
+        "filings": {
+            "recent": {
+                "accessionNumber": ["0001-26-000100", "0001-26-000099", "0001-26-000098"],
+                "filingDate": ["2026-11-15", "2026-10-15", "2026-10-01"],
+                "form": ["8-K", "8-K", "424B2"],
+                "primaryDocument": ["k1.htm", "k2.htm", "note.htm"],
+                "items": [["2.02"], ["8.01"], []],
+                "primaryDocDescription": ["8-K", "8-K", "424B2"]
+            },
+            "files": [
+                {
+                    "name": "CIK0000019617-submissions-001.json",
+                    "filingTo": "2026-09-30"
+                }
+            ]
+        }
+    });
+    let overflow = serde_json::json!({
+        "accessionNumber": ["0001-26-000050", "0001-25-000010"],
+        "filingDate": ["2026-07-15", "2025-02-20"],
+        "form": ["8-K", "10-K"],
+        "primaryDocument": ["k0.htm", "10k.htm"],
+        "items": [["2.02"], []],
+        "primaryDocDescription": ["8-K", "10-K"]
+    });
+    db.cache_put(
+        "sec:submissions:0000019617",
+        &submissions.to_string(),
+        3_600,
+    )
+    .await
+    .unwrap();
+    db.cache_put(
+        "sec:submissions:ov:CIK0000019617-submissions-001.json",
+        &overflow.to_string(),
+        3_600,
+    )
+    .await
+    .unwrap();
+
+    let diffs = edgar::fetch_filing_text_diffs(&clients, &db, "JPM", "0000019617", false)
+        .await
+        .unwrap();
+    assert!(
+        !diffs.iter().any(|r| r.form == "8-K" && r.item_code == "2.02"),
+        "overflow submission file already contained an 8-K with Item 2.02; must not emit false new-item event: {diffs:?}"
+    );
+}

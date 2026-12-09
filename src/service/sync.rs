@@ -24,7 +24,8 @@ use crate::stats::{
     compute_copper_gold_metric, compute_hy_ig_spread_series, compute_implied_fed_path_as_of,
     compute_macro_historical_diff, compute_macro_news_velocity, compute_net_liquidity_series,
     compute_sofr_iorb_spread_series, compute_vix_vix3m_ratio_series, compute_wiki_stats,
-    compute_yield_curve_states, evaluate_macro_regime_synthesis, merge_cross_venue_macro_markets,
+    compute_yield_curve_states, evaluate_macro_regime_synthesis_as_of,
+    merge_cross_venue_macro_markets,
 };
 
 use super::{
@@ -232,8 +233,8 @@ impl CvcService {
         let yield_curve_states = compute_yield_curve_states(&fred_macro);
         let copper_gold = compute_copper_gold_metric(&cftc_macro_cot, None, None);
 
-        // Auto-generated factual synthesis banner & divergence flags.
-        let synthesis = evaluate_macro_regime_synthesis(
+        // Auto-generated factual synthesis banner & divergence flags (with cadence-aware staleness cutoffs).
+        let synthesis = evaluate_macro_regime_synthesis_as_of(
             &fred_macro,
             &cftc_macro_cot,
             &cross_venue_markets,
@@ -241,6 +242,7 @@ impl CvcService {
             &macro_headlines,
             &yield_curve_states,
             copper_gold.as_ref(),
+            Some(today),
         );
 
         // Optional historical diff (--diff 7d | 30d).

@@ -40,7 +40,9 @@ pub struct LinkedMarketStats {
     #[schemars(description = "14-day change in YES probability (percentage points).")]
     pub delta_14d_pp: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Reported contract volume (USD).")]
+    #[schemars(
+        description = "Reported contract volume (Polymarket: USD traded; Kalshi: payout notional, $1/contract on standard binaries)."
+    )]
     pub volume_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Current bid-ask spread (percentage points).")]
@@ -600,6 +602,9 @@ pub struct CrossVenueMacroMarket {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kalshi_prob_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Combined reported volume across matched venues (Polymarket: USD traded; Kalshi: payout notional, $1/contract on standard binaries)."
+    )]
     pub total_volume_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_date: Option<String>,

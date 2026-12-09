@@ -61,6 +61,8 @@ pub(super) struct KalshiMarket {
     volume_fp: Option<String>,
     volume_24h: Option<f64>,
     volume_24h_fp: Option<String>,
+    notional_value: Option<f64>,
+    notional_value_dollars: Option<String>,
     close_time: Option<String>,
     expiration_time: Option<String>,
 }
@@ -574,13 +576,33 @@ fn is_kalshi_market_open(m: &KalshiMarket) -> bool {
     true
 }
 
+/// Returns the USD payout notional per contract (default `$1.00` for standard Kalshi binaries).
+fn kalshi_contract_notional_usd(m: &KalshiMarket) -> f64 {
+    m.notional_value_dollars
+        .as_deref()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            m.notional_value
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|cents| cents / 100.0)
+        })
+        .unwrap_or(1.0)
+}
+
+/// Kalshi reports traded volume in contracts; multiplying by per-contract payout notional
+/// yields payout notional USD (`$1`/contract on standard binaries, not cash premium traded).
 fn extract_kalshi_volume(m: &KalshiMarket) -> Option<f64> {
+    let notional = kalshi_contract_notional_usd(m);
     m.volume
         .or_else(|| m.volume_fp.as_deref().and_then(|s| s.parse::<f64>().ok()))
         .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|contracts| contracts * notional)
+        .filter(|v| v.is_finite())
 }
 
 fn extract_kalshi_volume_24h(m: &KalshiMarket) -> Option<f64> {
+    let notional = kalshi_contract_notional_usd(m);
     m.volume_24h
         .or_else(|| {
             m.volume_24h_fp
@@ -588,6 +610,8 @@ fn extract_kalshi_volume_24h(m: &KalshiMarket) -> Option<f64> {
                 .and_then(|s| s.parse::<f64>().ok())
         })
         .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|contracts| contracts * notional)
+        .filter(|v| v.is_finite())
 }
 
 fn extract_bid(m: &KalshiMarket) -> Option<f64> {

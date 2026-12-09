@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use chrono::{Duration, Utc};
@@ -27,9 +27,9 @@ use super::xbrl::parse_xbrl_company_facts_json;
 use super::{
     FilingIndexEntry, MAX_8K_SUMMARIES_PER_SYNC, MAX_EX99_1_SLICE_BYTES,
     MAX_FILING_TEXT_DOCS_PER_SYNC, MAX_FORM4_XML_FETCHES, MAX_ISSUER_FORM4_FILINGS,
-    MAX_OVERFLOW_SUBMISSION_FILES, RecentFilings, SEC_TICKERS_URL, SubmissionsResp,
-    TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_SUBMISSIONS_SECS, TTL_TICKERS_SECS, TTL_XBRL_SECS,
-    flatten_recent_filings, sec_path_filename,
+    MAX_OVERFLOW_SUBMISSION_FILES, MAX_OVERFLOW_SUBMISSION_FILES_TEXT_DIFFS, RecentFilings,
+    SEC_TICKERS_URL, SubmissionsResp, TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_SUBMISSIONS_SECS,
+    TTL_TICKERS_SECS, TTL_XBRL_SECS, flatten_recent_filings, sec_path_filename,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -195,7 +195,13 @@ pub async fn fetch_form4_transactions(
         .to_string();
     let target_cik = normalize_cik_10(cik_padded);
 
-    let mut entries = flatten_recent_filings(&subs.filings.recent);
+    let mut entries = Vec::new();
+    let mut seen_accessions = HashSet::new();
+    extend_entries_dedup(
+        &mut entries,
+        &mut seen_accessions,
+        flatten_recent_filings(&subs.filings.recent),
+    );
 
     // Overflow pagination: if heavy structured-note filers (e.g. JPM/GS/MS) fill `recent`
     // within the last 95 days, fetch overflow submission files covering the cutoff window.
@@ -231,7 +237,11 @@ pub async fn fetch_form4_transactions(
                 )
                 .await
             {
-                entries.extend(flatten_recent_filings(&ov_recent));
+                extend_entries_dedup(
+                    &mut entries,
+                    &mut seen_accessions,
+                    flatten_recent_filings(&ov_recent),
+                );
             }
         }
     }
@@ -527,7 +537,10 @@ pub async fn fetch_filing_text_diffs(
             |body| parse_source_json::<SubmissionsResp>("edgar", "submissions JSON", body),
         )
         .await?;
-    let entries = flatten_recent_filings(&subs.filings.recent);
+    let diff_horizon = (Utc::now() - Duration::days(365 * 4))
+        .format("%Y-%m-%d")
+        .to_string();
+    let entries = collect_filing_diff_entries(clients, db, &subs, &diff_horizon).await;
 
     let now = Utc::now().timestamp();
     let existing_diffs = if force_refresh {
@@ -612,6 +625,86 @@ pub async fn fetch_filing_text_diffs(
     Ok(rows)
 }
 
+fn extend_entries_dedup(
+    entries: &mut Vec<FilingIndexEntry>,
+    seen_accessions: &mut HashSet<String>,
+    incoming: Vec<FilingIndexEntry>,
+) {
+    for entry in incoming {
+        if entry.accession_number.is_empty()
+            || seen_accessions.insert(entry.accession_number.clone())
+        {
+            entries.push(entry);
+        }
+    }
+}
+
+fn has_sufficient_diff_pairs(entries: &[FilingIndexEntry]) -> bool {
+    let ten_ks = entries.iter().filter(|e| e.form == "10-K").count();
+    let proxies = entries.iter().filter(|e| e.form == "DEF 14A").count();
+    ten_ks >= 2 && proxies >= 2
+}
+
+async fn collect_filing_diff_entries(
+    clients: &SourceClients,
+    db: &Db,
+    subs: &SubmissionsResp,
+    horizon_cutoff: &str,
+) -> Vec<FilingIndexEntry> {
+    let mut entries = Vec::new();
+    let mut seen_accessions = HashSet::new();
+    extend_entries_dedup(
+        &mut entries,
+        &mut seen_accessions,
+        flatten_recent_filings(&subs.filings.recent),
+    );
+
+    if has_sufficient_diff_pairs(&entries) {
+        return entries;
+    }
+
+    let mut overflow_fetched = 0usize;
+    for f in &subs.filings.files {
+        if has_sufficient_diff_pairs(&entries)
+            || overflow_fetched >= MAX_OVERFLOW_SUBMISSION_FILES_TEXT_DIFFS
+        {
+            break;
+        }
+        if let Some(to_date) = f.filing_to.as_deref()
+            && to_date < horizon_cutoff
+        {
+            continue;
+        }
+        let Some(file_name) = sec_path_filename(&f.name) else {
+            tracing::warn!(name = %f.name, "skipping unsafe SEC overflow filename");
+            continue;
+        };
+        let ov_url = format!("https://data.sec.gov/submissions/{file_name}");
+        let ov_key = format!("sec:submissions:ov:{file_name}");
+        overflow_fetched += 1;
+        if let Ok((ov_recent, _)) = clients
+            .cached_get(
+                db,
+                &clients.sec_http,
+                Some(&clients.sec_limiter),
+                FetchSpec::new("edgar", &ov_key, &ov_url, TTL_SUBMISSIONS_SECS, false),
+                |body| {
+                    serde_json::from_str::<RecentFilings>(body).map_err(crate::error::CvcError::from)
+                },
+            )
+            .await
+        {
+            extend_entries_dedup(
+                &mut entries,
+                &mut seen_accessions,
+                flatten_recent_filings(&ov_recent),
+            );
+        }
+    }
+
+    entries
+}
+
 async fn fetch_filing_lines(
     clients: &SourceClients,
     cik_num: u64,
@@ -686,5 +779,60 @@ mod ticker_lookup_tests {
         assert_eq!(candidates.len(), MAX_FORM4_XML_FETCHES);
         assert!(truncated);
         assert!(candidates.iter().all(|entry| !entry.3));
+    }
+
+    #[tokio::test]
+    async fn collect_filing_diff_entries_pages_overflow_dedups_and_stops_early() {
+        use crate::config::AppConfig;
+        use crate::db::Db;
+        use crate::sources::SourceClients;
+        use crate::sources::edgar::SubmissionsResp;
+
+        let db = Db::open_in_memory().await.unwrap();
+        let clients = SourceClients::new(&AppConfig::default()).unwrap();
+
+        let subs: SubmissionsResp = serde_json::from_value(serde_json::json!({
+            "filings": {
+                "recent": {
+                    "accessionNumber": ["0001-26-0001", "0001-26-0002"],
+                    "filingDate": ["2026-02-20", "2026-04-01"],
+                    "form": ["10-K", "DEF 14A"],
+                    "primaryDocument": ["10k26.htm", "def26.htm"],
+                    "items": [[], []],
+                    "primaryDocDescription": ["10-K", "DEF 14A"]
+                },
+                "files": [
+                    { "name": "CIK0000019617-submissions-001.json", "filingTo": "2025-12-31" },
+                    { "name": "CIK0000019617-submissions-002.json", "filingTo": "2018-12-31" }
+                ]
+            }
+        }))
+        .unwrap();
+        // Overflow 001 duplicates 0001-26-0001 and supplies prior-year 10-K + DEF 14A.
+        let ov1 = serde_json::json!({
+            "accessionNumber": ["0001-26-0001", "0001-25-0001", "0001-25-0002"],
+            "filingDate": ["2026-02-20", "2025-02-20", "2025-04-01"],
+            "form": ["10-K", "10-K", "DEF 14A"],
+            "primaryDocument": ["10k26.htm", "10k25.htm", "def25.htm"],
+            "items": [[], [], []],
+            "primaryDocDescription": ["10-K", "10-K", "DEF 14A"]
+        });
+        db.cache_put(
+            "sec:submissions:ov:CIK0000019617-submissions-001.json",
+            &ov1.to_string(),
+            3_600,
+        )
+        .await
+        .unwrap();
+
+        let entries = super::collect_filing_diff_entries(&clients, &db, &subs, "2022-05-01").await;
+        let ten_ks: Vec<_> = entries.iter().filter(|e| e.form == "10-K").collect();
+        let proxies: Vec<_> = entries.iter().filter(|e| e.form == "DEF 14A").collect();
+        assert_eq!(
+            ten_ks.len(),
+            2,
+            "duplicate accession across recent/overflow must be deduped while finding prior 10-K"
+        );
+        assert_eq!(proxies.len(), 2, "must discover prior DEF 14A from overflow");
     }
 }

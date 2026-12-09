@@ -32,6 +32,48 @@ pub struct EmpiricalFlagInputs<'a> {
 pub const ANALYST_CROWDED_BUY_PCT: f64 = 85.0;
 pub const ANALYST_CROWDED_SELL_HOLD_PCT: f64 = 25.0;
 pub const COT_SPLIT_MIN_DIV_PP: f64 = 15.0;
+/// Maximum observation age (calendar days) for weekly CFTC COT reports (Tuesday as-of, Friday release).
+pub const COT_MAX_AGE_DAYS: i64 = 21;
+
+/// Cadence-aware freshness cutoff (calendar days) for FRED / Cboe / Treasury macro series.
+/// Accounts for FRED dating monthly releases to the 1st of the reference month (`SAHMREALTIME`)
+/// and weekly Bureau/Fed reporting lags (`CCSA` has a 12-day native publication lag).
+#[must_use]
+pub fn fred_series_max_age_days(series_id: &str) -> i64 {
+    match series_id {
+        "SAHMREALTIME" => 75,
+        "ICSA" | "CCSA" | "NFCI" | "WALCL" | "WTREGEN" | "DERIVED_NET_LIQUIDITY" => 28,
+        _ => 14,
+    }
+}
+
+fn is_date_within_age(date_str: &str, as_of: Option<NaiveDate>, max_age_days: i64) -> bool {
+    let Some(today) = as_of else {
+        return true;
+    };
+    let Ok(obs) = NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d") else {
+        return false;
+    };
+    let age = (today - obs).num_days();
+    (-7..=max_age_days).contains(&age)
+}
+
+fn is_fred_series_fresh(s: &crate::service::FredSeriesSummary, as_of: Option<NaiveDate>) -> bool {
+    is_date_within_age(
+        &s.observation_date,
+        as_of,
+        fred_series_max_age_days(&s.series_id),
+    )
+}
+
+fn is_cot_series_fresh(c: &super::CftcCotStats, as_of: Option<NaiveDate>) -> bool {
+    if as_of.is_none() {
+        return true;
+    }
+    c.as_of
+        .as_deref()
+        .is_some_and(|d| is_date_within_age(d, as_of, COT_MAX_AGE_DAYS))
+}
 
 #[must_use]
 pub fn is_wiki_spiking(wiki: &WikiStats) -> bool {
@@ -408,11 +450,49 @@ pub fn evaluate_macro_regime_synthesis(
     curve_states: &[super::YieldCurveState],
     copper_gold: Option<&super::CopperGoldMetric>,
 ) -> MacroRegimeSynthesis {
+    evaluate_macro_regime_synthesis_as_of(
+        fred,
+        cot,
+        markets,
+        news_velocity,
+        headlines,
+        curve_states,
+        copper_gold,
+        None,
+    )
+}
+
+/// Evaluates purely factual macro extremes and cross-source Crowd-vs-Cash divergences,
+/// enforcing cadence-aware observation freshness cutoffs relative to `as_of` when provided.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches evaluate_macro_regime_synthesis plus optional as_of reference date"
+)]
+pub fn evaluate_macro_regime_synthesis_as_of(
+    fred: &[crate::service::FredSeriesSummary],
+    cot: &[super::CftcCotStats],
+    markets: &[super::CrossVenueMacroMarket],
+    news_velocity: Option<&super::MacroNewsVelocityStats>,
+    headlines: &[crate::service::EvidenceItem],
+    curve_states: &[super::YieldCurveState],
+    copper_gold: Option<&super::CopperGoldMetric>,
+    as_of: Option<NaiveDate>,
+) -> MacroRegimeSynthesis {
     let mut extreme_flags = Vec::new();
     let mut divergence_flags = Vec::new();
 
+    let fresh_fred: Vec<&crate::service::FredSeriesSummary> = fred
+        .iter()
+        .filter(|s| is_fred_series_fresh(s, as_of))
+        .collect();
+    let fresh_cot: Vec<&super::CftcCotStats> = cot
+        .iter()
+        .filter(|c| is_cot_series_fresh(c, as_of))
+        .collect();
+    let find_fred = |id: &str| fresh_fred.iter().copied().find(|s| s.series_id == id);
+
     // 1. FRED & Derived extremes (<= 10th or >= 90th 52w percentile, plus Sahm Rule >= 0.50).
-    for s in fred {
+    for s in &fresh_fred {
         if s.series_id == "SAHMREALTIME" && s.latest_value >= 0.50 {
             extreme_flags.push(format!(
                 "Sahm Rule recession trigger active ({:.2} pp >= 0.50 threshold)",
@@ -438,7 +518,7 @@ pub fn evaluate_macro_regime_synthesis(
     }
 
     // 2. CFTC COT extremes (Legacy non-commercial & Fast/Slow money split).
-    for c in cot {
+    for c in &fresh_cot {
         if c.status == MetricStatus::Ok
             && let Some(pctl) = c.percentile_52w
         {
@@ -512,14 +592,9 @@ pub fn evaluate_macro_regime_synthesis(
     let recession_odds_high = markets
         .iter()
         .any(|m| m.category == "Recession" && m.consensus_prob_pct >= 30.0);
-    let low_claims = fred
-        .iter()
-        .find(|s| s.series_id == "ICSA")
-        .is_some_and(|s| s.percentile_52w.is_some_and(|p| p <= 35.0));
-    let calm_sahm = fred
-        .iter()
-        .find(|s| s.series_id == "SAHMREALTIME")
-        .is_some_and(|s| s.latest_value < 0.35);
+    let low_claims =
+        find_fred("ICSA").is_some_and(|s| s.percentile_52w.is_some_and(|p| p <= 35.0));
+    let calm_sahm = find_fred("SAHMREALTIME").is_some_and(|s| s.latest_value < 0.35);
 
     if (recession_headline_count >= 2 || recession_surge || recession_odds_high)
         && (low_claims || calm_sahm)
@@ -531,8 +606,8 @@ pub fn evaluate_macro_regime_synthesis(
     }
 
     // 3b. Labor-market freeze: low initial layoffs (ICSA) alongside elevated continued claims (CCSA).
-    let icsa = fred.iter().find(|s| s.series_id == "ICSA");
-    let ccsa = fred.iter().find(|s| s.series_id == "CCSA");
+    let icsa = find_fred("ICSA");
+    let ccsa = find_fred("CCSA");
     if let (Some(init), Some(cont)) = (icsa, ccsa)
         && let (Some(ip), Some(cp)) = (init.percentile_52w, cont.percentile_52w)
         && ip <= 35.0
@@ -548,7 +623,7 @@ pub fn evaluate_macro_regime_synthesis(
     }
 
     // 4. Cross-source divergence: washed-out commodities (Copper/WTI) vs. crowded equities (S&P 500/Russell).
-    let find_cot = |code: &str| cot.iter().find(|c| c.contract_code == code);
+    let find_cot = |code: &str| fresh_cot.iter().copied().find(|c| c.contract_code == code);
     let spx_pctl = find_cot("13874A").and_then(|c| c.percentile_52w);
     let rty_pctl = find_cot("239742").and_then(|c| c.percentile_52w);
     let copper_pctl = find_cot("085692").and_then(|c| c.percentile_52w);
@@ -572,7 +647,7 @@ pub fn evaluate_macro_regime_synthesis(
     }
 
     // 5. Cross-source divergence: Spot VIX vs. CFTC VIX futures positioning.
-    let vix_spot = fred.iter().find(|s| s.series_id == "VIXCLS");
+    let vix_spot = find_fred("VIXCLS");
     let vix_cot = find_cot("1170E1");
     if let (Some(spot), Some(fut)) = (vix_spot, vix_cot) {
         match (spot.percentile_52w, fut.percentile_52w) {
@@ -593,8 +668,8 @@ pub fn evaluate_macro_regime_synthesis(
     }
 
     // 6. Credit complacency vs. overnight funding stress.
-    let hy_oas = fred.iter().find(|s| s.series_id == "BAMLH0A0HYM2");
-    let sofr_iorb = fred.iter().find(|s| s.series_id == "DERIVED_SOFR_IORB_BPS");
+    let hy_oas = find_fred("BAMLH0A0HYM2");
+    let sofr_iorb = find_fred("DERIVED_SOFR_IORB_BPS");
     if let (Some(hy), Some(fund)) = (hy_oas, sofr_iorb)
         && hy.percentile_52w.is_some_and(|p| p <= 20.0)
         && (fund.latest_value >= 10.0 || fund.percentile_52w.is_some_and(|p| p >= 85.0))
@@ -640,8 +715,16 @@ pub fn evaluate_macro_regime_synthesis(
         }
     }
 
-    if !curve_states.is_empty() {
-        let curve_summary = curve_states
+    let fresh_curves: Vec<&super::YieldCurveState> = curve_states
+        .iter()
+        .filter(|c| {
+            fred.iter()
+                .find(|s| s.series_id == c.series_id)
+                .is_none_or(|s| is_fred_series_fresh(s, as_of))
+        })
+        .collect();
+    if !fresh_curves.is_empty() {
+        let curve_summary = fresh_curves
             .iter()
             .map(|c| {
                 let inv = if c.inverted { " [inverted]" } else { "" };
@@ -659,7 +742,11 @@ pub fn evaluate_macro_regime_synthesis(
         banner_lines.push(format!("Yield Curve (4w): {curve_summary}"));
     }
 
-    if let Some(cg) = copper_gold {
+    let cg_cot_fresh = cot
+        .iter()
+        .filter(|c| matches!(c.contract_code.as_str(), "085692" | "088691"))
+        .all(|c| is_cot_series_fresh(c, as_of));
+    if cg_cot_fresh && let Some(cg) = copper_gold {
         banner_lines.push(format!("Growth vs. Fear: {}", cg.summary));
     }
 

@@ -6542,3 +6542,153 @@ fn audit_flags_negative_equity_pb_leak_and_exercise_financed_no_contradictory_he
         "majority exercise-financed selling must suppress contradictory insider_heavy_selling: {flags:?}"
     );
 }
+
+#[test]
+fn audit_macro_regime_synthesis_staleness_cutoffs() {
+    use crowd_vs_cash::service::FredSeriesSummary;
+    use crowd_vs_cash::stats::{
+        CftcCotStats, CopperGoldMetric, YieldCurveState, evaluate_macro_regime_synthesis_as_of,
+    };
+
+    let today = NaiveDate::from_ymd_opt(2026, 5, 2).unwrap();
+    let fred_row = |id: &str, label: &str, unit: &str, date: &str, val: f64, pctl: Option<f64>| {
+        FredSeriesSummary {
+            series_id: id.into(),
+            label: label.into(),
+            category: "Test".into(),
+            unit: unit.into(),
+            observation_date: date.into(),
+            latest_value: val,
+            change_4w: None,
+            change_13w: None,
+            percentile_52w: pctl,
+        }
+    };
+    let cot_row = |code: &str, name: &str, date: &str, pctl: f64, fast: f64, slow: f64| {
+        CftcCotStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some(date.into()),
+            contract_code: code.into(),
+            market_name: name.into(),
+            open_interest_contracts: Some(100_000.0),
+            noncomm_long_contracts: Some(55_000.0),
+            noncomm_short_contracts: Some(45_000.0),
+            noncomm_net_contracts: Some(10_000.0),
+            noncomm_net_pct_oi: Some(15.0),
+            noncomm_net_4w_change_contracts: None,
+            percentile_52w: Some(pctl),
+            sample_weeks: 52,
+            report_type: Some("tff".into()),
+            fast_money_label: Some("Leveraged Money".into()),
+            fast_money_net_contracts: Some(10_000.0),
+            fast_money_net_pct_oi: Some(fast),
+            fast_money_percentile_52w: Some(90.0),
+            slow_money_label: Some("Asset Managers".into()),
+            slow_money_net_contracts: Some(-10_000.0),
+            slow_money_net_pct_oi: Some(slow),
+            slow_money_percentile_52w: Some(10.0),
+            fast_vs_slow_divergence_pp: Some(fast - slow),
+        }
+    };
+
+    // Case 1: Stale daily VIX/HY OAS/2s10s, stale weekly ICSA, stale monthly Sahm (90d), stale COT (35d),
+    // paired with fresh CCSA (12d native lag) and fresh SOFR-IORB (2d).
+    let fred_stale = vec![
+        fred_row("VIXCLS", "Spot VIX", "index", "2026-03-15", 35.0, Some(95.0)),
+        fred_row("BAMLH0A0HYM2", "US High Yield OAS", "%", "2026-03-20", 2.8, Some(5.0)),
+        fred_row("DERIVED_SOFR_IORB_BPS", "SOFR-IORB", "bps", "2026-04-30", 14.0, Some(92.0)),
+        fred_row("T10Y2Y", "10Y-2Y", "%", "2026-03-20", -0.20, Some(15.0)),
+        fred_row("ICSA", "Initial Claims", "persons", "2026-03-25", 200_000.0, Some(20.0)),
+        fred_row("CCSA", "Continued Claims", "persons", "2026-04-20", 1_950_000.0, Some(92.0)),
+        fred_row("SAHMREALTIME", "Sahm Rule", "pp", "2026-02-01", 0.60, Some(95.0)),
+    ];
+    let cot_stale = vec![
+        cot_row("13874A", "E-MINI S&P 500", "2026-03-24", 95.0, 20.0, -20.0),
+        cot_row("085692", "COPPER", "2026-03-24", 10.0, -15.0, 15.0),
+        cot_row("088691", "GOLD", "2026-03-24", 85.0, 15.0, -15.0),
+        cot_row("1170E1", "VIX FUTURES", "2026-03-24", 15.0, -15.0, 15.0),
+    ];
+    let curves = vec![YieldCurveState {
+        curve: "2s10s".into(),
+        series_id: "T10Y2Y".into(),
+        latest_spread_pct: -0.20,
+        change_4w_pp: Some(-0.10),
+        inverted: true,
+        regime: "bear_flattening".into(),
+        regime_label: "Bear flattening".into(),
+    }];
+    let cg = CopperGoldMetric {
+        copper_net_pct_oi: Some(-15.0),
+        gold_net_pct_oi: Some(25.0),
+        positioning_spread_pp: Some(-40.0),
+        copper_percentile_52w: Some(10.0),
+        gold_percentile_52w: Some(85.0),
+        price_ratio: None,
+        stance: "fear_favored".into(),
+        summary: "Copper washed out vs Gold crowded".into(),
+    };
+
+    let synth = evaluate_macro_regime_synthesis_as_of(
+        &fred_stale,
+        &cot_stale,
+        &[],
+        None,
+        &[],
+        &curves,
+        Some(&cg),
+        Some(today),
+    );
+    assert!(
+        !synth.extreme_flags.iter().any(|f| f.contains("Spot VIX") || f.contains("Sahm Rule") || f.contains("COT ")),
+        "stale daily VIX, 90d Sahm, and 39d COT must not fire extreme flags: {:?}",
+        synth.extreme_flags
+    );
+    assert!(
+        synth.extreme_flags.iter().any(|f| f.contains("Continued Claims"))
+            && synth.extreme_flags.iter().any(|f| f.contains("SOFR-IORB")),
+        "fresh CCSA (12d lag) and SOFR-IORB (2d lag) must still fire extremes: {:?}",
+        synth.extreme_flags
+    );
+    assert!(
+        synth.divergence_flags.is_empty(),
+        "stale FRED/COT legs must suppress all cross-source divergences: {:?}",
+        synth.divergence_flags
+    );
+    assert!(
+        !synth.banner_lines.iter().any(|l| l.starts_with("Yield Curve") || l.starts_with("Growth vs. Fear")),
+        "stale T10Y2Y and Copper/Gold COT must be omitted from synthesis banner: {:?}",
+        synth.banner_lines
+    );
+
+    // Case 2: Normal monthly lag on SAHMREALTIME (62d old on May 2 = Mar 1) and normal weekly lag on COT (10d) MUST fire.
+    let fred_fresh_sahm = vec![fred_row(
+        "SAHMREALTIME",
+        "Sahm Rule",
+        "pp",
+        "2026-03-01",
+        0.55,
+        Some(95.0),
+    )];
+    let cot_fresh = vec![cot_row("13874A", "E-MINI S&P 500", "2026-04-22", 95.0, 20.0, -20.0)];
+    let synth_fresh = evaluate_macro_regime_synthesis_as_of(
+        &fred_fresh_sahm,
+        &cot_fresh,
+        &[],
+        None,
+        &[],
+        &[],
+        None,
+        Some(today),
+    );
+    assert!(
+        synth_fresh.extreme_flags.iter().any(|f| f.contains("Sahm Rule")),
+        "normal 62d monthly Sahm lag must NOT be falsely rejected as stale: {:?}",
+        synth_fresh.extreme_flags
+    );
+    assert!(
+        synth_fresh.extreme_flags.iter().any(|f| f.contains("COT ")),
+        "normal 10d weekly COT lag must still fire extremes: {:?}",
+        synth_fresh.extreme_flags
+    );
+}
