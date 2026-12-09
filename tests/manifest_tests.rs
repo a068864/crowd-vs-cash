@@ -25,7 +25,9 @@ fn cargo_package_field(field: &str) -> String {
             continue;
         }
         if in_package && let Some(rest) = line.strip_prefix(&format!("{field} = ")) {
-            return rest.trim_matches('"').to_string();
+            // tolerate trailing comments and either quote style
+            let value = rest.split('#').next().unwrap().trim();
+            return value.trim_matches(['"', '\'']).to_string();
         }
     }
     panic!("Cargo.toml [package] has no {field}");

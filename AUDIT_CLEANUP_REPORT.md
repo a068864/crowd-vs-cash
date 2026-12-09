@@ -24,7 +24,7 @@ output recorded in `target/audit/` (logs named per step).
 |---|---|---|---|
 | Tests | 346 passed, 0 failed | **348 passed, 0 failed** | `baseline-test.log`, `final-test.log` |
 | Default clippy warnings | 0 | **0** | `baseline-clippy-default.log`, `final-clippy-default.log` |
-| Pedantic + cognitive items | 845 | **481** | `baseline-clippy.log`, `final-pedantic.log` |
+| Pedantic + cognitive items | 845 | **476** | `baseline-clippy.log`, `fix2-pedantic.log` |
 | `cognitive_complexity` sites | 12 | **9** (`service/sync.rs` 3 → 0) | same logs |
 | Non-test `unwrap()` | 174 | **25** | `baseline-unwraps.txt`, `count_panics.py` |
 | Non-test `expect()` | 3 | 3 | same |
@@ -34,6 +34,9 @@ output recorded in `target/audit/` (logs named per step).
 | Golden fixtures | 55 | **55, byte-identical** | `diff -r golden-before-1 golden-final` → exit 0 |
 
 Test count math: 346 − 1 (duplicate migration test deduped) + 2 (manifest drift guards) + 1 (trust-boundary pin) = 348.
+
+Pedantic counts are for the committed tree; intermediate step logs included 5 items
+from the temporary golden harness, which was removed at closeout.
 
 LOC growth (+259) is helper signatures, the `CotFetchResults` type alias, `#[expect]`
 attributes with reasons, and module headers — no new features.
