@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use chrono::{Duration, NaiveDate, Utc};
 
-use crate::db::repo::TextEvidenceRecord;
+use crate::db::repo::{SecAcuteEventKind, SecAcuteEventRecord, TextEvidenceRecord};
 use crate::error::Result;
 use crate::sources::{clean_snippet, evidence_id, match_html_entity, parse_source_json};
 
@@ -20,6 +22,81 @@ pub fn parse_submissions_material_filings(
     Ok(extract_material_filings_from_entries(
         &entries, symbol, cik_num,
     ))
+}
+
+/// Pure zero-extra-call extractor for typed intra-quarter SEC acute events from `submissions/CIK*.json`.
+pub fn parse_submissions_acute_events(
+    body: &str,
+    symbol: &str,
+) -> Result<Vec<SecAcuteEventRecord>> {
+    let subs: SubmissionsResp = parse_source_json("edgar", "submissions JSON", body)?;
+    let entries = flatten_recent_filings(&subs.filings.recent);
+    Ok(extract_acute_events_from_entries(&entries, symbol))
+}
+
+pub(super) fn extract_acute_events_from_entries(
+    entries: &[FilingIndexEntry],
+    symbol: &str,
+) -> Vec<SecAcuteEventRecord> {
+    let sym = symbol.trim().to_uppercase();
+    let updated_at = Utc::now().timestamp();
+    let mut seen: HashSet<(String, SecAcuteEventKind)> = HashSet::new();
+    let mut out = Vec::new();
+
+    for entry in entries {
+        let acc = entry.accession_number.trim();
+        let filing_date = entry.filing_date.trim();
+        if acc.is_empty() || NaiveDate::parse_from_str(filing_date, "%Y-%m-%d").is_err() {
+            continue;
+        }
+        let form = entry.form.trim();
+        let mut push_event = |event_kind: SecAcuteEventKind, item_code: Option<&str>| {
+            if seen.insert((acc.to_string(), event_kind)) {
+                out.push(SecAcuteEventRecord {
+                    symbol: sym.clone(),
+                    accession_no: acc.to_string(),
+                    event_kind,
+                    form: form.to_string(),
+                    item_code: item_code.map(str::to_string),
+                    filing_date: filing_date.to_string(),
+                    acceptance_datetime: entry.acceptance_datetime.clone(),
+                    updated_at,
+                });
+            }
+        };
+
+        if matches!(form, "8-K" | "8-K/A") {
+            for raw_item in &entry.items {
+                let code = raw_item.trim();
+                let kind = match code {
+                    "1.01" => Some(SecAcuteEventKind::Item101MaterialAgreement),
+                    "1.02" => Some(SecAcuteEventKind::Item102TerminationAgreement),
+                    "2.03" => Some(SecAcuteEventKind::Item203DirectFinancialObligation),
+                    "2.04" => Some(SecAcuteEventKind::Item204TriggeringEventAcceleration),
+                    "4.01" => Some(SecAcuteEventKind::Item401AuditorChange),
+                    "4.02" => Some(SecAcuteEventKind::Item402NonRelianceRestatement),
+                    "5.02" => Some(SecAcuteEventKind::Item502OfficerDirectorChange),
+                    _ => None,
+                };
+                if let Some(k) = kind {
+                    push_event(k, Some(code));
+                }
+            }
+        } else {
+            let kind = match form {
+                "NT 10-K" | "NT 10-K/A" => Some(SecAcuteEventKind::LateFilingNt10k),
+                "NT 10-Q" | "NT 10-Q/A" => Some(SecAcuteEventKind::LateFilingNt10q),
+                "144" | "144/A" => Some(SecAcuteEventKind::Form144PlannedSale),
+                "SC 13D" | "SC 13D/A" => Some(SecAcuteEventKind::OwnershipSc13d),
+                "SC 13G" | "SC 13G/A" => Some(SecAcuteEventKind::OwnershipSc13g),
+                _ => None,
+            };
+            if let Some(k) = kind {
+                push_event(k, None);
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn extract_material_filings_from_entries(
@@ -45,6 +122,8 @@ pub(super) fn extract_material_filings_from_entries(
                 | "SC 13D/A"
                 | "SC 13G"
                 | "SC 13G/A"
+                | "144"
+                | "144/A"
                 | "10-Q"
                 | "10-Q/A"
                 | "10-K"
@@ -52,7 +131,9 @@ pub(super) fn extract_material_filings_from_entries(
                 | "20-F"
                 | "20-F/A"
                 | "NT 10-Q"
+                | "NT 10-Q/A"
                 | "NT 10-K"
+                | "NT 10-K/A"
                 | "NT 20-F"
         );
         if !is_material {
@@ -95,6 +176,9 @@ pub fn is_priority_8k_item(code: &str) -> bool {
     matches!(
         code.trim(),
         "4.02"
+            | "4.01"
+            | "2.04"
+            | "2.03"
             | "1.03"
             | "1.05"
             | "5.02"
@@ -495,6 +579,8 @@ fn format_material_filing_label(form: &str, items: &[String], desc: &str) -> Str
                     "1.05" => "Cybersecurity Incident",
                     "2.01" => "Acquisition/Disposition",
                     "2.02" => "Earnings / Results of Operations",
+                    "2.03" => "Direct Financial Obligation",
+                    "2.04" => "Triggering Event / Acceleration",
                     "2.05" => "Restructuring / Exit Costs",
                     "2.06" => "Material Impairment",
                     "3.02" => "Unregistered Equity Sales",
@@ -528,8 +614,9 @@ fn format_material_filing_label(form: &str, items: &[String], desc: &str) -> Str
         "10-K/A" => "10-K/A: Amended Annual Financial Report".to_string(),
         "20-F" => "20-F: Annual Report (Foreign Private Issuer)".to_string(),
         "20-F/A" => "20-F/A: Amended Annual Report (Foreign Private Issuer)".to_string(),
-        "NT 10-Q" => "NT 10-Q: Notification of Late Quarterly Filing".to_string(),
-        "NT 10-K" => "NT 10-K: Notification of Late Annual Filing".to_string(),
+        "144" | "144/A" => format!("{form}: Notice of Proposed Insider Sale"),
+        "NT 10-Q" | "NT 10-Q/A" => format!("{form}: Notification of Late Quarterly Filing"),
+        "NT 10-K" | "NT 10-K/A" => format!("{form}: Notification of Late Annual Filing"),
         "NT 20-F" => "NT 20-F: Notification of Late Annual Filing (20-F)".to_string(),
         _ if !desc.is_empty() && !desc.eq_ignore_ascii_case(form) => format!("{form}: {desc}"),
         _ => format!("{form} SEC Filing"),

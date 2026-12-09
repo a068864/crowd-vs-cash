@@ -1,3 +1,4 @@
+mod acute_events;
 mod evidence;
 mod filing_diffs;
 mod fundamentals;
@@ -11,6 +12,7 @@ mod tickers;
 pub use fundamentals::EPS_SNAPSHOT_RETENTION_DAYS;
 pub use models::*;
 
+pub(crate) use acute_events::{list_sec_acute_events_conn, upsert_sec_acute_events_tx};
 pub(crate) use evidence::{query_text_evidence_conn, upsert_text_evidence_tx};
 pub(crate) use filing_diffs::list_filing_text_diffs_conn;
 pub(crate) use fundamentals::{
@@ -26,9 +28,9 @@ pub(crate) use insiders::{
 };
 pub(crate) use markets::{
     get_cftc_cot_reports_conn, get_macro_series_observations_conn,
-    get_prediction_snapshots_for_links_conn, insert_prediction_snapshot_tx,
+    get_prediction_snapshots_for_links_conn, insert_prediction_snapshot_with_depth_tx,
     list_all_active_market_titles_conn, list_event_links_conn, upsert_cftc_cot_reports_tx,
-    upsert_event_link_conn, upsert_macro_series_observations_tx,
+    upsert_event_link_with_basis_conn, upsert_macro_series_observations_tx,
 };
 pub(crate) use snapshots::{
     get_all_latest_two_snapshots_conn, get_latest_snapshot_conn, get_previous_snapshot_conn,

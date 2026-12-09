@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::db::Db;
 use crate::error::Result;
 
-use super::{InsiderSyncMetaRecord, InsiderTxRecord};
+use super::{Form4TxClass, InsiderSyncMetaRecord, InsiderTxRecord};
 
 pub(crate) fn replace_insider_transactions_for_symbol_tx(
     tx: &Transaction<'_>,
@@ -30,12 +30,12 @@ pub(crate) fn replace_insider_transactions_for_symbol_tx(
         r"
         INSERT INTO insider_transactions
             (accession_no, line_idx, symbol, filing_date, trade_date, insider_name, insider_title,
-             tx_code, shares, price, usd_value, is_10b5_1,
-             is_corporate_insider, is_ten_pct_owner, ownership_type, nature_of_ownership,
+             tx_code, shares, price, usd_value, is_10b5_1, aff_10b5_1,
+             is_corporate_insider, is_officer, is_ten_pct_owner, ownership_type, nature_of_ownership,
              post_tx_shares, rpt_owner_cik, is_amendment,
-             pre_tx_shares, is_plan_flagged, is_footnote_10b5_1, is_tax_withholding)
+             pre_tx_shares, is_plan_flagged, is_footnote_10b5_1, is_tax_withholding, tx_class)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
-                ?20, ?21, ?22, ?23)
+                ?20, ?21, ?22, ?23, ?24, ?25, ?26)
         ON CONFLICT(symbol, accession_no, line_idx) DO UPDATE SET
             filing_date = excluded.filing_date,
             trade_date = excluded.trade_date,
@@ -46,7 +46,9 @@ pub(crate) fn replace_insider_transactions_for_symbol_tx(
             price = excluded.price,
             usd_value = excluded.usd_value,
             is_10b5_1 = excluded.is_10b5_1,
+            aff_10b5_1 = excluded.aff_10b5_1,
             is_corporate_insider = excluded.is_corporate_insider,
+            is_officer = excluded.is_officer,
             is_ten_pct_owner = excluded.is_ten_pct_owner,
             ownership_type = excluded.ownership_type,
             nature_of_ownership = excluded.nature_of_ownership,
@@ -56,10 +58,12 @@ pub(crate) fn replace_insider_transactions_for_symbol_tx(
             pre_tx_shares = excluded.pre_tx_shares,
             is_plan_flagged = excluded.is_plan_flagged,
             is_footnote_10b5_1 = excluded.is_footnote_10b5_1,
-            is_tax_withholding = excluded.is_tax_withholding
+            is_tax_withholding = excluded.is_tax_withholding,
+            tx_class = excluded.tx_class
         ",
     )?;
     for row in txs {
+        let tx_class = row.effective_tx_class();
         stmt.execute(params![
             row.accession_no,
             row.line_idx,
@@ -73,7 +77,9 @@ pub(crate) fn replace_insider_transactions_for_symbol_tx(
             row.price,
             row.usd_value,
             i64::from(row.is_10b5_1),
+            row.aff_10b5_1.map(i64::from),
             i64::from(row.is_corporate_insider),
+            i64::from(row.is_officer),
             i64::from(row.is_ten_pct_owner),
             row.ownership_type,
             row.nature_of_ownership,
@@ -84,6 +90,7 @@ pub(crate) fn replace_insider_transactions_for_symbol_tx(
             i64::from(row.is_plan_flagged),
             i64::from(row.is_footnote_10b5_1),
             i64::from(row.is_tax_withholding),
+            tx_class.as_str(),
         ])?;
     }
     Ok(())
@@ -97,10 +104,10 @@ pub(crate) fn get_insider_transactions_conn(
     let mut stmt = conn.prepare_cached(
         r"
         SELECT accession_no, line_idx, symbol, filing_date, trade_date, insider_name,
-               insider_title, tx_code, shares, price, usd_value, is_10b5_1,
-               is_corporate_insider, is_ten_pct_owner, ownership_type, nature_of_ownership,
+               insider_title, tx_code, shares, price, usd_value, is_10b5_1, aff_10b5_1,
+               is_corporate_insider, is_officer, is_ten_pct_owner, ownership_type, nature_of_ownership,
                post_tx_shares, rpt_owner_cik, is_amendment,
-               pre_tx_shares, is_plan_flagged, is_footnote_10b5_1, is_tax_withholding
+               pre_tx_shares, is_plan_flagged, is_footnote_10b5_1, is_tax_withholding, tx_class
         FROM insider_transactions
         WHERE symbol = ?1 AND trade_date >= ?2
         ORDER BY trade_date DESC, usd_value DESC
@@ -108,6 +115,15 @@ pub(crate) fn get_insider_transactions_conn(
     )?;
     let rows = stmt
         .query_map(params![symbol, since_date], |r| {
+            let aff_raw: Option<i64> = r.get(12)?;
+            let tx_class_raw: String = r.get(25)?;
+            let tx_class = Form4TxClass::from_db_str(&tx_class_raw).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    25,
+                    rusqlite::types::Type::Text,
+                    format!("unknown insider_transactions.tx_class '{tx_class_raw}'").into(),
+                )
+            })?;
             Ok(InsiderTxRecord {
                 accession_no: r.get(0)?,
                 line_idx: r.get(1)?,
@@ -121,17 +137,20 @@ pub(crate) fn get_insider_transactions_conn(
                 price: r.get(9)?,
                 usd_value: r.get(10)?,
                 is_10b5_1: r.get::<_, i64>(11)? != 0,
-                is_corporate_insider: r.get::<_, i64>(12)? != 0,
-                is_ten_pct_owner: r.get::<_, i64>(13)? != 0,
-                ownership_type: r.get(14)?,
-                nature_of_ownership: r.get(15)?,
-                post_tx_shares: r.get(16)?,
-                rpt_owner_cik: r.get(17)?,
-                is_amendment: r.get::<_, i64>(18)? != 0,
-                pre_tx_shares: r.get(19)?,
-                is_plan_flagged: r.get::<_, i64>(20)? != 0,
-                is_footnote_10b5_1: r.get::<_, i64>(21)? != 0,
-                is_tax_withholding: r.get::<_, i64>(22)? != 0,
+                aff_10b5_1: aff_raw.map(|v| v != 0),
+                is_corporate_insider: r.get::<_, i64>(13)? != 0,
+                is_officer: r.get::<_, i64>(14)? != 0,
+                is_ten_pct_owner: r.get::<_, i64>(15)? != 0,
+                ownership_type: r.get(16)?,
+                nature_of_ownership: r.get(17)?,
+                post_tx_shares: r.get(18)?,
+                rpt_owner_cik: r.get(19)?,
+                is_amendment: r.get::<_, i64>(20)? != 0,
+                pre_tx_shares: r.get(21)?,
+                is_plan_flagged: r.get::<_, i64>(22)? != 0,
+                is_footnote_10b5_1: r.get::<_, i64>(23)? != 0,
+                is_tax_withholding: r.get::<_, i64>(24)? != 0,
+                tx_class,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

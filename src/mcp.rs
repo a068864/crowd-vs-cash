@@ -71,6 +71,9 @@ pub(crate) struct LinkMarketArgs {
     /// Directional relation of a YES outcome to the ticker: bullish, bearish, or macro
     #[serde(default = "default_relation")]
     pub relation: String,
+    /// Causal coupling basis: direct_settlement, macro_proxy (default), or narrative_only
+    #[serde(default)]
+    pub link_basis: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -258,15 +261,28 @@ impl CvcMcpServer {
 
     #[tool(
         name = "link_prediction_market",
-        description = "Bind a Polymarket or Kalshi contract to a tracked ticker by contract_id (venue and title are resolved automatically) and capture an initial probability snapshot."
+        description = "Bind a Polymarket or Kalshi contract to a tracked ticker by contract_id (venue and title are resolved automatically) with a causal LinkBasis (direct_settlement, macro_proxy, narrative_only) and capture an initial probability snapshot."
     )]
     async fn link_prediction_market(
         &self,
         Parameters(args): Parameters<LinkMarketArgs>,
     ) -> Result<String, String> {
+        let basis = match args.link_basis.as_deref() {
+            Some(raw) => crate::db::repo::LinkBasis::parse_cli(raw).ok_or_else(|| {
+                format!(
+                    "unsupported link_basis '{raw}'; expected direct_settlement, macro_proxy, or narrative_only"
+                )
+            })?,
+            None => crate::db::repo::LinkBasis::MacroProxy,
+        };
         let (link, snapshot, source_errors) = self
             .service
-            .link_prediction_market(&args.symbol, &args.contract_id, &args.relation)
+            .link_prediction_market_with_basis(
+                &args.symbol,
+                &args.contract_id,
+                &args.relation,
+                basis,
+            )
             .await
             .map_err(|e| e.to_string())?;
         serde_json::to_string(&serde_json::json!({
@@ -548,6 +564,7 @@ mod tests {
                 symbol: "NVDA".into(),
                 contract_id: "bad id!".into(),
                 relation: "bullish".into(),
+                link_basis: None,
             }))
             .await
             .unwrap_err();
@@ -558,6 +575,7 @@ mod tests {
                 symbol: "NVDA".into(),
                 contract_id: "KX1".into(),
                 relation: "neutral".into(),
+                link_basis: None,
             }))
             .await
             .unwrap_err();

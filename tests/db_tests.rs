@@ -50,6 +50,7 @@ async fn fresh_database_matches_squashed_initial_schema() {
             "prediction_snapshots",
             "raw_http_cache",
             "retail_chatter_daily",
+            "sec_acute_events",
             "sec_xbrl_quarters",
             "source_sync_health",
             "text_evidence",
@@ -86,6 +87,7 @@ async fn fresh_database_matches_squashed_initial_schema() {
             "idx_pred_link_time",
             "idx_raw_http_cache_expires",
             "idx_retail_chatter_source_date",
+            "idx_sec_acute_events_symbol_date",
         ]
     );
 
@@ -347,6 +349,7 @@ async fn filing_text_diffs_upsert_overwrites_on_pk_and_cascade_deletes() {
         extraction_confidence: "full".into(),
         provenance_json: "{}".into(),
         updated_at: Utc::now().timestamp(),
+        ..Default::default()
     };
 
     db.upsert_filing_text_diffs(&[row("0001", 3)])
@@ -1173,6 +1176,7 @@ async fn audit_dual_class_tickers_keep_independent_insider_transactions() {
         is_plan_flagged: true,
         is_footnote_10b5_1: true,
         is_tax_withholding: false,
+        ..Default::default()
     };
 
     db.replace_insider_transactions_for_symbol("GOOG", "2026-09-01", &[make_tx("GOOG")])
@@ -1196,4 +1200,184 @@ async fn audit_dual_class_tickers_keep_independent_insider_transactions() {
         "syncing GOOGL must not steal GOOG's Form 4 rows"
     );
     assert_eq!(googl_rows.len(), 1);
+}
+
+#[tokio::test]
+async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() {
+    use crowd_vs_cash::db::repo::{Form4TxClass, LinkBasis};
+
+    let uniq = format!(
+        "cvc_mig_0001_to_0002_{}_{}.db",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let db_path = std::env::temp_dir().join(&uniq);
+    let _ = std::fs::remove_file(&db_path);
+
+    // 1. Seed a genuine v1 (0001_initial.sql) SQLite database with legacy rows.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+            .unwrap();
+        let ver: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 1);
+
+        conn.execute(
+            "INSERT INTO tickers (symbol, name, cik, added_at) VALUES ('AAPL', 'Apple Inc', '0000320193', 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO insider_transactions (accession_no, line_idx, symbol, filing_date, trade_date, insider_name, insider_title, tx_code, shares, price, usd_value, is_10b5_1)
+             VALUES
+             ('acc-1', 0, 'AAPL', '2026-10-01', '2026-09-30', 'TIM COOK', 'CEO', 'S', 1000.0, 200.0, 200000.0, 1),
+             ('acc-2', 0, 'AAPL', '2026-10-02', '2026-10-01', 'TIM COOK', 'CEO', 'F', 500.0, 200.0, 100000.0, 0),
+             ('acc-3', 0, 'AAPL', '2026-10-03', '2026-10-02', 'ART LEVINSON', 'Director', 'P', 250.0, 200.0, 50000.0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ticker_event_links (symbol, venue, external_id, title, relation, active)
+             VALUES ('AAPL', 'kalshi', 'KXAAPL', 'Apple test', 'bullish', 1)",
+            [],
+        )
+        .unwrap();
+        let link_id: i64 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO prediction_snapshots (link_id, captured_at, yes_prob, volume_usd, spread)
+             VALUES (?1, 1000, 0.55, 25000.0, 0.02)",
+            rusqlite::params![link_id],
+        )
+        .unwrap();
+    }
+
+    // 2. Open through Db::open -> runs 0002 migration automatically.
+    let db = Db::open(&db_path).await.unwrap();
+
+    let (ver, txs, link) = db
+        .with_conn(|conn| {
+            let ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            let mut stmt = conn.prepare(
+                "SELECT tx_code, tx_class FROM insider_transactions WHERE symbol = 'AAPL' ORDER BY accession_no ASC",
+            )?;
+            let txs: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let link_basis: String = conn.query_row(
+                "SELECT link_basis FROM ticker_event_links WHERE external_id = 'KXAAPL'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((ver, txs, link_basis))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(ver, 2);
+    assert_eq!(
+        txs,
+        vec![
+            (
+                "S".to_string(),
+                Form4TxClass::Planned10b51Sell.as_str().to_string()
+            ),
+            (
+                "F".to_string(),
+                Form4TxClass::TaxWithholding.as_str().to_string()
+            ),
+            (
+                "P".to_string(),
+                Form4TxClass::DiscretionaryOpenMarketBuy
+                    .as_str()
+                    .to_string()
+            ),
+        ]
+    );
+    assert_eq!(link, LinkBasis::MacroProxy.as_str());
+
+    // 3. Verify SQLite CHECK constraints reject invalid enum strings.
+    let check_errs = db
+        .with_conn(|conn| {
+            let bad_tx = conn.execute(
+                "INSERT INTO insider_transactions (accession_no, line_idx, symbol, filing_date, trade_date, insider_name, insider_title, tx_code, tx_class, shares, price, usd_value, is_10b5_1)
+                 VALUES ('bad-tx', 0, 'AAPL', '2026-10-05', '2026-10-04', 'X', 'CEO', 'P', 'bogus_class', 1.0, 1.0, 1.0, 0)",
+                [],
+            );
+            let bad_ev = conn.execute(
+                "INSERT INTO sec_acute_events (symbol, accession_no, event_kind, form, filing_date, updated_at)
+                 VALUES ('AAPL', 'bad-ev', 'bogus_kind', '8-K', '2026-10-05', 1000)",
+                [],
+            );
+            let bad_basis = conn.execute(
+                "INSERT INTO ticker_event_links (symbol, venue, external_id, title, relation, link_basis, active)
+                 VALUES ('AAPL', 'kalshi', 'KXBAD', 'Bad', 'bullish', 'bogus_basis', 1)",
+                [],
+            );
+            Ok((
+                bad_tx.unwrap_err().to_string(),
+                bad_ev.unwrap_err().to_string(),
+                bad_basis.unwrap_err().to_string(),
+            ))
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        check_errs.0.contains("CHECK constraint failed"),
+        "CHECK constraint must reject invalid tx_class: {}",
+        check_errs.0
+    );
+    assert!(
+        check_errs.1.contains("CHECK constraint failed"),
+        "CHECK constraint must reject invalid event_kind: {}",
+        check_errs.1
+    );
+    assert!(
+        check_errs.2.contains("CHECK constraint failed"),
+        "CHECK constraint must reject invalid link_basis: {}",
+        check_errs.2
+    );
+
+    // 4. Verify older 8-K Item 4.02 survives 30 newer Form 144 notices in 90d window (LIMIT 200).
+    let mut bulk = Vec::new();
+    bulk.push(crowd_vs_cash::db::repo::SecAcuteEventRecord {
+        symbol: "AAPL".into(),
+        accession_no: "0001-26-000001".into(),
+        event_kind: crowd_vs_cash::db::repo::SecAcuteEventKind::Item402NonRelianceRestatement,
+        form: "8-K".into(),
+        item_code: Some("4.02".into()),
+        filing_date: "2026-10-10".into(),
+        acceptance_datetime: None,
+        updated_at: 1000,
+    });
+    for i in 1..=30 {
+        bulk.push(crowd_vs_cash::db::repo::SecAcuteEventRecord {
+            symbol: "AAPL".into(),
+            accession_no: format!("0001-26-100{i:03}"),
+            event_kind: crowd_vs_cash::db::repo::SecAcuteEventKind::Form144PlannedSale,
+            form: "144".into(),
+            item_code: None,
+            filing_date: "2026-11-20".into(),
+            acceptance_datetime: None,
+            updated_at: 2000,
+        });
+    }
+    db.upsert_sec_acute_events(&bulk).await.unwrap();
+    let fetched = db
+        .list_sec_acute_events("AAPL", "2026-09-01", 200)
+        .await
+        .unwrap();
+    assert_eq!(fetched.len(), 31);
+    assert!(
+        fetched.iter().any(|e| {
+            e.event_kind
+                == crowd_vs_cash::db::repo::SecAcuteEventKind::Item402NonRelianceRestatement
+        }),
+        "older 8-K 4.02 shock must not be evicted by newer Form 144 notices"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_file(&db_path);
 }

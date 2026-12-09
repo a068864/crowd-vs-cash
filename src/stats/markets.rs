@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::db::repo::LinkBasis;
 use crate::sources::polymarket::PredictionMarketCandidate;
 
 use super::{
@@ -47,6 +48,22 @@ pub struct LinkedMarketStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Current bid-ask spread (percentage points).")]
     pub spread_pp: Option<f64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Causal coupling basis between the ticker and this prediction contract ('direct_settlement', 'macro_proxy', or 'narrative_only')."
+    )]
+    pub link_basis: LinkBasis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Reported venue liquidity / orderbook depth in USD, when available.")]
+    pub liquidity_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Reported open interest in USD (notional), when available.")]
+    pub open_interest_usd: Option<f64>,
+    #[serde(default)]
+    #[schemars(
+        description = "True when this contract is NarrativeOnly or below the $10,000 liquidity / 10pp spread floor (excluded from primary scan flags)."
+    )]
+    pub thin_or_context_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(description = "ISO-8601 UTC timestamp when this market quote was captured.")]
     pub as_of_utc: Option<String>,
@@ -107,12 +124,12 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
 
     let max_abs_delta_7d_pp = markets
         .iter()
-        .filter(|m| is_liquid_quote(m))
+        .filter(|m| is_primary_signal_eligible(m))
         .filter_map(|m| m.delta_7d_pp.filter(|v| v.is_finite()).map(f64::abs))
         .max_by(f64::total_cmp)
         .map(round2);
 
-    let has_liquid_quote = markets.iter().any(is_liquid_quote);
+    let has_liquid_quote = markets.iter().any(is_primary_signal_eligible);
 
     let (status, reason) = if has_liquid_quote {
         (MetricStatus::Ok, None)
@@ -120,7 +137,7 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
         (
             MetricStatus::Thin,
             Some(
-                "linked contracts have thin/unknown liquidity or spread, or missing quotes"
+                "linked contracts are narrative-only or have thin/unknown liquidity (<$10k) or spread (>10pp) (context only)"
                     .to_string(),
             ),
         )
@@ -129,6 +146,7 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
     let rows = markets
         .iter()
         .map(|m| {
+            let thin = m.thin_or_context_only || !is_primary_signal_eligible(m);
             vec![
                 json!(m.venue),
                 json!(m.external_id),
@@ -140,6 +158,10 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
                 json!(m.delta_14d_pp),
                 json!(m.volume_usd),
                 json!(m.spread_pp),
+                json!(m.link_basis.as_str()),
+                json!(m.liquidity_usd),
+                json!(m.open_interest_usd),
+                json!(thin),
                 json!(m.url),
             ]
         })
@@ -163,6 +185,10 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
                 "delta_14d_pp",
                 "volume_usd",
                 "spread_pp",
+                "link_basis",
+                "liquidity_usd",
+                "open_interest_usd",
+                "thin_or_context_only",
                 "url",
             ],
             rows,
@@ -170,13 +196,28 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
     }
 }
 
-fn is_liquid_quote(m: &LinkedMarketStats) -> bool {
+#[must_use]
+pub fn effective_liquidity_usd(m: &LinkedMarketStats) -> Option<f64> {
+    [m.liquidity_usd, m.open_interest_usd, m.volume_usd]
+        .into_iter()
+        .flatten()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .max_by(f64::total_cmp)
+}
+
+#[must_use]
+pub fn passes_liquidity_gate(m: &LinkedMarketStats) -> bool {
     m.yes_prob_pct
         .is_some_and(|p| p.is_finite() && (0.0..=100.0).contains(&p))
-        && m.volume_usd
+        && effective_liquidity_usd(m)
             .is_some_and(|v| v.is_finite() && v >= PREDICTION_MIN_LIQUIDITY_USD)
         && m.spread_pp
             .is_some_and(|s| s.is_finite() && (0.0..=PREDICTION_MAX_SPREAD_PP).contains(&s))
+}
+
+#[must_use]
+pub fn is_primary_signal_eligible(m: &LinkedMarketStats) -> bool {
+    m.link_basis != LinkBasis::NarrativeOnly && passes_liquidity_gate(m)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

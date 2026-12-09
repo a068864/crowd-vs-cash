@@ -61,6 +61,7 @@ async fn persist_helpers_and_cached_sync_write_domain_tables() {
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         }],
         sync_meta: InsiderSyncMetaRecord {
             symbol: "ACME".into(),
@@ -77,6 +78,7 @@ async fn persist_helpers_and_cached_sync_write_domain_tables() {
             title_or_text: "8-K [2.02]: Beat estimates".into(),
             url: Some("https://www.sec.gov/8k.htm".into()),
         }],
+        acute_events: Vec::new(),
     };
     svc.persist_form4_data("ACME", form4).await.unwrap();
     assert_eq!(
@@ -98,6 +100,7 @@ async fn persist_helpers_and_cached_sync_write_domain_tables() {
                 updated_at: now,
             },
             material_filings: Vec::new(),
+            acute_events: Vec::new(),
             sic_code: None,
         },
     )

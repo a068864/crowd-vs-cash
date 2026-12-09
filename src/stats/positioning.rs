@@ -5,7 +5,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::db::repo::{CftcCotRecord, DailyMetricRow, InsiderSyncMetaRecord, InsiderTxRecord};
+use crate::db::repo::{
+    CftcCotRecord, DailyMetricRow, Form4TxClass, InsiderSyncMetaRecord, InsiderTxRecord,
+};
 
 use super::{
     CFTC_MIN_SAMPLE_WEEKS, COT_SPLIT_MIN_DIV_PP, CompactTable, FINRA_MIN_SAMPLE_DAYS,
@@ -70,6 +72,124 @@ pub struct FinraShortStats {
         description = "90-day empirical percentile band of trailing 10-day short volume share."
     )]
     pub percentile_band: Option<PercentileBand>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(description = "Corporate governance role tier for Form 4 insider conviction weighting.")]
+pub enum InsiderRoleTier {
+    CSuite,
+    Officer,
+    Director,
+    TenPctOwner,
+    #[default]
+    Other,
+}
+
+impl InsiderRoleTier {
+    #[must_use]
+    pub const fn weight(self) -> f64 {
+        match self {
+            Self::CSuite => 3.0,
+            Self::Officer => 2.0,
+            Self::Director => 1.0,
+            Self::TenPctOwner | Self::Other => 0.5,
+        }
+    }
+}
+
+#[must_use]
+pub fn classify_insider_role(
+    is_officer: bool,
+    is_corporate_insider: bool,
+    is_ten_pct_owner: bool,
+    title: &str,
+) -> InsiderRoleTier {
+    let low = title.trim().to_ascii_lowercase();
+    let is_c_suite = [
+        "chief executive",
+        "ceo",
+        "chief financial",
+        "cfo",
+        "chief operating",
+        "coo",
+        "general counsel",
+        "chief legal",
+        "chief accounting",
+        "chief investment",
+        "chairman",
+    ]
+    .iter()
+    .any(|tok| low.contains(tok))
+        || (low.contains("president")
+            && (!low.contains("vice president")
+                || low.contains("president and")
+                || low.contains("president &")));
+
+    if is_c_suite {
+        InsiderRoleTier::CSuite
+    } else if is_officer
+        || [
+            "officer",
+            "vice president",
+            "svp",
+            "evp",
+            "treasurer",
+            "controller",
+            "secretary",
+            "head of",
+        ]
+        .iter()
+        .any(|tok| low.contains(tok))
+    {
+        InsiderRoleTier::Officer
+    } else if is_corporate_insider {
+        InsiderRoleTier::Director
+    } else if is_ten_pct_owner {
+        InsiderRoleTier::TenPctOwner
+    } else {
+        InsiderRoleTier::Other
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Rolling 30-calendar-day discretionary open-market insider cluster buying summary."
+)]
+pub struct DiscretionaryClusterBuy30d {
+    #[schemars(
+        description = "Count of distinct corporate insiders executing DiscretionaryOpenMarketBuy within the 30-day window."
+    )]
+    pub distinct_insiders: usize,
+    #[schemars(description = "Count of distinct C-suite insiders in the 30-day buy window.")]
+    pub c_suite_insiders: usize,
+    #[schemars(
+        description = "Count of distinct non-C-suite officer insiders in the 30-day buy window."
+    )]
+    pub officer_insiders: usize,
+    #[schemars(
+        description = "Number of discretionary open-market buy transactions in the 30-day window."
+    )]
+    pub tx_count: usize,
+    #[schemars(
+        description = "Aggregate dollar value of discretionary buys in the 30-day window (USD)."
+    )]
+    pub total_usd: f64,
+    #[schemars(
+        description = "Role-weighted dollar value (C-suite 3x, officer 2x, director 1x) in the 30-day window (USD)."
+    )]
+    pub role_weighted_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Median post-trade ownership stake increase (%) across buys with valid pre-trade holdings."
+    )]
+    pub median_stake_increase_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "ISO start date (YYYY-MM-DD) of the 30-day window.")]
+    pub window_start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "ISO end date (YYYY-MM-DD) of the 30-day window.")]
+    pub window_end: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -204,6 +324,21 @@ pub struct InsiderStats {
     #[serde(default)]
     #[schemars(description = "Discretionary insider activity regime classification.")]
     pub signal_regime: InsiderRegime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Rolling 30-day discretionary open-market cluster buy summary (distinct insiders, USD, role-weighted USD, median stake % increase)."
+    )]
+    pub discretionary_cluster_buy_30d: Option<DiscretionaryClusterBuy30d>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Role-weighted 90-day discretionary open-market buy value (C-suite 3x, officer 2x, director 1x)."
+    )]
+    pub discretionary_buy_role_weighted_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "30-day conviction-weighted net insider flow (discretionary buys +1.0x, discretionary sells -1.0x, 10b5-1 sells discounted to -0.25x, Code F tax withholding 0x)."
+    )]
+    pub discretionary_net_30d_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -498,6 +633,9 @@ pub fn compute_insider_stats(
             notable_rows: None,
             other_sells_tone: Some(SignalTone::Muted),
             signal_regime: InsiderRegime::Quiet,
+            discretionary_cluster_buy_30d: None,
+            discretionary_buy_role_weighted_usd: None,
+            discretionary_net_30d_usd: None,
         };
     }
 
@@ -523,10 +661,14 @@ pub fn compute_insider_stats(
         let mut owners: HashSet<String> = HashSet::new();
         for t in &ten_pct_only_txs {
             owners.insert(t.insider_name.trim().to_uppercase());
-            if t.tx_code == "P" {
-                buys_usd += t.usd_value;
-            } else if t.tx_code == "S" {
-                sells_usd += t.usd_value;
+            match t.effective_tx_class() {
+                Form4TxClass::DiscretionaryOpenMarketBuy | Form4TxClass::PlannedOpenMarketBuy => {
+                    buys_usd += t.usd_value;
+                }
+                Form4TxClass::DiscretionaryOpenMarketSell | Form4TxClass::Planned10b51Sell => {
+                    sells_usd += t.usd_value;
+                }
+                Form4TxClass::TaxWithholding | Form4TxClass::DerivativeOrGrantMechanic => {}
             }
         }
         Some(TenPctOwnerSummary {
@@ -545,24 +687,37 @@ pub fn compute_insider_stats(
     let mut corp_open_market: Vec<&InsiderTxRecord> = Vec::new();
 
     for &t in &corp_txs {
-        if matches!(t.tx_code.as_str(), "M" | "C" | "A" | "G" | "I") {
-            exercise_noise_sum += t.usd_value;
-        }
-        if t.tx_code == "F" || t.is_tax_withholding {
-            tax_noise_sum += t.usd_value;
-        }
-        if matches!(t.tx_code.as_str(), "P" | "S")
-            && !t.is_tax_withholding
-            && t.usd_value.is_finite()
-        {
-            corp_open_market.push(t);
-        }
-        match (t.tx_code.as_str(), t.is_10b5_1, t.is_tax_withholding) {
-            ("P", false, _) => disc_buys.push(t),
-            ("P", true, _) => plan_buys.push(t),
-            ("S", true, false) => plan_sells.push(t),
-            ("S", false, false) => other_sells.push(t),
-            _ => {}
+        match t.effective_tx_class() {
+            Form4TxClass::DiscretionaryOpenMarketBuy => {
+                if t.usd_value.is_finite() {
+                    corp_open_market.push(t);
+                }
+                disc_buys.push(t);
+            }
+            Form4TxClass::PlannedOpenMarketBuy => {
+                if t.usd_value.is_finite() {
+                    corp_open_market.push(t);
+                }
+                plan_buys.push(t);
+            }
+            Form4TxClass::Planned10b51Sell => {
+                if t.usd_value.is_finite() {
+                    corp_open_market.push(t);
+                }
+                plan_sells.push(t);
+            }
+            Form4TxClass::DiscretionaryOpenMarketSell => {
+                if t.usd_value.is_finite() {
+                    corp_open_market.push(t);
+                }
+                other_sells.push(t);
+            }
+            Form4TxClass::TaxWithholding => {
+                tax_noise_sum += t.usd_value;
+            }
+            Form4TxClass::DerivativeOrGrantMechanic => {
+                exercise_noise_sum += t.usd_value;
+            }
         }
     }
 
@@ -660,10 +815,30 @@ pub fn compute_insider_stats(
         None
     };
     let net_30d_window_end = latest_trade_date.map(|d| d.format("%Y-%m-%d").to_string());
-    let net_30d_usd = if has_cik {
-        let net = latest_trade_date
+    let discretionary_cluster_buy_30d = compute_discretionary_cluster_buy_30d(&disc_buys);
+    let discretionary_buy_role_weighted_usd = if disc_buys.is_empty() {
+        None
+    } else {
+        Some(round2(
+            disc_buys
+                .iter()
+                .map(|t| {
+                    let role = classify_insider_role(
+                        t.is_officer,
+                        t.is_corporate_insider,
+                        t.is_ten_pct_owner,
+                        &t.insider_title,
+                    );
+                    t.usd_value * role.weight()
+                })
+                .sum(),
+        ))
+    };
+
+    let (net_30d_usd, discretionary_net_30d_usd) = if has_cik {
+        let (net, disc_net) = latest_trade_date
             // zero-fill: reachable only when no corporate open-market P/S trade exists in 90d
-            .map_or(0.0, |latest| {
+            .map_or((0.0, 0.0), |latest| {
                 let start = latest - chrono::Duration::days(29);
                 corp_open_market
                     .iter()
@@ -671,16 +846,27 @@ pub fn compute_insider_stats(
                         NaiveDate::parse_from_str(&tx.trade_date, "%Y-%m-%d")
                             .is_ok_and(|date| date >= start && date <= latest)
                     })
-                    .map(|tx| match tx.tx_code.as_str() {
-                        "P" => tx.usd_value,
-                        "S" => -tx.usd_value,
-                        _ => 0.0,
+                    .fold((0.0, 0.0), |(net_acc, disc_acc), tx| {
+                        let (raw, weighted) = match tx.effective_tx_class() {
+                            Form4TxClass::DiscretionaryOpenMarketBuy => {
+                                (tx.usd_value, tx.usd_value)
+                            }
+                            Form4TxClass::PlannedOpenMarketBuy => {
+                                (tx.usd_value, 0.5 * tx.usd_value)
+                            }
+                            Form4TxClass::DiscretionaryOpenMarketSell => {
+                                (-tx.usd_value, -tx.usd_value)
+                            }
+                            Form4TxClass::Planned10b51Sell => (-tx.usd_value, -0.25 * tx.usd_value),
+                            Form4TxClass::TaxWithholding
+                            | Form4TxClass::DerivativeOrGrantMechanic => (0.0, 0.0),
+                        };
+                        (net_acc + raw, disc_acc + weighted)
                     })
-                    .sum::<f64>()
             });
-        Some(round2(net))
+        (Some(round2(net)), Some(round2(disc_net)))
     } else {
-        None
+        (None, None)
     };
 
     let (status, reason, confidence_flag) = if corp_open_market.is_empty()
@@ -759,7 +945,111 @@ pub fn compute_insider_stats(
         notable_rows,
         other_sells_tone: Some(other_sells_tone),
         signal_regime,
+        discretionary_cluster_buy_30d,
+        discretionary_buy_role_weighted_usd,
+        discretionary_net_30d_usd,
     }
+}
+
+fn compute_discretionary_cluster_buy_30d(
+    disc_buys: &[&InsiderTxRecord],
+) -> Option<DiscretionaryClusterBuy30d> {
+    let mut dated: Vec<(NaiveDate, &InsiderTxRecord)> = disc_buys
+        .iter()
+        .filter_map(|&t| {
+            NaiveDate::parse_from_str(t.trade_date.trim(), "%Y-%m-%d")
+                .ok()
+                .map(|d| (d, t))
+        })
+        .collect();
+    if dated.is_empty() {
+        return None;
+    }
+    dated.sort_by_key(|(d, _)| *d);
+
+    let mut distinct_dates: Vec<NaiveDate> = dated.iter().map(|(d, _)| *d).collect();
+    distinct_dates.dedup();
+
+    let mut best: Option<DiscretionaryClusterBuy30d> = None;
+    for end_date in distinct_dates {
+        let start_date = end_date - chrono::Duration::days(29);
+        let mut insiders: HashSet<String> = HashSet::new();
+        let mut c_suite: HashSet<String> = HashSet::new();
+        let mut officers: HashSet<String> = HashSet::new();
+        let mut tx_count = 0usize;
+        let mut total_usd = 0.0f64;
+        let mut role_weighted_usd = 0.0f64;
+        let mut stake_increases: Vec<f64> = Vec::new();
+
+        for (d, t) in &dated {
+            if *d < start_date || *d > end_date {
+                continue;
+            }
+            tx_count += 1;
+            total_usd += t.usd_value;
+            let key = t
+                .rpt_owner_cik
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || t.insider_name.trim().to_ascii_uppercase(),
+                    str::to_string,
+                );
+            insiders.insert(key.clone());
+            let role = classify_insider_role(
+                t.is_officer,
+                t.is_corporate_insider,
+                t.is_ten_pct_owner,
+                &t.insider_title,
+            );
+            role_weighted_usd += t.usd_value * role.weight();
+            match role {
+                InsiderRoleTier::CSuite => {
+                    c_suite.insert(key);
+                }
+                InsiderRoleTier::Officer => {
+                    officers.insert(key);
+                }
+                InsiderRoleTier::Director
+                | InsiderRoleTier::TenPctOwner
+                | InsiderRoleTier::Other => {}
+            }
+            if let Some(pct) = compute_stake_change_pct(t).filter(|p| p.is_finite() && *p >= 0.0) {
+                stake_increases.push(pct);
+            }
+        }
+
+        let cand = DiscretionaryClusterBuy30d {
+            distinct_insiders: insiders.len(),
+            c_suite_insiders: c_suite.len(),
+            officer_insiders: officers.len(),
+            tx_count,
+            total_usd: round2(total_usd),
+            role_weighted_usd: round2(role_weighted_usd),
+            median_stake_increase_pct: median(&stake_increases).map(round2),
+            window_start: Some(start_date.format("%Y-%m-%d").to_string()),
+            window_end: Some(end_date.format("%Y-%m-%d").to_string()),
+        };
+        let replace = match &best {
+            None => true,
+            Some(prev) => {
+                (
+                    cand.distinct_insiders,
+                    cand.role_weighted_usd.round() as i64,
+                    cand.window_end.as_deref(),
+                ) > (
+                    prev.distinct_insiders,
+                    prev.role_weighted_usd.round() as i64,
+                    prev.window_end.as_deref(),
+                )
+            }
+        };
+        if replace {
+            best = Some(cand);
+        }
+    }
+    best
 }
 
 fn summarize_exercise_financed_sells(corp_txs: &[&InsiderTxRecord]) -> f64 {
@@ -776,7 +1066,10 @@ fn summarize_exercise_financed_sells(corp_txs: &[&InsiderTxRecord]) -> f64 {
         return 0.0;
     }
     let mut total = 0.0;
-    for t in corp_txs.iter().filter(|t| t.tx_code == "S" && !t.is_10b5_1) {
+    for t in corp_txs
+        .iter()
+        .filter(|t| t.effective_tx_class() == Form4TxClass::DiscretionaryOpenMarketSell)
+    {
         let Ok(d) = NaiveDate::parse_from_str(t.trade_date.trim(), "%Y-%m-%d") else {
             continue;
         };
@@ -792,29 +1085,38 @@ fn summarize_exercise_financed_sells(corp_txs: &[&InsiderTxRecord]) -> f64 {
     total
 }
 
-fn compute_stake_change_pct(t: &InsiderTxRecord) -> Option<f64> {
-    let post = t.post_tx_shares?;
-    if !post.is_finite() || post < 0.0 || t.shares <= 0.0 {
+#[must_use]
+pub fn compute_stake_change_pct(t: &InsiderTxRecord) -> Option<f64> {
+    let post = t.post_tx_shares.filter(|v| v.is_finite() && *v >= 0.0)?;
+    if !t.shares.is_finite() || t.shares <= 0.0 {
         return None;
     }
-    if t.tx_code == "P" {
-        let pre = post - t.shares;
-        if pre > 1e-6 {
-            Some(round2((t.shares / pre) * 100.0))
-        } else if pre >= -1e-6 && post > 0.0 {
-            Some(100.0)
-        } else {
-            None
+    match t.effective_tx_class() {
+        Form4TxClass::DiscretionaryOpenMarketBuy | Form4TxClass::PlannedOpenMarketBuy => {
+            let pre = t
+                .pre_tx_shares
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(post - t.shares);
+            if pre >= 1.0 {
+                Some(round2((t.shares / pre) * 100.0))
+            } else if pre >= -1e-6 && post > 0.0 {
+                Some(100.0)
+            } else {
+                None
+            }
         }
-    } else if t.tx_code == "S" {
-        let pre = post + t.shares;
-        if pre > 1e-6 {
-            Some(round2(-(t.shares / pre) * 100.0))
-        } else {
-            None
+        Form4TxClass::DiscretionaryOpenMarketSell | Form4TxClass::Planned10b51Sell => {
+            let pre = t
+                .pre_tx_shares
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(post + t.shares);
+            if pre >= 1.0 {
+                Some(round2(-(t.shares / pre) * 100.0))
+            } else {
+                None
+            }
         }
-    } else {
-        None
+        Form4TxClass::TaxWithholding | Form4TxClass::DerivativeOrGrantMechanic => None,
     }
 }
 
@@ -861,9 +1163,29 @@ fn pick_notable_from_group<'a>(
     }
     let mut sorted: Vec<&'a InsiderTxRecord> = group.to_vec();
     sorted.sort_by(|a, b| {
-        b.usd_value
-            .partial_cmp(&a.usd_value)
+        let a_wt = a.usd_value
+            * classify_insider_role(
+                a.is_officer,
+                a.is_corporate_insider,
+                a.is_ten_pct_owner,
+                &a.insider_title,
+            )
+            .weight();
+        let b_wt = b.usd_value
+            * classify_insider_role(
+                b.is_officer,
+                b.is_corporate_insider,
+                b.is_ten_pct_owner,
+                &b.insider_title,
+            )
+            .weight();
+        b_wt.partial_cmp(&a_wt)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.usd_value
+                    .partial_cmp(&a.usd_value)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .then_with(|| b.trade_date.cmp(&a.trade_date))
             .then_with(|| a.accession_no.cmp(&b.accession_no))
             .then_with(|| a.line_idx.cmp(&b.line_idx))

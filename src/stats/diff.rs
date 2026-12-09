@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::service::TickerSnapshot;
+use crate::service::{FilingTextDiffSummary, TickerSnapshot};
 
 use super::MetricUnit;
 
@@ -132,6 +132,9 @@ pub struct SnapshotDiffReport {
     pub baseline_snapshot_date: Option<String>,
     /// Deterministic snapshot diff when both sides are available.
     pub diff: Option<SnapshotDiff>,
+    /// Prioritized thesis-drift filing diff highlights (10-K/10-Q/DEF 14A/8-K) for `cvc diff`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filing_text_highlights: Vec<FilingTextDiffSummary>,
 }
 
 #[must_use]

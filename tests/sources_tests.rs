@@ -3,15 +3,17 @@
 use std::collections::HashSet;
 
 use chrono::{Months, Utc};
-use crowd_vs_cash::db::repo::{AnalystRecommendationRecord, CftcCotRecord};
+use crowd_vs_cash::db::repo::{
+    AnalystRecommendationRecord, CftcCotRecord, Form4TxClass, SecAcuteEventKind,
+};
 use crowd_vs_cash::sources::{
     apewisdom, cftc, clean_snippet, edgar, finnhub, finra, fred, kalshi, normalize_headline_tokens,
     polymarket, social, wikipedia,
 };
 use crowd_vs_cash::stats::{
     EmpiricalFlagInputs, compute_analyst_rating_stats, compute_cftc_cot_stats,
-    compute_earnings_stats, compute_sec_fundamentals_stats, compute_valuation_stats,
-    evaluate_empirical_flags,
+    compute_earnings_stats, compute_insider_stats, compute_sec_fundamentals_stats,
+    compute_valuation_stats, evaluate_empirical_flags,
 };
 
 mod common;
@@ -1538,6 +1540,7 @@ fn form4_amendment_supersedes_share_count_correction_without_dropping_other_tran
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         }
     };
 
@@ -1595,6 +1598,7 @@ fn joint_indirect_dedup_keeps_distinct_insiders_reporting_identical_lines() {
         is_plan_flagged: false,
         is_footnote_10b5_1: false,
         is_tax_withholding: false,
+        ..Default::default()
     };
     // Two different co-trustees sell the same-size indirect line from an
     // identically-named trust on the same day: both lines must survive.
@@ -3072,4 +3076,363 @@ async fn audit_edgar_filing_text_diffs_paginates_overflow_files() {
             .any(|r| r.form == "8-K" && r.item_code == "2.02"),
         "overflow submission file already contained an 8-K with Item 2.02; must not emit false new-item event: {diffs:?}"
     );
+}
+
+#[test]
+fn form4_aff10b5_one_and_economic_intent_purification() {
+    let today = Utc::now().date_naive();
+    let trade_d = (today - chrono::Duration::days(5))
+        .format("%Y-%m-%d")
+        .to_string();
+    let file_d = (today - chrono::Duration::days(4))
+        .format("%Y-%m-%d")
+        .to_string();
+
+    // 1) <aff10b5One>1</aff10b5One>: Code F tax withholding (500 @ $50) + Code S 10b5-1 sale (200 @ $50)
+    let xml_plan_and_f = format!(
+        r#"<?xml version="1.0"?>
+<ownershipDocument>
+  <aff10b5One>1</aff10b5One>
+  <reportingOwner>
+    <reportingOwnerId><rptOwnerName>ALICE CEO</rptOwnerName></reportingOwnerId>
+    <reportingOwnerRelationship>
+      <isDirector>1</isDirector><isOfficer>1</isOfficer><officerTitle>Chief Executive Officer</officerTitle>
+    </reportingOwnerRelationship>
+  </reportingOwner>
+  <nonDerivativeTable>
+    <nonDerivativeTransaction>
+      <transactionDate><value>{trade_d}</value></transactionDate>
+      <transactionCoding><transactionCode>F</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>500</value></transactionShares>
+        <transactionPricePerShare><value>50</value></transactionPricePerShare>
+      </transactionAmounts>
+      <postTransactionAmounts>
+        <sharesOwnedFollowingTransaction><value>10000</value></sharesOwnedFollowingTransaction>
+      </postTransactionAmounts>
+    </nonDerivativeTransaction>
+    <nonDerivativeTransaction>
+      <transactionDate><value>{trade_d}</value></transactionDate>
+      <transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>200</value></transactionShares>
+        <transactionPricePerShare><value>50</value></transactionPricePerShare>
+      </transactionAmounts>
+      <postTransactionAmounts>
+        <sharesOwnedFollowingTransaction><value>9800</value></sharesOwnedFollowingTransaction>
+      </postTransactionAmounts>
+    </nonDerivativeTransaction>
+  </nonDerivativeTable>
+</ownershipDocument>"#
+    );
+
+    // 2) <aff10b5One>true</aff10b5One>: planned Code P open-market buy
+    let xml_planned_buy = format!(
+        r#"<?xml version="1.0"?>
+<ownershipDocument>
+  <aff10b5One>TRUE</aff10b5One>
+  <reportingOwner>
+    <reportingOwnerId><rptOwnerName>BOB VP</rptOwnerName></reportingOwnerId>
+    <reportingOwnerRelationship>
+      <isDirector>0</isDirector><isOfficer>1</isOfficer><officerTitle>VP Finance</officerTitle>
+    </reportingOwnerRelationship>
+  </reportingOwner>
+  <nonDerivativeTable>
+    <nonDerivativeTransaction>
+      <transactionDate><value>{trade_d}</value></transactionDate>
+      <transactionCoding><transactionCode>P</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>100</value></transactionShares>
+        <transactionPricePerShare><value>50</value></transactionPricePerShare>
+      </transactionAmounts>
+    </nonDerivativeTransaction>
+  </nonDerivativeTable>
+</ownershipDocument>"#
+    );
+
+    // 3) <aff10b5One>0</aff10b5One>: discretionary CFO Code P open-market buy (2000 on 10000 pre -> +20%)
+    let xml_cfo_buy = format!(
+        r#"<?xml version="1.0"?>
+<ownershipDocument>
+  <aff10b5One>0</aff10b5One>
+  <reportingOwner>
+    <reportingOwnerId><rptOwnerName>CAROL CFO</rptOwnerName></reportingOwnerId>
+    <reportingOwnerRelationship>
+      <isDirector>0</isDirector><isOfficer>1</isOfficer><officerTitle>Chief Financial Officer</officerTitle>
+    </reportingOwnerRelationship>
+  </reportingOwner>
+  <nonDerivativeTable>
+    <nonDerivativeTransaction>
+      <transactionDate><value>{trade_d}</value></transactionDate>
+      <transactionCoding><transactionCode>P</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>2000</value></transactionShares>
+        <transactionPricePerShare><value>50</value></transactionPricePerShare>
+      </transactionAmounts>
+      <postTransactionAmounts>
+        <sharesOwnedFollowingTransaction><value>12000</value></sharesOwnedFollowingTransaction>
+      </postTransactionAmounts>
+    </nonDerivativeTransaction>
+  </nonDerivativeTable>
+</ownershipDocument>"#
+    );
+
+    // 4) Missing <aff10b5One>: director Code P open-market buy (1000 on 10000 pre -> +10%)
+    let xml_missing_flag_buy = format!(
+        r#"<?xml version="1.0"?>
+<ownershipDocument>
+  <reportingOwner>
+    <reportingOwnerId><rptOwnerName>DAN DIRECTOR</rptOwnerName></reportingOwnerId>
+    <reportingOwnerRelationship>
+      <isDirector>1</isDirector><isOfficer>0</isOfficer>
+    </reportingOwnerRelationship>
+  </reportingOwner>
+  <nonDerivativeTable>
+    <nonDerivativeTransaction>
+      <transactionDate><value>{trade_d}</value></transactionDate>
+      <transactionCoding><transactionCode>P</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>1000</value></transactionShares>
+        <transactionPricePerShare><value>50</value></transactionPricePerShare>
+      </transactionAmounts>
+      <postTransactionAmounts>
+        <sharesOwnedFollowingTransaction><value>11000</value></sharesOwnedFollowingTransaction>
+      </postTransactionAmounts>
+    </nonDerivativeTransaction>
+  </nonDerivativeTable>
+</ownershipDocument>"#
+    );
+
+    let r1 = edgar::parse_form4_xml(&xml_plan_and_f, "0001-26-000001", "TEST", &file_d);
+    assert_eq!(r1.len(), 2);
+    assert_eq!(r1[0].aff_10b5_1, Some(true));
+    assert_eq!(r1[0].tx_class, Form4TxClass::TaxWithholding);
+    assert!(r1[0].is_tax_withholding);
+    assert_eq!(r1[1].aff_10b5_1, Some(true));
+    assert_eq!(r1[1].tx_class, Form4TxClass::Planned10b51Sell);
+
+    let r2 = edgar::parse_form4_xml(&xml_planned_buy, "0001-26-000002", "TEST", &file_d);
+    assert_eq!(r2[0].aff_10b5_1, Some(true));
+    assert_eq!(r2[0].tx_class, Form4TxClass::PlannedOpenMarketBuy);
+
+    let r3 = edgar::parse_form4_xml(&xml_cfo_buy, "0001-26-000003", "TEST", &file_d);
+    assert_eq!(r3[0].aff_10b5_1, Some(false));
+    assert_eq!(r3[0].tx_class, Form4TxClass::DiscretionaryOpenMarketBuy);
+    assert!(r3[0].is_officer);
+
+    let r4 = edgar::parse_form4_xml(&xml_missing_flag_buy, "0001-26-000004", "TEST", &file_d);
+    assert_eq!(r4[0].aff_10b5_1, None);
+    assert_eq!(r4[0].tx_class, Form4TxClass::DiscretionaryOpenMarketBuy);
+    assert!(!r4[0].is_officer);
+
+    let mut all = Vec::new();
+    all.extend(r1);
+    all.extend(r2);
+    all.extend(r3);
+    all.extend(r4);
+
+    let stats = compute_insider_stats(&all, true, 30);
+    // Code F contributes ZERO to open-market selling buckets
+    assert_eq!(stats.other_sells.total_usd, 0.0);
+    assert_eq!(stats.plan_10b5_1_sells.total_usd, 10_000.0);
+    assert_eq!(stats.tax_withholding_noise_90d_usd, Some(25_000.0));
+    // Two distinct discretionary Code P buyers ($100K CFO + $50K Director)
+    assert_eq!(stats.discretionary_buys.distinct_insiders, 2);
+    assert_eq!(stats.discretionary_buys.total_usd, 150_000.0);
+    let cluster = stats
+        .discretionary_cluster_buy_30d
+        .as_ref()
+        .expect("30d discretionary cluster buy should be populated");
+    assert_eq!(cluster.distinct_insiders, 2);
+    assert_eq!(cluster.c_suite_insiders, 1);
+    assert_eq!(cluster.total_usd, 150_000.0);
+    assert!((cluster.median_stake_increase_pct.unwrap() - 15.0).abs() < 0.01);
+    // C-suite officer buy gets weighted above 1.0x so role-weighted > raw USD
+    assert!(
+        stats.discretionary_buy_role_weighted_usd.unwrap() > 150_000.0,
+        "officer buy must carry weight > 1.0x"
+    );
+    // Raw 30d net = $150K buys + $5K planned buy - $10K 10b5-1 sell = $145,000
+    assert!((stats.net_30d_usd.unwrap() - 145_000.0).abs() < 0.01);
+    // Conviction-weighted 30d net = $150K + 0.5*$5K - 0.25*$10K = $150,000 (Code F = 0)
+    assert!((stats.discretionary_net_30d_usd.unwrap() - 150_000.0).abs() < 0.01);
+}
+
+#[tokio::test]
+async fn acute_sec_events_extracted_from_submissions_with_zero_extra_http_calls() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let subs_json = serde_json::json!({
+        "cik": "0000320193",
+        "filings": {
+            "recent": {
+                "accessionNumber": [
+                    "0000320193-26-000101",
+                    "0000320193-26-000102",
+                    "0000320193-26-000103",
+                    "0000320193-26-000104"
+                ],
+                "filingDate": [
+                    "2026-11-20",
+                    "2026-11-18",
+                    "2026-11-15",
+                    "2026-11-10"
+                ],
+                "acceptanceDateTime": [
+                    "2026-11-20T21:30:00.000Z",
+                    "2026-11-18T16:05:00.000Z",
+                    "2026-11-15T18:00:00.000Z",
+                    "2026-11-10T22:15:00.000Z"
+                ],
+                "form": ["8-K", "NT 10-Q", "144", "SC 13D/A"],
+                "primaryDocument": ["f8k.htm", "nt10q.htm", "f144.xml", "sc13da.htm"],
+                "items": [["2.03", "4.02"], [], [], []]
+            },
+            "files": []
+        }
+    })
+    .to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let req_counter = Arc::clone(&request_count);
+    let body_arc = Arc::new(subs_json);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let counter = Arc::clone(&req_counter);
+            let body = Arc::clone(&body_arc);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    *body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let (_svc, db) = common::svc().await;
+    let clients =
+        crowd_vs_cash::sources::SourceClients::new(&crowd_vs_cash::config::AppConfig::default())
+            .unwrap();
+
+    let events = edgar::fetch_acute_events_from_submissions(
+        &clients,
+        &db,
+        "AAPL",
+        "0000320193",
+        Some(&base_url),
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        request_count.load(Ordering::SeqCst),
+        1,
+        "extracting 8-K/NT/144/13D acute events must make 0 extra HTTP calls beyond the single submissions fetch"
+    );
+    let kinds: Vec<SecAcuteEventKind> = events.iter().map(|e| e.event_kind).collect();
+    assert!(kinds.contains(&SecAcuteEventKind::Item203DirectFinancialObligation));
+    assert!(kinds.contains(&SecAcuteEventKind::Item402NonRelianceRestatement));
+    assert!(kinds.contains(&SecAcuteEventKind::LateFilingNt10q));
+    assert!(kinds.contains(&SecAcuteEventKind::Form144PlannedSale));
+    assert!(kinds.contains(&SecAcuteEventKind::OwnershipSc13d));
+    assert!(events.iter().all(|e| e.acceptance_datetime.is_some()));
+
+    // Cached repeat yields 0 additional HTTP requests
+    let events_cached = edgar::fetch_acute_events_from_submissions(
+        &clients,
+        &db,
+        "AAPL",
+        "0000320193",
+        Some(&base_url),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(events_cached.len(), events.len());
+    assert_eq!(request_count.load(Ordering::SeqCst), 1);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn prediction_market_quote_extracts_depth_from_kalshi_and_polymarket() {
+    let (_svc, db) = common::svc().await;
+    let clients =
+        crowd_vs_cash::sources::SourceClients::new(&crowd_vs_cash::config::AppConfig::default())
+            .unwrap();
+
+    // Polymarket Gamma string "liquidity" with empty clobTokenIds (single cached fetch)
+    db.cache_put(
+        "poly:gamma_mkt:depth-slug",
+        r#"{
+            "slug":"depth-slug",
+            "question":"Will depth pass?",
+            "outcomes":["Yes","No"],
+            "outcomePrices":["0.60","0.40"],
+            "clobTokenIds":[],
+            "volume":"2500.5",
+            "liquidity":"18500.25",
+            "spread":"0.02"
+        }"#,
+        3_600,
+    )
+    .await
+    .unwrap();
+    let pq = polymarket::fetch_market_quote(&clients, &db, "depth-slug", false)
+        .await
+        .unwrap();
+    assert_eq!(pq.volume_usd, Some(2_500.5));
+    assert_eq!(pq.liquidity_usd, Some(18_500.25));
+    assert_eq!(pq.open_interest_usd, None);
+
+    // Kalshi market JSON with open_interest_fp and liquidity_dollars
+    db.cache_put(
+        "kalshi:mkt:KXDEPTH-TEST",
+        r#"{"market":{
+            "ticker":"KXDEPTH-TEST",
+            "event_ticker":"KXDEPTH",
+            "title":"Depth test",
+            "yes_bid_dollars":"0.48",
+            "yes_ask_dollars":"0.52",
+            "last_price_dollars":"0.50",
+            "volume_fp":"1500",
+            "open_interest_fp":"22000",
+            "liquidity_dollars":"12345.67"
+        }}"#,
+        3_600,
+    )
+    .await
+    .unwrap();
+    db.cache_put(
+        "kalshi:candles:KXDEPTH-TEST",
+        r#"{"candlesticks":[]}"#,
+        3_600,
+    )
+    .await
+    .unwrap();
+    let kq = kalshi::fetch_market_quote(&clients, &db, "KXDEPTH-TEST", false)
+        .await
+        .unwrap();
+    assert_eq!(kq.volume_usd, Some(1_500.0));
+    assert_eq!(kq.open_interest_usd, Some(22_000.0));
+    assert_eq!(kq.liquidity_usd, Some(12_345.67));
 }

@@ -7,20 +7,20 @@ use serde::Deserialize;
 
 use crate::db::Db;
 use crate::db::repo::{
-    FilingTextDiffRecord, InsiderSyncMetaRecord, InsiderTxRecord, SecXbrlQuarterRecord,
-    TextEvidenceRecord,
+    FilingTextDiffRecord, InsiderSyncMetaRecord, InsiderTxRecord, SecAcuteEventRecord,
+    SecXbrlQuarterRecord, TextEvidenceRecord,
 };
 use crate::error::{CvcError, Result};
 use crate::sources::{
     FetchSpec, HttpProfile, SourceClients, clean_snippet, evidence_id, parse_source_json,
 };
 use crate::stats::{
-    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, compute_filing_text_diffs,
-    new_priority_8k_items,
+    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, QUARTERLY_REPORT_SECTIONS,
+    compute_filing_text_diffs, new_priority_8k_items,
 };
 
 use super::filings::{
-    extract_8k_one_line_summary, extract_exhibit_99_1_headline,
+    extract_8k_one_line_summary, extract_acute_events_from_entries, extract_exhibit_99_1_headline,
     extract_material_filings_from_entries, find_exhibit_99_1_href, html_to_clean_lines,
     is_priority_8k_item, truncate_utf8_bytes,
 };
@@ -123,6 +123,7 @@ pub struct Form4SyncData {
     pub transactions: Vec<InsiderTxRecord>,
     pub sync_meta: InsiderSyncMetaRecord,
     pub material_filings: Vec<TextEvidenceRecord>,
+    pub acute_events: Vec<SecAcuteEventRecord>,
     /// SEC SIC classification code from the submissions metadata.
     pub sic_code: Option<String>,
 }
@@ -342,6 +343,8 @@ pub async fn fetch_form4_transactions(
     };
 
     // Extract recent material SEC filings (8-K with deterministic 1-line summaries, SC 13D/G, 10-Q/K)
+    // and structured acute events directly from the already-fetched submissions JSON (0 extra HTTP calls).
+    let acute_events = extract_acute_events_from_entries(&entries, symbol);
     let mut material_filings = extract_material_filings_from_entries(&entries, symbol, cik_num);
     enrich_recent_8k_summaries(clients, db, &entries, cik_num, &mut material_filings).await;
 
@@ -350,8 +353,50 @@ pub async fn fetch_form4_transactions(
         transactions: deduped,
         sync_meta,
         material_filings,
+        acute_events,
         sic_code: subs.sic,
     })
+}
+
+/// Extracts typed acute SEC events from `submissions/CIK##########.json` with 0 extra HTTP requests
+/// beyond the cached `submissions` fetch itself (`base_url` defaults to `https://data.sec.gov`).
+pub async fn fetch_acute_events_from_submissions(
+    clients: &SourceClients,
+    db: &Db,
+    symbol: &str,
+    cik_padded: &str,
+    base_url: Option<&str>,
+    force_refresh: bool,
+) -> Result<Vec<SecAcuteEventRecord>> {
+    let cik_num: u64 = cik_padded
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| CvcError::InvalidArg(format!("invalid SEC CIK '{cik_padded}'")))?;
+    let padded = format!("{cik_num:010}");
+    let base = base_url
+        .unwrap_or("https://data.sec.gov")
+        .trim_end_matches('/');
+    let url = format!("{base}/submissions/CIK{padded}.json");
+    let cache_key = format!("sec:submissions:{padded}");
+    let (subs, _) = clients
+        .cached_get_profile(
+            db,
+            HttpProfile::Sec,
+            Some(&clients.sec_limiter),
+            FetchSpec::new(
+                "edgar",
+                &cache_key,
+                &url,
+                TTL_SUBMISSIONS_SECS,
+                force_refresh,
+            ),
+            |body| parse_source_json::<SubmissionsResp>("edgar", "submissions JSON", body),
+        )
+        .await?;
+    let entries = flatten_recent_filings(&subs.filings.recent);
+    Ok(extract_acute_events_from_entries(&entries, symbol))
 }
 
 async fn enrich_recent_8k_summaries(
@@ -548,6 +593,7 @@ pub async fn fetch_filing_text_diffs(
 
     for (form, specs) in [
         ("10-K", ANNUAL_REPORT_SECTIONS),
+        ("10-Q", QUARTERLY_REPORT_SECTIONS),
         ("DEF 14A", PROXY_SECTIONS),
     ] {
         let mut filings: Vec<&FilingIndexEntry> =
@@ -589,6 +635,11 @@ pub async fn fetch_filing_text_diffs(
     if let (Some(latest), Some(rest)) = (eight_ks.first(), eight_ks.get(1..)) {
         let historical: Vec<&[String]> = rest.iter().map(|e| e.items.as_slice()).collect();
         for code in new_priority_8k_items(&latest.items, &historical) {
+            let priority_score = match code.as_str() {
+                "4.01" | "4.02" | "2.04" | "1.03" => 120.0,
+                "2.03" | "1.02" | "5.02" | "1.05" => 60.0,
+                _ => 30.0,
+            };
             rows.push(FilingTextDiffRecord {
                 symbol: symbol.to_uppercase(),
                 form: "8-K".to_string(),
@@ -610,6 +661,9 @@ pub async fn fetch_filing_text_diffs(
                     "new_item": code,
                 })
                 .to_string(),
+                modal_hardening_count: 0,
+                priority_score,
+                thesis_drift_excerpt: None,
                 updated_at: now,
             });
         }
@@ -760,6 +814,7 @@ mod ticker_lookup_tests {
         let entry = |date: &str, form: &str| FilingIndexEntry {
             accession_number: "0001-26-000001".to_string(),
             filing_date: date.to_string(),
+            acceptance_datetime: None,
             form: form.to_string(),
             primary_document: "form4.xml".to_string(),
             items: Vec::new(),

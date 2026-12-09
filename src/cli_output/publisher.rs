@@ -555,6 +555,9 @@ mod tests {
                 "https://www.sec.gov/Archives/edgar/data/320193/000032019326000001/0000320193-26-000001-index.htm"
                     .into(),
             ),
+            modal_hardening_count: 0,
+            priority_score: 0.0,
+            thesis_drift_excerpt: None,
             redline_tokens: vec![
                 RedlineToken { kind: RedlineKind::Unchanged, text: "Controls were".into() },
                 RedlineToken { kind: RedlineKind::Removed, text: "effective".into() },

@@ -61,6 +61,10 @@ pub(super) struct KalshiMarket {
     volume_fp: Option<String>,
     volume_24h: Option<f64>,
     volume_24h_fp: Option<String>,
+    open_interest: Option<f64>,
+    open_interest_fp: Option<String>,
+    liquidity: Option<f64>,
+    liquidity_dollars: Option<String>,
     notional_value: Option<f64>,
     notional_value_dollars: Option<String>,
     close_time: Option<String>,
@@ -322,6 +326,8 @@ pub async fn fetch_market_quote(
         title,
         yes_prob,
         volume_usd: extract_kalshi_volume(&mkt),
+        liquidity_usd: extract_kalshi_liquidity_usd(&mkt),
+        open_interest_usd: extract_kalshi_open_interest_usd(&mkt),
         spread,
         delta_24h,
         delta_7d,
@@ -600,6 +606,27 @@ fn extract_kalshi_volume(m: &KalshiMarket) -> Option<f64> {
         .filter(|v| v.is_finite() && *v >= 0.0)
         .map(|contracts| contracts * notional)
         .filter(|v| v.is_finite())
+}
+
+fn extract_kalshi_open_interest_usd(m: &KalshiMarket) -> Option<f64> {
+    let notional = kalshi_contract_notional_usd(m);
+    m.open_interest
+        .or_else(|| {
+            m.open_interest_fp
+                .as_deref()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+        })
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|contracts| contracts * notional)
+        .filter(|v| v.is_finite())
+}
+
+fn extract_kalshi_liquidity_usd(m: &KalshiMarket) -> Option<f64> {
+    m.liquidity_dollars
+        .as_deref()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .or_else(|| m.liquidity.map(|cents| cents / 100.0))
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 fn extract_kalshi_volume_24h(m: &KalshiMarket) -> Option<f64> {

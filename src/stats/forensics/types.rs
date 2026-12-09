@@ -1,11 +1,37 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::db::repo::SecXbrlQuarterRecord;
+use crate::db::repo::{SecAcuteEventKind, SecAcuteEventRecord, SecXbrlQuarterRecord};
 
 use super::super::classifications::{AccrualBand, BeneishZone, DilutionBand};
 use super::super::issuers::{IssuerClass, MetricValue, PeriodBasis};
 use super::refinancing::RefinancingCliffProfile;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Summary of an intra-quarter SEC acute event within the 90-day lookback window."
+)]
+pub struct AcuteSecEventSummary {
+    #[schemars(description = "Typed acute event classification.")]
+    pub event_kind: SecAcuteEventKind,
+    #[schemars(description = "SEC form type (e.g. 8-K, NT 10-Q, 144, SC 13D).")]
+    pub form: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "SEC 8-K item code when applicable (e.g. 2.03, 2.04, 4.01, 4.02, 5.02)."
+    )]
+    pub item_code: Option<String>,
+    #[schemars(description = "ISO filing date (YYYY-MM-DD) used for lookback window anchoring.")]
+    pub filing_date: String,
+    #[schemars(description = "SEC accession number.")]
+    pub accession_no: String,
+    #[schemars(
+        description = "True for acute governance/accounting shocks (4.01, 4.02, 2.04, NT 10-K/Q)."
+    )]
+    pub is_distress_shock: bool,
+    #[schemars(description = "Human-readable event description.")]
+    pub label: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
@@ -32,6 +58,16 @@ pub struct ForensicsStats {
         description = "Near-term debt rollover stress test and RefinancingCliff classification."
     )]
     pub refinancing_cliff: MetricValue<RefinancingCliffProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "Active 90-day governance, accounting, and default shocks (8-K Items 4.01, 4.02, 2.04, NT 10-K/Q)."
+    )]
+    pub acute_sec_shocks_90d: Vec<AcuteSecEventSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "All intra-quarter SEC acute events detected in the trailing 90-day window."
+    )]
+    pub acute_sec_events_90d: Vec<AcuteSecEventSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -263,4 +299,6 @@ pub struct ForensicsInput<'a> {
     pub benchmark_5y_treasury_pct: Option<f64>,
     pub ig_oas_pct: Option<f64>,
     pub hy_oas_pct: Option<f64>,
+    pub acute_events: &'a [SecAcuteEventRecord],
+    pub as_of_date: Option<&'a str>,
 }

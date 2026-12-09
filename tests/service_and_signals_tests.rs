@@ -198,6 +198,7 @@ async fn scan_watchlist_sorts_all_modes_clamps_limit_and_rejects_invalid_sort() 
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         }],
     )
     .await
@@ -1150,6 +1151,7 @@ async fn fundamental_forensics_reader_computes_from_cached_rows_and_errors_on_un
         extraction_confidence: "full".into(),
         provenance_json: "{}".into(),
         updated_at: now_ts,
+        ..Default::default()
     }])
     .await
     .unwrap();
@@ -1519,6 +1521,7 @@ async fn dossier_payload_exposes_completeness_value_trap_gate_ev_components_and_
         extraction_confidence: "full".into(),
         provenance_json: "{}".into(),
         updated_at: now_ts,
+        ..Default::default()
     }])
     .await
     .unwrap();

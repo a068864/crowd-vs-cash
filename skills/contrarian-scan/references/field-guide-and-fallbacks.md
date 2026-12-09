@@ -33,7 +33,7 @@ Load this reference when `data_completeness.confidence_cap != "high"`, `degraded
 
 ---
 
-## 3. Deterministic `empirical_flags` Reference (31 Factual Flags)
+## 3. Deterministic `empirical_flags` Reference (39 Factual Flags)
 
 All flags are sample-guarded per-source factual triggers (never weighted scores). Thresholds match the literal constants in `src/stats/flags.rs` (enforced by parity test).
 
@@ -43,15 +43,16 @@ Attention (4):
 * `news_narrative_spike_no_catalyst` — volume spike with `catalyst_share_pct` <40%.
 * `retail_chatter_spike` — >=90th percentile with `mentions_24h` >=5, or rank <=25 with a >=2x 24h mention surge over max(prev, 10).
 
-Positioning (6):
+Positioning (7):
 * `finra_short_top_decile` — FINRA short-volume 90d percentile >=90.
 * `finra_short_bottom_decile` — FINRA short-volume 90d percentile <=10.
 * `insider_cluster_buying` — >=2 distinct discretionary buyers in the 90d window.
 * `insider_heavy_selling` — >=3 non-plan sell transactions and 0 discretionary buys; suppressed when the 30d trade window closed >14 days before the reference date or when sales are majority exercise-financed.
 * `insider_exercise_financed_selling` — exercise-financed sells are >=50% of discretionary sell dollars across >=2 transactions.
+* `form_144_supply_cluster` — >=2 Form 144 planned insider sale notices filed within the trailing 90 days.
 * `odds_sharp_move` — absolute 7d probability delta >=10pp on a linked prediction market.
 
-Forensic fundamentals (13):
+Forensic fundamentals (17):
 * `sloan_accruals_high` — Sloan accrual ratio >=0.10.
 * `sloan_accruals_elevated` — Sloan accrual ratio >=0.05 and <0.10.
 * `beneish_m_manipulation_window` — Beneish M-Score > -1.49.
@@ -65,6 +66,10 @@ Forensic fundamentals (13):
 * `buyback_mirage` — gross TTM share repurchases >0 while diluted share count failed to shrink YoY (or SBC >=75% of gross buybacks).
 * `uncovered_payout` — common dividends paid exceed SBC-adjusted FCF (or FFO proxy for REITs; inapplicable to banks).
 * `refinancing_cliff` — trailing interest coverage >=2.5x drops below 1.75x (or incremental interest >25% of FCF) when repricing near-term debt to benchmark Treasury + OAS; inapplicable to banks.
+* `sec_acute_distress_shock` — trailing 90-day SEC submissions contain 8-K Item 4.01 (auditor change), 4.02 (non-reliance/restatement), 2.04 (debt acceleration), or late-filing NT 10-K/10-Q.
+* `sec_debt_obligation_event` — trailing 90-day SEC submissions contain 8-K Item 2.03 (new direct financial obligation or off-balance-sheet commitment).
+* `contrarian_neglect` — compressed valuation or depressed consensus with intact cash-conversion/accrual forensics, zero 90-day acute SEC distress shocks, and muted retail chatter (mutually exclusive with `crowded_value_trap`).
+* `crowded_value_trap` — compressed valuation or >=20% drawdown with elevated retail attention and >=1 fundamental disconfirmation leg (deteriorating forensics, negative EPS revisions, discretionary insider selling / Form 144 cluster, or acute SEC debt/accounting shock; mutually exclusive with `contrarian_neglect`).
 
 Consensus & Valuation (11):
 * `analyst_crowded_buy` — buy_pct >=85% (>=5 analysts).

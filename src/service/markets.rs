@@ -4,8 +4,8 @@ use chrono::{DateTime, Utc};
 use futures::future::join_all;
 
 use crate::db::repo::{
-    EventLinkRecord, PredictionSnapshotRecord, insert_prediction_snapshot_tx,
-    upsert_event_link_conn,
+    EventLinkRecord, LinkBasis, PredictionSnapshotRecord, insert_prediction_snapshot_with_depth_tx,
+    upsert_event_link_with_basis_conn,
 };
 use crate::error::{CvcError, Result, SourceErrorRecord};
 use crate::sources::polymarket::{MarketQuote, PredictionMarketCandidate};
@@ -13,7 +13,7 @@ use crate::sources::{
     candidate_matches_query, clean_snippet, edgar, extract_news_catalyst_queries, kalshi,
     polymarket, social,
 };
-use crate::stats::{LinkedMarketStats, round2};
+use crate::stats::{LinkedMarketStats, is_primary_signal_eligible, round2};
 
 use super::sync::SourceClass;
 use super::{CvcService, clean_company_name, normalize_symbol};
@@ -485,6 +485,26 @@ impl CvcService {
         Option<LinkedMarketStats>,
         Vec<SourceErrorRecord>,
     )> {
+        self.link_prediction_market_with_basis(
+            raw_symbol,
+            contract_id,
+            relation,
+            LinkBasis::MacroProxy,
+        )
+        .await
+    }
+
+    pub async fn link_prediction_market_with_basis(
+        &self,
+        raw_symbol: &str,
+        contract_id: &str,
+        relation: &str,
+        link_basis: LinkBasis,
+    ) -> Result<(
+        EventLinkRecord,
+        Option<LinkedMarketStats>,
+        Vec<SourceErrorRecord>,
+    )> {
         let symbol = normalize_symbol(raw_symbol)?;
         let rel_clean = relation.trim().to_lowercase();
         if !matches!(rel_clean.as_str(), "bullish" | "bearish" | "macro") {
@@ -511,12 +531,13 @@ impl CvcService {
         );
         let link = self
             .db
-            .upsert_event_link(
+            .upsert_event_link_with_basis(
                 &symbol,
                 venue,
                 contract_id,
                 &clean_title,
                 &rel_clean,
+                link_basis,
                 initial_quote.url.as_deref(),
             )
             .await?;
@@ -608,28 +629,33 @@ impl CvcService {
         let yes_prob = q.yes_prob;
         let volume_usd = q.volume_usd;
         let spread = q.spread;
+        let liquidity_usd = q.liquidity_usd;
+        let open_interest_usd = q.open_interest_usd;
         if let Err(e) = self
             .db
             .with_conn(move |conn| {
                 let tx = conn.transaction()?;
                 if let Some(url) = update_url.as_deref() {
-                    upsert_event_link_conn(
+                    upsert_event_link_with_basis_conn(
                         &tx,
                         &link_clone.symbol,
                         &link_clone.venue,
                         &link_clone.external_id,
                         &link_clone.title,
                         &link_clone.relation,
+                        link_clone.link_basis,
                         Some(url),
                     )?;
                 }
-                insert_prediction_snapshot_tx(
+                insert_prediction_snapshot_with_depth_tx(
                     &tx,
                     link_clone.id,
                     now,
                     yes_prob,
                     volume_usd,
                     spread,
+                    liquidity_usd,
+                    open_interest_usd,
                 )?;
                 tx.commit()?;
                 Ok(())
@@ -655,6 +681,8 @@ impl CvcService {
             q.delta_14d.map(|d| d * 100.0),
             q.volume_usd,
             q.spread,
+            q.liquidity_usd,
+            q.open_interest_usd,
             Some(as_of_utc),
             q.url.or_else(|| link.url.clone()),
         )
@@ -700,6 +728,8 @@ impl CvcService {
                         q.delta_14d.map(|d| d * 100.0),
                         q.volume_usd,
                         q.spread,
+                        q.liquidity_usd,
+                        q.open_interest_usd,
                         Some(as_of_utc.clone()),
                         q.url.clone().or_else(|| link.url.clone()),
                     ));
@@ -730,23 +760,26 @@ impl CvcService {
                     let tx = conn.transaction()?;
                     for (link, update_url, q) in to_persist {
                         if let Some(url) = update_url.as_deref() {
-                            upsert_event_link_conn(
+                            upsert_event_link_with_basis_conn(
                                 &tx,
                                 &link.symbol,
                                 &link.venue,
                                 &link.external_id,
                                 &link.title,
                                 &link.relation,
+                                link.link_basis,
                                 Some(url),
                             )?;
                         }
-                        insert_prediction_snapshot_tx(
+                        insert_prediction_snapshot_with_depth_tx(
                             &tx,
                             link.id,
                             now,
                             q.yes_prob,
                             q.volume_usd,
                             q.spread,
+                            q.liquidity_usd,
+                            q.open_interest_usd,
                         )?;
                     }
                     tx.commit()?;
@@ -789,6 +822,8 @@ pub(super) fn build_cached_link_stats_from_snaps(
         find_delta_pp(14),
         latest.volume_usd,
         latest.spread,
+        latest.liquidity_usd,
+        latest.open_interest_usd,
         as_of_utc,
         link.url.clone(),
     ))
@@ -803,10 +838,12 @@ fn build_linked_market_stats(
     delta_14d_pp: Option<f64>,
     volume_usd: Option<f64>,
     spread: Option<f64>,
+    liquidity_usd: Option<f64>,
+    open_interest_usd: Option<f64>,
     as_of_utc: Option<String>,
     url: Option<String>,
 ) -> LinkedMarketStats {
-    LinkedMarketStats {
+    let mut stats = LinkedMarketStats {
         venue: link.venue.clone(),
         external_id: link.external_id.clone(),
         title: link.title.clone(),
@@ -823,9 +860,19 @@ fn build_linked_market_stats(
         spread_pp: spread
             .filter(|s| s.is_finite() && *s >= 0.0)
             .map(|s| round2(s * 100.0)),
+        link_basis: link.link_basis,
+        liquidity_usd: liquidity_usd
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(round2),
+        open_interest_usd: open_interest_usd
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(round2),
+        thin_or_context_only: false,
         as_of_utc,
         url,
-    }
+    };
+    stats.thin_or_context_only = !is_primary_signal_eligible(&stats);
+    stats
 }
 
 fn find_snapshot_delta_pp(
@@ -1334,6 +1381,7 @@ mod tests {
             yes_prob,
             volume_usd: Some(20_000.0),
             spread: Some(0.02),
+            ..Default::default()
         };
         let latest = snap(1_800_000_000, 0.60);
         assert_eq!(

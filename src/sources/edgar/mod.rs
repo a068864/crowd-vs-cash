@@ -7,12 +7,13 @@ use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
 
 pub use client::{
-    Form4SyncData, fetch_filing_text_diffs, fetch_form4_transactions, fetch_xbrl_company_facts,
-    resolve_cik_and_name,
+    Form4SyncData, fetch_acute_events_from_submissions, fetch_filing_text_diffs,
+    fetch_form4_transactions, fetch_xbrl_company_facts, resolve_cik_and_name,
 };
 pub use filings::{
     extract_8k_one_line_summary, extract_exhibit_99_1_headline, find_exhibit_99_1_href,
-    html_to_clean_lines, is_priority_8k_item, parse_submissions_material_filings,
+    html_to_clean_lines, is_priority_8k_item, parse_submissions_acute_events,
+    parse_submissions_material_filings,
 };
 pub use form4::{
     Form4ParseResult, dedup_form4_transactions, parse_form4_xml, parse_form4_xml_strict,
@@ -31,7 +32,7 @@ const MAX_FORM4_XML_FETCHES: usize = 120;
 const MAX_OVERFLOW_SUBMISSION_FILES: usize = 3;
 const MAX_OVERFLOW_SUBMISSION_FILES_TEXT_DIFFS: usize = 10;
 const MAX_MATERIAL_FILINGS_PER_SYNC: usize = 10;
-const MAX_FILING_TEXT_DOCS_PER_SYNC: usize = 4;
+const MAX_FILING_TEXT_DOCS_PER_SYNC: usize = 6;
 const MAX_8K_SUMMARIES_PER_SYNC: usize = 4;
 const MAX_EX99_1_SLICE_BYTES: usize = 65_536;
 
@@ -62,6 +63,8 @@ struct OverflowFilingFile {
 struct RecentFilings {
     accession_number: Vec<String>,
     filing_date: Vec<String>,
+    #[serde(default)]
+    acceptance_date_time: Vec<String>,
     form: Vec<String>,
     primary_document: Vec<String>,
     #[serde(default)]
@@ -144,6 +147,7 @@ impl<'de> Deserialize<'de> for RawItemList {
 struct FilingIndexEntry {
     accession_number: String,
     filing_date: String,
+    acceptance_datetime: Option<String>,
     form: String,
     primary_document: String,
     items: Vec<String>,
@@ -172,6 +176,12 @@ fn flatten_recent_filings(recent: &RecentFilings) -> Vec<FilingIndexEntry> {
         out.push(FilingIndexEntry {
             accession_number: recent.accession_number[i].trim().to_string(),
             filing_date: recent.filing_date[i].trim().to_string(),
+            acceptance_datetime: recent
+                .acceptance_date_time
+                .get(i)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             form: recent.form[i].trim().to_string(),
             primary_document: recent.primary_document[i].trim().to_string(),
             items: recent.items.get(i).map_or_default(|raw| raw.0.clone()),

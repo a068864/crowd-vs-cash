@@ -10,6 +10,7 @@ use rusqlite::Connection;
 use crate::error::{CvcError, Result};
 
 const INITIAL_SCHEMA: &str = include_str!("../../migrations/0001_initial.sql");
+const MIGRATION_0002: &str = include_str!("../../migrations/0002_high_precision_monitor.sql");
 
 #[derive(Debug, Clone)]
 pub struct Db {
@@ -112,6 +113,24 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> rusqlite::Resul
             let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
             if version < 1 {
                 conn.execute_batch(INITIAL_SCHEMA)?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        }
+    }
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version < 2 {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> rusqlite::Result<()> {
+            let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if version < 2 {
+                conn.execute_batch(MIGRATION_0002)?;
             }
             Ok(())
         })();

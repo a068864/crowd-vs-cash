@@ -330,6 +330,9 @@ pub enum Commands {
         /// YES-outcome relation to the ticker: bullish, bearish, or macro
         #[arg(long, default_value = "macro", value_name = "RELATION")]
         relation: String,
+        /// Causal coupling basis: direct_settlement, macro_proxy, or narrative_only
+        #[arg(long, default_value = "macro_proxy", value_name = "BASIS")]
+        basis: String,
         /// Print structured link, `initial_snapshot`, and `source_errors`
         #[arg(long)]
         json: bool,
@@ -586,10 +589,16 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
             symbol,
             contract_id,
             relation,
+            basis,
             json,
         } => {
+            let link_basis = crate::db::repo::LinkBasis::parse_cli(&basis).ok_or_else(|| {
+                CvcError::InvalidArg(format!(
+                    "unsupported link_basis '{basis}'; expected direct_settlement, macro_proxy, or narrative_only"
+                ))
+            })?;
             let (link, snap, errors) = service
-                .link_prediction_market(&symbol, &contract_id, &relation)
+                .link_prediction_market_with_basis(&symbol, &contract_id, &relation, link_basis)
                 .await?;
             if json || !io::stdout().is_terminal() {
                 println!(

@@ -30,7 +30,8 @@ pub use capital::{
     RefinancingTier, WaterfallStep, compute_capital,
 };
 pub use classifications::{
-    AccrualBand, AnalystCrowding, BeneishZone, DataReadiness, DilutionBand, ExpectationsStance,
+    AccrualBand, AnalystCrowding, BeneishZone, ContrarianConvictionTier, ContrarianRegime,
+    ContrarianRegimeAssessment, DataReadiness, DilutionBand, ExpectationsStance,
     FedDominantOutcome, InsiderRegime, MetricUnit, PercentileBand, SignalTone, TriageBucket,
     classify_percentile_band, classify_signed_tone,
 };
@@ -44,22 +45,25 @@ pub use expectations::{
     implied_fcf_cagr,
 };
 pub use filing_diff::{
-    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, RISK_KEYWORDS, RedlineKind, RedlineToken,
-    SectionDiff, SectionSpec, compute_filing_text_diffs, compute_redline_tokens, diff_section,
-    extract_section, new_priority_8k_items, parse_redline_tokens_from_provenance,
+    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, QUARTERLY_REPORT_SECTIONS, RISK_KEYWORDS,
+    RedlineKind, RedlineToken, SectionDiff, SectionSpec, compute_filing_text_diffs,
+    compute_redline_tokens, detect_modal_hardening, diff_section, extract_section,
+    new_priority_8k_items, parse_redline_tokens_from_provenance, section_priority_weight,
+    strip_date_rollforwards,
 };
 pub use flags::{
     ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, COT_MAX_AGE_DAYS, COT_SPLIT_MIN_DIV_PP,
-    EmpiricalFlagInputs, FlagDescriptor, MacroRegimeSynthesis, describe_flag,
-    evaluate_empirical_flags, evaluate_macro_regime_synthesis,
+    EmpiricalFlagInputs, FlagDescriptor, MacroRegimeSynthesis, classify_contrarian_regime,
+    describe_flag, evaluate_empirical_flags, evaluate_macro_regime_synthesis,
     evaluate_macro_regime_synthesis_as_of, fred_series_max_age_days, is_piotroski_weak,
     is_wiki_spiking,
 };
 pub use forensics::{
-    BeneishComponents, BeneishProfile, DilutionProfile, ForensicsInput, ForensicsStats,
-    PiotroskiComponents, PiotroskiProfile, RefinancingCliffProfile, RefinancingRateBasis,
-    RoicProfile, SbcFcfProfile, SloanProfile, WorkingCapitalDivergenceProfile, compute_forensics,
-    compute_refinancing_cliff, fcf_cagr_5y, fcf_provenance, ttm_fcf_usd,
+    AcuteSecEventSummary, BeneishComponents, BeneishProfile, DilutionProfile, ForensicsInput,
+    ForensicsStats, PiotroskiComponents, PiotroskiProfile, RefinancingCliffProfile,
+    RefinancingRateBasis, RoicProfile, SbcFcfProfile, SloanProfile,
+    WorkingCapitalDivergenceProfile, compute_forensics, compute_refinancing_cliff, fcf_cagr_5y,
+    fcf_provenance, ttm_fcf_usd,
 };
 pub use fundamentals::{
     AnalystRatingStats, EarningsStats, MarketQuoteStats, RecentFilingsStats, SecFundamentalsStats,
@@ -80,7 +84,8 @@ pub use macro_metrics::{
 pub use markets::{
     CrossVenueMacroMarket, ImpliedFedMeetingPath, LinkedMarketStats, PredictionMarketsStats,
     compute_implied_fed_path, compute_implied_fed_path_as_of, compute_prediction_markets_stats,
-    merge_cross_venue_macro_markets,
+    effective_liquidity_usd, is_primary_signal_eligible, merge_cross_venue_macro_markets,
+    passes_liquidity_gate,
 };
 pub use math::{
     bisect_monotone, empirical_percentile, log_mad_z, mean, median, rolling_dated_means, round1,
@@ -96,9 +101,10 @@ pub(crate) use news_velocity::{
     STORY_CLUSTER_WINDOW_SECS, extract_publisher_name,
 };
 pub use positioning::{
-    CftcCotStats, FinraShortStats, InsiderBucket, InsiderStats, TenPctOwnerSummary,
-    apply_insider_sync_meta, compute_cftc_cot_stats, compute_finra_short_stats,
-    compute_insider_stats, count_14d_clusters,
+    CftcCotStats, DiscretionaryClusterBuy30d, FinraShortStats, InsiderBucket, InsiderRoleTier,
+    InsiderStats, TenPctOwnerSummary, apply_insider_sync_meta, classify_insider_role,
+    compute_cftc_cot_stats, compute_finra_short_stats, compute_insider_stats,
+    compute_stake_change_pct, count_14d_clusters,
 };
 pub use retail_chatter::{RetailChatterStats, compute_retail_chatter_stats};
 pub use valuation::{

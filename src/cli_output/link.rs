@@ -22,6 +22,13 @@ pub(crate) fn render_link(
         &human_flag(&link.relation),
         theme,
     );
+    kv(
+        &mut out,
+        "  ",
+        "Basis",
+        &human_flag(link.link_basis.as_str()),
+        theme,
+    );
     if let Some(snapshot) = snapshot {
         kv_tone(
             &mut out,
@@ -47,6 +54,16 @@ pub(crate) fn render_link(
             },
             theme,
         );
+        if snapshot.thin_or_context_only {
+            kv_tone(
+                &mut out,
+                "  ",
+                "Signal gate",
+                "[THIN / CONTEXT ONLY] — excluded from primary scan flags",
+                Tone::Warning,
+                theme,
+            );
+        }
         let updated = snapshot
             .as_of_utc
             .as_deref()
@@ -300,6 +317,10 @@ mod tests {
             delta_14d_pp: None,
             volume_usd: Some(20_000.0),
             spread_pp: Some(2.0),
+            link_basis: crate::db::repo::LinkBasis::MacroProxy,
+            liquidity_usd: None,
+            open_interest_usd: None,
+            thin_or_context_only: false,
             as_of_utc: None,
             url: Some("https://kalshi.com/markets/kxtest".into()),
         };

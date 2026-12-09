@@ -118,6 +118,10 @@ pub struct MarketQuote {
     pub title: Option<String>,
     pub yes_prob: f64,
     pub volume_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liquidity_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_interest_usd: Option<f64>,
     pub spread: Option<f64>,
     pub delta_24h: Option<f64>,
     pub delta_7d: Option<f64>,
@@ -154,6 +158,9 @@ struct GammaMarket {
     volume_num: Option<f64>,
     #[serde(default, deserialize_with = "deserialize_opt_f64")]
     volume: Option<f64>,
+    liquidity_num: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    liquidity: Option<f64>,
     end_date: Option<String>,
     active: Option<bool>,
     closed: Option<bool>,
@@ -827,32 +834,49 @@ pub async fn fetch_market_quote(
     external_id: &str,
     force_refresh: bool,
 ) -> Result<MarketQuote> {
-    let (token_id, meta_prob, volume_usd, mut spread, market_url, market_title) = if external_id
-        .len()
-        > 20
-        && external_id.chars().all(|c| c.is_ascii_digit())
-    {
-        let url = format!(
-            "{GAMMA_BASE}/markets?clob_token_ids={}",
-            urlencoding::encode(external_id)
-        );
-        let cache_key = format!("poly:gamma_tok:{external_id}");
-        match resolve_gamma_market_by_url(clients, db, &cache_key, &url, external_id, force_refresh)
+    let (token_id, meta_prob, volume_usd, liquidity_usd, mut spread, market_url, market_title) =
+        if external_id.len() > 20 && external_id.chars().all(|c| c.is_ascii_digit()) {
+            let url = format!(
+                "{GAMMA_BASE}/markets?clob_token_ids={}",
+                urlencoding::encode(external_id)
+            );
+            let cache_key = format!("poly:gamma_tok:{external_id}");
+            match resolve_gamma_market_by_url(
+                clients,
+                db,
+                &cache_key,
+                &url,
+                external_id,
+                force_refresh,
+            )
             .await
-        {
-            Ok(((_, prob, vol, sp), url, title)) => {
-                (external_id.to_string(), prob, vol, sp, url, title)
+            {
+                Ok(meta) => (
+                    external_id.to_string(),
+                    meta.fields.1,
+                    meta.fields.2,
+                    meta.liquidity_usd,
+                    meta.fields.3,
+                    meta.url,
+                    meta.title,
+                ),
+                Err(e) => {
+                    tracing::warn!(external_id, error = %e, "Polymarket Gamma metadata lookup failed for CLOB token");
+                    (external_id.to_string(), None, None, None, None, None, None)
+                }
             }
-            Err(e) => {
-                tracing::warn!(external_id, error = %e, "Polymarket Gamma metadata lookup failed for CLOB token");
-                (external_id.to_string(), None, None, None, None, None)
-            }
-        }
-    } else {
-        let ((token_id, prob, vol, spread), url, title) =
-            resolve_gamma_market(clients, db, external_id, force_refresh).await?;
-        (token_id, prob, vol, spread, url, title)
-    };
+        } else {
+            let meta = resolve_gamma_market(clients, db, external_id, force_refresh).await?;
+            (
+                meta.fields.0,
+                meta.fields.1,
+                meta.fields.2,
+                meta.liquidity_usd,
+                meta.fields.3,
+                meta.url,
+                meta.title,
+            )
+        };
 
     // Fetch live CLOB spread first, then use CLOB midpoint only on tight books (<= 10pp)
     // and last-trade-price / Gamma outcomePrices otherwise (never one-sided best ask).
@@ -982,6 +1006,8 @@ pub async fn fetch_market_quote(
         title: market_title,
         yes_prob: prob,
         volume_usd,
+        liquidity_usd,
+        open_interest_usd: None,
         spread,
         delta_24h,
         delta_7d,
@@ -993,12 +1019,20 @@ pub async fn fetch_market_quote(
 /// Parsed `(token_id, yes_prob, volume_usd, spread)` metadata from a Gamma market response.
 pub type GammaMarketQuoteFields = (String, Option<f64>, Option<f64>, Option<f64>);
 
+#[derive(Debug, Clone)]
+struct GammaMarketMeta {
+    fields: GammaMarketQuoteFields,
+    liquidity_usd: Option<f64>,
+    url: Option<String>,
+    title: Option<String>,
+}
+
 async fn resolve_gamma_market(
     clients: &SourceClients,
     db: &Db,
     slug_or_id: &str,
     force_refresh: bool,
-) -> Result<(GammaMarketQuoteFields, Option<String>, Option<String>)> {
+) -> Result<GammaMarketMeta> {
     let url = if slug_or_id.chars().all(|c| c.is_ascii_digit()) {
         format!("{GAMMA_BASE}/markets/{}", urlencoding::encode(slug_or_id))
     } else {
@@ -1018,7 +1052,7 @@ async fn resolve_gamma_market_by_url(
     url: &str,
     label: &str,
     force_refresh: bool,
-) -> Result<(GammaMarketQuoteFields, Option<String>, Option<String>)> {
+) -> Result<GammaMarketMeta> {
     let (meta, _) = clients
         .cached_get(
             db,
@@ -1027,7 +1061,7 @@ async fn resolve_gamma_market_by_url(
             FetchSpec::new("polymarket", cache_key, url, TTL_QUOTE_SECS, force_refresh),
             |body| {
                 let parsed = parse_gamma_market_metadata(body, label)?;
-                let (token_id, prob, _, _) = &parsed.0;
+                let (token_id, prob, _, _) = &parsed.fields;
                 if token_id.is_empty() && prob.is_none() {
                     Err(CvcError::source(
                         "polymarket",
@@ -1045,13 +1079,10 @@ async fn resolve_gamma_market_by_url(
 
 /// Pure parser for Gamma single-market (or 1-element array) metadata JSON.
 pub fn parse_gamma_market_quote_json(body: &str, label: &str) -> Result<GammaMarketQuoteFields> {
-    parse_gamma_market_metadata(body, label).map(|(fields, _, _)| fields)
+    parse_gamma_market_metadata(body, label).map(|meta| meta.fields)
 }
 
-fn parse_gamma_market_metadata(
-    body: &str,
-    label: &str,
-) -> Result<(GammaMarketQuoteFields, Option<String>, Option<String>)> {
+fn parse_gamma_market_metadata(body: &str, label: &str) -> Result<GammaMarketMeta> {
     let mkt: GammaMarket = if body.trim_start().starts_with('[') {
         let list: Vec<GammaMarket> = serde_json::from_str(body)?;
         list.into_iter()
@@ -1067,6 +1098,7 @@ fn parse_gamma_market_metadata(
         .unwrap_or_default();
     let prob = yes_idx.and_then(|idx| extract_yes_prob(&mkt.outcome_prices, idx));
     let vol = extract_volume(&mkt);
+    let liquidity_usd = extract_liquidity(&mkt);
     let spread = extract_gamma_spread(&mkt);
     let event_slug = mkt.events.as_ref().and_then(|events| {
         events
@@ -1081,7 +1113,12 @@ fn parse_gamma_market_metadata(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    Ok(((token_id, prob, vol, spread), url, title))
+    Ok(GammaMarketMeta {
+        fields: (token_id, prob, vol, spread),
+        liquidity_usd,
+        url,
+        title,
+    })
 }
 
 /// Pure parser for Polymarket CLOB `/spread?token_id=...` JSON response.
@@ -1385,6 +1422,12 @@ fn extract_volume(m: &GammaMarket) -> Option<f64> {
         .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
+fn extract_liquidity(m: &GammaMarket) -> Option<f64> {
+    m.liquidity_num
+        .or(m.liquidity)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
 pub(crate) fn parse_end_date_ts(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
@@ -1415,35 +1458,36 @@ mod delta_tests {
 
     #[test]
     fn gamma_quote_metadata_keeps_event_url_title_and_supports_legacy_payloads() {
-        let ((token_id, _, _, _), url, title) = parse_gamma_market_metadata(
+        let meta = parse_gamma_market_metadata(
             r#"{
                 "slug":"market-slug",
                 "question":"Will Anthropic announce bankruptcy?",
                 "clobTokenIds":["123"],
-                "events":[{"slug":"canonical-event"}]
+                "events":[{"slug":"canonical-event"}],
+                "liquidityNum":15250.5
             }"#,
             "test",
         )
         .unwrap();
-        assert_eq!(token_id, "123");
+        assert_eq!(meta.fields.0, "123");
+        assert_eq!(meta.liquidity_usd, Some(15250.5));
         assert_eq!(
-            url.as_deref(),
+            meta.url.as_deref(),
             Some("https://polymarket.com/event/canonical-event")
         );
         assert_eq!(
-            title.as_deref(),
+            meta.title.as_deref(),
             Some("Will Anthropic announce bankruptcy?")
         );
 
-        let (_, fallback_url, fallback_title) =
-            parse_gamma_market_metadata(r#"{"slug":"market-slug"}"#, "test").unwrap();
+        let fallback = parse_gamma_market_metadata(r#"{"slug":"market-slug"}"#, "test").unwrap();
         assert_eq!(
-            fallback_url.as_deref(),
+            fallback.url.as_deref(),
             Some("https://polymarket.com/event/market-slug")
         );
-        assert!(fallback_title.is_none());
-        let (_, legacy_url, _) = parse_gamma_market_metadata(r#"{"id":"1"}"#, "test").unwrap();
-        assert!(legacy_url.is_none());
+        assert!(fallback.title.is_none());
+        let legacy = parse_gamma_market_metadata(r#"{"id":"1"}"#, "test").unwrap();
+        assert!(legacy.url.is_none());
     }
 
     #[tokio::test]
@@ -1537,7 +1581,7 @@ mod delta_tests {
     fn reordered_outcomes_resolve_the_yes_side() {
         // outcomes ["No", "Yes"] with prices ["0.75", "0.25"]: the crowd is
         // 75% YES, so the YES probability is 0.25 and the YES token is second.
-        let ((token_id, prob, _, _), _, _) = parse_gamma_market_metadata(
+        let meta = parse_gamma_market_metadata(
             r#"{
                 "slug":"fed-cut",
                 "question":"Will the Fed cut rates in June?",
@@ -1548,13 +1592,13 @@ mod delta_tests {
             "test",
         )
         .unwrap();
-        assert!((prob.unwrap() - 0.25).abs() < 1e-9);
-        assert_eq!(token_id, "tok-yes");
+        assert!((meta.fields.1.unwrap() - 0.25).abs() < 1e-9);
+        assert_eq!(meta.fields.0, "tok-yes");
     }
 
     #[test]
     fn binary_outcomes_without_a_yes_side_yield_no_probability() {
-        let ((_, prob, _, _), _, _) = parse_gamma_market_metadata(
+        let meta = parse_gamma_market_metadata(
             r#"{
                 "slug":"up-or-down",
                 "question":"Up or down?",
@@ -1566,7 +1610,7 @@ mod delta_tests {
         )
         .unwrap();
         assert!(
-            prob.is_none(),
+            meta.fields.1.is_none(),
             "a first-position price is not a YES probability"
         );
     }

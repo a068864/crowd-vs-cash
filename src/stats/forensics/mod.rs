@@ -16,6 +16,8 @@ mod tests_core;
 #[cfg(test)]
 mod tests_scores;
 
+use chrono::{Duration, NaiveDate, Utc};
+
 use accruals::{compute_beneish, compute_dilution, compute_sbc_fcf, compute_sloan};
 use balance_sheet::{compute_piotroski, compute_roic, compute_wc_divergence};
 
@@ -25,9 +27,9 @@ pub(crate) use helpers::{
 pub use helpers::{fcf_cagr_5y, fcf_provenance, ttm_fcf_usd};
 pub use refinancing::{RefinancingCliffProfile, RefinancingRateBasis, compute_refinancing_cliff};
 pub use types::{
-    BeneishComponents, BeneishProfile, DilutionProfile, ForensicsInput, ForensicsStats,
-    PiotroskiComponents, PiotroskiProfile, RoicProfile, SbcFcfProfile, SloanProfile,
-    WorkingCapitalDivergenceProfile,
+    AcuteSecEventSummary, BeneishComponents, BeneishProfile, DilutionProfile, ForensicsInput,
+    ForensicsStats, PiotroskiComponents, PiotroskiProfile, RoicProfile, SbcFcfProfile,
+    SloanProfile, WorkingCapitalDivergenceProfile,
 };
 
 #[must_use]
@@ -40,6 +42,49 @@ pub fn compute_forensics(input: ForensicsInput) -> ForensicsStats {
     fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
     let fq = quarterly_rows(input.rows);
 
+    let as_of = input
+        .as_of_date
+        .and_then(|d| NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok())
+        .or_else(|| {
+            input
+                .acute_events
+                .iter()
+                .filter_map(|e| NaiveDate::parse_from_str(e.filing_date.trim(), "%Y-%m-%d").ok())
+                .max()
+        })
+        .unwrap_or_else(|| Utc::now().date_naive());
+    let window_start = as_of - Duration::days(90);
+    let window_end = as_of + Duration::days(7);
+
+    let mut acute_sec_events_90d: Vec<AcuteSecEventSummary> = input
+        .acute_events
+        .iter()
+        .filter(|e| {
+            NaiveDate::parse_from_str(e.filing_date.trim(), "%Y-%m-%d")
+                .is_ok_and(|d| d >= window_start && d <= window_end)
+        })
+        .map(|e| AcuteSecEventSummary {
+            event_kind: e.event_kind,
+            form: e.form.clone(),
+            item_code: e.item_code.clone(),
+            filing_date: e.filing_date.clone(),
+            accession_no: e.accession_no.clone(),
+            is_distress_shock: e.event_kind.is_distress_shock(),
+            label: e.event_kind.human_label().to_string(),
+        })
+        .collect();
+    acute_sec_events_90d.sort_by(|a, b| {
+        b.filing_date
+            .cmp(&a.filing_date)
+            .then_with(|| b.is_distress_shock.cmp(&a.is_distress_shock))
+            .then_with(|| a.accession_no.cmp(&b.accession_no))
+    });
+    let acute_sec_shocks_90d: Vec<AcuteSecEventSummary> = acute_sec_events_90d
+        .iter()
+        .filter(|e| e.is_distress_shock)
+        .cloned()
+        .collect();
+
     ForensicsStats {
         issuer_class: input.issuer,
         sbc_fcf: compute_sbc_fcf(&fy_rows, &fq, input.issuer, input.cik),
@@ -50,5 +95,7 @@ pub fn compute_forensics(input: ForensicsInput) -> ForensicsStats {
         working_capital_divergence: compute_wc_divergence(&fy_rows, input.issuer, input.cik),
         roic: compute_roic(&fy_rows, input.issuer, input.cik),
         refinancing_cliff: compute_refinancing_cliff(input),
+        acute_sec_shocks_90d,
+        acute_sec_events_90d,
     }
 }

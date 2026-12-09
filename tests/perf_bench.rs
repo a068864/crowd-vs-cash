@@ -221,6 +221,7 @@ fn run_hot_path_benchmarks() {
                 is_plan_flagged: i % 2 == 0,
                 is_footnote_10b5_1: false,
                 is_tax_withholding: false,
+                ..Default::default()
             }
         })
         .collect();

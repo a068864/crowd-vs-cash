@@ -5,7 +5,7 @@ pub(crate) fn render_snapshot_diff_report(
     theme: &Theme,
     market_titles: &BTreeMap<String, String>,
 ) -> String {
-    match (&report.status, &report.diff) {
+    let mut out = match (&report.status, &report.diff) {
         (SnapshotDiffStatus::Ready, Some(diff)) => render_snapshot_diff(diff, theme, market_titles),
         (SnapshotDiffStatus::NoSnapshots, _) => format!(
             "{}\n  {}\n",
@@ -21,7 +21,26 @@ pub(crate) fn render_snapshot_diff_report(
                 report.since
             ))
         ),
+    };
+    if !report.filing_text_highlights.is_empty() {
+        let _ = writeln!(out, "{}", theme.header("THESIS-DRIFT FILING DIFFS"));
+        for h in &report.filing_text_highlights {
+            let modal_note = if h.modal_hardening_count > 0 {
+                format!(" · modal hardening ×{}", h.modal_hardening_count)
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "  • {} {} ({}, +{}/-{} paragraphs{modal_note})",
+                h.form, h.item_code, h.filing_date, h.added_paragraphs, h.removed_paragraphs
+            );
+            if let Some(excerpt) = h.thesis_drift_excerpt.as_deref().or(h.excerpt.as_deref()) {
+                let _ = writeln!(out, "    {}", theme.muted(excerpt));
+            }
+        }
     }
+    out
 }
 
 pub(crate) fn render_watchlist_diff(

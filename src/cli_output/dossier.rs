@@ -60,6 +60,33 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         &valuation_signal(&d.market_context.valuation, theme),
         theme,
     );
+    if let Some(assessment) = &d.divergence_context.contrarian_regime
+        && let Some(regime) = assessment.regime
+    {
+        let (label, tone) = match regime {
+            crate::stats::ContrarianRegime::ContrarianNeglect => {
+                let tier = match assessment.conviction_tier {
+                    Some(crate::stats::ContrarianConvictionTier::Elevated) => {
+                        " (elevated — discretionary insider buying)"
+                    }
+                    _ => " (standard)",
+                };
+                (format!("Contrarian neglect{tier}"), Tone::Positive)
+            }
+            crate::stats::ContrarianRegime::CrowdedValueTrap => {
+                let reasons: Vec<&str> = assessment
+                    .reasons
+                    .iter()
+                    .map(|r| human_trap_reason(r))
+                    .collect();
+                (
+                    format!("Crowded value trap ({})", reasons.join(", ")),
+                    Tone::Danger,
+                )
+            }
+        };
+        kv_tone(&mut out, "  ", "Regime", &label, tone, theme);
+    }
 
     if !d.empirical_flags.is_empty() {
         let _ = writeln!(out, "\n{}", theme.header("SIGNAL DETAILS"));
@@ -688,24 +715,54 @@ pub(super) fn render_fundamental_context(out: &mut String, fc: &FundamentalConte
         };
         kv_tone(out, "  ", "Refinancing", &tier, tone, theme);
     }
+    for shock in &fc.forensics.acute_sec_shocks_90d {
+        kv_tone(
+            out,
+            "  ",
+            "Acute SEC shock",
+            &format!("{} ({}) · {}", shock.form, shock.filing_date, shock.label),
+            Tone::Danger,
+            theme,
+        );
+    }
     for diff in fc.filing_text_diffs.iter().take(3) {
         let label = format!("{} {}", diff.form, diff_item_short_label(&diff.item_code));
         let mut summary = format!(
             "+{}/-{} paragraphs",
             diff.added_paragraphs, diff.removed_paragraphs
         );
+        if diff.modal_hardening_count > 0 {
+            summary.push_str(&format!(
+                " · modal hardening ×{}",
+                diff.modal_hardening_count
+            ));
+        }
         if let Some(kw) = diff.risk_keywords.as_deref() {
             summary.push_str(&format!(" [{}]", capitalize_first(kw)));
         }
-        let tone = if diff.has_risk_keywords || diff.is_high_churn {
+        let tone = if diff.modal_hardening_count > 0 || diff.has_risk_keywords || diff.is_high_churn
+        {
             Tone::Warning
         } else {
             Tone::Plain
         };
         kv_tone(out, "  ", &label, &summary, tone, theme);
+        if let Some(drift) = diff.thesis_drift_excerpt.as_deref() {
+            let _ = writeln!(out, "    {}", theme.muted(drift));
+        }
     }
     if let MetricValue::NotApplicable { reason, .. } = &fc.forensics.sbc_fcf {
         append_reason(out, Some(reason.as_str()), theme);
+    }
+}
+
+pub(super) fn human_trap_reason(code: &str) -> &str {
+    match code {
+        "deteriorating_accruals_or_cash_conversion" => "deteriorating accruals/cash",
+        "negative_eps_revisions" => "falling EPS revisions",
+        "discretionary_insider_selling_or_144_supply" => "discretionary insider selling",
+        "acute_sec_debt_or_accounting_shock" => "acute SEC debt/accounting shock",
+        other => other,
     }
 }
 
@@ -717,12 +774,16 @@ pub(super) fn diff_item_short_label(item_code: &str) -> &str {
         "legal_proceedings" => "Legal",
         "mda" => "MD&A",
         "liquidity" => "Liquidity",
+        "debt_covenants" => "Debt/covenants",
         "critical_accounting" => "Critical acctg",
         "executive_comp" => "Exec comp",
         "say_on_pay" => "Say on pay",
         "golden_parachutes" => "Parachute",
         "clawback" => "Clawback",
         "related_party" => "Related",
+        "2.03" => "New debt oblig",
+        "2.04" => "Debt accel",
+        "4.01" => "Auditor change",
         "4.02" => "Non-reliance",
         "1.03" => "Bankruptcy",
         "1.05" => "Cyber incident",
@@ -1298,6 +1359,8 @@ mod tests {
                 ),
                 roic: MetricValue::unavailable(&["operating_income"]),
                 refinancing_cliff: MetricValue::unavailable(&["short_term_debt"]),
+                acute_sec_shocks_90d: Vec::new(),
+                acute_sec_events_90d: Vec::new(),
             },
             expectations: MetricValue::not_applicable(
                 IssuerClass::GeneralCorporate,

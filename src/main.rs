@@ -1,3 +1,5 @@
+use std::process::ExitCode;
+
 use clap::{CommandFactory, FromArgMatches};
 use tracing_subscriber::EnvFilter;
 
@@ -7,8 +9,43 @@ use crowd_vs_cash::cli_style::Theme;
 use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::service::CvcService;
 
-#[tokio::main]
-async fn main() {
+const MAIN_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> ExitCode {
+    let builder = std::thread::Builder::new()
+        .name("cvc-main".to_string())
+        .stack_size(MAIN_STACK_SIZE_BYTES);
+    match builder.spawn(run_threaded) {
+        Ok(handle) => match handle.join() {
+            Ok(code) => code,
+            Err(_) => {
+                eprintln!("fatal: worker thread panicked");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!("fatal: failed to spawn main thread: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_threaded() -> ExitCode {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(MAIN_STACK_SIZE_BYTES)
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("fatal: failed to initialize async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> ExitCode {
     // Always write logs to stderr so stdout remains pure JSON-RPC in `cvc mcp` mode
     let filter = EnvFilter::try_from_env("CVC_LOG").unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt()
@@ -20,8 +57,9 @@ async fn main() {
     if let Err(error) = run().await {
         tracing::debug!(?error, "command failed");
         eprintln!("{}", crowd_vs_cash::error::render_cli_error(&error));
-        std::process::exit(1);
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
 }
 
 #[expect(

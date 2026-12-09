@@ -129,6 +129,42 @@ pub enum MetricUnit {
     Raw,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Mutually exclusive contrarian regime synthesis distinguishing intact neglect from crowded value traps."
+)]
+pub enum ContrarianRegime {
+    ContrarianNeglect,
+    CrowdedValueTrap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Conviction tier for ContrarianNeglect based on 30-day discretionary insider buying."
+)]
+pub enum ContrarianConvictionTier {
+    Standard,
+    Elevated,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Deterministic assessment of ContrarianNeglect vs CrowdedValueTrap.")]
+pub struct ContrarianRegimeAssessment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Active contrarian regime classification, if triggered.")]
+    pub regime: Option<ContrarianRegime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Conviction tier for contrarian_neglect ('standard' or 'elevated' with 30-day discretionary insider buying)."
+    )]
+    pub conviction_tier: Option<ContrarianConvictionTier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(description = "Factual triggers explaining why the contrarian regime fired.")]
+    pub reasons: Vec<String>,
+}
+
 /// Classifies a 0..=100 percentile into decile/quintile bands.
 #[must_use]
 pub fn classify_percentile_band(p: Option<f64>) -> Option<PercentileBand> {

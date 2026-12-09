@@ -172,9 +172,18 @@ pub(super) fn render_prediction_markets(
             append_wrapped_text(out, "  - ", "    ", title, theme, Tone::Symbol);
             let delta = json_f64(tbl.cell(row, "delta_7d_pp"));
             let delta_str = fmt_opt_pp(delta);
+            let thin = tbl
+                .cell(row, "thin_or_context_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let thin_badge = if thin {
+                format!(" · {}", theme.warning("[THIN / CONTEXT ONLY]"))
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                "    {} · {} · YES {} · 7d {}",
+                "    {} · {} · YES {} · 7d {}{thin_badge}",
                 theme.muted(human_venue(json_str(tbl.cell(row, "venue")))),
                 human_flag(json_str(tbl.cell(row, "relation"))),
                 theme.symbol(&fmt_opt_pct(json_f64(tbl.cell(row, "yes_prob_pct")))),

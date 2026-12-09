@@ -1,4 +1,221 @@
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Economic intent classification of an SEC Form 4 non-derivative transaction."
+)]
+pub enum Form4TxClass {
+    DiscretionaryOpenMarketBuy,
+    PlannedOpenMarketBuy,
+    DiscretionaryOpenMarketSell,
+    #[serde(rename = "planned_10b5_1_sell")]
+    Planned10b51Sell,
+    TaxWithholding,
+    #[default]
+    DerivativeOrGrantMechanic,
+}
+
+impl Form4TxClass {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DiscretionaryOpenMarketBuy => "discretionary_open_market_buy",
+            Self::PlannedOpenMarketBuy => "planned_open_market_buy",
+            Self::DiscretionaryOpenMarketSell => "discretionary_open_market_sell",
+            Self::Planned10b51Sell => "planned_10b5_1_sell",
+            Self::TaxWithholding => "tax_withholding",
+            Self::DerivativeOrGrantMechanic => "derivative_or_grant_mechanic",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "discretionary_open_market_buy" => Some(Self::DiscretionaryOpenMarketBuy),
+            "planned_open_market_buy" => Some(Self::PlannedOpenMarketBuy),
+            "discretionary_open_market_sell" => Some(Self::DiscretionaryOpenMarketSell),
+            "planned_10b5_1_sell" => Some(Self::Planned10b51Sell),
+            "tax_withholding" => Some(Self::TaxWithholding),
+            "derivative_or_grant_mechanic" => Some(Self::DerivativeOrGrantMechanic),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn classify(tx_code: &str, is_10b5_1: bool) -> Self {
+        match tx_code.trim().to_ascii_uppercase().as_str() {
+            "F" => Self::TaxWithholding,
+            "P" if is_10b5_1 => Self::PlannedOpenMarketBuy,
+            "P" => Self::DiscretionaryOpenMarketBuy,
+            "S" if is_10b5_1 => Self::Planned10b51Sell,
+            "S" => Self::DiscretionaryOpenMarketSell,
+            _ => Self::DerivativeOrGrantMechanic,
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Typed intra-quarter SEC acute event extracted from submissions metadata."
+)]
+pub enum SecAcuteEventKind {
+    Item101MaterialAgreement,
+    Item102TerminationAgreement,
+    Item203DirectFinancialObligation,
+    Item204TriggeringEventAcceleration,
+    Item401AuditorChange,
+    Item402NonRelianceRestatement,
+    Item502OfficerDirectorChange,
+    LateFilingNt10k,
+    LateFilingNt10q,
+    Form144PlannedSale,
+    OwnershipSc13d,
+    OwnershipSc13g,
+}
+
+impl SecAcuteEventKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Item101MaterialAgreement => "item_1_01_material_agreement",
+            Self::Item102TerminationAgreement => "item_1_02_termination_agreement",
+            Self::Item203DirectFinancialObligation => "item_2_03_direct_financial_obligation",
+            Self::Item204TriggeringEventAcceleration => "item_2_04_triggering_event_acceleration",
+            Self::Item401AuditorChange => "item_4_01_auditor_change",
+            Self::Item402NonRelianceRestatement => "item_4_02_non_reliance_restatement",
+            Self::Item502OfficerDirectorChange => "item_5_02_officer_director_change",
+            Self::LateFilingNt10k => "late_filing_nt_10k",
+            Self::LateFilingNt10q => "late_filing_nt_10q",
+            Self::Form144PlannedSale => "form_144_planned_sale",
+            Self::OwnershipSc13d => "ownership_sc_13d",
+            Self::OwnershipSc13g => "ownership_sc_13g",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "item_1_01_material_agreement" => Some(Self::Item101MaterialAgreement),
+            "item_1_02_termination_agreement" => Some(Self::Item102TerminationAgreement),
+            "item_2_03_direct_financial_obligation" => Some(Self::Item203DirectFinancialObligation),
+            "item_2_04_triggering_event_acceleration" => {
+                Some(Self::Item204TriggeringEventAcceleration)
+            }
+            "item_4_01_auditor_change" => Some(Self::Item401AuditorChange),
+            "item_4_02_non_reliance_restatement" => Some(Self::Item402NonRelianceRestatement),
+            "item_5_02_officer_director_change" => Some(Self::Item502OfficerDirectorChange),
+            "late_filing_nt_10k" => Some(Self::LateFilingNt10k),
+            "late_filing_nt_10q" => Some(Self::LateFilingNt10q),
+            "form_144_planned_sale" => Some(Self::Form144PlannedSale),
+            "ownership_sc_13d" => Some(Self::OwnershipSc13d),
+            "ownership_sc_13g" => Some(Self::OwnershipSc13g),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_distress_shock(self) -> bool {
+        matches!(
+            self,
+            Self::Item401AuditorChange
+                | Self::Item402NonRelianceRestatement
+                | Self::Item204TriggeringEventAcceleration
+                | Self::LateFilingNt10k
+                | Self::LateFilingNt10q
+        )
+    }
+
+    #[must_use]
+    pub const fn is_debt_or_accounting_trigger(self) -> bool {
+        self.is_distress_shock() || matches!(self, Self::Item203DirectFinancialObligation)
+    }
+
+    #[must_use]
+    pub const fn human_label(self) -> &'static str {
+        match self {
+            Self::Item101MaterialAgreement => "8-K Item 1.01 Material Definitive Agreement",
+            Self::Item102TerminationAgreement => "8-K Item 1.02 Termination of Material Agreement",
+            Self::Item203DirectFinancialObligation => {
+                "8-K Item 2.03 Direct Financial Obligation / Off-Balance Sheet"
+            }
+            Self::Item204TriggeringEventAcceleration => {
+                "8-K Item 2.04 Triggering Events / Acceleration of Obligation"
+            }
+            Self::Item401AuditorChange => "8-K Item 4.01 Auditor Change",
+            Self::Item402NonRelianceRestatement => {
+                "8-K Item 4.02 Non-Reliance on Financial Statements / Restatement"
+            }
+            Self::Item502OfficerDirectorChange => {
+                "8-K Item 5.02 Departure/Election of Directors or Principal Officers"
+            }
+            Self::LateFilingNt10k => "NT 10-K Notification of Late Annual Filing",
+            Self::LateFilingNt10q => "NT 10-Q Notification of Late Quarterly Filing",
+            Self::Form144PlannedSale => "Form 144 Notice of Proposed Sale of Securities",
+            Self::OwnershipSc13d => "Schedule 13D Activist / >5% Beneficial Ownership",
+            Self::OwnershipSc13g => "Schedule 13G Passive >5% Beneficial Ownership",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecAcuteEventRecord {
+    pub symbol: String,
+    pub accession_no: String,
+    pub event_kind: SecAcuteEventKind,
+    pub form: String,
+    pub item_code: Option<String>,
+    pub filing_date: String,
+    pub acceptance_datetime: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Coupling strength between a ticker and a linked prediction-market contract."
+)]
+pub enum LinkBasis {
+    DirectSettlement,
+    #[default]
+    MacroProxy,
+    NarrativeOnly,
+}
+
+impl LinkBasis {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectSettlement => "direct_settlement",
+            Self::MacroProxy => "macro_proxy",
+            Self::NarrativeOnly => "narrative_only",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "direct_settlement" => Some(Self::DirectSettlement),
+            "macro_proxy" => Some(Self::MacroProxy),
+            "narrative_only" => Some(Self::NarrativeOnly),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn parse_cli(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "direct_settlement" | "direct" => Some(Self::DirectSettlement),
+            "macro_proxy" | "macro" => Some(Self::MacroProxy),
+            "narrative_only" | "narrative" => Some(Self::NarrativeOnly),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TickerRecord {
@@ -18,7 +235,7 @@ impl TickerRecord {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EventLinkRecord {
     pub id: i64,
     pub symbol: String,
@@ -26,6 +243,8 @@ pub struct EventLinkRecord {
     pub external_id: String,
     pub title: String,
     pub relation: String,
+    #[serde(default)]
+    pub link_basis: LinkBasis,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     pub active: bool,
@@ -169,7 +388,7 @@ pub struct MarketQuoteRecord {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InsiderTxRecord {
     pub accession_no: String,
     pub line_idx: i64,
@@ -183,7 +402,12 @@ pub struct InsiderTxRecord {
     pub price: f64,
     pub usd_value: f64,
     pub is_10b5_1: bool,
+    /// Strict tri-state from top-level `<aff10b5One>`: Some(true), Some(false), or None (pre-2023/absent).
+    #[serde(default)]
+    pub aff_10b5_1: Option<bool>,
     pub is_corporate_insider: bool,
+    #[serde(default)]
+    pub is_officer: bool,
     pub is_ten_pct_owner: bool,
     pub ownership_type: String,
     pub nature_of_ownership: Option<String>,
@@ -198,6 +422,29 @@ pub struct InsiderTxRecord {
     pub is_footnote_10b5_1: bool,
     /// Code F: shares withheld by the issuer to satisfy tax-withholding obligations (non-signal noise).
     pub is_tax_withholding: bool,
+    /// Strict economic intent classification derived from transaction code and Rule 10b5-1 posture.
+    #[serde(default)]
+    pub tx_class: Form4TxClass,
+}
+
+impl InsiderTxRecord {
+    #[must_use]
+    pub fn effective_tx_class(&self) -> Form4TxClass {
+        if self.tx_code.eq_ignore_ascii_case("F") || self.is_tax_withholding {
+            return Form4TxClass::TaxWithholding;
+        }
+        let code = self.tx_code.trim().to_ascii_uppercase();
+        match code.as_str() {
+            "P" | "S" => {
+                if self.tx_class == Form4TxClass::DerivativeOrGrantMechanic {
+                    Form4TxClass::classify(&code, self.is_10b5_1)
+                } else {
+                    self.tx_class
+                }
+            }
+            _ => Form4TxClass::DerivativeOrGrantMechanic,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,7 +512,7 @@ pub struct WikiSpikeAuditRecord {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PredictionSnapshotRecord {
     pub id: i64,
     pub link_id: i64,
@@ -273,6 +520,10 @@ pub struct PredictionSnapshotRecord {
     pub yes_prob: f64,
     pub volume_usd: Option<f64>,
     pub spread: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liquidity_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_interest_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,7 +538,7 @@ pub struct TextEvidenceRecord {
 
 /// One row of `edgar_filing_text_diffs`: a section-level `YoY` filing text diff,
 /// a DEF 14A section excerpt, or an 8-K priority-item watcher event.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FilingTextDiffRecord {
     pub symbol: String,
     pub form: String,
@@ -303,6 +554,12 @@ pub struct FilingTextDiffRecord {
     pub excerpt: Option<String>,
     pub extraction_confidence: String,
     pub provenance_json: String,
+    #[serde(default)]
+    pub modal_hardening_count: i64,
+    #[serde(default)]
+    pub priority_score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thesis_drift_excerpt: Option<String>,
     pub updated_at: i64,
 }
 

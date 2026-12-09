@@ -7,32 +7,44 @@ use crate::db::Db;
 use crate::error::Result;
 
 use super::{
-    CftcCotRecord, EventLinkRecord, MacroSeriesObservationRecord, PredictionSnapshotRecord,
+    CftcCotRecord, EventLinkRecord, LinkBasis, MacroSeriesObservationRecord,
+    PredictionSnapshotRecord,
 };
 
-pub(crate) fn upsert_event_link_conn(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upsert_event_link_with_basis_conn(
     conn: &Connection,
     symbol: &str,
     venue: &str,
     external_id: &str,
     title: &str,
     relation: &str,
+    link_basis: LinkBasis,
     url: Option<&str>,
 ) -> rusqlite::Result<EventLinkRecord> {
     conn.prepare_cached(
         r"
-        INSERT INTO ticker_event_links (symbol, venue, external_id, title, relation, url, active)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)
+        INSERT INTO ticker_event_links (symbol, venue, external_id, title, relation, link_basis, url, active)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)
         ON CONFLICT(symbol, venue, external_id) DO UPDATE SET
             title = excluded.title,
             relation = excluded.relation,
+            link_basis = excluded.link_basis,
             url = COALESCE(excluded.url, ticker_event_links.url),
             active = 1
-        RETURNING id, symbol, venue, external_id, title, relation, url, active
+        RETURNING id, symbol, venue, external_id, title, relation, link_basis, url, active
         ",
     )?
     .query_row(
-        params![symbol, venue, external_id, title, relation, url],
+        params![
+            symbol,
+            venue,
+            external_id,
+            title,
+            relation,
+            link_basis.as_str(),
+            url
+        ],
         row_to_event_link,
     )
 }
@@ -42,7 +54,7 @@ pub(crate) fn list_event_links_conn(
     symbol: &str,
 ) -> rusqlite::Result<Vec<EventLinkRecord>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, symbol, venue, external_id, title, relation, url, active FROM ticker_event_links WHERE symbol = ?1 AND active = 1 ORDER BY id ASC",
+        "SELECT id, symbol, venue, external_id, title, relation, link_basis, url, active FROM ticker_event_links WHERE symbol = ?1 AND active = 1 ORDER BY id ASC",
     )?;
     stmt.query_map(params![symbol], row_to_event_link)?
         .collect()
@@ -78,10 +90,41 @@ pub(crate) fn insert_prediction_snapshot_tx(
     volume_usd: Option<f64>,
     spread: Option<f64>,
 ) -> rusqlite::Result<()> {
+    insert_prediction_snapshot_with_depth_tx(
+        tx,
+        link_id,
+        captured_at,
+        yes_prob,
+        volume_usd,
+        spread,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_prediction_snapshot_with_depth_tx(
+    tx: &Transaction<'_>,
+    link_id: i64,
+    captured_at: i64,
+    yes_prob: f64,
+    volume_usd: Option<f64>,
+    spread: Option<f64>,
+    liquidity_usd: Option<f64>,
+    open_interest_usd: Option<f64>,
+) -> rusqlite::Result<()> {
     tx.prepare_cached(
-        "INSERT INTO prediction_snapshots (link_id, captured_at, yes_prob, volume_usd, spread) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO prediction_snapshots (link_id, captured_at, yes_prob, volume_usd, spread, liquidity_usd, open_interest_usd) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?
-    .execute(params![link_id, captured_at, yes_prob, volume_usd, spread])?;
+    .execute(params![
+        link_id,
+        captured_at,
+        yes_prob,
+        volume_usd,
+        spread,
+        liquidity_usd,
+        open_interest_usd
+    ])?;
     tx.prepare_cached("DELETE FROM prediction_snapshots WHERE link_id = ?1 AND captured_at < ?2")?
         .execute(params![link_id, Utc::now().timestamp() - 30 * 86_400])?;
     Ok(())
@@ -98,7 +141,7 @@ pub(crate) fn get_prediction_snapshots_for_links_conn(
     }
     let placeholders = vec!["?"; link_ids.len()].join(", ");
     let sql = format!(
-        "SELECT id, link_id, captured_at, yes_prob, volume_usd, spread
+        "SELECT id, link_id, captured_at, yes_prob, volume_usd, spread, liquidity_usd, open_interest_usd
          FROM prediction_snapshots
          WHERE link_id IN ({placeholders}) AND captured_at >= ?
          ORDER BY link_id ASC, captured_at ASC"
@@ -117,6 +160,8 @@ pub(crate) fn get_prediction_snapshots_for_links_conn(
             yes_prob: r.get(3)?,
             volume_usd: r.get(4)?,
             spread: r.get(5)?,
+            liquidity_usd: r.get(6)?,
+            open_interest_usd: r.get(7)?,
         };
         grouped.entry(rec.link_id).or_default().push(rec);
     }
@@ -291,6 +336,29 @@ impl Db {
         relation: &str,
         url: Option<&str>,
     ) -> Result<EventLinkRecord> {
+        self.upsert_event_link_with_basis(
+            symbol,
+            venue,
+            external_id,
+            title,
+            relation,
+            LinkBasis::MacroProxy,
+            url,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_event_link_with_basis(
+        &self,
+        symbol: &str,
+        venue: &str,
+        external_id: &str,
+        title: &str,
+        relation: &str,
+        link_basis: LinkBasis,
+        url: Option<&str>,
+    ) -> Result<EventLinkRecord> {
         let symbol = symbol.to_string();
         let venue = venue.to_string();
         let external_id = external_id.to_string();
@@ -298,13 +366,14 @@ impl Db {
         let relation = relation.to_string();
         let url = url.map(str::to_string);
         self.with_conn(move |conn| {
-            upsert_event_link_conn(
+            upsert_event_link_with_basis_conn(
                 conn,
                 &symbol,
                 &venue,
                 &external_id,
                 &title,
                 &relation,
+                link_basis,
                 url.as_deref(),
             )
         })
@@ -321,7 +390,7 @@ impl Db {
         self.with_conn(move |conn| {
             let record = conn
                 .prepare_cached(
-                    "SELECT id, symbol, venue, external_id, title, relation, url, active FROM ticker_event_links WHERE symbol = ?1 AND external_id = ?2 AND active = 1",
+                    "SELECT id, symbol, venue, external_id, title, relation, link_basis, url, active FROM ticker_event_links WHERE symbol = ?1 AND external_id = ?2 AND active = 1",
                 )?
                 .query_row(params![symbol, external_id], row_to_event_link)
                 .optional()?;
@@ -364,7 +433,7 @@ impl Db {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare_cached(
                 r"
-                SELECT id, link_id, captured_at, yes_prob, volume_usd, spread
+                SELECT id, link_id, captured_at, yes_prob, volume_usd, spread, liquidity_usd, open_interest_usd
                 FROM prediction_snapshots
                 WHERE link_id = ?1 AND captured_at >= ?2
                 ORDER BY captured_at ASC
@@ -379,6 +448,8 @@ impl Db {
                         yes_prob: r.get(3)?,
                         volume_usd: r.get(4)?,
                         spread: r.get(5)?,
+                        liquidity_usd: r.get(6)?,
+                        open_interest_usd: r.get(7)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -433,6 +504,14 @@ impl Db {
 }
 
 fn row_to_event_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventLinkRecord> {
+    let basis_raw: String = r.get(6)?;
+    let link_basis = LinkBasis::from_db_str(&basis_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            6,
+            rusqlite::types::Type::Text,
+            format!("unknown ticker_event_links.link_basis '{basis_raw}'").into(),
+        )
+    })?;
     Ok(EventLinkRecord {
         id: r.get(0)?,
         symbol: r.get(1)?,
@@ -440,7 +519,8 @@ fn row_to_event_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventLinkRecord>
         external_id: r.get(3)?,
         title: r.get(4)?,
         relation: r.get(5)?,
-        url: r.get(6)?,
-        active: r.get::<_, i64>(7)? != 0,
+        link_basis,
+        url: r.get(7)?,
+        active: r.get::<_, i64>(8)? != 0,
     })
 }

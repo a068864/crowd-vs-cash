@@ -10,15 +10,16 @@ use crate::sources::fred::FredSeriesSpec;
 use crate::sources::polymarket::PredictionMarketCandidate;
 use crate::stats::{
     AnalystCrowding, AnalystRatingStats, CapitalStats, CftcCotStats, CompactTable,
-    CopperGoldMetric, CrossVenueMacroMarket, DataReadiness, EarningsStats, EpsRevisionStats,
-    ExpectationsStats, FinraShortStats, ForensicsStats, ImpliedFedMeetingPath, InsiderRegime,
-    InsiderStats, IssuerClass, MacroCatalystDate, MacroDiagnostics, MacroDiffWindow,
-    MacroHistoricalDiff, MacroNewsVelocityStats, MacroRegimeSynthesis, MarketQuoteStats,
-    MetricStatus, MetricValue, NewsVelocityStats, PercentileBand, PredictionMarketsStats,
-    RecentFilingsStats, RedlineKind, RedlineToken, RetailChatterStats, SecFundamentalsStats,
-    SignalTone, SnapshotDiff, SuppressedMetric, TriageBucket, ValuationStats, WikiStats,
-    YieldCurveState, classify_fred_level_band, classify_percentile_band, classify_signed_tone,
-    empirical_percentile, parse_redline_tokens_from_provenance, round4,
+    ContrarianRegime, ContrarianRegimeAssessment, CopperGoldMetric, CrossVenueMacroMarket,
+    DataReadiness, EarningsStats, EpsRevisionStats, ExpectationsStats, FinraShortStats,
+    ForensicsStats, ImpliedFedMeetingPath, InsiderRegime, InsiderStats, IssuerClass,
+    MacroCatalystDate, MacroDiagnostics, MacroDiffWindow, MacroHistoricalDiff,
+    MacroNewsVelocityStats, MacroRegimeSynthesis, MarketQuoteStats, MetricStatus, MetricValue,
+    NewsVelocityStats, PercentileBand, PredictionMarketsStats, RecentFilingsStats, RedlineKind,
+    RedlineToken, RetailChatterStats, SecFundamentalsStats, SignalTone, SnapshotDiff,
+    SuppressedMetric, TriageBucket, ValuationStats, WikiStats, YieldCurveState,
+    classify_fred_level_band, classify_percentile_band, classify_signed_tone, empirical_percentile,
+    parse_redline_tokens_from_provenance, round4,
 };
 
 pub const TICKER_DOSSIER_SCHEMA: &str = "cvc.ticker_dossier";
@@ -290,6 +291,11 @@ pub struct EquityDivergenceContext {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(description = "Active fundamental quality/moat flags (e.g. compounding_moat).")]
     pub quality_moat_flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Mutually exclusive ContrarianNeglect vs CrowdedValueTrap regime synthesis when active."
+    )]
+    pub contrarian_regime: Option<ContrarianRegimeAssessment>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -329,6 +335,11 @@ pub struct ForensicSummary {
         description = "ASC 842 operating lease liability as a percentage of total debt when reported."
     )]
     pub operating_lease_pct_debt: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "Active 90-day SEC governance/accounting distress shocks (8-K Items 4.01, 4.02, 2.04, NT 10-K/Q)."
+    )]
+    pub acute_distress_shocks_90d: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -459,6 +470,21 @@ pub struct FilingTextDiffSummary {
         description = "Direct clickable SEC EDGAR Archives index URL for the newer filing."
     )]
     pub edgar_url: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Count of matched paragraphs exhibiting modal/tense hardening (e.g. 'may' -> 'has')."
+    )]
+    pub modal_hardening_count: i64,
+    #[serde(default)]
+    #[schemars(
+        description = "Section-weighted thesis-drift priority score (boilerplate/date roll-forwards demoted)."
+    )]
+    pub priority_score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Highest-priority thesis-drift sentence/paragraph excerpt when non-boilerplate."
+    )]
+    pub thesis_drift_excerpt: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(
         description = "Word-level contract-style redline tokens highlighting additions and removals."
@@ -500,6 +526,9 @@ impl From<FilingTextDiffRecord> for FilingTextDiffSummary {
             has_risk_keywords,
             is_high_churn,
             edgar_url: None,
+            modal_hardening_count: r.modal_hardening_count,
+            priority_score: r.priority_score,
+            thesis_drift_excerpt: r.thesis_drift_excerpt,
             redline_tokens,
         }
     }
@@ -770,6 +799,16 @@ pub struct WatchlistScanRow {
     pub insider_regime: InsiderRegime,
     #[serde(default)]
     pub triage_bucket: TriageBucket,
+    #[serde(default)]
+    #[schemars(
+        description = "Count of active 90-day acute SEC governance/accounting distress shocks (4.01, 4.02, 2.04, NT 10-K/Q)."
+    )]
+    pub acute_shock_count_90d: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Mutually exclusive ContrarianNeglect or CrowdedValueTrap classification when triggered."
+    )]
+    pub contrarian_regime: Option<ContrarianRegime>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_sources: Vec<DegradedSource>,
 }
@@ -803,6 +842,8 @@ impl Default for WatchlistScanRow {
             finra_short_percentile_band: None,
             insider_regime: InsiderRegime::Quiet,
             triage_bucket: TriageBucket::QuietThesisIntact,
+            acute_shock_count_90d: 0,
+            contrarian_regime: None,
             degraded_sources: Vec::new(),
         }
     }

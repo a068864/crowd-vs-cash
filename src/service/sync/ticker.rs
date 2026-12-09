@@ -10,7 +10,8 @@ use crate::db::repo::{
     replace_insider_transactions_for_symbol_tx, replace_upcoming_earnings_records_tx,
     set_issuer_class_conn, upsert_analyst_recommendations_tx, upsert_company_valuation_conn,
     upsert_earnings_records_tx, upsert_eps_estimate_snapshots_tx, upsert_insider_sync_meta_conn,
-    upsert_market_quote_conn, upsert_text_evidence_tx, upsert_ticker_conn, upsert_wiki_views_tx,
+    upsert_market_quote_conn, upsert_sec_acute_events_tx, upsert_text_evidence_tx,
+    upsert_ticker_conn, upsert_wiki_views_tx,
 };
 use crate::error::{Result, SourceErrorRecord};
 use crate::sources::{apewisdom, edgar, finnhub, finra, social, wikipedia};
@@ -592,6 +593,9 @@ impl CvcService {
                 set_issuer_class_conn(&tx, &symbol, Some(issuer_class))?;
                 if !data.material_filings.is_empty() {
                     upsert_text_evidence_tx(&tx, &data.material_filings)?;
+                }
+                if !data.acute_events.is_empty() {
+                    upsert_sec_acute_events_tx(&tx, &data.acute_events)?;
                 }
                 tx.commit()?;
                 Ok(())

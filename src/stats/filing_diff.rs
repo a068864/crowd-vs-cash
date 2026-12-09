@@ -126,7 +126,7 @@ pub struct SectionSpec {
     pub headings: &'static [&'static str],
 }
 
-/// Substantive 10-K / 10-Q narrative sections worth tracking `YoY`.
+/// Substantive 10-K narrative sections worth tracking `YoY`.
 pub const ANNUAL_REPORT_SECTIONS: &[SectionSpec] = &[
     SectionSpec {
         item_code: "risk_factors",
@@ -145,11 +145,53 @@ pub const ANNUAL_REPORT_SECTIONS: &[SectionSpec] = &[
         headings: &["liquidity and capital resources"],
     },
     SectionSpec {
+        item_code: "debt_covenants",
+        headings: &[
+            "debt and credit facilities",
+            "long-term debt",
+            "debt covenants",
+            "credit facilities",
+            "commitments and contingencies",
+            "going concern",
+        ],
+    },
+    SectionSpec {
         item_code: "critical_accounting",
         headings: &[
             "critical accounting estimates",
             "critical accounting policies",
         ],
+    },
+];
+
+/// Substantive 10-Q narrative sections prioritized for intra-year thesis drift.
+pub const QUARTERLY_REPORT_SECTIONS: &[SectionSpec] = &[
+    SectionSpec {
+        item_code: "risk_factors",
+        headings: &["item 1a.", "item 1a ", "risk factors"],
+    },
+    SectionSpec {
+        item_code: "legal_proceedings",
+        headings: &["item 1. legal", "item 1 legal", "legal proceedings"],
+    },
+    SectionSpec {
+        item_code: "liquidity",
+        headings: &["liquidity and capital resources"],
+    },
+    SectionSpec {
+        item_code: "debt_covenants",
+        headings: &[
+            "debt and credit facilities",
+            "long-term debt",
+            "debt covenants",
+            "credit facilities",
+            "commitments and contingencies",
+            "going concern",
+        ],
+    },
+    SectionSpec {
+        item_code: "mda",
+        headings: &["item 2.", "item 2 ", "management's discussion and analysis"],
     },
 ];
 
@@ -293,8 +335,277 @@ pub struct SectionDiff {
     pub risk_keywords: Vec<&'static str>,
     /// First substantive added paragraph, truncated.
     pub excerpt: Option<String>,
+    /// Highest-signal thesis-drift added paragraph (modal hardening, covenant/threshold shift, or new risk).
+    pub thesis_drift_excerpt: Option<String>,
+    /// Count of matched paragraphs exhibiting modal/tense hardening (`may`/`could` -> `has`/`experienced`).
+    pub modal_hardening_count: usize,
+    /// Section-weighted priority score (demoting pure date roll-forwards & boilerplate).
+    pub priority_score: f64,
     /// Word-level redline tokens pairing the closest removed & added paragraphs.
     pub redline_tokens: Vec<RedlineToken>,
+}
+
+#[must_use]
+pub fn section_priority_weight(item_code: &str) -> f64 {
+    match item_code {
+        "risk_factors" => 3.0,
+        "liquidity" | "debt_covenants" => 2.8,
+        "legal_proceedings" => 2.5,
+        "critical_accounting" => 2.0,
+        "mda" => 1.2,
+        _ => 1.0,
+    }
+}
+
+fn is_boilerplate_or_artifact(p: &str) -> bool {
+    let trimmed = p.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.len() <= 70
+        && (trimmed.starts_with("page ")
+            || trimmed.starts_with("table of contents")
+            || trimmed.starts_with("form 10-k")
+            || trimmed.starts_with("form 10-q")
+            || trimmed == "part i"
+            || trimmed == "part ii"
+            || trimmed.starts_with("see accompanying notes"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Replaces calendar years, fiscal-year labels, and quarter labels with placeholders so pure
+/// date roll-forwards compare equal and are demoted behind substantive thesis-drift edits.
+#[must_use]
+pub fn strip_date_rollforwards(p: &str) -> String {
+    const MONTHS: &[&str] = &[
+        "january",
+        "february",
+        "march",
+        "april",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+    ];
+    let cleaned: Vec<String> = p
+        .split_whitespace()
+        .map(|raw| {
+            raw.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_ascii_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    let is_day_or_year = |tok: &str| -> bool {
+        if let Ok(day) = tok.parse::<u8>()
+            && (1..=31).contains(&day)
+        {
+            return true;
+        }
+        tok.len() == 4
+            && tok
+                .parse::<u16>()
+                .is_ok_and(|yr| (1990..=2099).contains(&yr))
+    };
+    let tokens: Vec<String> = cleaned
+        .iter()
+        .enumerate()
+        .map(|(idx, clean)| {
+            if clean.len() == 4
+                && let Ok(yr) = clean.parse::<u16>()
+                && (1990..=2099).contains(&yr)
+            {
+                return "<YEAR>".to_string();
+            }
+            if clean.starts_with("fy")
+                && clean.len() >= 4
+                && clean[2..].chars().all(|c| c.is_ascii_digit())
+            {
+                return "<FY>".to_string();
+            }
+            if matches!(clean.as_str(), "q1" | "q2" | "q3" | "q4") {
+                return "<QTR>".to_string();
+            }
+            if clean == "may" {
+                if cleaned
+                    .get(idx + 1)
+                    .is_some_and(|next| is_day_or_year(next))
+                {
+                    return "<MONTH>".to_string();
+                }
+                return clean.clone();
+            }
+            if MONTHS.contains(&clean.as_str()) {
+                return "<MONTH>".to_string();
+            }
+            clean.clone()
+        })
+        .collect();
+    tokens.join(" ")
+}
+
+fn word_tokens(p: &str) -> Vec<String> {
+    p.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn sorted_unique_tokens(p: &str) -> Vec<String> {
+    let mut tokens = word_tokens(p);
+    tokens.sort_unstable();
+    tokens.dedup();
+    tokens
+}
+
+fn sorted_token_jaccard(a: &[String], b: &[String]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let uni = a.len() + b.len() - inter;
+    if uni == 0 {
+        0.0
+    } else {
+        (inter as f64) / (uni as f64)
+    }
+}
+
+/// Detects modal/tense hardening where hypothetical risk language (`may`/`could`/`might`)
+/// mutates into realized impact (`has`/`have`/`did`/`experienced`/`adversely affected`).
+#[must_use]
+pub fn detect_modal_hardening(prev: &str, curr: &str) -> bool {
+    const HYPOTHETICAL_WORDS: &[&str] = &["may", "could", "might", "would", "potentially"];
+    const REALIZED_WORDS: &[&str] = &[
+        "has",
+        "have",
+        "had",
+        "did",
+        "experienced",
+        "incurred",
+        "suffered",
+        "breached",
+        "violated",
+        "defaulted",
+    ];
+    const REALIZED_PHRASES: &[&str] = &[
+        "adversely affected",
+        "materially impacted",
+        "resulted in",
+        "was impacted",
+        "were impacted",
+        "has been",
+        "have been",
+        "has experienced",
+        "have experienced",
+    ];
+
+    let prev_words = word_tokens(prev);
+    let curr_words = word_tokens(curr);
+    let prev_hyp_count = prev_words
+        .iter()
+        .filter(|w| HYPOTHETICAL_WORDS.contains(&w.as_str()))
+        .count();
+    if prev_hyp_count == 0 {
+        return false;
+    }
+    let curr_hyp_count = curr_words
+        .iter()
+        .filter(|w| HYPOTHETICAL_WORDS.contains(&w.as_str()))
+        .count();
+    let prev_real_count = prev_words
+        .iter()
+        .filter(|w| REALIZED_WORDS.contains(&w.as_str()))
+        .count();
+    let curr_real_count = curr_words
+        .iter()
+        .filter(|w| REALIZED_WORDS.contains(&w.as_str()))
+        .count();
+
+    let prev_low = prev.to_ascii_lowercase();
+    let curr_low = curr.to_ascii_lowercase();
+    let new_realized_phrase = REALIZED_PHRASES
+        .iter()
+        .any(|ph| curr_low.contains(ph) && !prev_low.contains(ph));
+
+    (curr_hyp_count < prev_hyp_count && (curr_real_count > 0 || new_realized_phrase))
+        || (new_realized_phrase && curr_real_count >= prev_real_count)
+}
+
+fn has_maturity_or_deadline_context(p: &str) -> bool {
+    const CONTEXT_TERMS: &[&str] = &[
+        "matur",
+        "due in",
+        "due 20",
+        "expir",
+        "covenant",
+        "refinanc",
+        "credit facility",
+        "term loan",
+        "notes due",
+    ];
+    let low = p.to_ascii_lowercase();
+    CONTEXT_TERMS.iter().any(|t| low.contains(t))
+}
+
+fn non_date_numeric_tokens(p: &str, include_years: bool) -> Vec<String> {
+    p.split_whitespace()
+        .filter_map(|raw| {
+            let trimmed =
+                raw.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '(' | ')'));
+            if !trimmed.chars().any(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            if !include_years
+                && trimmed.len() == 4
+                && let Ok(yr) = trimmed.parse::<u16>()
+                && (1990..=2099).contains(&yr)
+            {
+                return None;
+            }
+            Some(trimmed.to_ascii_lowercase())
+        })
+        .collect()
+}
+
+fn has_numeric_threshold_change(prev: &str, curr: &str) -> bool {
+    let maturity_ctx =
+        has_maturity_or_deadline_context(prev) || has_maturity_or_deadline_context(curr);
+    if !maturity_ctx && strip_date_rollforwards(prev) == strip_date_rollforwards(curr) {
+        return false;
+    }
+    non_date_numeric_tokens(prev, maturity_ctx) != non_date_numeric_tokens(curr, maturity_ctx)
 }
 
 fn normalize_paragraph(p: &str) -> String {
@@ -337,16 +648,126 @@ pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -
     } else {
         1.0 - (curr_set.intersection(&prev_set).count() as f64) / (union as f64)
     };
-    let risk_keywords = RISK_KEYWORDS
+    let risk_keywords: Vec<&'static str> = RISK_KEYWORDS
         .iter()
         .filter(|kw| added.iter().any(|p| p.contains(*kw)))
         .copied()
         .collect();
-    let excerpt = added.iter().find_map(|p| {
-        let snippet = clean_snippet(p, 240);
+
+    const THESIS_DRIFT_TERMS: &[&str] = &[
+        "covenant",
+        "maturity",
+        "liquidity",
+        "refinancing",
+        "litigation",
+    ];
+
+    let section_wt = section_priority_weight(item_code);
+    let prev_indexed: Vec<(&str, Vec<String>, String)> = removed
+        .iter()
+        .map(|p| {
+            (
+                p.as_str(),
+                sorted_unique_tokens(p),
+                strip_date_rollforwards(p),
+            )
+        })
+        .collect();
+
+    let mut modal_hardening_count = 0usize;
+    let mut best_candidate: Option<(f64, &str, Option<&str>)> = None;
+
+    for a in &added {
+        if is_boilerplate_or_artifact(a) {
+            let score = 0.05;
+            if best_candidate.is_none_or(|(best_s, _, _)| score > best_s) {
+                best_candidate = Some((score, a.as_str(), None));
+            }
+            continue;
+        }
+        let a_tokens = sorted_unique_tokens(a);
+        let a_stripped = strip_date_rollforwards(a);
+        let matched = prev_indexed
+            .iter()
+            .map(|(r, r_tokens, r_stripped)| {
+                (sorted_token_jaccard(&a_tokens, r_tokens), *r, r_stripped)
+            })
+            .max_by(|(sa, _, _), (sb, _, _)| sa.total_cmp(sb));
+
+        let maturity_ctx =
+            item_code == "debt_covenants" || has_maturity_or_deadline_context(a.as_str());
+        let (overlap, matched_prev, pure_date_rollforward) = match matched {
+            Some((ov, r, r_stripped)) if ov >= 0.25 => (
+                ov,
+                Some(r),
+                !maturity_ctx && !has_maturity_or_deadline_context(r) && r_stripped == &a_stripped,
+            ),
+            _ => (0.0, None, false),
+        };
+
+        let score = if pure_date_rollforward {
+            0.05
+        } else {
+            let modal_hardened =
+                matched_prev.is_some_and(|r| detect_modal_hardening(r, a.as_str()));
+            if modal_hardened {
+                modal_hardening_count += 1;
+            }
+            let numeric_changed =
+                matched_prev.is_some_and(|r| has_numeric_threshold_change(r, a.as_str()));
+            let kw_hits = RISK_KEYWORDS.iter().filter(|kw| a.contains(**kw)).count()
+                + THESIS_DRIFT_TERMS
+                    .iter()
+                    .filter(|kw| a.contains(**kw))
+                    .count();
+            let is_new_risk = overlap < 0.25 && a.len() >= 40;
+            let raw_signal = 1.0
+                + if modal_hardened { 50.0 } else { 0.0 }
+                + (kw_hits as f64) * 30.0
+                + if numeric_changed { 25.0 } else { 0.0 }
+                + if is_new_risk { 20.0 } else { 0.0 };
+            section_wt * raw_signal
+        };
+
+        if best_candidate.is_none_or(|(best_s, _, _)| score > best_s) {
+            best_candidate = Some((score, a.as_str(), matched_prev));
+        }
+    }
+
+    let thesis_drift_excerpt = best_candidate.and_then(|(score, a, _)| {
+        if score <= 0.5 {
+            return None;
+        }
+        let snippet = clean_snippet(a, 240);
         (!snippet.is_empty()).then(|| truncate_utf8(&snippet, 240))
     });
-    let redline_tokens = pick_best_redline(&removed, &added);
+    let excerpt = thesis_drift_excerpt.clone().or_else(|| {
+        added.iter().find_map(|p| {
+            let snippet = clean_snippet(p, 240);
+            (!snippet.is_empty()).then(|| truncate_utf8(&snippet, 240))
+        })
+    });
+    let redline_tokens = match best_candidate {
+        Some((score, a, Some(r))) if score > 0.5 => {
+            let ca = clean_snippet(a, 320);
+            let cr = clean_snippet(r, 320);
+            if !ca.is_empty() && !cr.is_empty() {
+                compute_redline_tokens(&cr, &ca)
+            } else {
+                pick_best_redline(&removed, &added)
+            }
+        }
+        _ => pick_best_redline(&removed, &added),
+    };
+    let top_score = best_candidate.map_or(0.0, |(s, _, _)| s);
+    let priority_score = if added.is_empty() && removed_count == 0 {
+        0.0
+    } else {
+        let raw =
+            top_score + (modal_hardening_count as f64) * 10.0 + (risk_keywords.len() as f64) * 5.0;
+        (raw * 100.0).round() / 100.0
+    };
+
     SectionDiff {
         item_code,
         added_paragraphs: added.len(),
@@ -354,6 +775,9 @@ pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -
         jaccard_churn: (churn * 1000.0).round() / 1000.0,
         risk_keywords,
         excerpt,
+        thesis_drift_excerpt,
+        modal_hardening_count,
+        priority_score,
         redline_tokens,
     }
 }
@@ -415,10 +839,14 @@ pub fn compute_filing_text_diffs(
     let Some(previous) = previous else {
         return Vec::new();
     };
-    let period_key: String = current.filing_date.get(..4).map_or_else(
-        || format!("FY{}", current.filing_date),
-        |y| format!("FY{y}"),
-    );
+    let period_key: String = if form == "10-Q" {
+        current.filing_date.clone()
+    } else {
+        current.filing_date.get(..4).map_or_else(
+            || format!("FY{}", current.filing_date),
+            |y| format!("FY{y}"),
+        )
+    };
     let now = chrono::Utc::now().timestamp();
     let mut rows = Vec::new();
     for spec in specs {
@@ -441,6 +869,8 @@ pub fn compute_filing_text_diffs(
             "lines_examined_prev": prev_body.len(),
             "truncated_head": truncated_head,
             "prior_missing": prior_missing,
+            "modal_hardening_count": diff.modal_hardening_count,
+            "priority_score": diff.priority_score,
             "redline_tokens": diff.redline_tokens,
         })
         .to_string();
@@ -466,9 +896,18 @@ pub fn compute_filing_text_diffs(
                 "full".to_string()
             },
             provenance_json: provenance,
+            modal_hardening_count: diff.modal_hardening_count as i64,
+            priority_score: diff.priority_score,
+            thesis_drift_excerpt: diff.thesis_drift_excerpt,
             updated_at: now,
         });
     }
+    rows.sort_by(|a, b| {
+        b.priority_score
+            .total_cmp(&a.priority_score)
+            .then_with(|| b.modal_hardening_count.cmp(&a.modal_hardening_count))
+            .then_with(|| a.item_code.cmp(&b.item_code))
+    });
     rows
 }
 

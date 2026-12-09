@@ -296,6 +296,8 @@ fn high_sbc_burn_fires_when_sbc_materially_drives_a_cash_burn() {
         refinancing_cliff: MetricValue::Unavailable {
             missing_inputs: Vec::new(),
         },
+        acute_sec_shocks_90d: Vec::new(),
+        acute_sec_events_90d: Vec::new(),
     };
     let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
         forensics: Some(&forensics),
@@ -386,6 +388,8 @@ fn piotroski_weak_requires_completeness_or_a_hopeless_best_case() {
         refinancing_cliff: MetricValue::Unavailable {
             missing_inputs: Vec::new(),
         },
+        acute_sec_shocks_90d: Vec::new(),
+        acute_sec_events_90d: Vec::new(),
     };
     let flags_of = |stats: &ForensicsStats| {
         evaluate_empirical_flags(&EmpiricalFlagInputs {

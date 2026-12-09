@@ -17,9 +17,10 @@ pub(crate) fn upsert_filing_text_diffs_tx(
         INSERT INTO edgar_filing_text_diffs (
             symbol, form, period_key, item_code, accession_no, prev_accession,
             filing_date, added_paragraphs, removed_paragraphs, jaccard_churn,
-            risk_keywords, excerpt, extraction_confidence, provenance_json, updated_at
+            risk_keywords, excerpt, extraction_confidence, provenance_json,
+            modal_hardening_count, priority_score, thesis_drift_excerpt, updated_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
         ON CONFLICT(symbol, form, period_key, item_code) DO UPDATE SET
             accession_no = excluded.accession_no,
             prev_accession = excluded.prev_accession,
@@ -31,6 +32,9 @@ pub(crate) fn upsert_filing_text_diffs_tx(
             excerpt = excluded.excerpt,
             extraction_confidence = excluded.extraction_confidence,
             provenance_json = excluded.provenance_json,
+            modal_hardening_count = excluded.modal_hardening_count,
+            priority_score = excluded.priority_score,
+            thesis_drift_excerpt = excluded.thesis_drift_excerpt,
             updated_at = excluded.updated_at
         ",
     )?;
@@ -50,6 +54,9 @@ pub(crate) fn upsert_filing_text_diffs_tx(
             r.excerpt,
             r.extraction_confidence,
             r.provenance_json,
+            r.modal_hardening_count,
+            r.priority_score,
+            r.thesis_drift_excerpt,
             r.updated_at,
         ])?;
     }
@@ -66,10 +73,11 @@ pub(crate) fn list_filing_text_diffs_conn(
         r"
         SELECT symbol, form, period_key, item_code, accession_no, prev_accession,
                filing_date, added_paragraphs, removed_paragraphs, jaccard_churn,
-               risk_keywords, excerpt, extraction_confidence, provenance_json, updated_at
+               risk_keywords, excerpt, extraction_confidence, provenance_json,
+               modal_hardening_count, priority_score, thesis_drift_excerpt, updated_at
         FROM edgar_filing_text_diffs
         WHERE symbol = ?1
-        ORDER BY filing_date DESC, form ASC, item_code ASC
+        ORDER BY filing_date DESC, priority_score DESC, form ASC, item_code ASC
         LIMIT ?2
         ",
     )?;
@@ -90,7 +98,10 @@ pub(crate) fn list_filing_text_diffs_conn(
                 excerpt: row.get(11)?,
                 extraction_confidence: row.get(12)?,
                 provenance_json: row.get(13)?,
-                updated_at: row.get(14)?,
+                modal_hardening_count: row.get(14)?,
+                priority_score: row.get(15)?,
+                thesis_drift_excerpt: row.get(16)?,
+                updated_at: row.get(17)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;

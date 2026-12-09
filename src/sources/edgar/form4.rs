@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::db::repo::InsiderTxRecord;
+use crate::db::repo::{Form4TxClass, InsiderTxRecord};
 use crate::sources::clean_snippet;
 
 #[derive(Debug, Clone)]
@@ -71,7 +71,7 @@ pub fn parse_form4_xml_strict(
 
     let mut path: Vec<String> = Vec::new();
     let mut issuer_cik_raw = String::new();
-    let mut aff_10b5_1 = false;
+    let mut aff_10b5_1: Option<bool> = None;
 
     let mut owners: Vec<ReportingOwner> = Vec::new();
     let mut cur_owner: Option<ReportingOwner> = None;
@@ -176,7 +176,9 @@ pub fn parse_form4_xml_strict(
                     issuer_cik_raw = text;
                 } else if tail == "aff10b5One" {
                     if text == "1" || text.eq_ignore_ascii_case("true") {
-                        aff_10b5_1 = true;
+                        aff_10b5_1 = Some(true);
+                    } else if text == "0" || text.eq_ignore_ascii_case("false") {
+                        aff_10b5_1 = Some(false);
                     }
                 } else if let Some(owner) = cur_owner.as_mut() {
                     match tail {
@@ -301,8 +303,11 @@ pub fn parse_form4_xml_strict(
         }
         let code = tx.code.trim().to_uppercase();
         // Kept codes: P/S open-market trades plus the classification-bearing noise codes
-        // (A award, M option exercise, F tax withholding, G gift, C conversion, I derivative).
-        if !matches!(code.as_str(), "P" | "S" | "A" | "M" | "F" | "G" | "C" | "I") {
+        // (A award, M option exercise, F tax withholding, G gift, C conversion, I derivative, D disposition to issuer).
+        if !matches!(
+            code.as_str(),
+            "P" | "S" | "A" | "M" | "F" | "G" | "C" | "I" | "D"
+        ) {
             continue;
         }
         // Cross-check Acquired/Disposed direction when present
@@ -339,7 +344,7 @@ pub fn parse_form4_xml_strict(
         } else if has_affirm_fn {
             true
         } else {
-            aff_10b5_1 && !any_tx_explicit_10b5_1
+            aff_10b5_1 == Some(true) && !any_tx_explicit_10b5_1
         };
 
         let trade_date = if tx.date.trim().is_empty() {
@@ -347,6 +352,7 @@ pub fn parse_form4_xml_strict(
         } else {
             tx.date.trim().to_string()
         };
+        let tx_class = Form4TxClass::classify(&code, is_10b5_1);
 
         out.push(InsiderTxRecord {
             accession_no: accession_no.to_string(),
@@ -361,7 +367,9 @@ pub fn parse_form4_xml_strict(
             price,
             usd_value: shares * price,
             is_10b5_1,
+            aff_10b5_1,
             is_corporate_insider,
+            is_officer: any_officer,
             is_ten_pct_owner: any_ten_pct,
             ownership_type: tx.ownership_type,
             nature_of_ownership: tx.nature,
@@ -375,7 +383,7 @@ pub fn parse_form4_xml_strict(
                     "D" => Some(post + shares),
                     "A" => Some((post - shares).max(0.0)),
                     _ => match code.as_str() {
-                        "S" | "F" | "G" => Some(post + shares),
+                        "S" | "F" | "G" | "D" => Some(post + shares),
                         "P" | "A" | "M" => Some((post - shares).max(0.0)),
                         _ => None,
                     },
@@ -383,6 +391,7 @@ pub fn parse_form4_xml_strict(
             is_plan_flagged: is_10b5_1,
             is_footnote_10b5_1: has_affirm_fn,
             is_tax_withholding: code == "F",
+            tx_class,
         });
         line_idx += 1;
     }

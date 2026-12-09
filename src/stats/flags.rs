@@ -3,10 +3,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::cli_format::{fmt_cot_market_name, fmt_signed_f64};
+use crate::db::repo::{SecAcuteEventKind, SecAcuteEventRecord};
 
 use super::{
-    AnalystRatingStats, CapitalStats, EpsRevisionStats, FinraShortStats, ForensicsStats,
-    InsiderStats, MetricStatus, MetricValue, NewsVelocityStats, PredictionMarketsStats,
+    AnalystRatingStats, CapitalStats, ContrarianConvictionTier, ContrarianRegime,
+    ContrarianRegimeAssessment, EpsRevisionStats, FinraShortStats, ForensicsStats, InsiderStats,
+    MarketQuoteStats, MetricStatus, MetricValue, NewsVelocityStats, PredictionMarketsStats,
     RetailChatterStats, SignalTone, ValuationStats, WikiSpikeContext, WikiStats,
 };
 
@@ -23,6 +25,8 @@ pub struct EmpiricalFlagInputs<'a> {
     pub eps_revisions: Option<&'a EpsRevisionStats>,
     pub forensics: Option<&'a ForensicsStats>,
     pub capital: Option<&'a CapitalStats>,
+    pub acute_events: Option<&'a [SecAcuteEventRecord]>,
+    pub quote: Option<&'a MarketQuoteStats>,
     /// Reference date (YYYY-MM-DD, typically the latest market-data date) used
     /// to suppress stale-window insider flags; `None` keeps legacy behavior.
     pub as_of: Option<&'a str>,
@@ -85,6 +89,236 @@ pub fn is_wiki_spiking(wiki: &WikiStats) -> bool {
 #[must_use]
 pub fn is_piotroski_weak(v: &super::PiotroskiProfile) -> bool {
     v.score <= 3 && (v.available_components == 9 || v.score + (9 - v.available_components) <= 3)
+}
+
+fn summarize_acute_events_90d(
+    events: &[SecAcuteEventRecord],
+    as_of: Option<NaiveDate>,
+) -> (bool, bool, usize) {
+    let mut has_distress = false;
+    let mut has_debt_203 = false;
+    let mut form_144_count = 0usize;
+    for ev in events {
+        if !is_date_within_age(&ev.filing_date, as_of, 90) {
+            continue;
+        }
+        if ev.event_kind.is_distress_shock() {
+            has_distress = true;
+        }
+        if ev.event_kind == SecAcuteEventKind::Item203DirectFinancialObligation {
+            has_debt_203 = true;
+        }
+        if ev.event_kind == SecAcuteEventKind::Form144PlannedSale {
+            form_144_count += 1;
+        }
+    }
+    (has_distress, has_debt_203, form_144_count)
+}
+
+#[must_use]
+pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> ContrarianRegimeAssessment {
+    let val_compressed = inputs
+        .valuation
+        .filter(|v| matches!(v.status, MetricStatus::Ok | MetricStatus::Thin))
+        .is_some_and(|v| {
+            [v.pe_ttm_5y_pctl, v.pb_5y_pctl, v.ev_ebitda_5y_pctl]
+                .into_iter()
+                .flatten()
+                .any(|p| p.is_finite() && p <= 25.0)
+        });
+    let depressed_consensus = inputs
+        .analyst_ratings
+        .filter(|r| r.status == MetricStatus::Ok)
+        .and_then(|r| r.buy_pct)
+        .is_some_and(|pct| pct.is_finite() && pct <= 40.0);
+    let drawdown_20pct = inputs
+        .quote
+        .and_then(|q| q.price_usd)
+        .zip(inputs.valuation.and_then(|v| v.week_52_high_usd))
+        .is_some_and(|(p, h)| {
+            p.is_finite() && h.is_finite() && h > 0.0 && ((p - h) / h) * 100.0 <= -20.0
+        });
+    let compressed_or_drawdown = val_compressed || depressed_consensus || drawdown_20pct;
+
+    let mut has_computed_forensics = false;
+    let mut forensics_deteriorating = false;
+    if let Some(f) = inputs.forensics {
+        if let MetricValue::Computed { value: ref v, .. } = f.sloan_accruals {
+            has_computed_forensics = true;
+            if v.ratio >= 0.05 {
+                forensics_deteriorating = true;
+            }
+        }
+        if let MetricValue::Computed { value: ref v, .. } = f.beneish {
+            has_computed_forensics = true;
+            if v.m_score.is_some_and(|m| m > -1.78) {
+                forensics_deteriorating = true;
+            }
+        }
+        if let MetricValue::Computed { value: ref v, .. } = f.piotroski {
+            has_computed_forensics = true;
+            if is_piotroski_weak(v) {
+                forensics_deteriorating = true;
+            }
+        }
+        if let MetricValue::Computed { value: ref v, .. } = f.sbc_fcf {
+            has_computed_forensics = true;
+            if v.sbc_pct_ocf.is_some_and(|pct| pct >= 50.0)
+                || v.sbc_pct_revenue >= 15.0
+                || (v.ocf_ttm_usd <= 0.0
+                    && v.sbc_ttm_usd > 0.0
+                    && v.sbc_ttm_usd >= 0.5 * v.ocf_ttm_usd.abs())
+            {
+                forensics_deteriorating = true;
+            }
+        }
+        if let MetricValue::Computed { value: ref v, .. } = f.working_capital_divergence
+            && (v.ar_growth_minus_revenue_pp >= 10.0
+                || v.inventory_growth_minus_revenue_pp
+                    .is_some_and(|g| g >= 10.0))
+        {
+            forensics_deteriorating = true;
+        }
+        if let MetricValue::Computed { value: ref v, .. } = f.refinancing_cliff
+            && v.refinancing_cliff
+        {
+            forensics_deteriorating = true;
+        }
+        if matches!(f.roic, MetricValue::Computed { .. }) {
+            has_computed_forensics = true;
+        }
+    }
+    if let Some(cap) = inputs.capital
+        && let MetricValue::Computed { value: ref sy, .. } = cap.shareholder_yield
+        && (sy.uncovered_payout || sy.buyback_mirage)
+    {
+        forensics_deteriorating = true;
+    }
+    let forensics_intact = has_computed_forensics && !forensics_deteriorating;
+
+    let as_of_date = inputs
+        .as_of
+        .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
+    let (has_distress_from_events, has_debt_203, form_144_count) =
+        inputs.acute_events.map_or((false, false, 0), |events| {
+            summarize_acute_events_90d(events, as_of_date)
+        });
+    let has_acute_distress_shock = has_distress_from_events
+        || inputs
+            .forensics
+            .is_some_and(|f| !f.acute_sec_shocks_90d.is_empty());
+    let has_acute_debt_or_accounting = has_acute_distress_shock || has_debt_203;
+    let has_form_144_cluster = form_144_count >= 2;
+
+    let suppressed_wiki = inputs.wiki.is_some_and(|w| {
+        matches!(
+            w.spike_context,
+            Some(
+                WikiSpikeContext::ObituaryOrBiography
+                    | WikiSpikeContext::UnconfirmedCulturalOrBrand
+            )
+        )
+    });
+    let elevated_retail = inputs
+        .retail_chatter
+        .filter(|c| c.status == MetricStatus::Ok)
+        .is_some_and(|c| {
+            (c.percentile_90d.is_some_and(|p| p >= 75.0) && c.mentions_24h.is_some_and(|m| m >= 5))
+                || c.rank.is_some_and(|r| r <= 25)
+        })
+        || inputs
+            .wiki
+            .filter(|w| w.status == MetricStatus::Ok)
+            .is_some_and(|w| !suppressed_wiki && is_wiki_spiking(w));
+    let muted_retail = !elevated_retail
+        && (inputs
+            .retail_chatter
+            .filter(|c| c.status == MetricStatus::Ok)
+            .is_some_and(|c| {
+                c.percentile_90d.is_some_and(|p| p <= 40.0) || c.mentions_24h == Some(0)
+            })
+            || inputs
+                .wiki
+                .filter(|w| w.status == MetricStatus::Ok)
+                .is_some_and(|w| w.percentile_90d.is_some_and(|p| p <= 40.0)));
+
+    let mut disconfirmation_legs = Vec::new();
+    if forensics_deteriorating {
+        disconfirmation_legs.push("deteriorating_accruals_or_cash_conversion".to_string());
+    }
+    let neg_revisions = inputs
+        .eps_revisions
+        .filter(|r| r.status == MetricStatus::Ok)
+        .is_some_and(|r| {
+            let rising = r.rev_30d_pct.is_some_and(|v| v >= 2.0);
+            !rising
+                && (r.rev_30d_pct.is_some_and(|v| v <= -3.0)
+                    || r.rev_90d_pct.is_some_and(|v| v <= -5.0))
+        });
+    if neg_revisions {
+        disconfirmation_legs.push("negative_eps_revisions".to_string());
+    }
+    let discretionary_selling = inputs
+        .insiders
+        .filter(|i| i.status == MetricStatus::Ok)
+        .is_some_and(|i| {
+            let exercise_financed = i.exercise_financed_sells_90d_usd.is_some_and(|f| {
+                f > 0.0
+                    && i.other_sells.total_usd > 0.0
+                    && i.other_sells.tx_count >= 2
+                    && f / i.other_sells.total_usd >= 0.5
+            });
+            i.other_sells.tx_count >= 2 && i.discretionary_buys.tx_count == 0 && !exercise_financed
+        });
+    if discretionary_selling || has_form_144_cluster {
+        disconfirmation_legs.push("discretionary_insider_selling_or_144_supply".to_string());
+    }
+    if has_acute_debt_or_accounting {
+        disconfirmation_legs.push("acute_sec_debt_or_accounting_shock".to_string());
+    }
+
+    if compressed_or_drawdown && elevated_retail && !disconfirmation_legs.is_empty() {
+        ContrarianRegimeAssessment {
+            regime: Some(ContrarianRegime::CrowdedValueTrap),
+            conviction_tier: None,
+            reasons: disconfirmation_legs,
+        }
+    } else if compressed_or_drawdown
+        && forensics_intact
+        && disconfirmation_legs.is_empty()
+        && muted_retail
+    {
+        let elevated = inputs
+            .insiders
+            .filter(|i| i.status == MetricStatus::Ok)
+            .and_then(|i| i.discretionary_cluster_buy_30d.as_ref())
+            .is_some_and(|c| {
+                c.distinct_insiders >= 1
+                    && c.window_end
+                        .as_deref()
+                        .is_none_or(|end| is_date_within_age(end, as_of_date, 30))
+            });
+        let mut reasons = vec![
+            "compressed_or_depressed_valuation".to_string(),
+            "intact_accrual_and_cash_forensics".to_string(),
+            "zero_90d_acute_distress_shocks".to_string(),
+            "muted_retail_chatter".to_string(),
+        ];
+        if elevated {
+            reasons.push("discretionary_insider_buys_30d".to_string());
+        }
+        ContrarianRegimeAssessment {
+            regime: Some(ContrarianRegime::ContrarianNeglect),
+            conviction_tier: Some(if elevated {
+                ContrarianConvictionTier::Elevated
+            } else {
+                ContrarianConvictionTier::Standard
+            }),
+            reasons,
+        }
+    } else {
+        ContrarianRegimeAssessment::default()
+    }
 }
 
 #[must_use]
@@ -333,6 +567,29 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         }
     }
 
+    let as_of_date = inputs
+        .as_of
+        .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
+    if let Some(events) = inputs.acute_events {
+        let (has_distress, has_debt_obligation, form_144_count) =
+            summarize_acute_events_90d(events, as_of_date);
+        if has_distress {
+            flags.push("sec_acute_distress_shock".to_string());
+        }
+        if has_debt_obligation {
+            flags.push("sec_debt_obligation_event".to_string());
+        }
+        if form_144_count >= 2 {
+            flags.push("form_144_supply_cluster".to_string());
+        }
+    }
+
+    match classify_contrarian_regime(inputs).regime {
+        Some(ContrarianRegime::ContrarianNeglect) => flags.push("contrarian_neglect".to_string()),
+        Some(ContrarianRegime::CrowdedValueTrap) => flags.push("crowded_value_trap".to_string()),
+        None => {}
+    }
+
     flags
 }
 
@@ -561,6 +818,36 @@ pub fn describe_flag(code: &str) -> FlagDescriptor {
             code: "refinancing_cliff",
             label: "Near-term debt refinancing cliff",
             plain_english: "Trailing interest coverage looks adequate (>=2.5x), but repricing maturing short-term debt at current Treasury + credit spread rates pushes pro-forma coverage below 1.75x or consumes >25% of FCF.",
+            tone: SignalTone::Danger,
+        },
+        "sec_acute_distress_shock" => FlagDescriptor {
+            code: "sec_acute_distress_shock",
+            label: "Acute SEC distress/governance shock (90d)",
+            plain_english: "Trailing 90-day submissions contain an 8-K Item 4.01 (auditor change), 4.02 (non-reliance/restatement), 2.04 (debt acceleration), or late-filing NT 10-K/10-Q notice.",
+            tone: SignalTone::Danger,
+        },
+        "sec_debt_obligation_event" => FlagDescriptor {
+            code: "sec_debt_obligation_event",
+            label: "New direct financial obligation (8-K Item 2.03)",
+            plain_english: "Company reported a new direct financial obligation or off-balance-sheet commitment within the trailing 90 days.",
+            tone: SignalTone::Warning,
+        },
+        "form_144_supply_cluster" => FlagDescriptor {
+            code: "form_144_supply_cluster",
+            label: "Clustered Form 144 planned insider sales",
+            plain_english: "Two or more Form 144 notices of proposed insider sales were filed within the trailing 90 days.",
+            tone: SignalTone::Warning,
+        },
+        "contrarian_neglect" => FlagDescriptor {
+            code: "contrarian_neglect",
+            label: "Contrarian neglect (intact cash conversion, muted crowd)",
+            plain_english: "Compressed valuation coincides with intact cash-conversion/accrual forensics, zero 90-day acute SEC distress shocks, and muted retail chatter.",
+            tone: SignalTone::Positive,
+        },
+        "crowded_value_trap" => FlagDescriptor {
+            code: "crowded_value_trap",
+            label: "Crowded value trap (elevated retail + fundamental disconfirmation)",
+            plain_english: "Optically cheap valuation or drawdown coincides with elevated retail attention and active fundamental disconfirmation (deteriorating accruals/cash conversion, negative EPS revisions, discretionary insider selling/Form 144 supply, or acute SEC debt/accounting shocks).",
             tone: SignalTone::Danger,
         },
         "bullish" => FlagDescriptor {

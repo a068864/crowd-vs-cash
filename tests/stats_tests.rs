@@ -6,7 +6,7 @@ use chrono::{Duration, Months, NaiveDate, TimeZone, Utc};
 use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::db::repo::{
     AnalystRecommendationRecord, CftcCotRecord, CompanyValuationRecord, DailyMetricRow,
-    EarningsRecord, EpsEstimateSnapshotRecord, InsiderSyncMetaRecord, InsiderTxRecord,
+    EarningsRecord, EpsEstimateSnapshotRecord, InsiderSyncMetaRecord, InsiderTxRecord, LinkBasis,
     MarketQuoteRecord, SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord,
 };
 use crowd_vs_cash::service::{
@@ -15,14 +15,18 @@ use crowd_vs_cash::service::{
 };
 use crowd_vs_cash::sources::{SourceClients, apewisdom, edgar, finnhub, finra, wikipedia};
 use crowd_vs_cash::stats::{
-    DiffSeverity, EmpiricalFlagInputs, LinkedMarketStats, MetricMoveKind, MetricStatus,
-    SnapshotDiffStatus, WikiSpikeContext, apply_insider_sync_meta, apply_wiki_spike_filter,
+    ANNUAL_REPORT_SECTIONS, ContrarianConvictionTier, ContrarianRegime, DiffSeverity,
+    EmpiricalFlagInputs, EpsRevisionStats, FilingText, ForensicsStats, InsiderStats,
+    LinkedMarketStats, MarketQuoteStats, MetricMoveKind, MetricStatus, MetricValue,
+    RetailChatterStats, SnapshotDiffStatus, ValuationStats, WikiSpikeContext, WikiStats,
+    apply_insider_sync_meta, apply_wiki_spike_filter, classify_contrarian_regime,
     classify_headline_event_type, compute_analyst_rating_stats, compute_cftc_cot_stats,
-    compute_earnings_stats, compute_eps_revision_stats, compute_finra_short_stats,
-    compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
-    compute_retail_chatter_stats, compute_valuation_stats, compute_wiki_stats, diff_snapshots,
-    empirical_percentile, evaluate_empirical_flags, median, poisson_upper_tail,
-    rolling_dated_means, round2, round4, verify_wiki_slug,
+    compute_earnings_stats, compute_eps_revision_stats, compute_filing_text_diffs,
+    compute_finra_short_stats, compute_insider_stats, compute_news_velocity_stats,
+    compute_prediction_markets_stats, compute_retail_chatter_stats, compute_valuation_stats,
+    compute_wiki_stats, detect_modal_hardening, diff_snapshots, empirical_percentile,
+    evaluate_empirical_flags, median, poisson_upper_tail, rolling_dated_means, round2, round4,
+    strip_date_rollforwards, verify_wiki_slug,
 };
 
 mod common;
@@ -135,6 +139,7 @@ fn empirical_percentiles_and_flags_work_without_composite_weights() {
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         },
         InsiderTxRecord {
             accession_no: "a2".into(),
@@ -160,6 +165,7 @@ fn empirical_percentiles_and_flags_work_without_composite_weights() {
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         },
     ];
     let insiders = compute_insider_stats(&txs, true, finra.sample_days);
@@ -179,6 +185,10 @@ fn empirical_percentiles_and_flags_work_without_composite_weights() {
         delta_14d_pp: Some(18.0),
         volume_usd: Some(50_000.0),
         spread_pp: Some(2.0),
+        link_basis: LinkBasis::DirectSettlement,
+        liquidity_usd: None,
+        open_interest_usd: None,
+        thin_or_context_only: false,
         as_of_utc: Some("2026-12-04T08:00:00Z".into()),
         url: Some("https://kalshi.com/markets/kxtest".into()),
     }];
@@ -218,6 +228,10 @@ fn prediction_markets_require_known_liquidity_and_spread_for_moves() {
         delta_14d_pp: None,
         volume_usd: volume,
         spread_pp: spread,
+        link_basis: LinkBasis::MacroProxy,
+        liquidity_usd: None,
+        open_interest_usd: None,
+        thin_or_context_only: false,
         as_of_utc: None,
         url: None,
     };
@@ -325,6 +339,7 @@ fn thin_history_recent_ipo_nulls_percentiles_and_marks_suspect_slug_and_ipo_sell
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         },
         InsiderTxRecord {
             accession_no: "ipo2".into(),
@@ -350,6 +365,7 @@ fn thin_history_recent_ipo_nulls_percentiles_and_marks_suspect_slug_and_ipo_sell
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         },
         InsiderTxRecord {
             accession_no: "ipo3".into(),
@@ -375,6 +391,7 @@ fn thin_history_recent_ipo_nulls_percentiles_and_marks_suspect_slug_and_ipo_sell
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         },
     ];
     let insiders = compute_insider_stats(&ipo_txs, true, finra.sample_days);
@@ -427,6 +444,7 @@ fn insider_buckets_separate_10b5_1_from_discretionary_and_ignore_routine_selling
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         },
         InsiderTxRecord {
             accession_no: "p2".into(),
@@ -452,6 +470,7 @@ fn insider_buckets_separate_10b5_1_from_discretionary_and_ignore_routine_selling
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         },
         InsiderTxRecord {
             accession_no: "p3".into(),
@@ -477,6 +496,7 @@ fn insider_buckets_separate_10b5_1_from_discretionary_and_ignore_routine_selling
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         },
     ];
     let ins = compute_insider_stats(&txs, true, 60);
@@ -1303,6 +1323,7 @@ async fn snapshot_metric_extractors_compute_insider_filings_and_log_mad_z() {
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         },
         InsiderTxRecord {
             accession_no: "0001-26-000002".into(),
@@ -1328,6 +1349,7 @@ async fn snapshot_metric_extractors_compute_insider_filings_and_log_mad_z() {
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         },
         InsiderTxRecord {
             accession_no: "0001-26-000003".into(),
@@ -1353,6 +1375,7 @@ async fn snapshot_metric_extractors_compute_insider_filings_and_log_mad_z() {
             is_plan_flagged: false,
             is_footnote_10b5_1: false,
             is_tax_withholding: false,
+            ..Default::default()
         },
     ];
     let insiders = compute_insider_stats(&txs, true, 30);
@@ -2851,7 +2874,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 1);
+    assert_eq!(user_ver, 2);
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[
@@ -3617,6 +3640,7 @@ async fn gapped_history_marks_wiki_and_finra_thin_and_dossier_uses_90d_insider_w
         is_plan_flagged: false,
         is_footnote_10b5_1: false,
         is_tax_withholding: false,
+        ..Default::default()
     };
     db.replace_insider_transactions_for_symbol(
         "WINS",
@@ -3701,7 +3725,7 @@ fn empirical_flags_doc_parity_is_exact() {
     }
     assert_eq!(
         emitted.len(),
-        34,
+        39,
         "emitted flag count changed ({}); update the field-guide Section 3 and this expectation",
         emitted.len()
     );
@@ -3980,6 +4004,7 @@ fn valuation_mcap_fallback_eps_neg_zero_word_boundaries_and_insider_meta() {
         is_plan_flagged: false,
         is_footnote_10b5_1: false,
         is_tax_withholding: false,
+        ..Default::default()
     };
     let sell = InsiderTxRecord {
         accession_no: "acc-sell".into(),
@@ -4985,6 +5010,7 @@ fn insider_clusters_slide_past_lone_early_trade_and_retail_chatter_guards_all_ze
         is_plan_flagged: false,
         is_footnote_10b5_1: false,
         is_tax_withholding: false,
+        ..Default::default()
     };
     // Lone early trade on Day 0 (Alice), then Day 12 (Alice) + Day 15 (Bob) are 3 days apart -> 1 cluster!
     let txs = [
@@ -5689,6 +5715,7 @@ fn form4_noise_classification_flags_exercise_financed_selling_and_net30d_exclude
             is_plan_flagged: plan,
             is_footnote_10b5_1: false,
             is_tax_withholding: code == "F",
+            ..Default::default()
         };
 
     let txs = vec![
@@ -5730,8 +5757,8 @@ fn form4_noise_classification_flags_exercise_financed_selling_and_net30d_exclude
 // ---------------------------------------------------------------------------
 
 use crowd_vs_cash::stats::{
-    CapitalInput, IssuerClass, MetricValue, compute_capital, compute_expectations,
-    compute_forensics, fcf_cagr_5y, ttm_fcf_usd,
+    CapitalInput, IssuerClass, compute_capital, compute_expectations, compute_forensics,
+    fcf_cagr_5y, ttm_fcf_usd,
 };
 
 fn fixture_rows(name: &str) -> Vec<SecXbrlQuarterRecord> {
@@ -6327,6 +6354,7 @@ fn audit_form4_net30d_excludes_noise_anchor_and_outside_owners_and_fed_path_reje
         is_plan_flagged: false,
         is_footnote_10b5_1: false,
         is_tax_withholding: code == "F",
+        ..Default::default()
     };
 
     let txs = vec![
@@ -6607,6 +6635,9 @@ fn audit_flags_negative_equity_pb_leak_and_exercise_financed_no_contradictory_he
         notable_rows: None,
         other_sells_tone: None,
         signal_regime: crowd_vs_cash::stats::InsiderRegime::default(),
+        discretionary_cluster_buy_30d: None,
+        discretionary_buy_role_weighted_usd: None,
+        discretionary_net_30d_usd: None,
     };
     let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
         insiders: Some(&insiders),
@@ -6973,6 +7004,8 @@ fn capital_preservation_buyback_mirage_and_refinancing_cliff_archetype_invariant
         benchmark_5y_treasury_pct: Some(4.5),
         ig_oas_pct: Some(1.5),
         hy_oas_pct: Some(4.5),
+        acute_events: &[],
+        as_of_date: None,
     });
     let cliff = match &synth_forensics.refinancing_cliff {
         MetricValue::Computed { value, .. } => value,
@@ -7006,9 +7039,693 @@ fn capital_preservation_buyback_mirage_and_refinancing_cliff_archetype_invariant
         benchmark_5y_treasury_pct: Some(4.25),
         ig_oas_pct: Some(1.5),
         hy_oas_pct: Some(4.25),
+        acute_events: &[],
+        as_of_date: None,
     });
     if let MetricValue::Computed { value, .. } = lease_cliff {
         assert!(value.retailer_leases_adjusted);
         assert!(value.operating_leases_excluded_usd.is_some());
     }
+}
+
+#[test]
+fn filing_diff_modal_hardening_ranks_above_boilerplate_rollforward() {
+    let prev = FilingText {
+        accession_no: "0001-24-000001".to_string(),
+        filing_date: "2024-02-20".to_string(),
+        lines: vec![
+            "ITEM 1A. RISK FACTORS".to_string(),
+            "Customer demand fluctuations may adversely affect our operating liquidity and store cash flows in future quarters.".to_string(),
+            "ITEM 2. PROPERTIES".to_string(),
+            "ITEM 7. MANAGEMENT'S DISCUSSION AND ANALYSIS".to_string(),
+            "Page 1".to_string(),
+            "During the fiscal year ended December 31, 2023, we operated 100 retail facilities across North America.".to_string(),
+            "ITEM 8. FINANCIAL STATEMENTS".to_string(),
+        ],
+    };
+    let curr = FilingText {
+        accession_no: "0001-25-000001".to_string(),
+        filing_date: "2025-02-20".to_string(),
+        lines: vec![
+            "ITEM 1A. RISK FACTORS".to_string(),
+            "Customer demand fluctuations have adversely affected our operating liquidity and caused a covenant default event.".to_string(),
+            "ITEM 2. PROPERTIES".to_string(),
+            "ITEM 7. MANAGEMENT'S DISCUSSION AND ANALYSIS".to_string(),
+            "Page 2".to_string(),
+            "During the fiscal year ended December 31, 2024, we operated 100 retail facilities across North America.".to_string(),
+            "ITEM 8. FINANCIAL STATEMENTS".to_string(),
+        ],
+    };
+
+    let diffs =
+        compute_filing_text_diffs("TEST", "10-K", ANNUAL_REPORT_SECTIONS, &curr, Some(&prev));
+    let risk_row = diffs
+        .iter()
+        .find(|d| d.item_code == "risk_factors")
+        .expect("risk_factors diff present");
+    let mda_score = diffs
+        .iter()
+        .find(|d| d.item_code == "mda")
+        .map_or(0.0, |d| d.priority_score);
+
+    assert!(risk_row.modal_hardening_count >= 1);
+    assert!(
+        risk_row.priority_score > mda_score,
+        "modal hardening in Item 1A ({}) must outrank date roll-forward in MD&A ({})",
+        risk_row.priority_score,
+        mda_score
+    );
+    assert_eq!(diffs[0].item_code, "risk_factors");
+    let excerpt = risk_row
+        .thesis_drift_excerpt
+        .as_deref()
+        .or(risk_row.excerpt.as_deref())
+        .unwrap_or("");
+    assert!(excerpt.contains("have adversely affected"), "{excerpt}");
+}
+
+#[test]
+fn filing_diff_preserves_may_modal_and_ranks_maturity_pull_forward() {
+    assert_eq!(
+        strip_date_rollforwards("Supply disruptions may adversely affect revenue."),
+        "supply disruptions may adversely affect revenue"
+    );
+    assert_eq!(
+        strip_date_rollforwards("For the period ended May 15, 2025 in FY2024."),
+        "for the period ended <MONTH> 15 <YEAR> in <FY>"
+    );
+
+    let prev = FilingText {
+        accession_no: "0001-24-000001".to_string(),
+        filing_date: "2024-02-20".to_string(),
+        lines: vec![
+            "DEBT AND CREDIT FACILITIES".to_string(),
+            "Our $500 million senior credit facility matures in December 2028 with a 4.5x leverage cap.".to_string(),
+            "ITEM 8. FINANCIAL STATEMENTS".to_string(),
+        ],
+    };
+    let curr = FilingText {
+        accession_no: "0001-25-000001".to_string(),
+        filing_date: "2025-02-20".to_string(),
+        lines: vec![
+            "DEBT AND CREDIT FACILITIES".to_string(),
+            "Our $500 million senior credit facility matures in June 2026 with a 4.5x leverage cap.".to_string(),
+            "ITEM 8. FINANCIAL STATEMENTS".to_string(),
+        ],
+    };
+
+    let diffs =
+        compute_filing_text_diffs("TEST", "10-K", ANNUAL_REPORT_SECTIONS, &curr, Some(&prev));
+    let debt_row = diffs
+        .iter()
+        .find(|d| d.item_code == "debt_covenants")
+        .expect("debt_covenants diff present");
+    assert!(
+        debt_row.priority_score > 10.0,
+        "maturity year pull-forward must not be demoted to 0.05 (score={})",
+        debt_row.priority_score
+    );
+    assert!(
+        debt_row
+            .thesis_drift_excerpt
+            .as_deref()
+            .is_some_and(|e| e.contains("matures in june 2026")),
+        "{:?}",
+        debt_row.thesis_drift_excerpt
+    );
+
+    // "may adversely affect" -> "has adversely affected" still triggers modal hardening after "may" fix
+    assert!(detect_modal_hardening(
+        "Macro trends may adversely affect demand.",
+        "Macro trends have adversely affected demand."
+    ));
+}
+
+#[test]
+fn prediction_market_liquidity_floor_and_narrative_only_excluded_from_scan_flags() {
+    let make_mkt =
+        |basis: LinkBasis, vol: Option<f64>, liq: Option<f64>, oi: Option<f64>, delta: f64| {
+            LinkedMarketStats {
+                venue: "polymarket".into(),
+                external_id: "pm-1".into(),
+                title: "Earnings catalyst".into(),
+                relation: "bullish".into(),
+                yes_prob_pct: Some(55.0),
+                delta_24h_pp: Some(delta / 2.0),
+                delta_7d_pp: Some(delta),
+                delta_14d_pp: Some(delta),
+                volume_usd: vol,
+                spread_pp: Some(2.0),
+                link_basis: basis,
+                liquidity_usd: liq,
+                open_interest_usd: oi,
+                thin_or_context_only: false,
+                as_of_utc: Some("2026-12-04T08:00:00Z".into()),
+                url: Some("https://polymarket.com/event/test".into()),
+            }
+        };
+
+    // Below $10,000 floor ($9,999.99) -> Thin, max_abs_delta_7d_pp == None, no odds_sharp_move
+    let thin = compute_prediction_markets_stats(&[make_mkt(
+        LinkBasis::DirectSettlement,
+        Some(9_999.99),
+        None,
+        None,
+        25.0,
+    )]);
+    assert_eq!(thin.status, MetricStatus::Thin);
+    assert_eq!(thin.max_abs_delta_7d_pp, None);
+    let thin_tbl = thin.contracts.as_ref().unwrap();
+    assert_eq!(
+        thin_tbl
+            .cell(&thin_tbl.rows[0], "thin_or_context_only")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let thin_flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        prediction_markets: Some(&thin),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(!thin_flags.contains(&"odds_sharp_move".to_string()));
+
+    // NarrativeOnly even with $1M volume -> Thin, max_abs_delta_7d_pp == None, no odds_sharp_move
+    let narrative = compute_prediction_markets_stats(&[make_mkt(
+        LinkBasis::NarrativeOnly,
+        Some(1_000_000.0),
+        Some(500_000.0),
+        Some(250_000.0),
+        30.0,
+    )]);
+    assert_eq!(narrative.status, MetricStatus::Thin);
+    assert_eq!(narrative.max_abs_delta_7d_pp, None);
+    let narr_tbl = narrative.contracts.as_ref().unwrap();
+    assert_eq!(narr_tbl.rows.len(), 1);
+    assert_eq!(
+        narr_tbl
+            .cell(&narr_tbl.rows[0], "thin_or_context_only")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let narr_flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        prediction_markets: Some(&narrative),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(!narr_flags.contains(&"odds_sharp_move".to_string()));
+
+    // DirectSettlement meeting $10,000 liquidity_usd -> Ok, triggers odds_sharp_move
+    let liquid = compute_prediction_markets_stats(&[make_mkt(
+        LinkBasis::DirectSettlement,
+        Some(2_000.0),
+        Some(10_000.0),
+        None,
+        25.0,
+    )]);
+    assert_eq!(liquid.status, MetricStatus::Ok);
+    assert_eq!(liquid.max_abs_delta_7d_pp, Some(25.0));
+    let liq_tbl = liquid.contracts.as_ref().unwrap();
+    assert_eq!(
+        liq_tbl
+            .cell(&liq_tbl.rows[0], "thin_or_context_only")
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    let liq_flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        prediction_markets: Some(&liquid),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(liq_flags.contains(&"odds_sharp_move".to_string()));
+}
+
+#[test]
+fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
+    use crowd_vs_cash::db::repo::{SecAcuteEventKind, SecAcuteEventRecord};
+    use crowd_vs_cash::stats::{
+        BuybackEfficiency, CapitalStats, DiscretionaryClusterBuy30d, InsiderBucket, InsiderRegime,
+        NetShareholderYield, PiotroskiComponents, PiotroskiProfile, RefinancingStress,
+        RefinancingTier, RoicProfile, SbcFcfProfile, SloanProfile,
+    };
+
+    let base_val = |compressed: bool, week_high: Option<f64>| ValuationStats {
+        status: MetricStatus::Ok,
+        reason: None,
+        as_of: Some("2026-12-01".into()),
+        sources: vec!["sec_xbrl".into()],
+        confidence_flag: None,
+        market_cap_usd: Some(1_000_000_000.0),
+        enterprise_value_usd: None,
+        pe_ttm: Some(if compressed { 8.0 } else { 35.0 }),
+        pe_ttm_5y_median: Some(18.0),
+        pe_ttm_5y_pctl: Some(if compressed { 12.0 } else { 85.0 }),
+        forward_pe: None,
+        pb: None,
+        pb_5y_median: None,
+        pb_5y_pctl: None,
+        ev_ebitda: None,
+        ev_ebitda_5y_median: None,
+        ev_ebitda_5y_pctl: None,
+        fcf_yield_pct: Some(8.0),
+        operating_margin_ttm_pct: Some(15.0),
+        net_cash_pct_mcap: None,
+        gross_buyback_yield_pct: None,
+        net_diluted_share_chg_yoy_pct: None,
+        week_52_high_usd: week_high,
+        week_52_low_usd: None,
+        ev_components: None,
+        fcf_yield_basis: None,
+        suppressed_multiples: Vec::new(),
+        pe_5y_band: None,
+        pb_5y_band: None,
+        ev_ebitda_5y_band: None,
+        fcf_yield_tone: None,
+        buyback_yield_tone: None,
+    };
+    let base_forensics = |deteriorating: bool| ForensicsStats {
+        issuer_class: IssuerClass::GeneralCorporate,
+        sbc_fcf: MetricValue::computed(
+            SbcFcfProfile {
+                ocf_ttm_usd: 100.0,
+                capex_ttm_usd: 10.0,
+                sbc_ttm_usd: 5.0,
+                revenue_ttm_usd: 500.0,
+                fcf_ttm_usd: 90.0,
+                sbc_adjusted_fcf_ttm_usd: 85.0,
+                sbc_pct_ocf: Some(5.0),
+                sbc_pct_revenue: 1.0,
+                confidence_flags: Vec::new(),
+                period_basis: crowd_vs_cash::stats::PeriodBasis::Ttm4Q,
+                fcf_negative: false,
+            },
+            None,
+        ),
+        dilution: MetricValue::unavailable(&["diluted_shares"]),
+        sloan_accruals: MetricValue::computed(
+            SloanProfile {
+                ratio: if deteriorating { 0.15 } else { -0.025 },
+                net_income_usd: 80.0,
+                ocf_usd: if deteriorating { 10.0 } else { 90.0 },
+                avg_total_assets_usd: 400.0,
+                ratio_pct: if deteriorating { 15.0 } else { -2.5 },
+                band: Default::default(),
+            },
+            None,
+        ),
+        piotroski: MetricValue::computed(
+            PiotroskiProfile {
+                score: if deteriorating { 2 } else { 7 },
+                available_components: 9,
+                components: PiotroskiComponents::default(),
+                latest_period_end: "2026-09-30".into(),
+                prior_period_end: "2025-09-30".into(),
+                is_weak: deteriorating,
+            },
+            None,
+        ),
+        beneish: MetricValue::unavailable(&["receivables"]),
+        working_capital_divergence: MetricValue::unavailable(&["ar"]),
+        roic: MetricValue::computed(
+            RoicProfile {
+                annual: vec![("2025".into(), 13.0)],
+                roic_5y_median_pct: Some(13.0),
+                roiic_3y_pct: None,
+                roiic_5y_pct: None,
+                note: String::new(),
+                is_compounding_moat: false,
+            },
+            None,
+        ),
+        refinancing_cliff: MetricValue::unavailable(&["debt"]),
+        acute_sec_shocks_90d: Vec::new(),
+        acute_sec_events_90d: Vec::new(),
+    };
+
+    for &compressed in &[false, true] {
+        for &drawdown in &[false, true] {
+            for retail_mode in [0u8, 1, 2] {
+                for forensics_mode in [0u8, 1, 2] {
+                    for eps_mode in [0u8, 1, 2] {
+                        for insider_mode in [0u8, 1, 2, 3] {
+                            for acute_mode in [0u8, 1, 2, 3] {
+                                let val = base_val(compressed, Some(100.0));
+                                let quote = MarketQuoteStats {
+                                    status: MetricStatus::Ok,
+                                    reason: None,
+                                    as_of: Some("2026-12-01".into()),
+                                    source: Some("finnhub".into()),
+                                    price_usd: Some(if drawdown { 75.0 } else { 95.0 }),
+                                    change_usd: None,
+                                    change_pct: None,
+                                    high_usd: None,
+                                    low_usd: None,
+                                    open_usd: None,
+                                    prev_close_usd: None,
+                                };
+                                let chatter = RetailChatterStats {
+                                    status: MetricStatus::Ok,
+                                    reason: None,
+                                    as_of: Some("2026-12-01".into()),
+                                    source: Some("apewisdom".into()),
+                                    sample_days: 30,
+                                    rank: Some(if retail_mode == 2 { 10 } else { 150 }),
+                                    rank_24h_ago: Some(150),
+                                    mentions_24h: Some(if retail_mode == 2 { 50 } else { 1 }),
+                                    mentions_24h_ago: Some(10),
+                                    upvotes_24h: Some(10),
+                                    percentile_90d: Some(match retail_mode {
+                                        0 => 20.0,
+                                        1 => 55.0,
+                                        _ => 92.0,
+                                    }),
+                                    mentions_log_mad_z: None,
+                                    percentile_band: None,
+                                    mentions_24h_ratio: None,
+                                };
+                                let wiki = WikiStats {
+                                    status: MetricStatus::Ok,
+                                    reason: None,
+                                    as_of: Some("2026-12-01".into()),
+                                    slug: Some("Test".into()),
+                                    slug_verified: true,
+                                    spike_context: None,
+                                    avg_7d_views_per_day: Some(100.0),
+                                    median_90d_views_per_day: Some(100.0),
+                                    ratio_7d_to_90d_median: Some(if retail_mode == 2 {
+                                        2.0
+                                    } else {
+                                        0.8
+                                    }),
+                                    percentile_90d: Some(if retail_mode == 0 {
+                                        25.0
+                                    } else {
+                                        95.0
+                                    }),
+                                    log_mad_z: None,
+                                    sample_days: 60,
+                                    percentile_band: None,
+                                    is_possible_redirect: false,
+                                };
+                                let forensics_val = base_forensics(forensics_mode == 2);
+                                let forensics_opt = (forensics_mode != 0).then_some(&forensics_val);
+                                let eps = EpsRevisionStats {
+                                    status: MetricStatus::Ok,
+                                    reason: None,
+                                    as_of: Some("2026-12-01".into()),
+                                    target_period: Some("2026-12-31".into()),
+                                    eps_current_usd: Some(5.0),
+                                    rev_30d_pct: Some(match eps_mode {
+                                        1 => -5.0,
+                                        2 => 4.0,
+                                        _ => 0.0,
+                                    }),
+                                    rev_90d_pct: Some(if eps_mode == 1 { -8.0 } else { 0.0 }),
+                                    confidence_flag: Some("high".into()),
+                                    snapshot_days: 30,
+                                };
+                                let insiders = InsiderStats {
+                                    status: MetricStatus::Ok,
+                                    reason: None,
+                                    as_of: Some("2026-12-01".into()),
+                                    net_30d_usd: None,
+                                    net_30d_window_end: None,
+                                    latest_accession_no: None,
+                                    window_days: 90,
+                                    confidence_flag: Some("issuer_cik_verified".into()),
+                                    skipped_non_issuer_filings: None,
+                                    truncated_by_fetch_cap: None,
+                                    discretionary_buys: InsiderBucket {
+                                        tx_count: if insider_mode == 1 { 2 } else { 0 },
+                                        distinct_insiders: if insider_mode == 1 { 2 } else { 0 },
+                                        total_usd: if insider_mode == 1 { 100_000.0 } else { 0.0 },
+                                        cluster_count_14d: 0,
+                                    },
+                                    plan_10b5_1_buys: None,
+                                    plan_10b5_1_sells: InsiderBucket {
+                                        tx_count: if insider_mode == 3 { 4 } else { 0 },
+                                        distinct_insiders: 1,
+                                        total_usd: if insider_mode == 3 { 500_000.0 } else { 0.0 },
+                                        cluster_count_14d: 0,
+                                    },
+                                    other_sells: InsiderBucket {
+                                        tx_count: if insider_mode == 2 { 3 } else { 0 },
+                                        distinct_insiders: if insider_mode == 2 { 2 } else { 0 },
+                                        total_usd: if insider_mode == 2 { 100_000.0 } else { 0.0 },
+                                        cluster_count_14d: 0,
+                                    },
+                                    exercise_award_noise_90d_usd: None,
+                                    tax_withholding_noise_90d_usd: None,
+                                    exercise_financed_sells_90d_usd: None,
+                                    ten_pct_owner_summary: None,
+                                    notable_rows: None,
+                                    other_sells_tone: None,
+                                    signal_regime: InsiderRegime::Quiet,
+                                    discretionary_cluster_buy_30d: (insider_mode == 1).then_some(
+                                        DiscretionaryClusterBuy30d {
+                                            distinct_insiders: 2,
+                                            c_suite_insiders: 1,
+                                            officer_insiders: 1,
+                                            tx_count: 2,
+                                            total_usd: 100_000.0,
+                                            role_weighted_usd: 250_000.0,
+                                            median_stake_increase_pct: Some(10.0),
+                                            window_start: Some("2026-11-10".into()),
+                                            window_end: Some("2026-12-01".into()),
+                                        },
+                                    ),
+                                    discretionary_buy_role_weighted_usd: None,
+                                    discretionary_net_30d_usd: None,
+                                };
+                                let mut acute = Vec::new();
+                                match acute_mode {
+                                    1 => acute.push(SecAcuteEventRecord {
+                                        symbol: "TEST".into(),
+                                        accession_no: "0001".into(),
+                                        event_kind:
+                                            SecAcuteEventKind::Item402NonRelianceRestatement,
+                                        form: "8-K".into(),
+                                        item_code: Some("4.02".into()),
+                                        filing_date: "2026-11-20".into(),
+                                        acceptance_datetime: None,
+                                        updated_at: 0,
+                                    }),
+                                    2 => acute.push(SecAcuteEventRecord {
+                                        symbol: "TEST".into(),
+                                        accession_no: "0002".into(),
+                                        event_kind:
+                                            SecAcuteEventKind::Item203DirectFinancialObligation,
+                                        form: "8-K".into(),
+                                        item_code: Some("2.03".into()),
+                                        filing_date: "2026-11-20".into(),
+                                        acceptance_datetime: None,
+                                        updated_at: 0,
+                                    }),
+                                    3 => {
+                                        for idx in 0..2 {
+                                            acute.push(SecAcuteEventRecord {
+                                                symbol: "TEST".into(),
+                                                accession_no: format!("000{idx}"),
+                                                event_kind: SecAcuteEventKind::Form144PlannedSale,
+                                                form: "144".into(),
+                                                item_code: None,
+                                                filing_date: "2026-11-20".into(),
+                                                acceptance_datetime: None,
+                                                updated_at: 0,
+                                            });
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                let cap = CapitalStats {
+                                    issuer_class: IssuerClass::GeneralCorporate,
+                                    waterfall_ttm: MetricValue::unavailable(&["ocf"]),
+                                    waterfall_period_basis: None,
+                                    buyback_efficiency:
+                                        MetricValue::<BuybackEfficiency>::unavailable(&["buybacks"]),
+                                    shareholder_yield:
+                                        MetricValue::<NetShareholderYield>::unavailable(&["div"]),
+                                    refinancing: MetricValue::<RefinancingStress>::computed(
+                                        RefinancingStress {
+                                            debt_ebitda: Some(0.1),
+                                            interest_coverage: Some(100.0),
+                                            hy_oas_pct: None,
+                                            ig_oas_pct: None,
+                                            tier: RefinancingTier::Comfortable,
+                                        },
+                                        None,
+                                    ),
+                                };
+
+                                let inputs = EmpiricalFlagInputs {
+                                    wiki: Some(&wiki),
+                                    insiders: Some(&insiders),
+                                    retail_chatter: Some(&chatter),
+                                    valuation: Some(&val),
+                                    eps_revisions: Some(&eps),
+                                    forensics: forensics_opt,
+                                    capital: Some(&cap),
+                                    acute_events: Some(&acute),
+                                    quote: Some(&quote),
+                                    as_of: Some("2026-12-01"),
+                                    ..EmpiricalFlagInputs::default()
+                                };
+                                let assessment = classify_contrarian_regime(&inputs);
+                                let flags = evaluate_empirical_flags(&inputs);
+                                let has_neglect = flags.contains(&"contrarian_neglect".to_string());
+                                let has_trap = flags.contains(&"crowded_value_trap".to_string());
+                                assert!(
+                                    !(has_neglect && has_trap),
+                                    "contrarian_neglect and crowded_value_trap can NEVER co-occur"
+                                );
+                                assert_eq!(
+                                    has_neglect,
+                                    assessment.regime == Some(ContrarianRegime::ContrarianNeglect)
+                                );
+                                assert_eq!(
+                                    has_trap,
+                                    assessment.regime == Some(ContrarianRegime::CrowdedValueTrap)
+                                );
+
+                                // Check key invariants directly on deterministic grid points
+                                if compressed
+                                    && !drawdown
+                                    && retail_mode == 0
+                                    && forensics_mode == 1
+                                    && eps_mode != 1
+                                    && insider_mode != 2
+                                    && acute_mode == 0
+                                {
+                                    assert_eq!(
+                                        assessment.regime,
+                                        Some(ContrarianRegime::ContrarianNeglect)
+                                    );
+                                    if insider_mode == 1 {
+                                        assert_eq!(
+                                            assessment.conviction_tier,
+                                            Some(ContrarianConvictionTier::Elevated)
+                                        );
+                                    } else {
+                                        assert_eq!(
+                                            assessment.conviction_tier,
+                                            Some(ContrarianConvictionTier::Standard)
+                                        );
+                                    }
+                                }
+                                if compressed
+                                    && retail_mode == 0
+                                    && forensics_mode == 1
+                                    && (eps_mode == 1 || insider_mode == 2 || acute_mode == 2)
+                                {
+                                    assert_ne!(
+                                        assessment.regime,
+                                        Some(ContrarianRegime::ContrarianNeglect),
+                                        "Disconfirmation leg (falling EPS, discretionary selling, or 2.03 debt) must block ContrarianNeglect"
+                                    );
+                                }
+                                if compressed
+                                    && retail_mode == 2
+                                    && forensics_mode == 1
+                                    && eps_mode == 0
+                                    && insider_mode == 3
+                                    && acute_mode == 0
+                                {
+                                    assert_ne!(
+                                        assessment.regime,
+                                        Some(ContrarianRegime::CrowdedValueTrap),
+                                        "Planned 10b5-1 selling alone must not trigger CrowdedValueTrap"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify stale 80d discretionary buy (outside 30d window) stays Standard vs 10d buy Elevated
+    let compressed_val = base_val(true, Some(100.0));
+    let clean_for = base_forensics(false);
+    let muted_chat = RetailChatterStats {
+        status: MetricStatus::Ok,
+        reason: None,
+        as_of: Some("2026-12-01".into()),
+        source: Some("apewisdom".into()),
+        sample_days: 30,
+        rank: Some(150),
+        rank_24h_ago: Some(150),
+        mentions_24h: Some(1),
+        mentions_24h_ago: Some(10),
+        upvotes_24h: Some(10),
+        percentile_90d: Some(15.0),
+        mentions_log_mad_z: None,
+        percentile_band: None,
+        mentions_24h_ratio: None,
+    };
+    let make_insider = |window_end: &str| InsiderStats {
+        status: MetricStatus::Ok,
+        reason: None,
+        as_of: Some(window_end.into()),
+        net_30d_usd: None,
+        net_30d_window_end: None,
+        latest_accession_no: None,
+        window_days: 90,
+        confidence_flag: Some("issuer_cik_verified".into()),
+        skipped_non_issuer_filings: None,
+        truncated_by_fetch_cap: None,
+        discretionary_buys: InsiderBucket {
+            tx_count: 1,
+            distinct_insiders: 1,
+            total_usd: 100_000.0,
+            cluster_count_14d: 0,
+        },
+        plan_10b5_1_buys: None,
+        plan_10b5_1_sells: InsiderBucket::default(),
+        other_sells: InsiderBucket::default(),
+        exercise_award_noise_90d_usd: None,
+        tax_withholding_noise_90d_usd: None,
+        exercise_financed_sells_90d_usd: None,
+        ten_pct_owner_summary: None,
+        notable_rows: None,
+        other_sells_tone: None,
+        signal_regime: InsiderRegime::NetBuying,
+        discretionary_cluster_buy_30d: Some(DiscretionaryClusterBuy30d {
+            distinct_insiders: 1,
+            c_suite_insiders: 1,
+            officer_insiders: 0,
+            tx_count: 1,
+            total_usd: 100_000.0,
+            role_weighted_usd: 300_000.0,
+            median_stake_increase_pct: Some(10.0),
+            window_start: Some("2026-08-20".into()),
+            window_end: Some(window_end.into()),
+        }),
+        discretionary_buy_role_weighted_usd: Some(300_000.0),
+        discretionary_net_30d_usd: Some(100_000.0),
+    };
+    let stale_ins = make_insider("2026-09-10");
+    let stale_res = classify_contrarian_regime(&EmpiricalFlagInputs {
+        retail_chatter: Some(&muted_chat),
+        valuation: Some(&compressed_val),
+        forensics: Some(&clean_for),
+        insiders: Some(&stale_ins),
+        as_of: Some("2026-12-01"),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert_eq!(
+        stale_res.conviction_tier,
+        Some(ContrarianConvictionTier::Standard),
+        "80-day-old discretionary buy must not elevate ContrarianNeglect tier"
+    );
+
+    let fresh_ins = make_insider("2026-11-20");
+    let fresh_res = classify_contrarian_regime(&EmpiricalFlagInputs {
+        retail_chatter: Some(&muted_chat),
+        valuation: Some(&compressed_val),
+        forensics: Some(&clean_for),
+        insiders: Some(&fresh_ins),
+        as_of: Some("2026-12-01"),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert_eq!(
+        fresh_res.conviction_tier,
+        Some(ContrarianConvictionTier::Elevated)
+    );
 }
