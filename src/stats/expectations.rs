@@ -7,7 +7,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{IssuerClass, MetricValue, Provenance, bisect_monotone, round4};
+use super::{IssuerClass, MetricValue, Provenance, bisect_monotone, round2, round4};
 
 /// Terminal-value assumption for the DCF tail.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -163,6 +163,21 @@ pub struct ExpectationsStats {
         description = "Implied CAGR minus realized 5-year CAGR (fraction, positive = price expects acceleration beyond history); from the base cell (10% hurdle, exit 18x)."
     )]
     pub expectations_gap: MetricValue<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Base cell (10% hurdle, exit 18x) implied equity FCF CAGR expressed as 0..100 percentage points (e.g. 14.5 = 14.5%)."
+    )]
+    pub base_implied_fcf_cagr_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Realized 5-year FCF CAGR expressed as 0..100 percentage points (e.g. 8.2 = 8.2%)."
+    )]
+    pub historical_fcf_cagr_5y_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Expectations gap (base implied CAGR minus realized 5y CAGR) in percentage points (positive = priced for acceleration beyond history)."
+    )]
+    pub expectations_gap_pp: Option<f64>,
 }
 
 const HURDLE_RATES: [f64; 2] = [0.10, 0.12];
@@ -243,13 +258,20 @@ pub fn compute_expectations(
         (Some(_), None) => MetricValue::unavailable(&["historical_fcf_cagr_5y"]),
         (None, _) => MetricValue::unavailable(&["no_solution_in_search_bounds"]),
     };
+    let historical_clean = historical_fcf_cagr_5y.filter(|v| v.is_finite());
+    let base_implied_fcf_cagr_pct = base_implied.map(|v| round2(v * 100.0));
+    let historical_fcf_cagr_5y_pct = historical_clean.map(|v| round2(v * 100.0));
+    let expectations_gap_pp = match (base_implied, historical_clean) {
+        (Some(implied), Some(historical)) => Some(round2((implied - historical) * 100.0)),
+        _ => None,
+    };
     MetricValue::Computed {
         value: ExpectationsStats {
             base_fcf_usd: MetricValue::Computed {
                 value: base_fcf,
                 provenance: provenance.clone(),
             },
-            historical_fcf_cagr_5y: match historical_fcf_cagr_5y.filter(|v| v.is_finite()) {
+            historical_fcf_cagr_5y: match historical_clean {
                 Some(v) => MetricValue::Computed {
                     value: v,
                     provenance: provenance.clone(),
@@ -258,6 +280,9 @@ pub fn compute_expectations(
             },
             cells,
             expectations_gap: gap,
+            base_implied_fcf_cagr_pct,
+            historical_fcf_cagr_5y_pct,
+            expectations_gap_pp,
         },
         provenance,
     }

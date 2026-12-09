@@ -143,7 +143,7 @@ impl CvcMcpServer {
 impl CvcMcpServer {
     #[tool(
         name = "analyze_ticker",
-        description = "Return a compact `cvc.ticker_dossier` JSON for a US stock: attention (Wikipedia, 90d news_velocity, ApeWisdom retail_chatter), narrative counts, issuer-verified Form 4 insiders, FINRA short_volume, prediction_markets, market_context (quote, valuation + 5y percentiles, analyst ratings, EPS revisions, earnings, SEC XBRL, 8-K/13D filings with source URLs), fundamental_context (XBRL forensics, reverse-DCF expectations, capital allocation, filing text diffs), changes_since_last_scan, and final untrusted_text (H1.. with optional article URLs). Linked prediction markets include optional venue URLs."
+        description = "Return a compact `cvc.ticker_dossier` JSON for a US stock: data_completeness (deterministic confidence_cap, degraded/caveat roll-up, optional_enhancers_inactive), divergence_context (Marks-pillar flag partition), attention (Wikipedia, 90d news_velocity, ApeWisdom retail_chatter), narrative counts, issuer-verified Form 4 insiders, FINRA short_volume, prediction_markets, market_context (quote, valuation with ev_components/fcf_yield_basis/suppressed_multiples + 5y percentiles, analyst ratings, EPS revisions, earnings, SEC XBRL, 8-K/13D filings), fundamental_context (XBRL forensics, reverse-DCF expectations with _pct/_pp fields, capital allocation, filing text diffs, deterministic forensic_summary with value_trap_gate_active & archetype_tags), changes_since_last_scan, and final untrusted_text (H1..)."
     )]
     async fn analyze_ticker(
         &self,
@@ -159,7 +159,7 @@ impl CvcMcpServer {
 
     #[tool(
         name = "get_fundamental_forensics",
-        description = "Read-only (no network) fundamental forensics for a tracked ticker: XBRL accounting forensics (SBC-adjusted FCF, 5y dilution, Sloan accruals, Piotroski F-score, Beneish M-score, working-capital divergence, ROIC), reverse-DCF implied-growth sensitivity grid vs realized 5y FCF CAGR, capital deployment waterfall / buyback efficiency / refinancing stress with FRED credit spreads, issuer class from SEC SIC, and YoY 10-K/DEF 14A section diffs plus new-priority 8-K item events."
+        description = "Read-only (no network) fundamental forensics for a tracked ticker: XBRL accounting forensics (SBC-adjusted FCF, 5y dilution, Sloan accruals, Piotroski F-score, Beneish M-score, working-capital divergence, ROIC), reverse-DCF implied-growth sensitivity grid (with _pct/_pp fields) vs realized 5y FCF CAGR, capital deployment waterfall / buyback efficiency / refinancing stress with FRED credit spreads, issuer class from SEC SIC, YoY 10-K/DEF 14A section diffs + 8-K priority events, and deterministic forensic_summary (value_trap_gate_active, archetype_tags, suppressed_metrics, filing_diff_risk_keywords)."
     )]
     async fn get_fundamental_forensics(
         &self,
@@ -317,7 +317,7 @@ impl CvcMcpServer {
 
     #[tool(
         name = "macro_regime",
-        description = "Fetch the upgraded US macro divergence & regime dashboard: auto-generated factual synthesis banner & extreme/divergence flags; normalized implied Fed rate path (Cut/Hold/Hike) and cross-venue Kalshi/Polymarket spreads; CFTC COT positioning (Legacy + TFF Leveraged/Asset Mgr + Disaggregated Managed Money/Prod-Merc) with Copper/Gold growth-vs-fear metric; FRED + derived liquidity/credit/recession indicators (US Net Liquidity, HY-IG spread, SOFR-IORB bps, Sahm Rule, Spot VIX, Yield Curve state) plus daily Treasury Fiscal Data TGA & public debt; deduplicated macro headlines with 30d narrative velocity; optional 7d/30d historical diff, section/compact filtering, and upcoming FOMC/CPI/NFP/PCE catalyst calendar."
+        description = "Fetch the US macro divergence & regime dashboard: data_completeness (deterministic confidence_cap, missing/stale core series, view_filtered), macro_diagnostics (Sahm supply-vs-demand labor_decomposition, 4-stage causal transmission_chain, UST COT basis-trade caveats, expired contract flags), auto-generated factual synthesis banner & extreme/divergence flags; normalized implied Fed rate path (Cut/Hold/Hike) and cross-venue Kalshi/Polymarket spreads; CFTC COT positioning (Legacy + TFF/Disaggregated) with Copper/Gold; FRED + derived series with absolute historical level_band (Net Liquidity, HY-IG, SOFR-IORB bps, Sahm Rule, Spot VIX, VIX/VIX3M, Yield Curve states) plus daily Treasury TGA & debt; deduplicated macro headlines with 30d velocity; optional 7d/30d diff, section/compact filtering, and upcoming catalyst calendar."
     )]
     async fn macro_regime(
         &self,

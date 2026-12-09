@@ -18,7 +18,8 @@ pub(crate) fn render_macro_with_options(
         "{}",
         theme.muted(&format!("As of {}", fmt_timestamp(&r.as_of_utc)))
     );
-    let mut section_statuses: Vec<MetricStatus> = r.cftc_macro_cot.iter().map(|c| c.status).collect();
+    let mut section_statuses: Vec<MetricStatus> =
+        r.cftc_macro_cot.iter().map(|c| c.status).collect();
     if let Some(nv) = &r.macro_news_velocity {
         section_statuses.push(nv.status);
     }
@@ -726,6 +727,8 @@ mod tests {
     fn macro_dashboard_toggles_prediction_market_urls() {
         let report = MacroRegimeReport {
             as_of_utc: "2026-12-06T12:00:00Z".into(),
+            data_completeness: Default::default(),
+            macro_diagnostics: None,
             synthesis: Default::default(),
             implied_fed_path: vec![],
             cross_venue_markets: vec![],
@@ -773,6 +776,8 @@ mod tests {
 
         let report = MacroRegimeReport {
             as_of_utc: "2026-12-06T12:00:00Z".into(),
+            data_completeness: Default::default(),
+            macro_diagnostics: None,
             synthesis: MacroRegimeSynthesis {
                 extreme_flags: vec!["COT E-MINI S&P 500: crowded long (96th 52w pctl)".into()],
                 divergence_flags: vec![
@@ -841,6 +846,7 @@ mod tests {
                 change_4w: Some(-10_000.0),
                 change_13w: None,
                 percentile_52w: Some(12.0),
+                level_band: None,
             }],
             treasury_daily: vec![],
             yield_curve_states: vec![],
@@ -951,6 +957,8 @@ mod tests {
         // Uniform report date + OK status: metadata is hoisted to the header.
         let mut report = MacroRegimeReport {
             as_of_utc: "2026-12-08T07:22:00Z".into(),
+            data_completeness: Default::default(),
+            macro_diagnostics: None,
             synthesis: MacroRegimeSynthesis::default(),
             implied_fed_path: vec![],
             cross_venue_markets: vec![],
@@ -971,6 +979,7 @@ mod tests {
                 change_4w: Some(50.0),
                 change_13w: None,
                 percentile_52w: Some(70.0),
+                level_band: None,
             }],
             yield_curve_states: vec![],
             copper_gold: None,
@@ -1028,6 +1037,8 @@ mod tests {
 
         let report = MacroRegimeReport {
             as_of_utc: "2026-12-07T01:21:00Z".into(),
+            data_completeness: Default::default(),
+            macro_diagnostics: None,
             synthesis: MacroRegimeSynthesis {
                 extreme_flags: vec![],
                 divergence_flags: vec![],
@@ -1180,6 +1191,7 @@ mod tests {
                 change_4w: Some(-3.97),
                 change_13w: None,
                 percentile_52w: Some(85.0),
+                level_band: None,
             },
             FredSeriesSummary {
                 series_id: "OVERSIZED".into(),
@@ -1192,6 +1204,7 @@ mod tests {
                 change_4w: Some(1.2),
                 change_13w: None,
                 percentile_52w: Some(50.0),
+                level_band: None,
             },
         ];
         let mut fred_out = String::new();
@@ -1232,6 +1245,8 @@ mod tests {
     fn macro_headlines_drops_dangling_dash_after_velocity_note() {
         let report = MacroRegimeReport {
             as_of_utc: "2026-12-06T12:00:00Z".into(),
+            data_completeness: Default::default(),
+            macro_diagnostics: None,
             synthesis: Default::default(),
             implied_fed_path: vec![],
             cross_venue_markets: vec![],

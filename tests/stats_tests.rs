@@ -4326,6 +4326,7 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
             change_4w: Some(0.18),
             change_13w: None,
             percentile_52w: Some(92.0),
+            level_band: None,
         },
         FredSeriesSummary {
             series_id: "DFII10".into(),
@@ -4337,6 +4338,7 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
             change_4w: Some(-0.15),
             change_13w: None,
             percentile_52w: Some(40.0),
+            level_band: None,
         },
         FredSeriesSummary {
             series_id: "ICSA".into(),
@@ -4348,6 +4350,7 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
             change_4w: Some(-10_000.0),
             change_13w: None,
             percentile_52w: Some(15.0),
+            level_band: None,
         },
         FredSeriesSummary {
             series_id: "SAHMREALTIME".into(),
@@ -4359,6 +4362,7 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
             change_4w: Some(0.0),
             change_13w: None,
             percentile_52w: Some(25.0),
+            level_band: None,
         },
         FredSeriesSummary {
             series_id: "VIXCLS".into(),
@@ -4370,6 +4374,7 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
             change_4w: Some(6.0),
             change_13w: None,
             percentile_52w: Some(88.0),
+            level_band: None,
         },
     ];
 
@@ -5029,6 +5034,7 @@ fn yield_curve_pivot_regimes_net_liquidity_lag_cftc_52w_and_implied_fed_path_edg
         change_4w: chg4w,
         change_13w: None,
         percentile_52w: None,
+        level_band: None,
     };
     let bull_steep_pivot = compute_yield_curve_states(&[
         mk_fred("T10Y2Y", 0.50, Some(0.45)),
@@ -5390,6 +5396,7 @@ fn review_regressions_fed_path_venues_utc_expiry_2s10s_sofr_stale_shares_and_cft
         change_4w: Some(chg4w),
         change_13w: None,
         percentile_52w: None,
+        level_band: None,
     };
     let curves = compute_yield_curve_states(&[
         mk_fred("T10Y2Y", 0.50, 0.30),
@@ -5532,6 +5539,7 @@ fn vix_vix3m_ratio_and_labor_freeze_synthesis_flags_trigger_cleanly() {
             change_4w: Some(0.14),
             change_13w: None,
             percentile_52w: Some(88.0),
+            level_band: None,
         },
         FredSeriesSummary {
             series_id: "ICSA".into(),
@@ -5543,6 +5551,7 @@ fn vix_vix3m_ratio_and_labor_freeze_synthesis_flags_trigger_cleanly() {
             change_4w: Some(-5_000.0),
             change_13w: None,
             percentile_52w: Some(15.0),
+            level_band: None,
         },
         FredSeriesSummary {
             series_id: "CCSA".into(),
@@ -5554,6 +5563,7 @@ fn vix_vix3m_ratio_and_labor_freeze_synthesis_flags_trigger_cleanly() {
             change_4w: Some(45_000.0),
             change_13w: None,
             percentile_52w: Some(85.0),
+            level_band: None,
         },
     ];
     let synth = evaluate_macro_regime_synthesis(&fred, &[], &[], None, &[], &[], None);
@@ -6024,7 +6034,12 @@ fn audit_xbrl_row(
         symbol: "TEST".into(),
         period_end: period_end.into(),
         fiscal_period: fiscal_period.into(),
-        form: if fiscal_period == "FY" { "10-K" } else { "10-Q" }.into(),
+        form: if fiscal_period == "FY" {
+            "10-K"
+        } else {
+            "10-Q"
+        }
+        .into(),
         revenue_usd: Some(rev),
         eps_diluted: Some(ni / shares.max(1.0)),
         operating_income_usd: Some(ni * 1.2),
@@ -6067,7 +6082,12 @@ fn audit_xbrl_row(
 
 #[test]
 fn audit_roic_rejects_missing_debt_cash_and_negative_dic_roiic_and_excludes_leases() {
-    let mk_fy = |end: &str, ebit: f64, eq: f64, debt: Option<f64>, cash: Option<f64>, lease: Option<f64>| {
+    let mk_fy = |end: &str,
+                 ebit: f64,
+                 eq: f64,
+                 debt: Option<f64>,
+                 cash: Option<f64>,
+                 lease: Option<f64>| {
         let mut r = audit_xbrl_row(end, "FY", 10_000.0, 1_000.0, 500.0, 200.0, 50.0, 100.0);
         r.operating_income_usd = Some(ebit);
         r.equity_usd = Some(eq);
@@ -6096,12 +6116,43 @@ fn audit_roic_rejects_missing_debt_cash_and_negative_dic_roiic_and_excludes_leas
     // (which already deducted 100% of operating lease expense under ASC 842),
     // and shrinking IC (d_ic < 0) must NOT emit sign-inverted negative roiic.
     let rows = vec![
-        mk_fy("2022-12-31", 100.0, 1_000.0, Some(500.0), Some(100.0), Some(600.0)),
-        mk_fy("2023-12-31", 120.0, 950.0, Some(450.0), Some(100.0), Some(600.0)),
-        mk_fy("2024-12-31", 150.0, 900.0, Some(400.0), Some(100.0), Some(600.0)),
-        mk_fy("2025-12-31", 200.0, 800.0, Some(300.0), Some(100.0), Some(600.0)),
+        mk_fy(
+            "2022-12-31",
+            100.0,
+            1_000.0,
+            Some(500.0),
+            Some(100.0),
+            Some(600.0),
+        ),
+        mk_fy(
+            "2023-12-31",
+            120.0,
+            950.0,
+            Some(450.0),
+            Some(100.0),
+            Some(600.0),
+        ),
+        mk_fy(
+            "2024-12-31",
+            150.0,
+            900.0,
+            Some(400.0),
+            Some(100.0),
+            Some(600.0),
+        ),
+        mk_fy(
+            "2025-12-31",
+            200.0,
+            800.0,
+            Some(300.0),
+            Some(100.0),
+            Some(600.0),
+        ),
     ];
-    let f = compute_forensics(compute_forensics_input(&rows, IssuerClass::GeneralCorporate));
+    let f = compute_forensics(compute_forensics_input(
+        &rows,
+        IssuerClass::GeneralCorporate,
+    ));
     let roic = match f.roic {
         MetricValue::Computed { value, .. } => value,
         other => panic!("expected computed ROIC: {other:?}"),
@@ -6165,7 +6216,10 @@ fn audit_piotroski_debt_leverage_and_beneish_nan_depi_gmi_guards() {
         );
     }
     if let MetricValue::Computed { value: b, .. } = f_bad.beneish {
-        assert_eq!(b.components.gmi, None, "negative gross margin must null GMI");
+        assert_eq!(
+            b.components.gmi, None,
+            "negative gross margin must null GMI"
+        );
         assert_eq!(b.components.depi, None, "da+ppe==0 must null DEPI");
     }
 }
@@ -6237,7 +6291,8 @@ fn audit_eps_revisions_filters_by_target_period_and_diff_uses_pp_for_signed_pcts
 }
 
 #[test]
-fn audit_form4_net30d_excludes_noise_anchor_and_outside_owners_and_fed_path_rejects_single_bucket() {
+fn audit_form4_net30d_excludes_noise_anchor_and_outside_owners_and_fed_path_rejects_single_bucket()
+{
     let mk_tx = |date: &str, code: &str, usd: f64, corp: bool, ten_pct: bool| InsiderTxRecord {
         accession_no: format!("acc-{date}-{code}-{corp}"),
         line_idx: 0,
@@ -6281,17 +6336,19 @@ fn audit_form4_net30d_excludes_noise_anchor_and_outside_owners_and_fed_path_reje
         "net_30d_usd must anchor on corporate open-market P/S trades and exclude outside 10% owners"
     );
 
-    let mk_mkt = |id: &str, title: &str, p: f64| crowd_vs_cash::sources::polymarket::PredictionMarketCandidate {
-        venue: "polymarket".into(),
-        external_id: id.into(),
-        title: title.into(),
-        yes_prob: Some(p),
-        volume_usd: Some(50_000.0),
-        end_date: Some("2027-06-20T18:00:00Z".into()),
-        url: None,
-        matched_query: None,
-        signals: Default::default(),
-        sibling_count: 0,
+    let mk_mkt = |id: &str, title: &str, p: f64| {
+        crowd_vs_cash::sources::polymarket::PredictionMarketCandidate {
+            venue: "polymarket".into(),
+            external_id: id.into(),
+            title: title.into(),
+            yes_prob: Some(p),
+            volume_usd: Some(50_000.0),
+            end_date: Some("2027-06-20T18:00:00Z".into()),
+            url: None,
+            matched_query: None,
+            signals: Default::default(),
+            sibling_count: 0,
+        }
     };
     let single_bucket = vec![
         mk_mkt("c25", "Fed cuts rates by 25 bps in June 2027?", 0.40),
@@ -6315,7 +6372,8 @@ fn audit_form4_net30d_excludes_noise_anchor_and_outside_owners_and_fed_path_reje
 }
 
 #[test]
-fn audit_catalyst_share_excludes_obituaries_and_wiki_non_company_nulls_log_mad_z_and_macro_diff_march() {
+fn audit_catalyst_share_excludes_obituaries_and_wiki_non_company_nulls_log_mad_z_and_macro_diff_march()
+ {
     let now_ts = chrono::DateTime::parse_from_rfc3339("2026-12-09T12:00:00Z")
         .unwrap()
         .timestamp();
@@ -6328,7 +6386,11 @@ fn audit_catalyst_share_excludes_obituaries_and_wiki_non_company_nulls_log_mad_z
         url: None,
     };
     let news = vec![
-        mk_news("n1", 0, "Acme founder John Smith dies at 84; obituary and funeral tribute"),
+        mk_news(
+            "n1",
+            0,
+            "Acme founder John Smith dies at 84; obituary and funeral tribute",
+        ),
         mk_news("n2", 0, "Acme founder passes away after long illness"),
         mk_news("n3", 1, "Acme stock trends on social media today"),
         mk_news("n4", 1, "Analyst upgrades Acme price target to $200"),
@@ -6397,7 +6459,9 @@ fn audit_catalyst_share_excludes_obituaries_and_wiki_non_company_nulls_log_mad_z
         &[],
     );
     assert!(
-        diff.fred_changes.iter().any(|c| c.series_id == "SAHMREALTIME"),
+        diff.fred_changes
+            .iter()
+            .any(|c| c.series_id == "SAHMREALTIME"),
         "monthly SAHMREALTIME (28d Feb interval) must not vanish from March 30d diffs: {:?}",
         diff.fred_changes
     );
@@ -6432,6 +6496,7 @@ fn audit_catalyst_share_excludes_obituaries_and_wiki_non_company_nulls_log_mad_z
         change_4w: Some(-5_000.0),
         change_13w: None,
         percentile_52w: Some(25.0),
+        level_band: None,
     };
     let synth = crowd_vs_cash::stats::evaluate_macro_regime_synthesis(
         &[icsa],
@@ -6562,10 +6627,11 @@ fn audit_macro_regime_synthesis_staleness_cutoffs() {
             change_4w: None,
             change_13w: None,
             percentile_52w: pctl,
+            level_band: None,
         }
     };
-    let cot_row = |code: &str, name: &str, date: &str, pctl: f64, fast: f64, slow: f64| {
-        CftcCotStats {
+    let cot_row =
+        |code: &str, name: &str, date: &str, pctl: f64, fast: f64, slow: f64| CftcCotStats {
             status: MetricStatus::Ok,
             reason: None,
             as_of: Some(date.into()),
@@ -6589,19 +6655,60 @@ fn audit_macro_regime_synthesis_staleness_cutoffs() {
             slow_money_net_pct_oi: Some(slow),
             slow_money_percentile_52w: Some(10.0),
             fast_vs_slow_divergence_pp: Some(fast - slow),
-        }
-    };
+        };
 
     // Case 1: Stale daily VIX/HY OAS/2s10s, stale weekly ICSA, stale monthly Sahm (90d), stale COT (35d),
     // paired with fresh CCSA (12d native lag) and fresh SOFR-IORB (2d).
     let fred_stale = vec![
-        fred_row("VIXCLS", "Spot VIX", "index", "2026-03-15", 35.0, Some(95.0)),
-        fred_row("BAMLH0A0HYM2", "US High Yield OAS", "%", "2026-03-20", 2.8, Some(5.0)),
-        fred_row("DERIVED_SOFR_IORB_BPS", "SOFR-IORB", "bps", "2026-04-30", 14.0, Some(92.0)),
+        fred_row(
+            "VIXCLS",
+            "Spot VIX",
+            "index",
+            "2026-03-15",
+            35.0,
+            Some(95.0),
+        ),
+        fred_row(
+            "BAMLH0A0HYM2",
+            "US High Yield OAS",
+            "%",
+            "2026-03-20",
+            2.8,
+            Some(5.0),
+        ),
+        fred_row(
+            "DERIVED_SOFR_IORB_BPS",
+            "SOFR-IORB",
+            "bps",
+            "2026-04-30",
+            14.0,
+            Some(92.0),
+        ),
         fred_row("T10Y2Y", "10Y-2Y", "%", "2026-03-20", -0.20, Some(15.0)),
-        fred_row("ICSA", "Initial Claims", "persons", "2026-03-25", 200_000.0, Some(20.0)),
-        fred_row("CCSA", "Continued Claims", "persons", "2026-04-20", 1_950_000.0, Some(92.0)),
-        fred_row("SAHMREALTIME", "Sahm Rule", "pp", "2026-02-01", 0.60, Some(95.0)),
+        fred_row(
+            "ICSA",
+            "Initial Claims",
+            "persons",
+            "2026-03-25",
+            200_000.0,
+            Some(20.0),
+        ),
+        fred_row(
+            "CCSA",
+            "Continued Claims",
+            "persons",
+            "2026-04-20",
+            1_950_000.0,
+            Some(92.0),
+        ),
+        fred_row(
+            "SAHMREALTIME",
+            "Sahm Rule",
+            "pp",
+            "2026-02-01",
+            0.60,
+            Some(95.0),
+        ),
     ];
     let cot_stale = vec![
         cot_row("13874A", "E-MINI S&P 500", "2026-03-24", 95.0, 20.0, -20.0),
@@ -6640,12 +6747,18 @@ fn audit_macro_regime_synthesis_staleness_cutoffs() {
         Some(today),
     );
     assert!(
-        !synth.extreme_flags.iter().any(|f| f.contains("Spot VIX") || f.contains("Sahm Rule") || f.contains("COT ")),
+        !synth
+            .extreme_flags
+            .iter()
+            .any(|f| f.contains("Spot VIX") || f.contains("Sahm Rule") || f.contains("COT ")),
         "stale daily VIX, 90d Sahm, and 39d COT must not fire extreme flags: {:?}",
         synth.extreme_flags
     );
     assert!(
-        synth.extreme_flags.iter().any(|f| f.contains("Continued Claims"))
+        synth
+            .extreme_flags
+            .iter()
+            .any(|f| f.contains("Continued Claims"))
             && synth.extreme_flags.iter().any(|f| f.contains("SOFR-IORB")),
         "fresh CCSA (12d lag) and SOFR-IORB (2d lag) must still fire extremes: {:?}",
         synth.extreme_flags
@@ -6656,7 +6769,10 @@ fn audit_macro_regime_synthesis_staleness_cutoffs() {
         synth.divergence_flags
     );
     assert!(
-        !synth.banner_lines.iter().any(|l| l.starts_with("Yield Curve") || l.starts_with("Growth vs. Fear")),
+        !synth
+            .banner_lines
+            .iter()
+            .any(|l| l.starts_with("Yield Curve") || l.starts_with("Growth vs. Fear")),
         "stale T10Y2Y and Copper/Gold COT must be omitted from synthesis banner: {:?}",
         synth.banner_lines
     );
@@ -6670,7 +6786,14 @@ fn audit_macro_regime_synthesis_staleness_cutoffs() {
         0.55,
         Some(95.0),
     )];
-    let cot_fresh = vec![cot_row("13874A", "E-MINI S&P 500", "2026-04-22", 95.0, 20.0, -20.0)];
+    let cot_fresh = vec![cot_row(
+        "13874A",
+        "E-MINI S&P 500",
+        "2026-04-22",
+        95.0,
+        20.0,
+        -20.0,
+    )];
     let synth_fresh = evaluate_macro_regime_synthesis_as_of(
         &fred_fresh_sahm,
         &cot_fresh,
@@ -6682,7 +6805,10 @@ fn audit_macro_regime_synthesis_staleness_cutoffs() {
         Some(today),
     );
     assert!(
-        synth_fresh.extreme_flags.iter().any(|f| f.contains("Sahm Rule")),
+        synth_fresh
+            .extreme_flags
+            .iter()
+            .any(|f| f.contains("Sahm Rule")),
         "normal 62d monthly Sahm lag must NOT be falsely rejected as stale: {:?}",
         synth_fresh.extreme_flags
     );

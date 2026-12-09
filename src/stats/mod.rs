@@ -46,8 +46,8 @@ pub use filing_diff::{
     compute_filing_text_diffs, diff_section, extract_section, new_priority_8k_items,
 };
 pub use flags::{
-    ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, COT_MAX_AGE_DAYS,
-    COT_SPLIT_MIN_DIV_PP, EmpiricalFlagInputs, MacroRegimeSynthesis, evaluate_empirical_flags,
+    ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, COT_MAX_AGE_DAYS, COT_SPLIT_MIN_DIV_PP,
+    EmpiricalFlagInputs, MacroRegimeSynthesis, evaluate_empirical_flags,
     evaluate_macro_regime_synthesis, evaluate_macro_regime_synthesis_as_of,
     fred_series_max_age_days, is_piotroski_weak, is_wiki_spiking,
 };
@@ -65,11 +65,12 @@ pub use issuers::{IssuerClass, MetricValue, PeriodBasis, Provenance};
 pub use macro_metrics::{
     CopperGoldMetric, DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC,
     DERIVED_SOFR_IORB_SPEC, DERIVED_VIX_VIX3M_SPEC, MacroCatalystDate, MacroCotDiff,
-    MacroDiffWindow, MacroHistoricalDiff, MacroSeriesDiff, YieldCurveState,
-    build_upcoming_macro_catalysts, compute_copper_gold_metric, compute_hy_ig_spread_series,
-    compute_macro_historical_diff, compute_net_liquidity_series, compute_sofr_iorb_spread_series,
-    compute_vix_vix3m_ratio_series, compute_yield_curve_states, fomc_decision_date_for_month,
-    is_us_federal_holiday,
+    MacroDiagnostics, MacroDiffWindow, MacroHistoricalDiff, MacroSeriesDiff,
+    MacroTransmissionChain, SahmLaborDecomposition, TransmissionLink, YieldCurveState,
+    build_upcoming_macro_catalysts, classify_fred_level_band, compute_copper_gold_metric,
+    compute_hy_ig_spread_series, compute_macro_diagnostics, compute_macro_historical_diff,
+    compute_net_liquidity_series, compute_sofr_iorb_spread_series, compute_vix_vix3m_ratio_series,
+    compute_yield_curve_states, fomc_decision_date_for_month, is_us_federal_holiday,
 };
 pub use markets::{
     CrossVenueMacroMarket, ImpliedFedMeetingPath, LinkedMarketStats, PredictionMarketsStats,
@@ -95,7 +96,10 @@ pub use positioning::{
     compute_insider_stats, count_14d_clusters,
 };
 pub use retail_chatter::{RetailChatterStats, compute_retail_chatter_stats};
-pub use valuation::{ValuationStats, compute_valuation_stats, compute_valuation_stats_for_issuer};
+pub use valuation::{
+    EvComponents, SuppressedMetric, ValuationStats, compute_valuation_stats,
+    compute_valuation_stats_for_issuer,
+};
 
 pub const WIKI_MIN_SAMPLE_DAYS: usize = 30;
 pub const FINRA_MIN_SAMPLE_DAYS: usize = 20;

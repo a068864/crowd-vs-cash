@@ -10,6 +10,46 @@ use super::{
     median, round2,
 };
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Explicit Enterprise Value balance-sheet components from SEC XBRL (USD); missing facts remain null rather than coercing to zero."
+)]
+pub struct EvComponents {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Consolidated equity market capitalization (USD).")]
+    pub market_cap_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Latest SEC XBRL total debt (USD).")]
+    pub total_debt_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Latest SEC XBRL unrestricted cash & short-term investments (USD).")]
+    pub cash_st_inv_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Latest SEC XBRL preferred stock carrying value (USD).")]
+    pub preferred_stock_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Latest SEC XBRL minority / non-controlling interest (USD).")]
+    pub minority_interest_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Latest SEC XBRL ASC 842 operating lease liability (USD); disclosed separately from EV/IC."
+    )]
+    pub operating_lease_liability_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Explicit record of a metric suppressed by issuer archetype or accounting guardrails."
+)]
+pub struct SuppressedMetric {
+    #[schemars(description = "Machine-readable metric key that was suppressed.")]
+    pub metric: String,
+    #[schemars(
+        description = "Factual reason why the metric was suppressed or marked not applicable."
+    )]
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
     description = "Valuation multiples, 5-year historical medians/percentiles, and capital-return metrics grounded in SEC EDGAR XBRL and Finnhub free endpoints."
@@ -117,6 +157,21 @@ pub struct ValuationStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(description = "52-week price low (USD) from Finnhub basic financials.")]
     pub week_52_low_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Explicit EV balance-sheet inputs (market cap, debt, cash, preferred, minority interest, operating leases) from SEC XBRL."
+    )]
+    pub ev_components: Option<EvComponents>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Computation basis for fcf_yield_pct: 'sec_xbrl' ((OCF - |CapEx|)/Market Cap) or 'finnhub_equity_p_fcf' (100 / equity_p_fcf_ttm)."
+    )]
+    pub fcf_yield_basis: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "Multiples explicitly suppressed by issuer archetype (bank/insurer/REIT), negative book equity, or non-positive earnings/EBITDA."
+    )]
+    pub suppressed_multiples: Vec<SuppressedMetric>,
 }
 
 /// Computes valuation multiples, 5-year historical percentiles/medians, and capital-return metrics
@@ -181,6 +236,9 @@ pub fn compute_valuation_stats_for_issuer(
             net_diluted_share_chg_yoy_pct: None,
             week_52_high_usd: None,
             week_52_low_usd: None,
+            ev_components: None,
+            fcf_yield_basis: None,
+            suppressed_multiples: Vec::new(),
         };
     }
 
@@ -355,6 +413,7 @@ pub fn compute_valuation_stats_for_issuer(
 
     let mut confidence_flag: Option<String> = None;
     let mut notes: Vec<String> = Vec::new();
+    let mut suppressed_multiples: Vec<SuppressedMetric> = Vec::new();
 
     if let (Some(fm), Some(im)) = (finnhub_mcap, implied_xbrl_mcap)
         && ((im / fm) - 1.0).abs() > 0.15
@@ -407,11 +466,30 @@ pub fn compute_valuation_stats_for_issuer(
     let preferred_stock = latest_bs.and_then(|b| b.preferred_stock_usd.filter(|v| v.is_finite()));
     let minority_interest =
         latest_bs.and_then(|b| b.minority_interest_usd.filter(|v| v.is_finite()));
+    let operating_lease_liability =
+        latest_bs.and_then(|b| b.operating_lease_liability_usd.filter(|v| v.is_finite()));
     if !is_bank_or_insurer && preferred_stock.or(minority_interest).is_some() {
-        notes.push(
-            "enterprise value includes preferred stock and/or minority interest".to_string(),
-        );
+        notes
+            .push("enterprise value includes preferred stock and/or minority interest".to_string());
     }
+    let ev_components = if market_cap_usd.is_some()
+        || total_debt.is_some()
+        || cash_st.is_some()
+        || preferred_stock.is_some()
+        || minority_interest.is_some()
+        || operating_lease_liability.is_some()
+    {
+        Some(EvComponents {
+            market_cap_usd: market_cap_usd.map(round2),
+            total_debt_usd: total_debt.map(round2),
+            cash_st_inv_usd: cash_st.map(round2),
+            preferred_stock_usd: preferred_stock.map(round2),
+            minority_interest_usd: minority_interest.map(round2),
+            operating_lease_liability_usd: operating_lease_liability.map(round2),
+        })
+    } else {
+        None
+    };
 
     let enterprise_value_usd = if !is_bank_or_insurer && !is_currency_mismatch {
         match (market_cap_usd, total_debt, cash_st) {
@@ -451,12 +529,19 @@ pub fn compute_valuation_stats_for_issuer(
         .map(round2);
     let pe_ttm = if non_pos_xbrl_ni {
         notes.push("non-positive TTM net income in SEC XBRL; P/E nulled".to_string());
+        suppressed_multiples.push(SuppressedMetric {
+            metric: "pe_ttm".to_string(),
+            reason: "non-positive TTM net income in SEC XBRL".to_string(),
+        });
         None
     } else {
         finnhub_pe.or(xbrl_pe)
     };
     if is_reit && pe_ttm.is_some() {
-        notes.push("REIT GAAP P/E is distorted by real-estate D&A; evaluate alongside FFO/AFFO".to_string());
+        notes.push(
+            "REIT GAAP P/E is distorted by real-estate D&A; evaluate alongside FFO/AFFO"
+                .to_string(),
+        );
     }
 
     let forward_pe = val_cache
@@ -478,6 +563,10 @@ pub fn compute_valuation_stats_for_issuer(
                 confidence_flag = Some("negative_book_equity".to_string());
             }
             notes.push("negative book equity; P/B nulled".to_string());
+            suppressed_multiples.push(SuppressedMetric {
+                metric: "pb".to_string(),
+                reason: "negative book equity".to_string(),
+            });
         } else if let Some(mc) = market_cap_usd {
             let multiple = mc / eq;
             if multiple.is_finite() && multiple > 200.0 {
@@ -504,9 +593,17 @@ pub fn compute_valuation_stats_for_issuer(
             || xbrl_ebitda.is_some_and(|eb| eb <= 0.0));
     let ev_ebitda = if is_financial_sector {
         notes.push("financial/REIT sector excluded from EV/EBITDA".to_string());
+        suppressed_multiples.push(SuppressedMetric {
+            metric: "ev_ebitda".to_string(),
+            reason: "financial/REIT sector excluded from EV/EBITDA".to_string(),
+        });
         None
     } else if non_pos_xbrl_ev_ebitda {
         notes.push("non-positive EV or EBITDA in SEC XBRL; EV/EBITDA nulled".to_string());
+        suppressed_multiples.push(SuppressedMetric {
+            metric: "ev_ebitda".to_string(),
+            reason: "non-positive EV or EBITDA in SEC XBRL".to_string(),
+        });
         None
     } else {
         let mut xbrl_ev_extreme = false;
@@ -535,23 +632,36 @@ pub fn compute_valuation_stats_for_issuer(
         }
     };
 
-    let fcf_yield_pct = if is_financial_sector {
-        None
+    let (fcf_yield_pct, fcf_yield_basis) = if is_financial_sector {
+        suppressed_multiples.push(SuppressedMetric {
+            metric: "fcf_yield_pct".to_string(),
+            reason: "financial/REIT sector excluded from FCF yield".to_string(),
+        });
+        (None, None)
     } else if !is_currency_mismatch {
         match (ttm_fcf, market_cap_usd) {
-            (Some(fcf), Some(mc)) if fcf.is_finite() && mc > 0.0 => {
-                Some(round2((fcf / mc) * 100.0))
-            }
-            _ => val_cache
+            (Some(fcf), Some(mc)) if fcf.is_finite() && mc > 0.0 => (
+                Some(round2((fcf / mc) * 100.0)),
+                Some("sec_xbrl".to_string()),
+            ),
+            _ => match val_cache
                 .and_then(|v| v.equity_p_fcf_ttm)
                 .filter(|v| v.is_finite() && *v > 0.0)
-                .map(|mult| round2(100.0 / mult)),
+                .map(|mult| round2(100.0 / mult))
+            {
+                Some(y) => (Some(y), Some("finnhub_equity_p_fcf".to_string())),
+                None => (None, None),
+            },
         }
     } else {
-        val_cache
+        match val_cache
             .and_then(|v| v.equity_p_fcf_ttm)
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|mult| round2(100.0 / mult))
+        {
+            Some(y) => (Some(y), Some("finnhub_equity_p_fcf".to_string())),
+            None => (None, None),
+        }
     };
 
     let operating_margin_ttm_pct = match (&ttm_opinc, &ttm_rev) {
@@ -596,10 +706,8 @@ pub fn compute_valuation_stats_for_issuer(
 
     let (pe_ttm_5y_median, pe_ttm_5y_pctl) =
         compute_series_5y_stats(&series.pe, finnhub_pe.filter(|_| !non_pos_xbrl_ni));
-    let (pb_5y_median, pb_5y_pctl) = compute_series_5y_stats(
-        &series.pb,
-        finnhub_pb.filter(|_| !has_negative_book_equity),
-    );
+    let (pb_5y_median, pb_5y_pctl) =
+        compute_series_5y_stats(&series.pb, finnhub_pb.filter(|_| !has_negative_book_equity));
     let (ev_ebitda_5y_median, ev_ebitda_5y_pctl) = if is_financial_sector {
         (None, None)
     } else {
@@ -693,6 +801,9 @@ pub fn compute_valuation_stats_for_issuer(
         net_diluted_share_chg_yoy_pct,
         week_52_high_usd,
         week_52_low_usd,
+        ev_components,
+        fcf_yield_basis,
+        suppressed_multiples,
     }
 }
 

@@ -18,24 +18,222 @@ use crate::sources::{
     kalshi, polymarket, social, treasury, wikipedia,
 };
 use crate::stats::{
-    CftcCotStats, DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC, DERIVED_SOFR_IORB_SPEC,
-    DERIVED_VIX_VIX3M_SPEC, IssuerClass, MacroDiffWindow, MacroHistoricalDiff,
-    MacroNewsVelocityStats, MetricStatus, build_upcoming_macro_catalysts, compute_cftc_cot_stats,
-    compute_copper_gold_metric, compute_hy_ig_spread_series, compute_implied_fed_path_as_of,
-    compute_macro_historical_diff, compute_macro_news_velocity, compute_net_liquidity_series,
-    compute_sofr_iorb_spread_series, compute_vix_vix3m_ratio_series, compute_wiki_stats,
-    compute_yield_curve_states, evaluate_macro_regime_synthesis_as_of,
+    COT_MAX_AGE_DAYS, CftcCotStats, DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC,
+    DERIVED_SOFR_IORB_SPEC, DERIVED_VIX_VIX3M_SPEC, IssuerClass, MacroDiffWindow,
+    MacroHistoricalDiff, MacroNewsVelocityStats, MetricStatus, build_upcoming_macro_catalysts,
+    compute_cftc_cot_stats, compute_copper_gold_metric, compute_hy_ig_spread_series,
+    compute_implied_fed_path_as_of, compute_macro_diagnostics, compute_macro_historical_diff,
+    compute_macro_news_velocity, compute_net_liquidity_series, compute_sofr_iorb_spread_series,
+    compute_vix_vix3m_ratio_series, compute_wiki_stats, compute_yield_curve_states,
+    evaluate_macro_regime_synthesis_as_of, fred_series_max_age_days,
     merge_cross_venue_macro_markets,
 };
 
 use super::{
-    CvcService, EvidenceItem, FredSeriesSummary, MacroRegimeOptions, MacroRegimeReport,
-    SyncStatusReport, UNTRUSTED_TEXT_BOUNDARY, filter_macro_market_candidates, normalize_symbol,
-    rank_and_dedupe_candidates, summarize_fred_series,
+    CvcService, EvidenceItem, FredSeriesSummary, MacroDataCompleteness, MacroRegimeOptions,
+    MacroRegimeReport, SyncStatusReport, UNTRUSTED_TEXT_BOUNDARY, filter_macro_market_candidates,
+    normalize_symbol, rank_and_dedupe_candidates, summarize_fred_series,
 };
 
 const SYNC_TICKER_CONCURRENCY: usize = 4;
 const SOURCE_FETCH_DEADLINE: StdDuration = StdDuration::from_secs(90);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "gathers every macro feed status into a deterministic completeness block"
+)]
+fn compute_macro_data_completeness(
+    fred_macro: &[FredSeriesSummary],
+    treasury_daily: &[FredSeriesSummary],
+    cftc_macro_cot: &[CftcCotStats],
+    has_copper_gold: bool,
+    cross_venue_markets: &[crate::stats::CrossVenueMacroMarket],
+    implied_fed_path: &[crate::stats::ImpliedFedMeetingPath],
+    macro_news_velocity: Option<&MacroNewsVelocityStats>,
+    errors: &[SourceErrorRecord],
+    fred_configured: bool,
+    today: NaiveDate,
+) -> MacroDataCompleteness {
+    let mut present_feeds = Vec::new();
+    let mut degraded_feeds = Vec::new();
+    let mut missing_core_series = Vec::new();
+    let mut stale_series = Vec::new();
+
+    const EXPECTED_CORE_SERIES: &[&str] = &[
+        "BAMLH0A0HYM2",
+        "BAMLC0A0CM",
+        "T10Y2Y",
+        "T10Y3M",
+        "DFII10",
+        "SOFR",
+        "IORB",
+        "T5YIFR",
+        "NFCI",
+        "VIXCLS",
+        "VIX3M",
+        "ICSA",
+        "CCSA",
+        "SAHMREALTIME",
+        "WALCL",
+        "RRPONTSYD",
+        "WTREGEN",
+        "DERIVED_NET_LIQUIDITY",
+        "DERIVED_HY_IG_SPREAD",
+        "DERIVED_SOFR_IORB_BPS",
+        "DERIVED_VIX_VIX3M_RATIO",
+    ];
+
+    let present_ids: HashSet<&str> = fred_macro.iter().map(|s| s.series_id.as_str()).collect();
+    for id in EXPECTED_CORE_SERIES {
+        if !present_ids.contains(id) {
+            missing_core_series.push((*id).to_string());
+        }
+    }
+    for s in fred_macro.iter().chain(treasury_daily.iter()) {
+        if let Ok(obs) = NaiveDate::parse_from_str(s.observation_date.trim(), "%Y-%m-%d") {
+            let age = (today - obs).num_days();
+            if age > fred_series_max_age_days(&s.series_id) {
+                stale_series.push(format!(
+                    "{} ({}, {}d old)",
+                    s.series_id, s.observation_date, age
+                ));
+            }
+        }
+    }
+
+    if !fred_macro.is_empty() {
+        let non_vix = fred_macro.iter().any(|s| {
+            !matches!(
+                s.series_id.as_str(),
+                "VIXCLS" | "VIX3M" | "DERIVED_VIX_VIX3M_RATIO"
+            )
+        });
+        if non_vix {
+            present_feeds.push("fred_macro".to_string());
+        }
+        if present_ids.contains("VIXCLS") {
+            present_feeds.push("cboe_vix".to_string());
+        }
+    }
+    if !fred_configured {
+        degraded_feeds.push("fred_api_key_inactive".to_string());
+    }
+    if !treasury_daily.is_empty() {
+        present_feeds.push("treasury_daily".to_string());
+    } else {
+        degraded_feeds.push("treasury_daily_missing".to_string());
+    }
+
+    let ok_cot = cftc_macro_cot
+        .iter()
+        .filter(|c| c.status == MetricStatus::Ok)
+        .count();
+    let thin_or_missing_cot = cftc_macro_cot.len().saturating_sub(ok_cot);
+    if !cftc_macro_cot.is_empty() {
+        present_feeds.push("cftc_macro_cot".to_string());
+    } else {
+        degraded_feeds.push("cftc_macro_cot_missing".to_string());
+    }
+    if thin_or_missing_cot > 0 {
+        degraded_feeds.push(format!(
+            "cftc_macro_cot_degraded ({thin_or_missing_cot}/{} non-ok)",
+            cftc_macro_cot.len()
+        ));
+    }
+    for c in cftc_macro_cot {
+        if let Some(as_of) = c.as_of.as_deref()
+            && let Ok(obs) = NaiveDate::parse_from_str(as_of.trim(), "%Y-%m-%d")
+        {
+            let age = (today - obs).num_days();
+            if age > COT_MAX_AGE_DAYS {
+                stale_series.push(format!("COT:{} ({}, {}d old)", c.contract_code, as_of, age));
+            }
+        }
+    }
+    if !has_copper_gold {
+        degraded_feeds.push("copper_gold_missing".to_string());
+    }
+
+    if !cross_venue_markets.is_empty() || !implied_fed_path.is_empty() {
+        present_feeds.push("prediction_markets".to_string());
+    } else {
+        degraded_feeds.push("prediction_markets_empty".to_string());
+    }
+
+    match macro_news_velocity {
+        Some(nv) if nv.status == MetricStatus::Ok => present_feeds.push("macro_news".to_string()),
+        Some(nv) => {
+            present_feeds.push("macro_news".to_string());
+            degraded_feeds.push(format!("macro_news_velocity_{:?}", nv.status).to_lowercase());
+        }
+        None => degraded_feeds.push("macro_news_velocity_missing".to_string()),
+    }
+
+    let mut cap_reasons = Vec::new();
+    let labor_missing = !present_ids.contains("SAHMREALTIME") || !present_ids.contains("ICSA");
+    let credit_or_curve_missing =
+        !present_ids.contains("BAMLH0A0HYM2") || !present_ids.contains("T10Y2Y");
+    let low = !fred_configured || (labor_missing && credit_or_curve_missing) || errors.len() >= 3;
+    if !fred_configured {
+        cap_reasons.push(
+            "FRED_API_KEY inactive (labor, credit, curve, liquidity ground truth absent)"
+                .to_string(),
+        );
+    } else if labor_missing && credit_or_curve_missing {
+        cap_reasons.push("core FRED labor/credit/curve series missing".to_string());
+    }
+    if errors.len() >= 3 {
+        cap_reasons.push(format!("{} upstream source errors", errors.len()));
+    }
+
+    let moderate = !low
+        && (!missing_core_series.is_empty()
+            || !stale_series.is_empty()
+            || !degraded_feeds.is_empty()
+            || !errors.is_empty());
+    if moderate {
+        if !missing_core_series.is_empty() {
+            cap_reasons.push(format!(
+                "{} core series missing ({})",
+                missing_core_series.len(),
+                missing_core_series
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !stale_series.is_empty() {
+            cap_reasons.push(format!("{} stale series", stale_series.len()));
+        }
+        if !degraded_feeds.is_empty() {
+            cap_reasons.push(degraded_feeds.join("; "));
+        }
+        if !errors.is_empty() {
+            cap_reasons.push(format!("{} upstream source error(s)", errors.len()));
+        }
+    }
+
+    let confidence_cap = if low {
+        "low"
+    } else if moderate {
+        "moderate"
+    } else {
+        "high"
+    }
+    .to_string();
+
+    MacroDataCompleteness {
+        confidence_cap,
+        cap_reasons,
+        present_feeds,
+        missing_core_series,
+        stale_series,
+        degraded_feeds,
+        view_filtered: false,
+    }
+}
 
 async fn with_source_deadline<T>(
     deadline: StdDuration,
@@ -278,8 +476,32 @@ impl CvcService {
             inactive.push("fred (set FRED_API_KEY for rates, credit, inflation, labor, financial conditions, and liquidity indicators)");
         }
 
+        let macro_diagnostics = Some(compute_macro_diagnostics(
+            &fred_macro,
+            &cftc_macro_cot,
+            &implied_fed_path,
+            &cross_venue_markets,
+            &yield_curve_states,
+            Some(today),
+        ));
+
+        let data_completeness = compute_macro_data_completeness(
+            &fred_macro,
+            &treasury_daily,
+            &cftc_macro_cot,
+            copper_gold.is_some(),
+            &cross_venue_markets,
+            &implied_fed_path,
+            macro_news_velocity.as_ref(),
+            &errors,
+            self.config.fred_api_key.is_some(),
+            today,
+        );
+
         let mut report = MacroRegimeReport {
             as_of_utc: now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            data_completeness,
+            macro_diagnostics,
             synthesis,
             implied_fed_path,
             cross_venue_markets,

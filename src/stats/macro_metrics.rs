@@ -8,7 +8,10 @@ use crate::db::repo::{CftcCotRecord, MacroSeriesObservationRecord};
 use crate::service::FredSeriesSummary;
 use crate::sources::fred::FredSeriesSpec;
 
-use super::{CftcCotStats, round1, round2};
+use super::{
+    COT_SPLIT_MIN_DIV_PP, CftcCotStats, CrossVenueMacroMarket, ImpliedFedMeetingPath, MetricStatus,
+    round1, round2,
+};
 
 pub const DERIVED_NET_LIQUIDITY_SPEC: FredSeriesSpec = FredSeriesSpec {
     id: "DERIVED_NET_LIQUIDITY",
@@ -252,13 +255,15 @@ pub fn compute_yield_curve_states(fred: &[FredSeriesSummary]) -> Vec<YieldCurveS
                 .filter(|leg| aligned(leg, series))
                 .and_then(|s| s.change_4w.filter(|v| v.is_finite()))
         };
-        let long_delta_4w = leg_delta("DGS10").or_else(|| match (
-            leg_delta("DFII10"),
-            leg_delta("T10YIE").or_else(|| leg_delta("T5YIFR")),
-        ) {
-            (Some(real_d), Some(infl_d)) => Some(real_d + infl_d),
-            (Some(real_d), None) => Some(real_d),
-            _ => None,
+        let long_delta_4w = leg_delta("DGS10").or_else(|| {
+            match (
+                leg_delta("DFII10"),
+                leg_delta("T10YIE").or_else(|| leg_delta("T5YIFR")),
+            ) {
+                (Some(real_d), Some(infl_d)) => Some(real_d + infl_d),
+                (Some(real_d), None) => Some(real_d),
+                _ => None,
+            }
         });
         let sofr_delta_4w = leg_delta("SOFR");
 
@@ -524,9 +529,7 @@ pub fn compute_macro_historical_diff(
     for (code, name, rows) in cot_histories {
         let mut by_date: BTreeMap<NaiveDate, &CftcCotRecord> = BTreeMap::new();
         for r in rows {
-            if !r.open_interest.is_finite()
-                || r.open_interest <= 0.0
-                || !r.noncomm_net.is_finite()
+            if !r.open_interest.is_finite() || r.open_interest <= 0.0 || !r.noncomm_net.is_finite()
             {
                 continue;
             }
@@ -828,6 +831,498 @@ fn last_weekday_of_month(year: i32, month: u32, weekday: Weekday) -> NaiveDate {
     last - Duration::days(back)
 }
 
+/// Deterministic absolute-level historical band for core FRED / Cboe / derived macro series.
+/// Anchors 52-week percentiles to historical reality (e.g., `NFCI < 0.00` stays `loose` even at
+/// a 95th 52w percentile; `HY OAS < 3.50%` stays `tight`).
+#[must_use]
+pub fn classify_fred_level_band(series_id: &str, value: f64) -> Option<&'static str> {
+    if !value.is_finite() {
+        return None;
+    }
+    match series_id {
+        "SAHMREALTIME" => Some(if value >= 0.50 {
+            "recession_trigger_active"
+        } else if value >= 0.30 {
+            "watch_cooling"
+        } else {
+            "benign"
+        }),
+        "ICSA" => Some(if value > 300_000.0 {
+            "stressed"
+        } else if value >= 225_000.0 {
+            "watch_cooling"
+        } else {
+            "benign"
+        }),
+        "CCSA" => Some(if value > 2_000_000.0 {
+            "stressed"
+        } else if value >= 1_800_000.0 {
+            "watch_cooling"
+        } else {
+            "benign"
+        }),
+        "BAMLH0A0HYM2" => Some(if value > 8.0 {
+            "distress"
+        } else if value > 5.0 {
+            "stressed"
+        } else if value >= 3.5 {
+            "neutral"
+        } else {
+            "tight"
+        }),
+        "BAMLC0A0CM" => Some(if value > 2.5 {
+            "distress"
+        } else if value > 1.5 {
+            "stressed"
+        } else if value >= 1.0 {
+            "neutral"
+        } else {
+            "tight"
+        }),
+        "DERIVED_HY_IG_SPREAD" => Some(if value > 4.0 {
+            "stressed"
+        } else if value >= 2.5 {
+            "neutral"
+        } else {
+            "tight"
+        }),
+        "NFCI" => Some(if value > 0.50 {
+            "stressed"
+        } else if value > 0.0 {
+            "tighter_than_avg"
+        } else {
+            "loose"
+        }),
+        "DFII10" => Some(if value > 2.50 {
+            "very_restrictive"
+        } else if value > 2.00 {
+            "restrictive"
+        } else if value >= 0.50 {
+            "neutral"
+        } else {
+            "accommodative"
+        }),
+        "T10Y2Y" | "T10Y3M" => Some(if value < 0.0 {
+            "inverted"
+        } else if value <= 0.50 {
+            "flat"
+        } else if value <= 1.00 {
+            "normal"
+        } else {
+            "steep"
+        }),
+        "T5YIFR" => Some(if value > 2.60 {
+            "unanchored_upside"
+        } else if value >= 2.00 {
+            "anchored"
+        } else {
+            "disinflationary"
+        }),
+        "DERIVED_SOFR_IORB_BPS" => Some(if value >= 10.0 {
+            "funding_pressure"
+        } else if value > 0.0 {
+            "normal"
+        } else {
+            "abundant"
+        }),
+        "VIXCLS" => Some(if value > 30.0 {
+            "panic"
+        } else if value > 20.0 {
+            "elevated"
+        } else if value >= 15.0 {
+            "neutral"
+        } else {
+            "complacent"
+        }),
+        "DERIVED_VIX_VIX3M_RATIO" => Some(if value >= 1.00 {
+            "backwardation"
+        } else if value >= 0.85 {
+            "normal_contango"
+        } else {
+            "steep_contango"
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Claudia Sahm Gate 1: separates mechanical Sahm Rule threshold crossings from layoff-confirmed demand destruction vs. labor-supply expansion or low-hire/low-fire freezes."
+)]
+pub struct SahmLaborDecomposition {
+    #[schemars(
+        description = "Factual classification: sahm_active_unconfirmed_by_layoffs, sahm_active_layoff_confirmed, low_hire_low_fire_freeze, cooling_watch, benign_expansion, or unavailable."
+    )]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Latest SAHMREALTIME value (percentage points).")]
+    pub sahm_realtime_pp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Latest weekly Initial Jobless Claims (ICSA, persons).")]
+    pub icsa_latest: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "4-week change in Initial Jobless Claims (persons).")]
+    pub icsa_change_4w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "52-week empirical percentile of ICSA (0..100).")]
+    pub icsa_pctl_52w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Latest weekly Continued Jobless Claims (CCSA, persons).")]
+    pub ccsa_latest: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "4-week change in Continued Jobless Claims (persons).")]
+    pub ccsa_change_4w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "52-week empirical percentile of CCSA (0..100).")]
+    pub ccsa_pctl_52w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Explicit warning when a mechanical recession rule (Sahm >= 0.50 pp) lacks layoff confirmation in ICSA."
+    )]
+    pub mechanical_rule_confounder: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "One stage in the macro causal transmission chain.")]
+pub struct TransmissionLink {
+    #[schemars(
+        description = "Stage state: restrictive, inverted, stressed, tightening, cooling, benign, divergent, aligned, or unavailable."
+    )]
+    pub state: String,
+    #[schemars(description = "Concise factual readout of the active series at this stage.")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "FRED or derived series IDs contributing to this transmission stage."
+    )]
+    pub series_used: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Claudia Sahm Gate 2: four-stage causal transmission chain from rates/policy through credit/plumbing and labor demand to market pricing."
+)]
+pub struct MacroTransmissionChain {
+    #[schemars(
+        description = "Stage 1: yield curve slope/regime, real yields, and 5y5y inflation expectations."
+    )]
+    pub policy_and_rates: TransmissionLink,
+    #[schemars(
+        description = "Stage 2: corporate credit spreads, financial conditions, repo funding, and net liquidity."
+    )]
+    pub credit_and_plumbing: TransmissionLink,
+    #[schemars(
+        description = "Stage 3: Sahm Rule, initial layoffs (ICSA), and continued claims (CCSA)."
+    )]
+    pub labor_demand: TransmissionLink,
+    #[schemars(
+        description = "Stage 4: forward prediction-market recession/Fed odds reconciled against hard data."
+    )]
+    pub market_pricing_vs_data: TransmissionLink,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Deterministic Claudia Sahm-grounded labor decomposition, causal transmission chain, and structural confounders (zero synthetic scores)."
+)]
+pub struct MacroDiagnostics {
+    #[schemars(
+        description = "Supply-vs-demand labor market decomposition guarding against mechanical Sahm Rule misfires."
+    )]
+    pub labor_decomposition: SahmLaborDecomposition,
+    #[schemars(
+        description = "Four-stage causal transmission chain across rates, credit/plumbing, labor, and market pricing."
+    )]
+    pub transmission_chain: MacroTransmissionChain,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "Structural CFTC COT confounders (such as UST 10Y/2Y cash-futures basis trades) that must be discounted before reading fast/slow splits as macro panic."
+    )]
+    pub cot_structural_caveats: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "Prediction-market contracts or FOMC meetings whose end_date/meeting precedes as_of_utc."
+    )]
+    pub expired_or_stale_contracts: Vec<String>,
+}
+
+/// Computes deterministic Sahm labor decomposition, 4-stage causal transmission chain,
+/// COT basis-trade confounders, and stale/expired prediction-market flags.
+#[must_use]
+pub fn compute_macro_diagnostics(
+    fred: &[FredSeriesSummary],
+    cot: &[CftcCotStats],
+    fed_path: &[ImpliedFedMeetingPath],
+    markets: &[CrossVenueMacroMarket],
+    curve_states: &[YieldCurveState],
+    as_of_date: Option<NaiveDate>,
+) -> MacroDiagnostics {
+    let find = |id: &str| fred.iter().find(|s| s.series_id == id);
+
+    // 1. Claudia Sahm Gate 1: Labor Supply vs. Demand Decomposition
+    let sahm = find("SAHMREALTIME");
+    let icsa = find("ICSA");
+    let ccsa = find("CCSA");
+
+    let sahm_val = sahm.map(|s| s.latest_value);
+    let icsa_val = icsa.map(|s| s.latest_value);
+    let ccsa_val = ccsa.map(|s| s.latest_value);
+
+    let (labor_status, confounder) = match (sahm_val, icsa_val, ccsa_val) {
+        (None, None, None) => ("unavailable".to_string(), None),
+        (Some(sv), icsa_opt, _) if sv >= 0.50 => match icsa_opt {
+            Some(iv) if iv >= 275_000.0 => ("sahm_active_layoff_confirmed".to_string(), None),
+            Some(iv) => (
+                "sahm_active_unconfirmed_by_layoffs".to_string(),
+                Some(format!(
+                    "Sahm Rule active ({sv:.2} pp >= 0.50) without layoff confirmation (ICSA {:.0}k < 275k); test labor-supply/re-entrant expansion vs. demand destruction",
+                    iv / 1000.0
+                )),
+            ),
+            None => (
+                "sahm_active_unconfirmed_by_layoffs".to_string(),
+                Some(format!(
+                    "Sahm Rule active ({sv:.2} pp >= 0.50) but ICSA is unavailable to confirm layoff-driven demand destruction"
+                )),
+            ),
+        },
+        (_, Some(iv), Some(cv))
+            if (iv < 225_000.0
+                || icsa
+                    .and_then(|s| s.percentile_52w)
+                    .is_some_and(|p| p <= 35.0))
+                && (cv >= 1_900_000.0
+                    || ccsa
+                        .and_then(|s| s.percentile_52w)
+                        .is_some_and(|p| p >= 75.0)) =>
+        {
+            ("low_hire_low_fire_freeze".to_string(), None)
+        }
+        (Some(sv), _, _) if sv >= 0.30 => ("cooling_watch".to_string(), None),
+        (_, Some(iv), _) if iv >= 225_000.0 => ("cooling_watch".to_string(), None),
+        (_, _, Some(cv)) if cv >= 1_800_000.0 => ("cooling_watch".to_string(), None),
+        _ => ("benign_expansion".to_string(), None),
+    };
+
+    let labor_decomposition = SahmLaborDecomposition {
+        status: labor_status.clone(),
+        sahm_realtime_pp: sahm_val,
+        icsa_latest: icsa_val,
+        icsa_change_4w: icsa.and_then(|s| s.change_4w),
+        icsa_pctl_52w: icsa.and_then(|s| s.percentile_52w),
+        ccsa_latest: ccsa_val,
+        ccsa_change_4w: ccsa.and_then(|s| s.change_4w),
+        ccsa_pctl_52w: ccsa.and_then(|s| s.percentile_52w),
+        mechanical_rule_confounder: confounder,
+    };
+
+    // 2. Claudia Sahm Gate 2: 4-Stage Causal Transmission Chain
+    let t10y2y = find("T10Y2Y");
+    let t10y3m = find("T10Y3M");
+    let dfii10 = find("DFII10");
+    let t5yifr = find("T5YIFR");
+    let mut rates_used = Vec::new();
+    let mut rates_parts = Vec::new();
+    for s in [t10y2y, t10y3m, dfii10, t5yifr].into_iter().flatten() {
+        rates_used.push(s.series_id.clone());
+        rates_parts.push(format!("{}={:.2}%", s.series_id, s.latest_value));
+    }
+    let any_inverted = curve_states.iter().any(|c| c.inverted)
+        || t10y2y.is_some_and(|s| s.latest_value < 0.0)
+        || t10y3m.is_some_and(|s| s.latest_value < 0.0);
+    let real_restrictive = dfii10.is_some_and(|s| s.latest_value > 2.0);
+    let rates_state = if rates_used.is_empty() {
+        "unavailable"
+    } else if any_inverted && real_restrictive {
+        "inverted_and_restrictive"
+    } else if any_inverted {
+        "inverted"
+    } else if real_restrictive {
+        "restrictive"
+    } else {
+        "neutral"
+    };
+    let policy_and_rates = TransmissionLink {
+        state: rates_state.to_string(),
+        summary: if rates_parts.is_empty() {
+            "FRED rate/curve series unavailable".to_string()
+        } else {
+            rates_parts.join(", ")
+        },
+        series_used: rates_used,
+    };
+
+    let hy = find("BAMLH0A0HYM2");
+    let nfci = find("NFCI");
+    let sofr_iorb = find("DERIVED_SOFR_IORB_BPS");
+    let net_liq = find("DERIVED_NET_LIQUIDITY");
+    let mut credit_used = Vec::new();
+    let mut credit_parts = Vec::new();
+    for s in [hy, nfci, sofr_iorb, net_liq].into_iter().flatten() {
+        credit_used.push(s.series_id.clone());
+        credit_parts.push(format!("{}={:.2} {}", s.series_id, s.latest_value, s.unit));
+    }
+    let credit_stressed =
+        hy.is_some_and(|s| s.latest_value > 5.0) || nfci.is_some_and(|s| s.latest_value > 0.50);
+    let credit_tightening = hy.is_some_and(|s| s.latest_value >= 3.5)
+        || nfci.is_some_and(|s| s.latest_value > 0.0)
+        || sofr_iorb.is_some_and(|s| s.latest_value >= 10.0)
+        || net_liq
+            .and_then(|s| s.change_4w)
+            .is_some_and(|d| d <= -150.0);
+    let credit_state = if credit_used.is_empty() {
+        "unavailable"
+    } else if credit_stressed {
+        "stressed"
+    } else if credit_tightening {
+        "tightening"
+    } else {
+        "benign"
+    };
+    let credit_and_plumbing = TransmissionLink {
+        state: credit_state.to_string(),
+        summary: if credit_parts.is_empty() {
+            "FRED credit/plumbing series unavailable".to_string()
+        } else {
+            credit_parts.join(", ")
+        },
+        series_used: credit_used,
+    };
+
+    let mut labor_used = Vec::new();
+    let mut labor_parts = Vec::new();
+    for s in [sahm, icsa, ccsa].into_iter().flatten() {
+        labor_used.push(s.series_id.clone());
+        labor_parts.push(format!("{}={:.2} {}", s.series_id, s.latest_value, s.unit));
+    }
+    let labor_link_state = match labor_status.as_str() {
+        "unavailable" => "unavailable",
+        "sahm_active_layoff_confirmed" => "stressed",
+        "sahm_active_unconfirmed_by_layoffs" | "low_hire_low_fire_freeze" | "cooling_watch" => {
+            "cooling"
+        }
+        _ => "benign",
+    };
+    let labor_demand = TransmissionLink {
+        state: labor_link_state.to_string(),
+        summary: if labor_parts.is_empty() {
+            "FRED labor series unavailable".to_string()
+        } else {
+            format!("{} ({labor_status})", labor_parts.join(", "))
+        },
+        series_used: labor_used,
+    };
+
+    let rec_odds = markets
+        .iter()
+        .filter(|m| m.category.eq_ignore_ascii_case("Recession"))
+        .max_by(|a, b| match (a.total_volume_usd, b.total_volume_usd) {
+            (Some(va), Some(vb)) => va.total_cmp(&vb),
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+    let mut mkt_parts = Vec::new();
+    if let Some(rm) = rec_odds {
+        mkt_parts.push(format!(
+            "Recession odds={:.1}% ({})",
+            rm.consensus_prob_pct, rm.title
+        ));
+    }
+    if let Some(next_fomc) = fed_path.first() {
+        mkt_parts.push(format!(
+            "Next FOMC {}: Cut {:.0}%/Hold {:.0}%/Hike {:.0}%",
+            next_fomc.meeting,
+            next_fomc.cut_prob_pct,
+            next_fomc.hold_prob_pct,
+            next_fomc.hike_prob_pct
+        ));
+    }
+    let mkt_state = if mkt_parts.is_empty() {
+        "unavailable"
+    } else if let Some(rm) = rec_odds {
+        let hard_recession = labor_status == "sahm_active_layoff_confirmed";
+        let hard_calm = matches!(
+            labor_status.as_str(),
+            "benign_expansion" | "sahm_active_unconfirmed_by_layoffs"
+        );
+        if (rm.consensus_prob_pct >= 35.0 && hard_calm)
+            || (rm.consensus_prob_pct <= 20.0 && hard_recession)
+            || (sahm_val.is_some_and(|v| v >= 0.50) && rm.consensus_prob_pct <= 25.0)
+        {
+            "divergent"
+        } else {
+            "aligned"
+        }
+    } else {
+        "aligned"
+    };
+    let market_pricing_vs_data = TransmissionLink {
+        state: mkt_state.to_string(),
+        summary: if mkt_parts.is_empty() {
+            "Prediction-market macro pricing unavailable".to_string()
+        } else {
+            mkt_parts.join("; ")
+        },
+        series_used: Vec::new(),
+    };
+
+    // 3. Structural CFTC COT confounders (UST 10Y / 2Y cash-futures basis trade)
+    let mut cot_structural_caveats = Vec::new();
+    for c in cot {
+        if matches!(c.contract_code.as_str(), "043602" | "042601")
+            && c.status == MetricStatus::Ok
+            && let Some(div) = c.fast_vs_slow_divergence_pp
+            && div.abs() >= COT_SPLIT_MIN_DIV_PP
+        {
+            cot_structural_caveats.push(format!(
+                "{} ({}) fast/slow split ({div:+.1} pp) is structurally confounded by Treasury cash-futures basis trades; discount unless corroborated by funding/yield moves",
+                c.market_name, c.contract_code
+            ));
+        }
+    }
+
+    // 4. Expired or stale prediction-market contracts relative to as_of_date
+    let mut expired_or_stale_contracts = Vec::new();
+    if let Some(today) = as_of_date {
+        for m in markets {
+            if let Some(raw_end) = m.end_date.as_deref()
+                && let Some(date_prefix) = raw_end.get(..10)
+                && let Ok(end_dt) = NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d")
+                && end_dt < today
+            {
+                expired_or_stale_contracts.push(format!(
+                    "expired cross-venue contract '{}' (end_date {} < as_of {})",
+                    m.title, date_prefix, today
+                ));
+            }
+        }
+        for f in fed_path {
+            if let Some((y_str, m_str)) = f.meeting.split_once('-')
+                && let (Ok(y), Ok(mo)) = (y_str.parse::<i32>(), m_str.parse::<u32>())
+                && (y < today.year() || (y == today.year() && mo < today.month()))
+            {
+                expired_or_stale_contracts.push(format!(
+                    "expired implied_fed_path meeting '{}' (before {})",
+                    f.meeting, today
+                ));
+            }
+        }
+    }
+
+    MacroDiagnostics {
+        labor_decomposition,
+        transmission_chain: MacroTransmissionChain {
+            policy_and_rates,
+            credit_and_plumbing,
+            labor_demand,
+            market_pricing_vs_data,
+        },
+        cot_structural_caveats,
+        expired_or_stale_contracts,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SCHEDULED_FOMC, fomc_decision_date_for_month};
@@ -850,5 +1345,138 @@ mod tests {
             meetings.len()
         );
         assert!(fomc_decision_date_for_month(year, meetings[0]).is_some());
+    }
+
+    #[test]
+    fn level_bands_and_sahm_diagnostics_catch_supply_confounders_and_ust_basis_trades() {
+        use super::{classify_fred_level_band, compute_macro_diagnostics};
+        use crate::service::FredSeriesSummary;
+        use crate::stats::{
+            CftcCotStats, CrossVenueMacroMarket, ImpliedFedMeetingPath, MetricStatus,
+            YieldCurveState,
+        };
+        use chrono::NaiveDate;
+
+        assert_eq!(classify_fred_level_band("NFCI", -0.35), Some("loose"));
+        assert_eq!(
+            classify_fred_level_band("BAMLH0A0HYM2", 3.40),
+            Some("tight")
+        );
+        assert_eq!(
+            classify_fred_level_band("SAHMREALTIME", 0.53),
+            Some("recession_trigger_active")
+        );
+        assert_eq!(
+            classify_fred_level_band("DERIVED_VIX_VIX3M_RATIO", 1.05),
+            Some("backwardation")
+        );
+
+        let mk_fred =
+            |id: &str, val: f64, chg4w: Option<f64>, pctl: Option<f64>| FredSeriesSummary {
+                series_id: id.into(),
+                label: id.into(),
+                category: "Test".into(),
+                unit: "%".into(),
+                observation_date: "2026-12-01".into(),
+                latest_value: val,
+                change_4w: chg4w,
+                change_13w: None,
+                percentile_52w: pctl,
+                level_band: classify_fred_level_band(id, val).map(str::to_string),
+            };
+        let fred = vec![
+            mk_fred("SAHMREALTIME", 0.53, Some(0.10), Some(96.0)),
+            mk_fred("ICSA", 212_000.0, Some(-4_000.0), Some(28.0)),
+            mk_fred("CCSA", 1_850_000.0, Some(20_000.0), Some(62.0)),
+            mk_fred("T10Y2Y", -0.25, Some(-0.10), Some(15.0)),
+            mk_fred("DFII10", 2.15, Some(0.08), Some(88.0)),
+            mk_fred("BAMLH0A0HYM2", 3.20, Some(0.05), Some(30.0)),
+            mk_fred("NFCI", -0.30, Some(0.02), Some(85.0)),
+        ];
+        let curves = vec![YieldCurveState {
+            curve: "2s10s".into(),
+            series_id: "T10Y2Y".into(),
+            latest_spread_pct: -0.25,
+            change_4w_pp: Some(-0.10),
+            inverted: true,
+            regime: "bear_flattening".into(),
+            regime_label: "Bear flattening".into(),
+        }];
+        let cot = vec![CftcCotStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-01".into()),
+            contract_code: "043602".into(),
+            market_name: "UST 10Y NOTE".into(),
+            open_interest_contracts: Some(5_000_000.0),
+            noncomm_long_contracts: None,
+            noncomm_short_contracts: None,
+            noncomm_net_contracts: Some(-600_000.0),
+            noncomm_net_pct_oi: Some(-12.0),
+            noncomm_net_4w_change_contracts: None,
+            percentile_52w: Some(40.0),
+            sample_weeks: 52,
+            report_type: Some("tff".into()),
+            fast_money_label: Some("Leveraged Money".into()),
+            slow_money_label: Some("Asset Managers".into()),
+            fast_money_net_contracts: Some(-1_200_000.0),
+            fast_money_net_pct_oi: Some(-24.0),
+            fast_money_percentile_52w: Some(15.0),
+            slow_money_net_contracts: Some(900_000.0),
+            slow_money_net_pct_oi: Some(18.0),
+            slow_money_percentile_52w: Some(85.0),
+            fast_vs_slow_divergence_pp: Some(-42.0),
+        }];
+        let fed_path = vec![ImpliedFedMeetingPath {
+            meeting: "2026-10".into(),
+            cut_prob_pct: 50.0,
+            hold_prob_pct: 50.0,
+            hike_prob_pct: 0.0,
+            contract_count: 2,
+            venues: vec!["polymarket".into()],
+        }];
+        let markets = vec![CrossVenueMacroMarket {
+            category: "Recession".into(),
+            title: "US Recession in 2026?".into(),
+            consensus_prob_pct: 18.0,
+            spread_pp: Some(2.0),
+            polymarket_prob_pct: Some(19.0),
+            kalshi_prob_pct: Some(17.0),
+            total_volume_usd: Some(2_000_000.0),
+            end_date: Some("2026-12-31T23:59:59Z".into()),
+            venues: vec!["polymarket".into(), "kalshi".into()],
+            urls: vec![],
+        }];
+
+        let diag = compute_macro_diagnostics(
+            &fred,
+            &cot,
+            &fed_path,
+            &markets,
+            &curves,
+            NaiveDate::from_ymd_opt(2026, 12, 9),
+        );
+        assert_eq!(
+            diag.labor_decomposition.status,
+            "sahm_active_unconfirmed_by_layoffs"
+        );
+        assert!(
+            diag.labor_decomposition
+                .mechanical_rule_confounder
+                .as_deref()
+                .is_some_and(|s| s.contains("without layoff confirmation"))
+        );
+        assert_eq!(
+            diag.transmission_chain.policy_and_rates.state,
+            "inverted_and_restrictive"
+        );
+        assert_eq!(diag.transmission_chain.credit_and_plumbing.state, "benign");
+        assert_eq!(
+            diag.transmission_chain.market_pricing_vs_data.state,
+            "divergent"
+        );
+        assert_eq!(diag.cot_structural_caveats.len(), 1);
+        assert!(diag.cot_structural_caveats[0].contains("cash-futures basis"));
+        assert_eq!(diag.expired_or_stale_contracts.len(), 1);
     }
 }

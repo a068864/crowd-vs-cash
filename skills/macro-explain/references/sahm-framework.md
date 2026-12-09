@@ -1,28 +1,37 @@
-# Macro Explain — Claudia Sahm-Inspired Diagnostic Framework
+# Macro Explain — Claudia Sahm Primary Empirical Framework
 
-Load this reference when framing macro regime archetypes, calibrating real-economy vs. market-pricing tensions, or structuring a deep-dive macro explanation.
+Grounded in Claudia Sahm's original Sahm Rule work and 2023–2026 *Stay-at-Home Macro* analyses on why mechanical recession rules misfire under structural labor-supply shifts, survey divergences, and benchmark revisions.
 
-## Core Analytical Principles
+## 1. Three Mandatory Analytical Gates
 
-1. **Empirical regularities are not laws of nature:** Never read any single indicator—including the Sahm Rule (`SAHMREALTIME`), yield-curve inversion (`T10Y2Y` / `T10Y3M`), or a 99th-percentile flag—mechanically. Always ask *why* a series moved and cross-check it against adjacent hard data (e.g., pair `SAHMREALTIME` with `ICSA` and `CCSA` to separate labor-supply expansion, hiring freezes, and actual layoffs).
-2. **Hard labor data anchors the cycle, but macro ≠ equities:** The labor market is the ground truth for recession risk, not equity drawdowns or scary headlines. Equally, a benign labor market does not prevent financial-market repricing (multiple compression, rate shocks, positioning unwinds), and a recession trigger is never an equity timing call.
-3. **Levels beat 52-week percentiles:** A 95th–99th 52-week percentile does not automatically mean historical stress. Always anchor **absolute level + 52w percentile + 4w/13w delta** using [thresholds.md](./thresholds.md) to separate *tightening at the margin* from *actual distress*.
-4. **Respect data quality and collection limits:** Treat every print and contract as a measurement with error bars. Surface thin baselines, weekly COT publication lags, structural basis trades, estimated catalyst dates, and unconfigured enhancers openly rather than smoothing them over.
-5. **Separate "priced in" from "true" (No forecasts, no trade calls):** Prediction markets and futures show what the crowd is betting on and where risk-management pricing sits—not what will happen next. Describe current conditions and define what each upcoming catalyst will test or falsify.
+### Gate 1: Supply vs. Demand Labor Decomposition
+* **Empirical regularity, not a law of nature:** The Sahm Rule (`SAHMREALTIME >= 0.50 pp`) was built as an automatic fiscal stabilizer, not a physical law. In mid-2024 it crossed `0.50 pp` (`0.57` peak) without a recession because unemployment rose from **labor-supply expansion** (immigration and labor-force re-entrants/new entrants in the CPS household survey) rather than reflexive **demand destruction** (mass layoffs).
+* **Mandatory decomposition (`macro_diagnostics.labor_decomposition`):**
+  * **`sahm_active_unconfirmed_by_layoffs`:** `SAHMREALTIME >= 0.50 pp` while `ICSA < 275k` (or `ICSA` unavailable). Never call a mechanical recession—flag the `mechanical_rule_confounder` and test whether hiring/hours/claims stay intact.
+  * **`sahm_active_layoff_confirmed`:** `SAHMREALTIME >= 0.50 pp` AND `ICSA >= 275k` — confirms job-loser layoffs and reflexive income/spending risk.
+  * **`low_hire_low_fire_freeze`:** Benign `ICSA` (`< 225k` or `<= 35th` pctl) paired with elevated `CCSA` (`>= 1.90M` or `>= 75th` pctl) — employers have slowed hiring without triggering mass layoffs (the 2025–2026 equilibrium).
+  * **`cooling_watch` / `benign_expansion` / `unavailable`:** Always surface `"unavailable"` honestly when `FRED_API_KEY` is inactive.
 
-## Four Diagnostic Questions
+### Gate 2: Causal Transmission Chain
+Trace `macro_diagnostics.transmission_chain` sequentially instead of reading isolated indicators:
+1. **Policy & Rates:** Yield curve (`T10Y2Y`, `T10Y3M`, 4w `yield_curve_states`), real rates (`DFII10`), and long-run inflation expectations (`T5YIFR`). Remember inversions can persist 12–24 months without recession; *bull steepening* out of inversion often signals late-cycle easing pricing.
+2. **Credit & Financial Plumbing:** `BAMLH0A0HYM2` (HY OAS), `BAMLC0A0CM` (IG OAS), `DERIVED_HY_IG_SPREAD`, `NFCI`, `DERIVED_SOFR_IORB_BPS`, `DERIVED_NET_LIQUIDITY`, and `TREASURY_DAILY_TGA` / `RRPONTSYD`. When ON RRP is near depleted (`< $100B`), TGA rebuilds and QT drain bank reserves directly.
+3. **Labor Demand:** `ICSA`, `CCSA`, `SAHMREALTIME`. Check whether restrictive rates/plumbing have actually transmitted into layoffs or remain blocked/lagged.
+4. **Market Pricing vs. Data:** Reconcile `implied_fed_path`, `cross_venue_markets`, `cftc_macro_cot`, `copper_gold`, and `VIXCLS`/`DERIVED_VIX_VIX3M_RATIO` against stages 1–3.
+* **Levels beat 52w percentiles:** Always read `fred_macro[*].level_band` before interpreting `percentile_52w`.
+* **Structural COT filter:** Honor `macro_diagnostics.cot_structural_caveats`—discount `UST 10Y` / `2Y` fast-vs-slow splits as cash-futures basis trades.
 
-1. **What is the real economy actually doing?** (Ground truth in `ICSA`, `CCSA`, `SAHMREALTIME`, credit spreads, real yields, and funding plumbing.)
-2. **What is the crowd pricing and hedging?** (Implied Fed path, cross-venue prediction markets, CFTC positioning, and macro narrative velocity.)
-3. **Where do they disagree—and what is noise vs. signal?** (Strip out 52w-percentile illusions, UST basis trades, stale/thin contracts, and non-macro headlines before calling a divergence real.)
-4. **What would falsify this read—and why could the crowd be right?** (Map upcoming FOMC/CPI/NFP/PCE releases to explicit thresholds that would prove the market's fear or complacency justified.)
+### Gate 3: Data Vintage, Survey Noise & Cross-Market Calibration
+* **Survey divergence & revisions:** CPS household survey unemployment (which feeds `SAHMREALTIME`) has higher monthly sampling noise and population-control sensitivity than establishment payrolls, while QCEW and annual benchmark revisions can materially rewrite real-time trends.
+* **Vintage & lags:** Weekly CFTC COT publishes Fridays for Tuesday positions (normal 3–10d lag); `CCSA` carries a ~12d publication lag; `SAHMREALTIME` dates monthly prints to the 1st of the reference month.
+* **Forward vs. backward calibration:** When liquid Kalshi/Polymarket odds (`cross_venue_markets`) diverge from backward-looking FRED prints, state explicitly what forward information or revision risk the market could be pricing—and anchor falsification to `upcoming_catalysts`.
+* **Macro ≠ equities:** Benign labor data does not preclude equity multiple compression or positioning unwinds, and a recession trigger is never an equity timing call.
 
-## Macro Regime Archetypes
+## 2. Descriptive Regime Labels (Zero Synthetic Scores)
 
-Use these descriptive regimes (never synthetic scores) in **The Bottom Line**:
-
-* **Benign expansion vs. market scare:** Labor ground truth (`ICSA`, `SAHMREALTIME`) and credit levels remain calm while headlines, prediction-market recession odds, or cyclical commodities (`Copper`, `WTI`) price elevated fear.
-* **Policy-error / risk-management repricing:** Hawkish Fed odds or rising real yields (`DFII10`) collide with falling long-run inflation expectations (`T5YIFR`), curve flattening/inversion, or widening credit spreads at the margin.
-* **Late-cycle tightening / plumbing strain:** Restrictive real yields (`DFII10 > 2.0%`), draining net liquidity (`DERIVED_NET_LIQUIDITY`), heavy TGA builds (`TREASURY_DAILY_TGA`), or repo tightness (`DERIVED_SOFR_IORB_BPS > 10 bps`) pressure financial conditions even before layoffs show up.
-* **Early labor-led cooling / deterioration:** Rising `CCSA` (hiring freeze) and rising `ICSA` confirm a climbing `SAHMREALTIME` (`>= 0.30 pp`), broadening into credit spread widening (`HY OAS`, `HY-IG`), vol backwardation (`DERIVED_VIX_VIX3M_RATIO >= 1.00`), and defensive cross-asset positioning (`copper_gold` fear-favored).
-* **Unremarkable mid-range / mixed cross-currents:** Most indicators sit in neutral historical ranges with offsetting signals and no clean market-vs-data dislocation.
+* **Benign Expansion vs. Market Scare:** Calm labor (`ICSA`, `SAHMREALTIME`) and tight/loose credit (`HY OAS`, `NFCI`) while headlines, recession odds, or cyclicals (`Copper`, `WTI`) price fear.
+* **Mechanical Rule Confounder (Supply vs. Demand):** `SAHMREALTIME >= 0.50 pp` and/or curve inversion without layoff confirmation (`ICSA < 275k`) or credit distress—classic supply/structural misfire test.
+* **Policy-Error / Risk-Management Repricing:** Hawkish Fed odds or restrictive real yields (`DFII10 > 2.0%`) colliding with falling `T5YIFR`, curve flattening/inversion, or widening spreads at the margin.
+* **Late-Cycle Plumbing Strain:** Restrictive `DFII10`, draining `DERIVED_NET_LIQUIDITY`, heavy `TGA` builds, or `DERIVED_SOFR_IORB_BPS >= 10 bps` pressuring funding ahead of labor weakness.
+* **Layoff-Confirmed Cooling:** Rising `ICSA` (`>= 275k`) + rising `CCSA` confirming `SAHMREALTIME >= 0.50 pp`, widening credit spreads, and `VIX/VIX3M >= 1.00` backwardation.
+* **Mixed Mid-Range:** Neutral historical bands with offsetting signals and no clean divergence.

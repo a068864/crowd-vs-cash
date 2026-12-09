@@ -1224,6 +1224,9 @@ mod tests {
             net_diluted_share_chg_yoy_pct: None,
             week_52_high_usd: None,
             week_52_low_usd: None,
+            ev_components: None,
+            fcf_yield_basis: None,
+            suppressed_multiples: vec![],
         };
         assert!(
             valuation_signal(&valuation, &Theme::plain())
@@ -1357,6 +1360,7 @@ mod tests {
                 refinancing: MetricValue::unavailable(&["total_debt"]),
             },
             filing_text_diffs: vec![],
+            forensic_summary: Default::default(),
         };
         let mut out = String::new();
         render_fundamental_context(&mut out, &fc, &Theme::plain());

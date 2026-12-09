@@ -684,6 +684,9 @@ fn append_empirical_flags_covers_news_chatter_valuation_and_eps_matrix() {
         net_diluted_share_chg_yoy_pct: None,
         week_52_high_usd: None,
         week_52_low_usd: None,
+        ev_components: None,
+        fcf_yield_basis: None,
+        suppressed_multiples: vec![],
     };
 
     let falling_eps = EpsRevisionStats {
@@ -985,6 +988,9 @@ fn fred_52w_percentile_enforces_calendar_span_and_flags_prevent_contradictions()
         net_diluted_share_chg_yoy_pct: None,
         week_52_high_usd: None,
         week_52_low_usd: None,
+        ev_components: None,
+        fcf_yield_basis: None,
+        suppressed_multiples: vec![],
     };
     let rebounding_eps = EpsRevisionStats {
         status: MetricStatus::Ok,
@@ -1193,7 +1199,8 @@ async fn untrusted_text_boundary_is_pinned_and_attached_to_dossier_text() {
 }
 
 #[tokio::test]
-async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_respects_issuer_class() {
+async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_respects_issuer_class()
+ {
     let (svc, db) = common::svc().await;
     let now_ts = Utc::now().timestamp();
 
@@ -1300,8 +1307,8 @@ async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_
         "BNKX",
         Some(crowd_vs_cash::stats::IssuerClass::BankOrInsurer.as_str()),
     )
-        .await
-        .unwrap();
+    .await
+    .unwrap();
     db.upsert_market_quote(&MarketQuoteRecord {
         symbol: "BNKX".into(),
         source: "finnhub".into(),
@@ -1367,8 +1374,202 @@ async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_
         .build_ticker_dossier(&bank_rec, false, vec![])
         .await
         .unwrap();
-    assert_eq!(bank_dossier.market_context.valuation.enterprise_value_usd, None);
+    assert_eq!(
+        bank_dossier.market_context.valuation.enterprise_value_usd,
+        None
+    );
     assert_eq!(bank_dossier.market_context.valuation.ev_ebitda, None);
     assert_eq!(bank_dossier.market_context.valuation.fcf_yield_pct, None);
-    assert_eq!(bank_dossier.market_context.valuation.net_cash_pct_mcap, None);
+    assert_eq!(
+        bank_dossier.market_context.valuation.net_cash_pct_mcap,
+        None
+    );
+    assert!(
+        bank_dossier
+            .fundamental_context
+            .forensic_summary
+            .suppressed_metrics
+            .iter()
+            .any(|m| m.metric == "ev_ebitda" && m.reason.contains("financial/REIT"))
+    );
+    assert!(
+        bank_dossier
+            .fundamental_context
+            .forensic_summary
+            .archetype_tags
+            .contains(&"bank_or_insurer".to_string())
+    );
+}
+
+#[tokio::test]
+async fn dossier_payload_exposes_completeness_value_trap_gate_ev_components_and_pct_expectations() {
+    use crowd_vs_cash::db::repo::FilingTextDiffRecord;
+
+    let (svc, db) = common::svc().await;
+    let now_ts = Utc::now().timestamp();
+    let rec = TickerRecord {
+        symbol: "TRAP".into(),
+        name: "Value Trap SaaS Retail Corp".into(),
+        cik: Some("0000333333".into()),
+        wiki_slug: Some("Value_Trap_Corp".into()),
+        added_at: now_ts,
+    };
+    db.upsert_ticker(&rec).await.unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "TRAP".into(),
+        source: "finnhub".into(),
+        price: 20.0,
+        change: Some(-1.5),
+        change_pct: Some(-7.0),
+        high: Some(22.0),
+        low: Some(19.5),
+        open: Some(21.5),
+        prev_close: Some(21.5),
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_sec_xbrl_quarters(&[
+        SecXbrlQuarterRecord {
+            symbol: "TRAP".into(),
+            period_end: "2024-12-31".into(),
+            fiscal_period: "FY".into(),
+            form: "10-K".into(),
+            revenue_usd: Some(900_000_000.0),
+            eps_diluted: Some(1.2),
+            operating_income_usd: Some(110_000_000.0),
+            da_usd: Some(20_000_000.0),
+            net_income_usd: Some(150_000_000.0),
+            ocf_usd: Some(80_000_000.0),
+            capex_usd: Some(20_000_000.0),
+            buybacks_usd: Some(0.0),
+            cash_st_inv_usd: Some(200_000_000.0),
+            total_debt_usd: Some(400_000_000.0),
+            equity_usd: Some(600_000_000.0),
+            diluted_shares: Some(90_000_000.0),
+            total_assets_usd: Some(1_200_000_000.0),
+            operating_lease_liability_usd: Some(150_000_000.0),
+            sbc_usd: Some(140_000_000.0),
+            currency: Some("USD".into()),
+            filed_date: Some("2025-02-20".into()),
+            updated_at: now_ts,
+            ..Default::default()
+        },
+        SecXbrlQuarterRecord {
+            symbol: "TRAP".into(),
+            period_end: "2025-12-31".into(),
+            fiscal_period: "FY".into(),
+            form: "10-K".into(),
+            revenue_usd: Some(1_000_000_000.0),
+            eps_diluted: Some(1.5),
+            operating_income_usd: Some(120_000_000.0),
+            da_usd: Some(25_000_000.0),
+            net_income_usd: Some(260_000_000.0),
+            ocf_usd: Some(90_000_000.0),
+            capex_usd: Some(30_000_000.0),
+            buybacks_usd: Some(0.0),
+            cash_st_inv_usd: Some(180_000_000.0),
+            total_debt_usd: Some(450_000_000.0),
+            equity_usd: Some(700_000_000.0),
+            diluted_shares: Some(100_000_000.0),
+            total_assets_usd: Some(1_300_000_000.0),
+            operating_lease_liability_usd: Some(180_000_000.0),
+            sbc_usd: Some(160_000_000.0),
+            preferred_stock_usd: Some(50_000_000.0),
+            currency: Some("USD".into()),
+            filed_date: Some("2026-02-20".into()),
+            updated_at: now_ts,
+            ..Default::default()
+        },
+    ])
+    .await
+    .unwrap();
+    db.upsert_filing_text_diffs(&[FilingTextDiffRecord {
+        symbol: "TRAP".into(),
+        form: "10-K".into(),
+        period_key: "FY2025".into(),
+        item_code: "risk_factors".into(),
+        accession_no: "0000333333-26-000001".into(),
+        prev_accession: Some("0000333333-25-000001".into()),
+        filing_date: "2026-02-20".into(),
+        added_paragraphs: 12,
+        removed_paragraphs: 3,
+        jaccard_churn: Some(0.42),
+        risk_keywords: Some("material weakness, covenant violation".into()),
+        excerpt: Some("Identified a material weakness in revenue recognition controls.".into()),
+        extraction_confidence: "full".into(),
+        provenance_json: "{}".into(),
+        updated_at: now_ts,
+    }])
+    .await
+    .unwrap();
+
+    let dossier = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+
+    // 1. Data completeness auto-downgrades cleanly and exposes optional_enhancers_inactive.
+    assert!(matches!(
+        dossier.data_completeness.confidence_cap.as_str(),
+        "low" | "moderate"
+    ));
+    assert!(!dossier.data_completeness.cap_reasons.is_empty());
+    assert!(
+        dossier
+            .data_completeness
+            .optional_enhancers_inactive
+            .iter()
+            .any(|s| s.contains("finnhub"))
+    );
+
+    // 2. Valuation surfaces EV components (including preferred + operating leases) and FCF basis.
+    let ev = dossier
+        .market_context
+        .valuation
+        .ev_components
+        .as_ref()
+        .expect("ev_components populated");
+    assert_eq!(ev.preferred_stock_usd, Some(50_000_000.0));
+    assert_eq!(ev.operating_lease_liability_usd, Some(180_000_000.0));
+    assert_eq!(
+        dossier.market_context.valuation.fcf_yield_basis.as_deref(),
+        Some("sec_xbrl")
+    );
+
+    // 3. Expectations exposes percentage-point fields alongside raw fractions.
+    let exp = dossier
+        .fundamental_context
+        .expectations
+        .as_value()
+        .expect("expectations computed");
+    assert!(exp.base_implied_fcf_cagr_pct.is_some());
+
+    // 4. Forensic summary activates value_trap_gate_active, archetype tags, and filing risk keywords.
+    let fs = &dossier.fundamental_context.forensic_summary;
+    assert!(fs.value_trap_gate_active);
+    assert!(fs.archetype_tags.contains(&"saas_high_sbc".to_string()));
+    assert!(fs.archetype_tags.contains(&"retailer_leases".to_string()));
+    assert!(
+        fs.value_trap_signals
+            .contains(&"sbc_turns_positive_fcf_negative".to_string())
+    );
+    assert!(
+        fs.value_trap_signals
+            .contains(&"sloan_accruals_high".to_string())
+    );
+    assert!(
+        fs.value_trap_signals
+            .contains(&"filing_diff_risk_keywords".to_string())
+    );
+    assert_eq!(
+        fs.filing_diff_risk_keywords,
+        vec!["covenant violation", "material weakness"]
+    );
+    assert_eq!(fs.max_filing_jaccard_churn, Some(0.42));
+    assert_eq!(fs.operating_lease_pct_debt, Some(40.0));
+    assert!(
+        dossier
+            .divergence_context
+            .forensic_trap_flags
+            .contains(&"high_sbc_burn".to_string())
+    );
 }

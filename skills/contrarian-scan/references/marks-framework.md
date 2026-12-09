@@ -1,16 +1,36 @@
-# Contrarian Scan — Howard Marks (*I Beg to Differ*) Framework
+# Contrarian Scan — Howard Marks Primary Analytical Framework
 
-Load this reference when calibrating qualitative popularity regimes or framing second-level contrarian synthesis.
+Grounded in Oaktree Capital memos (*Second-Level Thinking*, *Mastering the Market Cycle*, *The Illusion of Knowledge*, *I Beg to Differ*, *Sea Change*, and *The Most Important Thing*).
 
-## Core Analytical Principles
+## 1. Three Mandatory Analytical Gates
 
-1. **Second-level thinking, not mechanical screens:** Readily available quantitative data—including `cvc`'s own 90-day percentiles and `empirical_flags`—is a starting point, never a mechanical formula. Edge comes from interpreting *what the numbers signify*, assessing *qualitative/psychological extremes*, and judging *how current prices and odds compare to the range of plausible future outcomes*.
-2. **No knee-jerk contrarianism:** The herd is not always wrong, and contrarianism is *not* blindly fading every rally or buying every dip ("just because no one else will jump in front of a Mack truck doesn't mean you should"). Contrarian divergence pays primarily at **overdone extremes**, not mid-range consensus.
-3. **Dare to be wrong (and early):** Conventional positioning yields average results; unconventional positioning is necessary to outperform, but carries the risk of underperforming and looking wrong for an extended stretch before being vindicated. Never frame a contrarian read as a riskless trade or short-term timing trigger.
-4. **Current conditions over short-term macro timing:** Short-term macro variables (next-quarter inflation, Fed path, recession timing) are largely unknowable beyond consensus, and a known negative event is only bearish if it is *not* already priced in. Calibrate aggressiveness vs. defensiveness to **current sentiment and positioning extremes**, separating quarterly noise from multi-year fundamentals.
+### Gate 1: Consensus Extraction (First-Level vs. Second-Level Thinking)
+* **First-level thinking** reacts linearly to visible facts ("good earnings -> buy", "cheap P/E + hated stock -> contrarian buy"). It produces average results at best because consensus is already embedded in price.
+* **Second-level thinking** extracts *what is already priced in* and identifies the **specific structural consensus error**:
+  * Anchor priced-in expectations on `valuation` (5y percentiles), `expectations.base_implied_fcf_cagr_pct` vs. `historical_fcf_cagr_5y_pct` (`expectations_gap_pp`), `analyst_ratings`, `eps_revisions`, and linked `prediction_markets`.
+  * Ask: *What future path justifies today's multiple or odds? What must go wrong (or right) for consensus to be wrong?*
+  * **No knee-jerk contrarianism:** The herd is frequently right. If signals are mid-range or conflicting, classify plainly as **Consensus Aligned — No Edge**.
 
-## Qualitative Popularity Regimes
+### Gate 2: Value-Trap & Falling-Knife Filter (*Permanent Capital Loss vs. Volatility*)
+* Marks rejects volatility as risk; **true risk is the probability of permanent capital loss** (insolvency, secular impairment, or buying earnings illusions that never recover).
+* Buying a falling knife works *only* when conservative intrinsic-value underwriting confirms survival and margin of safety. "Down 50%" is not cheap if cash-flow power is eroding.
+* **Hard Value-Trap Rule:** When `fundamental_context.forensic_summary.value_trap_gate_active == true`, test every triggered item in `value_trap_signals`:
+  * **Accounting aggression:** `sloan_accruals_high` (`>= 0.10`), `beneish_m_manipulation_window` (`> -1.49`), `ar_outpacing_revenue` / `inventory_outpacing_revenue` (`>= 10 pp`), `piotroski_weak` (`<= 3/9`).
+  * **Dilution & phantom cash flow:** `high_sbc_burn`, `sbc_turns_positive_fcf_negative` (GAAP FCF > 0 but SBC-adjusted FCF <= 0), `shrine_dilution` (`>= 5%` 5y share CAGR).
+  * **Balance-sheet & disclosure distress:** `refinancing_stressed`, `filing_diff_risk_keywords` (`going concern`, `material weakness`, `covenant violation`, `restatement`, `sec investigation`, etc.), `valuation_cheap_falling_estimates`.
+  * **Verdict gate:** Cheap multiple + bearish crowd + active trap gate = **Value Trap** (never a clean Contrarian Buy).
 
-* **Pedestal of popularity:** Uniform admiration, safety-in-numbers institutional buying, crowded sell-side buy ratings, stretched 5-year multiples, or surging non-catalyst retail/media hype where even good results struggle to clear lofty priced-in expectations.
-* **"Uninvestable" discomfort:** Neglect, stigma, career-risk aversion (institutions avoiding errors of commission), depressed 5-year multiples, or capitulatory tone—especially notable when insiders or real-money flows quietly diverge from gloomy narrative.
-* **Unremarkable mid-range consensus (or event-driven noise):** Mid-range readings, conflicting signals, or non-speculative attention spikes (e.g., obituaries, routine earnings prints) with no clean extreme to fade.
+### Gate 3: Pendulum & Catalyst Asymmetry (*Mastering the Market Cycle* & *Sea Change*)
+* Investor psychology swings as a pendulum between euphoria (*pedestal of popularity*) and despair (*"uninvestable" discomfort*). Edge concentrates at **overdone extremes**, not mid-range consensus.
+* **Sea Change discipline (higher-for-longer rates):** Refinancing risk and true free cash flow matter more than ZIRP-era revenue multiples. Check `capital.refinancing`, `net_cash_pct_mcap`, `ev_components`, and `roic` alongside positioning (`insiders` discretionary buys vs. 10b5-1 / exercise-financed sales, `short_volume`, `prediction_markets`).
+* **Archetype validity (`forensic_summary.archetype_tags`):**
+  * `bank_or_insurer` / `reit`: Honor `suppressed_metrics` (EV/EBITDA, FCF yield, reverse-DCF are structurally `NotApplicable`). Focus on P/B, ROE/capital ratios, credit/refinancing, and insider positioning.
+  * `retailer_leases`: Check `operating_lease_pct_debt` and `ev_components.operating_lease_liability_usd`; ASC 842 leases are excluded from GAAP EBIT/IC proxy—account for lease leverage before calling a retailer "net cash."
+  * `saas_high_sbc`: Always underwrite on `sbc_adjusted_fcf_ttm_usd` and `dilution.diluted_share_cagr_5y_pct`, never headline GAAP FCF alone.
+* **Illusion of Knowledge & Holding Pain:** Never base an equity verdict on short-term macro forecasts. Even right contrarian theses look wrong early—state the holding-pain horizon and exact numeric kill criteria.
+
+## 2. Popularity Regimes (Descriptive Labels Only)
+
+* **Pedestal of Popularity:** Crowded sell-side buys (`analyst_crowded_buy`), top-quintile 5y multiples, positive `expectations_gap_pp`, or surging non-catalyst attention where even solid prints struggle to beat priced-in perfection.
+* **"Uninvestable" Discomfort:** Bottom-quintile 5y multiples, heavy short flow (`finra_short_top_decile`), or bleak narrative (`H#`)—must still pass **Gate 2** before calling it undervalued rather than a Value Trap.
+* **Mid-Range Consensus:** Neutral readings, routine catalyst spikes, or conflicting signals with no clean extreme to fade.

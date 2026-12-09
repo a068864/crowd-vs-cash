@@ -15,20 +15,22 @@ use crate::stats::{
     MetricValue, NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats, RetailChatterStats,
     STORY_CLUSTER_CONTAINMENT_THRESHOLD, STORY_CLUSTER_JACCARD_THRESHOLD, STORY_CLUSTER_MIN_TOKENS,
     STORY_CLUSTER_WINDOW_SECS, SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport,
-    SnapshotDiffStatus, ValuationStats, WikiStats, apply_insider_sync_meta,
+    SnapshotDiffStatus, SuppressedMetric, ValuationStats, WikiStats, apply_insider_sync_meta,
     apply_wiki_spike_filter, compute_analyst_rating_stats, compute_capital, compute_earnings_stats,
     compute_eps_revision_stats, compute_expectations, compute_finra_short_stats, compute_forensics,
     compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
     compute_quote_stats, compute_retail_chatter_stats, compute_sec_fundamentals_stats,
     compute_valuation_stats_for_issuer, compute_wiki_stats, detect_financial_co_movement,
     diff_snapshots, evaluate_empirical_flags, extract_publisher_name, fcf_cagr_5y, fcf_provenance,
-    ttm_fcf_usd,
+    round2, ttm_fcf_usd,
 };
 
 use super::{
-    AttentionDimension, CvcService, FilingTextDiffSummary, FundamentalContext, MarketContext,
-    NarrativeDimension, SnapshotMetrics, TICKER_DOSSIER_SCHEMA, TickerDossier, TickerSnapshot,
-    UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistScanRow, normalize_symbol,
+    AttentionDimension, CvcService, DimensionCaveat, DimensionDegradation, DossierCompleteness,
+    EquityDivergenceContext, FilingTextDiffSummary, ForensicSummary, FundamentalContext,
+    MarketContext, NarrativeDimension, SnapshotMetrics, TICKER_DOSSIER_SCHEMA, TickerDossier,
+    TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistScanRow,
+    normalize_symbol,
 };
 
 /// Computes the three fundamental stat blocks shared by the dossier and the
@@ -84,6 +86,494 @@ fn build_filing_diff_summaries(rows: Vec<FilingTextDiffRecord>) -> Vec<FilingTex
             extraction_confidence: r.extraction_confidence,
         })
         .collect()
+}
+
+fn push_if_not_applicable<T>(
+    out: &mut Vec<SuppressedMetric>,
+    metric: &str,
+    value: &MetricValue<T>,
+) {
+    if let MetricValue::NotApplicable { reason } = value {
+        out.push(SuppressedMetric {
+            metric: metric.to_string(),
+            reason: reason.clone(),
+        });
+    }
+}
+
+struct ForensicSummaryInput<'a> {
+    issuer_class: IssuerClass,
+    valuation: &'a ValuationStats,
+    forensics: &'a ForensicsStats,
+    expectations: &'a MetricValue<ExpectationsStats>,
+    capital: &'a CapitalStats,
+    xbrl_rows: &'a [SecXbrlQuarterRecord],
+    empirical_flags: &'a [String],
+    filing_text_diffs: &'a [FilingTextDiffSummary],
+}
+
+fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary {
+    let ForensicSummaryInput {
+        issuer_class,
+        valuation,
+        forensics,
+        expectations,
+        capital,
+        xbrl_rows,
+        empirical_flags,
+        filing_text_diffs,
+    } = input;
+    let mut archetype_tags = vec![issuer_class.as_str().to_string()];
+
+    // Check latest balance sheet for material ASC 842 operating leases (retailer/lease-heavy).
+    let latest_bs = xbrl_rows
+        .iter()
+        .max_by(|a, b| a.period_end.cmp(&b.period_end));
+    let operating_lease_usd = latest_bs
+        .and_then(|r| r.operating_lease_liability_usd)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let total_debt_usd = latest_bs
+        .and_then(|r| r.total_debt_usd)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let total_assets_usd = latest_bs
+        .and_then(|r| r.total_assets_usd)
+        .filter(|v| v.is_finite() && *v > 0.0);
+
+    let operating_lease_pct_debt = match (operating_lease_usd, total_debt_usd) {
+        (Some(lease), Some(debt)) => Some(round2((lease / debt) * 100.0)),
+        _ => None,
+    };
+    let material_leases = operating_lease_pct_debt.is_some_and(|pct| pct >= 25.0)
+        || match (operating_lease_usd, total_assets_usd) {
+            (Some(lease), Some(assets)) => (lease / assets) >= 0.10,
+            _ => false,
+        };
+    if material_leases {
+        archetype_tags.push("retailer_leases".to_string());
+    }
+
+    let high_sbc = forensics
+        .sbc_fcf
+        .as_value()
+        .is_some_and(|s| s.sbc_pct_revenue >= 15.0 || s.sbc_pct_ocf.is_some_and(|pct| pct >= 50.0));
+    if high_sbc {
+        archetype_tags.push("saas_high_sbc".to_string());
+    }
+
+    let mut suppressed_metrics = valuation.suppressed_multiples.clone();
+    push_if_not_applicable(
+        &mut suppressed_metrics,
+        "forensics.sbc_fcf",
+        &forensics.sbc_fcf,
+    );
+    push_if_not_applicable(
+        &mut suppressed_metrics,
+        "forensics.dilution",
+        &forensics.dilution,
+    );
+    push_if_not_applicable(
+        &mut suppressed_metrics,
+        "forensics.sloan_accruals",
+        &forensics.sloan_accruals,
+    );
+    push_if_not_applicable(
+        &mut suppressed_metrics,
+        "forensics.piotroski",
+        &forensics.piotroski,
+    );
+    push_if_not_applicable(
+        &mut suppressed_metrics,
+        "forensics.beneish",
+        &forensics.beneish,
+    );
+    push_if_not_applicable(
+        &mut suppressed_metrics,
+        "forensics.working_capital_divergence",
+        &forensics.working_capital_divergence,
+    );
+    push_if_not_applicable(&mut suppressed_metrics, "forensics.roic", &forensics.roic);
+    push_if_not_applicable(&mut suppressed_metrics, "expectations", expectations);
+    push_if_not_applicable(
+        &mut suppressed_metrics,
+        "capital.waterfall_ttm",
+        &capital.waterfall_ttm,
+    );
+    push_if_not_applicable(
+        &mut suppressed_metrics,
+        "capital.buyback_efficiency",
+        &capital.buyback_efficiency,
+    );
+    push_if_not_applicable(
+        &mut suppressed_metrics,
+        "capital.refinancing",
+        &capital.refinancing,
+    );
+
+    let mut trap_signals: Vec<String> = Vec::new();
+    let mut hard_trap_gate = false;
+    for flag in empirical_flags {
+        match flag.as_str() {
+            "sloan_accruals_high"
+            | "beneish_m_manipulation_window"
+            | "piotroski_weak"
+            | "high_sbc_burn"
+            | "shrine_dilution"
+            | "ar_outpacing_revenue"
+            | "inventory_outpacing_revenue"
+            | "valuation_cheap_falling_estimates" => {
+                hard_trap_gate = true;
+                trap_signals.push(flag.clone());
+            }
+            "sloan_accruals_elevated" | "beneish_m_grey_zone" => {
+                trap_signals.push(flag.clone());
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(sbc) = forensics.sbc_fcf.as_value()
+        && sbc.fcf_ttm_usd > 0.0
+        && sbc.sbc_adjusted_fcf_ttm_usd <= 0.0
+    {
+        hard_trap_gate = true;
+        trap_signals.push("sbc_turns_positive_fcf_negative".to_string());
+    }
+
+    if let Some(refi) = capital.refinancing.as_value()
+        && refi.tier == "stressed"
+    {
+        hard_trap_gate = true;
+        trap_signals.push("refinancing_stressed".to_string());
+    }
+
+    let mut kw_set: BTreeSet<String> = BTreeSet::new();
+    let mut max_churn: Option<f64> = None;
+    let mut high_risk_churn = false;
+    for d in filing_text_diffs {
+        if let Some(churn) = d.jaccard_churn.filter(|v| v.is_finite()) {
+            max_churn = Some(max_churn.map_or(churn, |cur| cur.max(churn)));
+            if matches!(d.item_code.as_str(), "risk_factors" | "critical_accounting")
+                && churn >= 0.35
+            {
+                high_risk_churn = true;
+            }
+        }
+        if let Some(raw_kw) = d.risk_keywords.as_deref() {
+            for kw in raw_kw
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                kw_set.insert(kw.to_string());
+            }
+        }
+    }
+    let filing_diff_risk_keywords: Vec<String> = kw_set.into_iter().collect();
+    if !filing_diff_risk_keywords.is_empty() {
+        hard_trap_gate = true;
+        trap_signals.push("filing_diff_risk_keywords".to_string());
+    }
+    if high_risk_churn {
+        trap_signals.push("filing_high_risk_churn".to_string());
+    }
+
+    ForensicSummary {
+        archetype_tags,
+        suppressed_metrics,
+        value_trap_signals: trap_signals,
+        value_trap_gate_active: hard_trap_gate,
+        filing_diff_risk_keywords,
+        max_filing_jaccard_churn: max_churn.map(round2),
+        operating_lease_pct_debt,
+    }
+}
+
+fn metric_status_str(status: MetricStatus) -> &'static str {
+    match status {
+        MetricStatus::Ok => "ok",
+        MetricStatus::Thin => "thin",
+        MetricStatus::Missing => "missing",
+        MetricStatus::Suspect => "suspect",
+    }
+}
+
+fn compute_equity_divergence_context(empirical_flags: &[String]) -> EquityDivergenceContext {
+    let mut ctx = EquityDivergenceContext::default();
+    for flag in empirical_flags {
+        match flag.as_str() {
+            "wiki_attention_spike"
+            | "news_volume_spike"
+            | "news_narrative_spike_no_catalyst"
+            | "retail_chatter_spike" => ctx.crowd_attention_flags.push(flag.clone()),
+            "finra_short_top_decile"
+            | "finra_short_bottom_decile"
+            | "insider_cluster_buying"
+            | "insider_heavy_selling"
+            | "insider_exercise_financed_selling"
+            | "odds_sharp_move" => ctx.positioning_flags.push(flag.clone()),
+            "analyst_crowded_buy"
+            | "analyst_crowded_sell_or_hold"
+            | "valuation_pe_bottom_quintile_5y"
+            | "valuation_pe_top_quintile_5y"
+            | "valuation_pb_bottom_quintile_5y"
+            | "valuation_pb_top_quintile_5y"
+            | "valuation_ev_ebitda_bottom_quintile_5y"
+            | "valuation_ev_ebitda_top_quintile_5y"
+            | "valuation_dislocation_positive_revisions"
+            | "valuation_cheap_falling_estimates"
+            | "valuation_rich_falling_estimates" => {
+                ctx.valuation_consensus_flags.push(flag.clone())
+            }
+            "sloan_accruals_high"
+            | "sloan_accruals_elevated"
+            | "beneish_m_manipulation_window"
+            | "beneish_m_grey_zone"
+            | "piotroski_weak"
+            | "high_sbc_burn"
+            | "shrine_dilution"
+            | "ar_outpacing_revenue"
+            | "inventory_outpacing_revenue" => ctx.forensic_trap_flags.push(flag.clone()),
+            "compounding_moat" => ctx.quality_moat_flags.push(flag.clone()),
+            _ => {}
+        }
+    }
+    ctx
+}
+
+fn compute_dossier_completeness(
+    st: &ComputedTickerState,
+    narrative: &NarrativeDimension,
+    errors: &[SourceErrorRecord],
+    finnhub_configured: bool,
+    fred_configured: bool,
+) -> DossierCompleteness {
+    let mut ok_dimensions = Vec::new();
+    let mut degraded_dimensions = Vec::new();
+    let mut ok_with_caveats = Vec::new();
+
+    struct DimensionEntry<'a> {
+        dim: &'a str,
+        status: MetricStatus,
+        reason: Option<&'a str>,
+        as_of: Option<&'a str>,
+        conf_flag: Option<&'a str>,
+    }
+
+    let entries = [
+        DimensionEntry {
+            dim: "quote",
+            status: st.quote.status,
+            reason: st.quote.reason.as_deref(),
+            as_of: st.quote.as_of.as_deref(),
+            conf_flag: None,
+        },
+        DimensionEntry {
+            dim: "valuation",
+            status: st.valuation.status,
+            reason: st.valuation.reason.as_deref(),
+            as_of: st.valuation.as_of.as_deref(),
+            conf_flag: st.valuation.confidence_flag.as_deref(),
+        },
+        DimensionEntry {
+            dim: "analyst_ratings",
+            status: st.analyst_ratings.status,
+            reason: st.analyst_ratings.reason.as_deref(),
+            as_of: st.analyst_ratings.as_of.as_deref(),
+            conf_flag: None,
+        },
+        DimensionEntry {
+            dim: "eps_revisions",
+            status: st.eps_revisions.status,
+            reason: st.eps_revisions.reason.as_deref(),
+            as_of: st.eps_revisions.as_of.as_deref(),
+            conf_flag: None,
+        },
+        DimensionEntry {
+            dim: "earnings",
+            status: st.earnings.status,
+            reason: st.earnings.reason.as_deref(),
+            as_of: st.earnings.as_of.as_deref(),
+            conf_flag: None,
+        },
+        DimensionEntry {
+            dim: "sec_fundamentals",
+            status: st.sec_fundamentals.status,
+            reason: st.sec_fundamentals.reason.as_deref(),
+            as_of: st.sec_fundamentals.as_of.as_deref(),
+            conf_flag: None,
+        },
+        DimensionEntry {
+            dim: "recent_filings",
+            status: st.recent_filings.status,
+            reason: st.recent_filings.reason.as_deref(),
+            as_of: st.recent_filings.as_of.as_deref(),
+            conf_flag: None,
+        },
+        DimensionEntry {
+            dim: "wikipedia",
+            status: st.wiki.status,
+            reason: st.wiki.reason.as_deref(),
+            as_of: st.wiki.as_of.as_deref(),
+            conf_flag: None,
+        },
+        DimensionEntry {
+            dim: "news_velocity",
+            status: st.news_velocity.status,
+            reason: st.news_velocity.reason.as_deref(),
+            as_of: st.news_velocity.as_of.as_deref(),
+            conf_flag: st.news_velocity.confidence_flag.as_deref(),
+        },
+        DimensionEntry {
+            dim: "retail_chatter",
+            status: st.retail_chatter.status,
+            reason: st.retail_chatter.reason.as_deref(),
+            as_of: st.retail_chatter.as_of.as_deref(),
+            conf_flag: None,
+        },
+        DimensionEntry {
+            dim: "narrative",
+            status: narrative.status,
+            reason: narrative.reason.as_deref(),
+            as_of: narrative.as_of.as_deref(),
+            conf_flag: None,
+        },
+        DimensionEntry {
+            dim: "insiders",
+            status: st.insiders.status,
+            reason: st.insiders.reason.as_deref(),
+            as_of: st.insiders.as_of.as_deref(),
+            conf_flag: st.insiders.confidence_flag.as_deref(),
+        },
+        DimensionEntry {
+            dim: "short_volume",
+            status: st.short_volume.status,
+            reason: st.short_volume.reason.as_deref(),
+            as_of: st.short_volume.as_of.as_deref(),
+            conf_flag: None,
+        },
+        DimensionEntry {
+            dim: "prediction_markets",
+            status: st.prediction_markets.status,
+            reason: st.prediction_markets.reason.as_deref(),
+            as_of: st.prediction_markets.as_of.as_deref(),
+            conf_flag: None,
+        },
+    ];
+
+    for DimensionEntry {
+        dim,
+        status,
+        reason,
+        as_of,
+        conf_flag,
+    } in entries
+    {
+        if status == MetricStatus::Ok {
+            ok_dimensions.push(dim.to_string());
+            let notable_flag = conf_flag.filter(|f| *f != "high" && *f != "issuer_cik_verified");
+            if reason.is_some() || notable_flag.is_some() {
+                ok_with_caveats.push(DimensionCaveat {
+                    dimension: dim.to_string(),
+                    confidence_flag: notable_flag.map(str::to_string),
+                    reason: reason.map(str::to_string),
+                });
+            }
+        } else {
+            degraded_dimensions.push(DimensionDegradation {
+                dimension: dim.to_string(),
+                status: metric_status_str(status).to_string(),
+                reason: reason.map(str::to_string),
+                as_of: as_of.map(str::to_string),
+            });
+        }
+    }
+
+    let mut optional_enhancers_inactive = Vec::new();
+    if !finnhub_configured {
+        optional_enhancers_inactive.push(
+            "finnhub (FINNHUB_API_KEY not set: quotes, 5y valuation multiples, analyst ratings, and earnings unavailable)"
+                .to_string(),
+        );
+    }
+    if !fred_configured {
+        optional_enhancers_inactive.push(
+            "fred (FRED_API_KEY not set: credit spreads for refinancing stress unavailable)"
+                .to_string(),
+        );
+    }
+
+    let mut cap_reasons = Vec::new();
+    let mut low = false;
+    if matches!(
+        st.valuation.status,
+        MetricStatus::Missing | MetricStatus::Suspect
+    ) {
+        low = true;
+        cap_reasons.push(format!(
+            "valuation is {}",
+            metric_status_str(st.valuation.status)
+        ));
+    }
+    if st.sec_fundamentals.status == MetricStatus::Missing {
+        low = true;
+        cap_reasons.push("sec_fundamentals is missing".to_string());
+    }
+    if st.insiders.status == MetricStatus::Missing
+        && st.short_volume.status == MetricStatus::Missing
+    {
+        low = true;
+        cap_reasons
+            .push("both insiders and short_volume positioning feeds are missing".to_string());
+    }
+    if errors.len() >= 3 {
+        low = true;
+        cap_reasons.push(format!("{} upstream source errors", errors.len()));
+    }
+
+    let mut moderate = false;
+    if !low {
+        for (dim, status) in [
+            ("valuation", st.valuation.status),
+            ("quote", st.quote.status),
+            ("analyst_ratings", st.analyst_ratings.status),
+            ("insiders", st.insiders.status),
+            ("short_volume", st.short_volume.status),
+            ("news_velocity", st.news_velocity.status),
+            ("wikipedia", st.wiki.status),
+        ] {
+            if status != MetricStatus::Ok {
+                moderate = true;
+                cap_reasons.push(format!("{dim} is {}", metric_status_str(status)));
+            }
+        }
+        if !errors.is_empty() {
+            moderate = true;
+            cap_reasons.push(format!("{} upstream source error(s)", errors.len()));
+        }
+        if !finnhub_configured {
+            moderate = true;
+            cap_reasons.push("FINNHUB_API_KEY not configured".to_string());
+        }
+    }
+
+    let confidence_cap = if low {
+        "low"
+    } else if moderate {
+        "moderate"
+    } else {
+        "high"
+    }
+    .to_string();
+
+    DossierCompleteness {
+        confidence_cap,
+        cap_reasons,
+        ok_dimensions,
+        degraded_dimensions,
+        ok_with_caveats,
+        optional_enhancers_inactive,
+        source_error_count: errors.len(),
+    }
 }
 
 impl CvcService {
@@ -208,21 +698,36 @@ impl CvcService {
             ig_oas_pct,
         );
         let diff_rows = self.db.list_filing_text_diffs(&ticker.symbol, 6).await?;
+        let filing_text_diffs = build_filing_diff_summaries(diff_rows);
+        let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+            valuation: Some(&valuation),
+            forensics: Some(&forensics),
+            ..Default::default()
+        });
+        let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
+            issuer_class,
+            valuation: &valuation,
+            forensics: &forensics,
+            expectations: &expectations,
+            capital: &capital,
+            xbrl_rows: &q_rows,
+            empirical_flags: &flags,
+            filing_text_diffs: &filing_text_diffs,
+        });
         Ok(FundamentalContext {
             issuer_class,
             forensics,
             expectations,
             capital,
-            filing_text_diffs: build_filing_diff_summaries(diff_rows),
+            filing_text_diffs,
+            forensic_summary,
         })
     }
 
     /// Latest cached FRED credit spreads feeding refinancing stress tiers (guarded to <=21d fresh).
     async fn latest_credit_spreads(&self) -> Result<(Option<f64>, Option<f64>)> {
         let today = Utc::now().date_naive();
-        let since = (today - Duration::days(21))
-            .format("%Y-%m-%d")
-            .to_string();
+        let since = (today - Duration::days(21)).format("%Y-%m-%d").to_string();
         let latest = |rows: Vec<crate::db::repo::MacroSeriesObservationRecord>| {
             rows.last().map(|r| r.value).filter(|v| v.is_finite())
         };
@@ -700,12 +1205,33 @@ impl CvcService {
         };
 
         let diff_rows = self.db.list_filing_text_diffs(&ticker.symbol, 6).await?;
+        let filing_text_diffs = build_filing_diff_summaries(diff_rows);
+        let q_rows = self.db.get_sec_xbrl_quarters(&ticker.symbol, 4).await?;
+        let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
+            issuer_class: st.issuer_class,
+            valuation: &st.valuation,
+            forensics: &st.forensics,
+            expectations: &st.expectations,
+            capital: &st.capital,
+            xbrl_rows: &q_rows,
+            empirical_flags: &st.empirical_flags,
+            filing_text_diffs: &filing_text_diffs,
+        });
+        let data_completeness = compute_dossier_completeness(
+            &st,
+            &narrative,
+            &errors,
+            self.config.finnhub_api_key.is_some(),
+            self.config.fred_api_key.is_some(),
+        );
+        let divergence_context = compute_equity_divergence_context(&st.empirical_flags);
         let fundamental_context = FundamentalContext {
             issuer_class: st.issuer_class,
             forensics: st.forensics,
             expectations: st.expectations,
             capital: st.capital,
-            filing_text_diffs: build_filing_diff_summaries(diff_rows),
+            filing_text_diffs,
+            forensic_summary,
         };
 
         Ok(TickerDossier {
@@ -715,6 +1241,8 @@ impl CvcService {
             cik: ticker.cik.clone(),
             as_of_utc,
             empirical_flags: st.empirical_flags,
+            data_completeness,
+            divergence_context,
             changes_since_last_scan,
             attention: AttentionDimension {
                 wikipedia: st.wiki,

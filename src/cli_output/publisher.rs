@@ -740,6 +740,8 @@ mod tests {
 
         let macro_report = MacroRegimeReport {
             as_of_utc: "2026-12-06T12:00:00Z".into(),
+            data_completeness: Default::default(),
+            macro_diagnostics: None,
             synthesis: Default::default(),
             implied_fed_path: vec![],
             cross_venue_markets: vec![],
