@@ -1,5 +1,5 @@
 //! SEC filing text forensics: section extraction from 10-K/10-Q/DEF 14A primary documents,
-//! YoY paragraph-level diffs, risk-keyword scanning, and 8-K priority-item watching.
+//! `YoY` paragraph-level diffs, risk-keyword scanning, and 8-K priority-item watching.
 //!
 //! All functions are pure: callers (sources/edgar) fetch and decode HTML into clean lines
 //! via `html_to_clean_lines`, then feed them here. Rows are persisted into
@@ -21,7 +21,7 @@ pub struct SectionSpec {
     pub headings: &'static [&'static str],
 }
 
-/// Substantive 10-K / 10-Q narrative sections worth tracking YoY.
+/// Substantive 10-K / 10-Q narrative sections worth tracking `YoY`.
 pub const ANNUAL_REPORT_SECTIONS: &[SectionSpec] = &[
     SectionSpec {
         item_code: "risk_factors",
@@ -48,7 +48,7 @@ pub const ANNUAL_REPORT_SECTIONS: &[SectionSpec] = &[
     },
 ];
 
-/// Substantive DEF 14A proxy sections worth tracking YoY.
+/// Substantive DEF 14A proxy sections worth tracking `YoY`.
 pub const PROXY_SECTIONS: &[SectionSpec] = &[
     SectionSpec {
         item_code: "executive_comp",
@@ -128,6 +128,7 @@ const SECTION_LINE_CAP: usize = 4_000;
 /// Returns `None` when no heading match yields at least one substantive
 /// paragraph; TOC entries produce empty bodies and the search continues past
 /// them. On success returns `(substantive lines, truncated)`.
+#[must_use]
 pub fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<(Vec<String>, bool)> {
     let mut start = 0usize;
     while start < lines.len() {
@@ -167,7 +168,7 @@ pub fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<(Vec<Stri
     None
 }
 
-/// Paragraph-level YoY diff summary between two filings of the same form.
+/// Paragraph-level `YoY` diff summary between two filings of the same form.
 #[derive(Debug, Clone, Serialize)]
 pub struct SectionDiff {
     pub item_code: &'static str,
@@ -200,6 +201,7 @@ fn truncate_utf8(s: &str, max: usize) -> String {
 }
 
 /// Diffs one section between the previous and current filing text.
+#[must_use]
 pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -> SectionDiff {
     let prev_set: BTreeSet<String> = prev.iter().map(|p| normalize_paragraph(p)).collect();
     let curr_set: BTreeSet<String> = curr.iter().map(|p| normalize_paragraph(p)).collect();
@@ -242,6 +244,7 @@ pub struct FilingText {
 /// Builds `edgar_filing_text_diffs` rows for one form pair (e.g. this year's 10-K vs
 /// last year's 10-K). Returns an empty vec when no prior filing is available or no
 /// section could be extracted.
+#[must_use]
 pub fn compute_filing_text_diffs(
     symbol: &str,
     form: &str,
@@ -252,11 +255,10 @@ pub fn compute_filing_text_diffs(
     let Some(previous) = previous else {
         return Vec::new();
     };
-    let period_key: String = current
-        .filing_date
-        .get(..4)
-        .map(|y| format!("FY{y}"))
-        .unwrap_or_else(|| format!("FY{}", current.filing_date));
+    let period_key: String = current.filing_date.get(..4).map_or_else(
+        || format!("FY{}", current.filing_date),
+        |y| format!("FY{y}"),
+    );
     let now = chrono::Utc::now().timestamp();
     let mut rows = Vec::new();
     for spec in specs {
@@ -306,6 +308,7 @@ pub fn compute_filing_text_diffs(
 
 /// 8-K priority-item watcher: priority codes reported by the most recent 8-K that
 /// were absent from every older 8-K in the submissions window.
+#[must_use]
 pub fn new_priority_8k_items(
     current_items: &[String],
     historical_8k_items: &[&[String]],
@@ -321,7 +324,7 @@ pub fn new_priority_8k_items(
     }
     current
         .difference(&historical)
-        .map(|c| c.to_string())
+        .map(std::string::ToString::to_string)
         .collect()
 }
 
@@ -330,7 +333,7 @@ mod tests {
     use super::*;
 
     fn lines(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
+        v.iter().map(std::string::ToString::to_string).collect()
     }
 
     #[test]
@@ -347,8 +350,7 @@ mod tests {
         ]);
         // The TOC hit yields no substantive body and the real section is absent: None.
         assert!(extract_section(&ls, &ANNUAL_REPORT_SECTIONS[0]).is_none());
-        let (mda, mda_truncated) =
-            extract_section(&ls, &ANNUAL_REPORT_SECTIONS[2]).expect("mda");
+        let (mda, mda_truncated) = extract_section(&ls, &ANNUAL_REPORT_SECTIONS[2]).expect("mda");
         assert_eq!(mda.len(), 1);
         assert!(!mda_truncated);
         assert!(mda[0].starts_with("Overview of the business"));
@@ -365,8 +367,7 @@ mod tests {
             "Item 1A. Risk Factors",
             "Competition in our industry is intense and any failure to compete could hurt us.",
         ]);
-        let (risk, _) =
-            extract_section(&ls, &ANNUAL_REPORT_SECTIONS[0]).expect("risk factors");
+        let (risk, _) = extract_section(&ls, &ANNUAL_REPORT_SECTIONS[0]).expect("risk factors");
         assert_eq!(risk.len(), 1);
         assert!(risk[0].starts_with("Competition in our industry"));
     }
@@ -456,7 +457,7 @@ mod tests {
         assert_eq!(new, vec!["1.05"]);
         // Non-priority codes never flag, even when unseen.
         let new2 = new_priority_8k_items(&["7.01".to_string()], &[&older]);
-        assert!(new2.is_empty());
+        assert_eq!(new2, [] as [std::string::String; 0]);
     }
 
     #[test]

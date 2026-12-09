@@ -408,7 +408,7 @@ pub fn parse_kalshi_events_filtered(
     let terms: Vec<String> = query
         .to_lowercase()
         .split_whitespace()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
 
     let mut out = Vec::new();
@@ -452,7 +452,7 @@ pub fn parse_kalshi_markets_json(
     let terms: Vec<String> = query
         .to_lowercase()
         .split_whitespace()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
 
     let mut out = Vec::new();

@@ -25,6 +25,7 @@ pub struct FinraShortRow {
 }
 
 /// Returns true if `date` is a recurring NYSE full-day holiday or a known one-off closure.
+#[must_use]
 pub fn is_us_market_holiday(date: NaiveDate) -> bool {
     // National Day of Mourning for Jimmy Carter; one-off closures cannot be derived from rules.
     if NaiveDate::from_ymd_opt(2025, 1, 9) == Some(date) {
@@ -90,6 +91,7 @@ fn easter_sunday(year: i32) -> Option<NaiveDate> {
 }
 
 /// Computes the latest trading date expected after FINRA's conservative 19:00 US/Eastern cutoff.
+#[must_use]
 pub fn latest_expected_finra_trade_date(now_utc: chrono::DateTime<Utc>) -> NaiveDate {
     let year = now_utc.year();
     let dst_start = nth_weekday(year, 3, Weekday::Sun, 2).and_then(|d| d.and_hms_opt(7, 0, 0));
@@ -303,6 +305,7 @@ fn finra_symbol_aliases(sym: &str) -> Vec<String> {
 /// Format: `Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market`
 /// Supports FINRA's Feb 23, 2026 fractional share reporting (floating-point volumes up to 6 decimals)
 /// and maps share-class ticker variants (`BRK.B`/`BRKB`/`BRK/B`/`BRK B`) back to the requested canonical symbol.
+#[must_use]
 pub fn parse_finra_short_vol_txt(
     content: &str,
     filter_symbols: Option<&HashSet<String>>,

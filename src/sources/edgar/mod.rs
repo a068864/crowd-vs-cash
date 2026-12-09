@@ -104,16 +104,11 @@ fn flatten_recent_filings(recent: &RecentFilings) -> Vec<FilingIndexEntry> {
             filing_date: recent.filing_date[i].trim().to_string(),
             form: recent.form[i].trim().to_string(),
             primary_document: recent.primary_document[i].trim().to_string(),
-            items: recent
-                .items
-                .get(i)
-                .map(extract_item_codes)
-                .unwrap_or_default(),
+            items: recent.items.get(i).map_or_default(extract_item_codes),
             primary_doc_description: recent
                 .primary_doc_description
                 .get(i)
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default(),
+                .map_or_default(|s| s.trim().to_string()),
         });
     }
     out

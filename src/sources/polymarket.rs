@@ -220,6 +220,7 @@ pub async fn search_macro_markets(
 }
 
 /// Filters out low-volume, overly distant, or non-US contracts for the default macro dashboard.
+#[must_use]
 pub fn is_high_signal_macro_market(item: &PredictionMarketCandidate, now_ts: i64) -> bool {
     if !is_us_macro_market(item) {
         return false;
@@ -253,16 +254,13 @@ pub fn is_high_signal_macro_market(item: &PredictionMarketCandidate, now_ts: i64
 
 /// Returns true only for US macro contracts: rejects any non-US country, region, foreign central
 /// bank, or foreign currency, and requires an explicit US macro indicator or US Kalshi series.
+#[must_use]
 pub fn is_us_macro_market(item: &PredictionMarketCandidate) -> bool {
-    let url_path = item
-        .url
-        .as_deref()
-        .map(|u| {
-            u.split_once("://")
-                .and_then(|(_, rest)| rest.split_once('/').map(|(_, p)| p))
-                .unwrap_or(u)
-        })
-        .unwrap_or("");
+    let url_path = item.url.as_deref().map_or("", |u| {
+        u.split_once("://")
+            .and_then(|(_, rest)| rest.split_once('/').map(|(_, p)| p))
+            .unwrap_or(u)
+    });
     let raw = format!("{} {} {url_path}", item.title, item.external_id);
     let normalized = normalize_geo_text(&raw);
     let padded = format!(" {normalized} ");
@@ -562,6 +560,7 @@ fn normalize_geo_text(raw: &str) -> String {
     out.trim().to_string()
 }
 
+#[must_use]
 pub fn macro_category_matches(item: &PredictionMarketCandidate, category: &str) -> bool {
     if !is_us_macro_market(item) {
         return false;
@@ -712,10 +711,10 @@ pub async fn fetch_market_quote(
     })?;
 
     // Fetch 14d CLOB history for delta calculations
-    let (delta_24h, delta_7d, delta_14d) = if !token_id.is_empty() {
-        fetch_clob_deltas(clients, db, &token_id, prob, force_refresh).await
-    } else {
+    let (delta_24h, delta_7d, delta_14d) = if token_id.is_empty() {
         (None, None, None)
+    } else {
+        fetch_clob_deltas(clients, db, &token_id, prob, force_refresh).await
     };
 
     Ok(MarketQuote {
@@ -825,6 +824,7 @@ fn parse_gamma_market_metadata(
 }
 
 /// Pure parser for Polymarket CLOB `/spread?token_id=...` JSON response.
+#[must_use]
 pub fn parse_clob_spread_json(body: &str) -> Option<f64> {
     let resp: ClobSpreadResp = serde_json::from_str(body).ok()?;
     parse_json_f64(resp.spread.as_ref()).filter(|s| (0.0..=1.0).contains(s))
@@ -962,7 +962,7 @@ pub fn parse_gamma_events_filtered(
     let terms: Vec<String> = query
         .to_lowercase()
         .split_whitespace()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
 
     let mut out = Vec::new();
@@ -1112,7 +1112,7 @@ fn extract_yes_prob(val: &Option<serde_json::Value>, idx: usize) -> Option<f64> 
 fn extract_indexed_string(val: &Option<serde_json::Value>, idx: usize) -> Option<String> {
     match val {
         Some(serde_json::Value::Array(arr)) => {
-            arr.get(idx)?.as_str().map(|s| s.to_string())
+            arr.get(idx)?.as_str().map(std::string::ToString::to_string)
         }
         Some(serde_json::Value::String(s)) => {
             let parsed: Vec<String> = serde_json::from_str(s).ok()?;

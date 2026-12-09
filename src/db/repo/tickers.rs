@@ -39,14 +39,14 @@ impl Db {
         let t = t.clone();
         self.with_conn(move |conn| {
             conn.execute(
-                r#"
+                r"
                 INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at)
                 VALUES (?1, ?2, ?3, ?4, ?5)
                 ON CONFLICT(symbol) DO UPDATE SET
                     name = excluded.name,
                     cik = COALESCE(excluded.cik, tickers.cik),
                     wiki_slug = COALESCE(excluded.wiki_slug, tickers.wiki_slug)
-                "#,
+                ",
                 params![t.symbol, t.name, t.cik, t.wiki_slug, t.added_at],
             )?;
             Ok(())
@@ -117,13 +117,13 @@ impl Db {
             let tx = conn.transaction()?;
             {
                 let mut stmt = tx.prepare(
-                    r#"
+                    r"
                     INSERT INTO daily_metrics (symbol, trade_date, wiki_views, updated_at)
                     VALUES (?1, ?2, ?3, ?4)
                     ON CONFLICT(symbol, trade_date) DO UPDATE SET
                         wiki_views = excluded.wiki_views,
                         updated_at = excluded.updated_at
-                    "#,
+                    ",
                 )?;
                 for (date, views) in &points {
                     stmt.execute(params![symbol, date, views, now])?;
@@ -148,7 +148,7 @@ impl Db {
             let tx = conn.transaction()?;
             {
                 let mut stmt = tx.prepare(
-                    r#"
+                    r"
                     INSERT INTO daily_metrics (symbol, trade_date, finra_short_vol, finra_total_vol, finra_short_ratio, updated_at)
                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                     ON CONFLICT(symbol, trade_date) DO UPDATE SET
@@ -156,7 +156,7 @@ impl Db {
                         finra_total_vol = excluded.finra_total_vol,
                         finra_short_ratio = excluded.finra_short_ratio,
                         updated_at = excluded.updated_at
-                    "#,
+                    ",
                 )?;
                 for (symbol, date, short_vol, total_vol, ratio) in &rows {
                     stmt.execute(params![symbol, date, short_vol, total_vol, ratio, now])?;
@@ -177,13 +177,13 @@ impl Db {
         let since_date = since_date.to_string();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT symbol, trade_date, wiki_views,
                        finra_short_vol, finra_total_vol, finra_short_ratio, updated_at
                 FROM daily_metrics
                 WHERE symbol = ?1 AND trade_date >= ?2
                 ORDER BY trade_date ASC
-                "#,
+                ",
             )?;
             let rows = stmt
                 .query_map(params![symbol, since_date], |r| {
@@ -212,7 +212,7 @@ impl Db {
             let tx = conn.transaction()?;
             {
                 let mut stmt = tx.prepare(
-                    r#"
+                    r"
                     INSERT INTO retail_chatter_daily
                         (symbol, trade_date, source, rank, rank_24h_ago, mentions_24h, mentions_24h_ago, upvotes_24h, updated_at)
                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -223,7 +223,7 @@ impl Db {
                         mentions_24h_ago = excluded.mentions_24h_ago,
                         upvotes_24h = excluded.upvotes_24h,
                         updated_at = excluded.updated_at
-                    "#,
+                    ",
                 )?;
                 for row in &rows {
                     stmt.execute(params![
@@ -254,12 +254,12 @@ impl Db {
         let since_date = since_date.to_string();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT symbol, trade_date, source, rank, rank_24h_ago, mentions_24h, mentions_24h_ago, upvotes_24h, updated_at
                 FROM retail_chatter_daily
                 WHERE symbol = ?1 AND trade_date >= ?2
                 ORDER BY trade_date ASC
-                "#,
+                ",
             )?;
             let rows = stmt
                 .query_map(params![symbol, since_date], |r| {
@@ -290,12 +290,12 @@ impl Db {
         let since_date = since_date.to_string();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT DISTINCT trade_date
                 FROM retail_chatter_daily
                 WHERE source = ?1 AND trade_date >= ?2
                 ORDER BY trade_date ASC
-                "#,
+                ",
             )?;
             let dates = stmt
                 .query_map(params![source, since_date], |r| r.get::<_, String>(0))?
@@ -309,7 +309,7 @@ impl Db {
         let rec = rec.clone();
         self.with_conn(move |conn| {
             conn.execute(
-                r#"
+                r"
                 INSERT INTO wiki_spike_audits
                     (symbol, slug, is_obituary_or_bio, is_non_company_page, has_cultural_edits,
                      has_financial_edits, edits_7d, detail, updated_at)
@@ -323,22 +323,14 @@ impl Db {
                     edits_7d = excluded.edits_7d,
                     detail = excluded.detail,
                     updated_at = excluded.updated_at
-                "#,
+                ",
                 params![
                     rec.symbol,
                     rec.slug,
-                    if rec.is_obituary_or_bio { 1_i64 } else { 0_i64 },
-                    if rec.is_non_company_page {
-                        1_i64
-                    } else {
-                        0_i64
-                    },
-                    if rec.has_cultural_edits { 1_i64 } else { 0_i64 },
-                    if rec.has_financial_edits {
-                        1_i64
-                    } else {
-                        0_i64
-                    },
+                    i64::from(rec.is_obituary_or_bio),
+                    i64::from(rec.is_non_company_page),
+                    i64::from(rec.has_cultural_edits),
+                    i64::from(rec.has_financial_edits),
                     rec.edits_7d,
                     rec.detail,
                     rec.updated_at,
@@ -369,12 +361,12 @@ impl Db {
         let symbol = symbol.to_string();
         self.with_conn(move |conn| {
             conn.query_row(
-                r#"
+                r"
                 SELECT symbol, slug, is_obituary_or_bio, is_non_company_page, has_cultural_edits,
                        has_financial_edits, edits_7d, detail, updated_at
                 FROM wiki_spike_audits
                 WHERE symbol = ?1
-                "#,
+                ",
                 params![symbol],
                 |r| {
                     Ok(WikiSpikeAuditRecord {

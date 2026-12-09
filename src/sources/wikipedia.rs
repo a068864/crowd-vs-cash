@@ -136,7 +136,7 @@ fn corporate_title_candidates(query: &str, extra_slug: Option<&str>) -> Vec<Stri
     out
 }
 
-/// Pure parser for MediaWiki `action=query&redirects=1&prop=description&formatversion=2` JSON.
+/// Pure parser for `MediaWiki` `action=query&redirects=1&prop=description&formatversion=2` JSON.
 /// Picks the canonical non-redirect corporate article slug, ignoring non-company common-noun
 /// articles (e.g., `Apple` fruit, `Alphabet` writing system) and disambiguation pages.
 pub fn parse_corporate_wiki_slug_json(body: &str) -> Result<Option<String>> {
@@ -167,11 +167,11 @@ pub fn parse_corporate_wiki_slug_json(body: &str) -> Result<Option<String>> {
     // corporate pages exist, otherwise return the canonical redirected title (e.g., `Nvidia`).
     corporate_titles.sort_by_key(|t| {
         let low = t.to_lowercase();
-        if low.ends_with(" inc.") || low.ends_with(" corporation") || low.ends_with(" (company)") {
-            0
-        } else {
-            1
-        }
+        i32::from(
+            !(low.ends_with(" inc.")
+                || low.ends_with(" corporation")
+                || low.ends_with(" (company)")),
+        )
     });
     Ok(corporate_titles
         .into_iter()
@@ -179,7 +179,7 @@ pub fn parse_corporate_wiki_slug_json(body: &str) -> Result<Option<String>> {
         .map(|t| t.replace(' ', "_")))
 }
 
-/// Pure check on a MediaWiki `action=query&redirects=1&prop=description&formatversion=2` response:
+/// Pure check on a `MediaWiki` `action=query&redirects=1&prop=description&formatversion=2` response:
 /// returns `Some(better_slug)` when `current_slug` resolves to a clearly non-corporate article
 /// (such as `Apple` -> "Edible fruit" or `Alphabet` -> "Set of letters...") and a distinct
 /// canonical corporate article is present among the candidates.
@@ -208,7 +208,7 @@ pub fn detect_non_corporate_slug_repair(body: &str, current_slug: &str) -> Resul
     Ok(best.filter(|slug| !slug.eq_ignore_ascii_case(current_slug.trim())))
 }
 
-/// Uses MediaWiki canonical redirect + description probing (with OpenSearch fallback) to infer a
+/// Uses `MediaWiki` canonical redirect + description probing (with `OpenSearch` fallback) to infer a
 /// canonical English Wikipedia article slug for a company/topic without landing on common nouns.
 pub async fn resolve_wiki_slug(
     clients: &SourceClients,
@@ -290,8 +290,7 @@ pub async fn resolve_wiki_slug(
                 }
                 Some(
                     urlencoding::decode(raw_slug)
-                        .map(|s| s.into_owned())
-                        .unwrap_or_else(|_| raw_slug.to_string()),
+                        .map_or_else(|_| raw_slug.to_string(), std::borrow::Cow::into_owned),
                 )
             })
             .collect();
@@ -379,9 +378,10 @@ pub async fn fetch_wiki_pageviews(
         .format("%Y%m%d")
         .to_string();
 
-    let canonical_slug = urlencoding::decode(wiki_slug.trim())
-        .map(|s| s.into_owned())
-        .unwrap_or_else(|_| wiki_slug.trim().to_string());
+    let canonical_slug = urlencoding::decode(wiki_slug.trim()).map_or_else(
+        |_| wiki_slug.trim().to_string(),
+        std::borrow::Cow::into_owned,
+    );
     let encoded_slug = urlencoding::encode(&canonical_slug);
     let url = format!(
         "https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/all-access/user/{encoded_slug}/daily/{start}/{end}"
@@ -402,7 +402,7 @@ pub async fn fetch_wiki_pageviews(
     Ok(points)
 }
 
-/// Conditional single-call MediaWiki audit (`prop=categories|revisions`) invoked when Wikipedia
+/// Conditional single-call `MediaWiki` audit (`prop=categories|revisions`) invoked when Wikipedia
 /// pageviews spike, detecting obituary/biography pages, media/disambiguation pages, and cultural edits.
 pub async fn fetch_wiki_spike_audit(
     clients: &SourceClients,
@@ -411,9 +411,10 @@ pub async fn fetch_wiki_spike_audit(
     wiki_slug: &str,
     force_refresh: bool,
 ) -> Result<WikiSpikeAuditRecord> {
-    let canonical_slug = urlencoding::decode(wiki_slug.trim())
-        .map(|s| s.into_owned())
-        .unwrap_or_else(|_| wiki_slug.trim().to_string());
+    let canonical_slug = urlencoding::decode(wiki_slug.trim()).map_or_else(
+        |_| wiki_slug.trim().to_string(),
+        std::borrow::Cow::into_owned,
+    );
     let encoded = urlencoding::encode(&canonical_slug);
     let url = format!(
         "https://en.wikipedia.org/w/api.php?action=query&titles={encoded}&prop=categories|revisions&cllimit=max&rvprop=timestamp|user|comment|tags&rvlimit=15&format=json&formatversion=2"
@@ -441,7 +442,7 @@ pub async fn fetch_wiki_spike_audit(
     Ok(audit)
 }
 
-/// Pure parser for MediaWiki `prop=categories|revisions` (`formatversion=2`) JSON.
+/// Pure parser for `MediaWiki` `prop=categories|revisions` (`formatversion=2`) JSON.
 pub fn parse_wiki_spike_audit_json(
     body: &str,
     symbol: &str,
@@ -506,8 +507,7 @@ pub fn parse_wiki_spike_audit_json(
                 .timestamp
                 .as_deref()
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.timestamp())
-                .unwrap_or(0);
+                .map_or(0, |dt| dt.timestamp());
             if ts < cutoff_7d {
                 continue;
             }

@@ -796,12 +796,10 @@ impl CvcService {
         let quota_ledger = self.db.quota_list().await?;
 
         Ok(SyncStatusReport {
-            db_path: self
-                .config
-                .db_path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| DEFAULT_DB_FILENAME.to_string()),
+            db_path: self.config.db_path.file_name().map_or_else(
+                || DEFAULT_DB_FILENAME.to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            ),
             tracked_tickers,
             synced_symbols: synced,
             cache_entries_total: cache_total,
@@ -895,17 +893,15 @@ impl CvcService {
             }
         }
 
-        let gnews_query = if ticker.name != ticker.symbol {
-            if ticker.symbol.len() < 3 {
-                format!(
-                    "\"{}\" ({} OR stock OR earnings)",
-                    ticker.name, ticker.symbol
-                )
-            } else {
-                format!("{} {}", ticker.name, ticker.symbol)
-            }
-        } else {
+        let gnews_query = if ticker.name == ticker.symbol {
             format!("{} stock", ticker.symbol)
+        } else if ticker.symbol.len() < 3 {
+            format!(
+                "\"{}\" ({} OR stock OR earnings)",
+                ticker.name, ticker.symbol
+            )
+        } else {
+            format!("{} {}", ticker.name, ticker.symbol)
         };
 
         let (
@@ -1274,9 +1270,10 @@ impl CvcService {
 fn to_evidence_items(rows: Vec<TextEvidenceRecord>) -> Vec<EvidenceItem> {
     rows.into_iter()
         .map(|r| {
-            let date = DateTime::from_timestamp(r.published_at, 0)
-                .map(|dt| dt.format("%Y-%m-%d").to_string())
-                .unwrap_or_else(|| "unknown".to_string());
+            let date = DateTime::from_timestamp(r.published_at, 0).map_or_else(
+                || "unknown".to_string(),
+                |dt| dt.format("%Y-%m-%d").to_string(),
+            );
             EvidenceItem {
                 date,
                 source: r.source,

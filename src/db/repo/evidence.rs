@@ -18,13 +18,13 @@ impl Db {
             let tx = conn.transaction()?;
             {
                 let mut stmt = tx.prepare(
-                    r#"
+                    r"
                     INSERT INTO text_evidence (id, symbol, source, published_at, title_or_text, url)
                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                     ON CONFLICT(symbol, id) DO UPDATE SET
                         title_or_text = excluded.title_or_text,
                         url = COALESCE(excluded.url, text_evidence.url)
-                    "#,
+                    ",
                 )?;
                 for item in &items {
                     stmt.execute(params![
@@ -86,7 +86,10 @@ impl Db {
             return Ok(Vec::new());
         }
         let symbol = symbol.to_string();
-        let owned_sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
+        let owned_sources: Vec<String> = sources
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         self.with_conn(move |conn| {
             let placeholders = vec!["?"; owned_sources.len()].join(", ");
             let since_clause = if since_ts.is_some() {

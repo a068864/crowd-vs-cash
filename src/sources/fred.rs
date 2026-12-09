@@ -27,6 +27,7 @@ pub struct FredSeriesSpec {
 
 /// Returns the unit normalization divisor for raw FRED observations.
 /// `WTREGEN` and `WALCL` are reported by FRED in millions of USD and normalized to USD billions.
+#[must_use]
 pub fn fred_scale_divisor(series_id: &str) -> f64 {
     match series_id {
         "WTREGEN" | "WALCL" => 1_000.0,

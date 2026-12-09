@@ -1,4 +1,4 @@
-//! RobCo / Pip-Boy style CRT terminal boot plate for root `cvc` and `cvc --help`.
+//! `RobCo` / Pip-Boy style CRT terminal boot plate for root `cvc` and `cvc --help`.
 //!
 //! A static 68-column × 8-line phosphor-green hardware plate, shown ahead of the
 //! clap help text. Styling reuses the shared [`Theme`] color decision (TTY
@@ -40,6 +40,7 @@ const TEXT_LINES: [&str; 6] = [
 /// Render the static boot plate: bold phosphor green on a color-enabled
 /// terminal, plain text otherwise. Always 8 lines of [`BANNER_WIDTH`] visible
 /// display columns each (assuming a version string that fits [`TEXT_WIDTH`]).
+#[must_use]
 pub fn render(theme: &Theme) -> String {
     let rule = "═".repeat(CONTENT_WIDTH);
     let mut lines: Vec<String> = Vec::with_capacity(8);

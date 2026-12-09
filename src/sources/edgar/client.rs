@@ -199,7 +199,7 @@ pub async fn fetch_form4_transactions(
 
     // Overflow pagination: if heavy structured-note filers (e.g. JPM/GS/MS) fill `recent`
     // within the last 95 days, fetch overflow submission files covering the cutoff window.
-    let oldest_recent_date = entries.last().map(|e| e.filing_date.as_str()).unwrap_or("");
+    let oldest_recent_date = entries.last().map_or("", |e| e.filing_date.as_str());
     if !oldest_recent_date.is_empty() && oldest_recent_date >= cutoff.as_str() {
         let mut overflow_fetched = 0usize;
         for f in &subs.filings.files {
@@ -379,16 +379,13 @@ async fn enrich_recent_8k_summaries(
         let has_202 = entry.items.iter().any(|c| c == "2.02");
         let primary_summary = extract_8k_one_line_summary(&html, &entry.items);
         let needs_exhibit = has_202
-            || primary_summary
-                .as_deref()
-                .map(|s| {
-                    let low = s.to_lowercase();
-                    low.contains("exhibit 99.1")
-                        && (low.contains("attached hereto")
-                            || low.contains("furnished herewith")
-                            || low.contains("incorporated herein"))
-                })
-                .unwrap_or(true);
+            || primary_summary.as_deref().is_none_or(|s| {
+                let low = s.to_lowercase();
+                low.contains("exhibit 99.1")
+                    && (low.contains("attached hereto")
+                        || low.contains("furnished herewith")
+                        || low.contains("incorporated herein"))
+            });
 
         let mut final_summary: Option<(String, &'static str)> = None;
 
@@ -435,8 +432,8 @@ async fn enrich_recent_8k_summaries(
     }
 }
 
-/// Fetches and parses official GAAP/IFRS quarterly & annual fundamentals (Revenue, OpInc, D&A, Net Income,
-/// EPS, OCF, CapEx, Share Repurchases, Cash+ST Inv, Total Debt, Equity, Diluted Shares) from SEC XBRL.
+/// Fetches and parses official GAAP/IFRS quarterly & annual fundamentals (Revenue, `OpInc`, D&A, Net Income,
+/// EPS, OCF, `CapEx`, Share Repurchases, Cash+ST Inv, Total Debt, Equity, Diluted Shares) from SEC XBRL.
 pub async fn fetch_xbrl_company_facts(
     clients: &SourceClients,
     db: &Db,
@@ -469,7 +466,7 @@ pub async fn fetch_xbrl_company_facts(
 }
 
 /// Fetches the primary documents needed for filing text forensics and computes
-/// deterministic YoY section diffs (10-K, DEF 14A) plus 8-K priority-item watcher rows.
+/// deterministic `YoY` section diffs (10-K, DEF 14A) plus 8-K priority-item watcher rows.
 /// Rows are ready to persist into `edgar_filing_text_diffs`. Empty when a form has
 /// fewer than two filings in the submissions window or docs are unreadable.
 pub async fn fetch_filing_text_diffs(

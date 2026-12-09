@@ -202,7 +202,7 @@ fn normalized_match_tokens(text: &str) -> Vec<String> {
         .to_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|tok| tok.len() >= 2 && !STOP.contains(tok))
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect()
 }
 
@@ -315,6 +315,7 @@ pub fn compute_wiki_stats(
 /// Checks whether a Wikipedia pageview spike is corroborated by financial co-movement
 /// (FINRA volume surge, price volatility, catalyst-driven news spike, material 8-K, or imminent earnings)
 /// within the spike's anchor date window.
+#[must_use]
 pub fn detect_financial_co_movement(
     daily: &[DailyMetricRow],
     quote: Option<&MarketQuoteRecord>,
@@ -357,7 +358,7 @@ pub fn detect_financial_co_movement(
     }
 
     // 3. Elevated catalyst-driven financial news velocity (ignore pure obituary/cultural or non-catalyst chatter)
-    if news_vel.percentile_90d.map(|p| p >= 85.0).unwrap_or(false)
+    if news_vel.percentile_90d.is_some_and(|p| p >= 85.0)
         && news_vel.dominant_event_type.as_deref() != Some("executive_obituary_cultural")
         && news_vel.catalyst_share_pct.unwrap_or(0.0) >= 40.0 // zero-fill: missing share -> no catalyst
         && news_vel
@@ -447,7 +448,7 @@ pub fn apply_wiki_spike_filter(
     }
 
     if !has_financial_co_movement {
-        let has_fin_edits = audit.map(|a| a.has_financial_edits).unwrap_or(false);
+        let has_fin_edits = audit.is_some_and(|a| a.has_financial_edits);
         if !has_fin_edits {
             wiki.spike_context = Some(WikiSpikeContext::UnconfirmedCulturalOrBrand);
             wiki.reason = Some(format!(

@@ -25,7 +25,7 @@ struct ApeWisdomRow {
     mentions_24h_ago: Option<serde_json::Value>,
 }
 
-/// Fetches zero-key global Reddit + 4chan `/biz` retail mention ranks (top 200 stocks) from ApeWisdom.
+/// Fetches zero-key global Reddit + 4chan `/biz` retail mention ranks (top 200 stocks) from `ApeWisdom`.
 /// Cached globally for 4 hours so every watchlist ticker shares the same 2 HTTP requests.
 pub async fn fetch_apewisdom_retail_chatter(
     clients: &SourceClients,
@@ -70,7 +70,7 @@ pub async fn fetch_apewisdom_retail_chatter(
     Ok(all_rows)
 }
 
-/// Pure parser for ApeWisdom `all-stocks` JSON page.
+/// Pure parser for `ApeWisdom` `all-stocks` JSON page.
 pub fn parse_apewisdom_json(
     body: &str,
     trade_date: &str,

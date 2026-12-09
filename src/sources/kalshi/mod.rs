@@ -81,7 +81,7 @@ where
     F: Fn(&str) -> Result<T> + Copy,
 {
     let primary_url = format!("{primary_base}{path}");
-    match clients
+    if let Ok((parsed, _)) = clients
         .cached_get(
             db,
             &clients.default_http,
@@ -91,20 +91,19 @@ where
         )
         .await
     {
-        Ok((parsed, _)) => Ok(parsed),
-        Err(_) => {
-            let alt_url = format!("{alt_base}{path}");
-            let (parsed, _) = clients
-                .cached_get(
-                    db,
-                    &clients.default_http,
-                    Some(&clients.kalshi_limiter),
-                    FetchSpec::new("kalshi", cache_key, &alt_url, ttl_secs, force_refresh),
-                    parser,
-                )
-                .await?;
-            Ok(parsed)
-        }
+        Ok(parsed)
+    } else {
+        let alt_url = format!("{alt_base}{path}");
+        let (parsed, _) = clients
+            .cached_get(
+                db,
+                &clients.default_http,
+                Some(&clients.kalshi_limiter),
+                FetchSpec::new("kalshi", cache_key, &alt_url, ttl_secs, force_refresh),
+                parser,
+            )
+            .await?;
+        Ok(parsed)
     }
 }
 

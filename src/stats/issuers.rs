@@ -19,6 +19,7 @@ pub enum IssuerClass {
 impl IssuerClass {
     /// Derives classification from a SEC `sic` code. Unknown/missing SIC resolves to
     /// `GeneralCorporate` (permissive default) rather than blocking computation.
+    #[must_use]
     pub fn from_sic(sic: Option<&str>) -> Self {
         let Some(sic) = sic else {
             return Self::GeneralCorporate;
@@ -37,6 +38,7 @@ impl IssuerClass {
         }
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::GeneralCorporate => "general_corporate",
@@ -45,6 +47,7 @@ impl IssuerClass {
         }
     }
 
+    #[must_use]
     pub fn from_label(label: &str) -> Option<Self> {
         match label.trim() {
             "general_corporate" => Some(Self::GeneralCorporate),
@@ -81,6 +84,7 @@ pub struct Provenance {
 impl Provenance {
     /// Merges several provenance records: keeps the latest filing as dominant and
     /// unions the tag list.
+    #[must_use]
     pub fn merge(parts: &[Option<&Provenance>]) -> Option<Provenance> {
         let present: Vec<&Provenance> = parts.iter().flatten().copied().collect();
         if present.is_empty() {
@@ -145,12 +149,14 @@ impl<T> MetricValue<T> {
         Self::Computed { value, provenance }
     }
 
+    #[must_use]
     pub fn not_applicable(issuer: IssuerClass, metric: &str) -> Self {
         Self::NotApplicable {
             reason: format!("{metric} is not meaningful for {} issuers", issuer.as_str()),
         }
     }
 
+    #[must_use]
     pub fn unavailable(missing: &[&str]) -> Self {
         Self::Unavailable {
             missing_inputs: missing.iter().map(|s| (*s).to_string()).collect(),

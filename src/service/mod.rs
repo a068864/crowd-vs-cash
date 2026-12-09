@@ -41,6 +41,7 @@ impl CvcService {
         })
     }
 
+    #[must_use]
     pub fn from_parts(config: AppConfig, db: Db, clients: SourceClients) -> Self {
         Self {
             config,
@@ -87,9 +88,7 @@ impl CvcService {
             name,
             cik,
             wiki_slug,
-            added_at: existing
-                .map(|t| t.added_at)
-                .unwrap_or_else(|| Utc::now().timestamp()),
+            added_at: existing.map_or_else(|| Utc::now().timestamp(), |t| t.added_at),
         };
 
         self.db.upsert_ticker(&record).await?;

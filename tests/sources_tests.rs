@@ -100,7 +100,7 @@ fn parses_sec_form4_open_market_only_and_10b5_1() {
 
 #[test]
 fn form4_pre_tx_shares_adds_on_disposal_and_subtracts_on_acquisition() {
-    let xml = r#"
+    let xml = r"
     <ownershipDocument>
       <issuer><issuerCik>0001045810</issuerCik></issuer>
       <reportingOwner>
@@ -132,7 +132,7 @@ fn form4_pre_tx_shares_adds_on_disposal_and_subtracts_on_acquisition() {
         </nonDerivativeTransaction>
       </nonDerivativeTable>
     </ownershipDocument>
-    "#;
+    ";
     let rows = edgar::parse_form4_xml(xml, "NVDA", "0001-26-0001", "2026-03-03");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].tx_code, "S");
@@ -443,9 +443,9 @@ fn parses_cftc_cot_and_computes_52w_percentile() {
             report_date: format!("2026-{:02}-{:02}", 1 + i / 4, 1 + (i % 4) * 7),
             market_name: "GOLD".into(),
             open_interest: 500_000.0,
-            noncomm_long: 100_000.0 + i as f64 * 5_000.0,
+            noncomm_long: 100_000.0 + f64::from(i) * 5_000.0,
             noncomm_short: 50_000.0,
-            noncomm_net: 50_000.0 + i as f64 * 5_000.0,
+            noncomm_net: 50_000.0 + f64::from(i) * 5_000.0,
             comm_long: None,
             comm_short: None,
             updated_at: 0,

@@ -378,8 +378,7 @@ pub fn parse_xbrl_company_facts_json(
     let lease_liab_inst = collect_instant_points(facts, OPERATING_LEASE_LIAB_CONCEPTS, &ccy_slice);
     let total_liabilities_inst =
         collect_instant_points(facts, TOTAL_LIABILITIES_CONCEPTS, &ccy_slice);
-    let preferred_stock_inst =
-        collect_instant_points(facts, PREFERRED_STOCK_CONCEPTS, &ccy_slice);
+    let preferred_stock_inst = collect_instant_points(facts, PREFERRED_STOCK_CONCEPTS, &ccy_slice);
     let minority_interest_inst =
         collect_instant_points(facts, MINORITY_INTEREST_CONCEPTS, &ccy_slice);
 
@@ -428,11 +427,11 @@ pub fn parse_xbrl_company_facts_json(
     merge_series!(sga_resolved, sga);
 
     // Attach balance-sheet instant snapshots to every bucket matching `period_end`
-    for ((end_str, _), b) in buckets.iter_mut() {
+    for ((end_str, _), b) in &mut buckets {
         b.cash_st_inv = cash_combined.get(end_str).map(|c| c.val).or_else(|| {
             cash_only
                 .get(end_str)
-                .map(|c| c.val + st_inv.get(end_str).map(|s| s.val.max(0.0)).unwrap_or(0.0))
+                .map(|c| c.val + st_inv.get(end_str).map_or(0.0, |s| s.val.max(0.0)))
         });
 
         let st_part = if let Some(d) = st_debt_combined.get(end_str) {
@@ -615,8 +614,7 @@ fn detect_primary_currency(facts: &serde_json::Value) -> String {
                 .then_with(|| (ka == "USD").cmp(&(kb == "USD")))
                 .then_with(|| kb.cmp(ka))
         })
-        .map(|(k, _)| k)
-        .unwrap_or_else(|| "USD".to_string())
+        .map_or_else(|| "USD".to_string(), |(k, _)| k)
 }
 
 fn collect_flow_points(
@@ -747,7 +745,7 @@ fn resolve_flow_series(
             FlowSpan::Q3m => {
                 q3m_list.push(p);
                 let key = (p.end_str.clone(), p.fiscal_period.clone());
-                let replace = out.get(&key).map(|rf| p.filed > rf.filed).unwrap_or(true);
+                let replace = out.get(&key).is_none_or(|rf| p.filed > rf.filed);
                 if replace {
                     out.insert(
                         key,
@@ -766,7 +764,7 @@ fn resolve_flow_series(
             FlowSpan::Fy12m => {
                 fy_list.push(p);
                 let key = (p.end_str.clone(), "FY".to_string());
-                let replace = out.get(&key).map(|rf| p.filed > rf.filed).unwrap_or(true);
+                let replace = out.get(&key).is_none_or(|rf| p.filed > rf.filed);
                 if replace {
                     out.insert(
                         key,

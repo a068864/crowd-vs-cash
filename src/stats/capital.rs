@@ -96,6 +96,7 @@ pub struct CapitalInput<'a> {
     pub ig_oas_pct: Option<f64>,
 }
 
+#[must_use]
 pub fn compute_capital(input: CapitalInput) -> CapitalStats {
     let mut fy_rows = input
         .rows
@@ -123,7 +124,7 @@ pub fn compute_capital(input: CapitalInput) -> CapitalStats {
     }
 }
 
-/// TTM (or latest-FY fallback) ordered waterfall. OCF + CapEx are required;
+/// TTM (or latest-FY fallback) ordered waterfall. OCF + `CapEx` are required;
 /// every other line is shown when its tag is present.
 fn compute_waterfall(
     fq: &[&SecXbrlQuarterRecord],
@@ -344,26 +345,25 @@ fn compute_refinancing(
         None
     };
 
-    let (ebitda, interest, total_debt, prov_rec) = match q_res {
-        Some(v) => v,
-        None => {
-            let Some(latest) = fy(fy_rows, 0) else {
-                return unavailable_fields(&["operating_income", "da", "total_debt"]);
-            };
-            let ebitda = match (latest.operating_income_usd, latest.da_usd) {
-                (Some(o), Some(d)) if o.is_finite() && d.is_finite() => Some(o + d),
-                _ => None,
-            };
-            let debt = latest.total_debt_usd.filter(|v| v.is_finite());
-            match (ebitda, debt) {
-                (Some(e), Some(d)) => (
-                    e,
-                    latest.interest_expense_usd.map(f64::abs),
-                    d,
-                    Some(latest),
-                ),
-                _ => return unavailable_fields(&["operating_income", "da", "total_debt"]),
-            }
+    let (ebitda, interest, total_debt, prov_rec) = if let Some(v) = q_res {
+        v
+    } else {
+        let Some(latest) = fy(fy_rows, 0) else {
+            return unavailable_fields(&["operating_income", "da", "total_debt"]);
+        };
+        let ebitda = match (latest.operating_income_usd, latest.da_usd) {
+            (Some(o), Some(d)) if o.is_finite() && d.is_finite() => Some(o + d),
+            _ => None,
+        };
+        let debt = latest.total_debt_usd.filter(|v| v.is_finite());
+        match (ebitda, debt) {
+            (Some(e), Some(d)) => (
+                e,
+                latest.interest_expense_usd.map(f64::abs),
+                d,
+                Some(latest),
+            ),
+            _ => return unavailable_fields(&["operating_income", "da", "total_debt"]),
         }
     };
     if ebitda <= 0.0 {
@@ -544,7 +544,7 @@ mod tests {
         });
         match d.buyback_efficiency {
             MetricValue::Unavailable { ref missing_inputs } => {
-                assert_eq!(missing_inputs, &["net_share_reduction".to_string()])
+                assert_eq!(missing_inputs, &["net_share_reduction".to_string()]);
             }
             other => panic!("expected unavailable, got {other:?}"),
         }
@@ -617,7 +617,7 @@ mod tests {
         r.operating_income_usd = Some(-120.0);
         match mk(&r, None).refinancing {
             MetricValue::Unavailable { missing_inputs } => {
-                assert_eq!(missing_inputs, vec!["positive_ebitda"])
+                assert_eq!(missing_inputs, vec!["positive_ebitda"]);
             }
             other => panic!("expected unavailable, got {other:?}"),
         }
@@ -660,10 +660,7 @@ mod tests {
             ig_oas_pct: None,
         });
         assert!(with_fy.waterfall_ttm.is_computed());
-        assert_eq!(
-            with_fy.waterfall_period_basis,
-            Some(PeriodBasis::LatestFy)
-        );
+        assert_eq!(with_fy.waterfall_period_basis, Some(PeriodBasis::LatestFy));
 
         // Four complete quarters: true TTM basis.
         let mut complete = vec![

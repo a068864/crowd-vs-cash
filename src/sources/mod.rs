@@ -52,6 +52,7 @@ pub struct FetchSpec<'a> {
 }
 
 impl<'a> FetchSpec<'a> {
+    #[must_use]
     pub fn new(
         source: &'a str,
         cache_key: &'a str,

@@ -63,7 +63,7 @@ pub struct RetailChatterStats {
     pub mentions_log_mad_z: Option<f64>,
 }
 
-/// Computes ApeWisdom retail chatter statistics with guarded 90-day empirical percentile.
+/// Computes `ApeWisdom` retail chatter statistics with guarded 90-day empirical percentile.
 /// Any date present in `global_sync_dates` without a row for this ticker is treated as
 /// `mentions_24h = 0` (outside the top-200), preventing stalled `sample_days`, survivorship bias,
 /// and stale spike flags once chatter subsides.

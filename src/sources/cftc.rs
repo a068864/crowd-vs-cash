@@ -44,6 +44,7 @@ pub enum CftcDetailedKind {
 }
 
 impl CftcDetailedKind {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Tff => "tff",
@@ -51,6 +52,7 @@ impl CftcDetailedKind {
         }
     }
 
+    #[must_use]
     pub fn fast_money_label(self) -> &'static str {
         match self {
             Self::Tff => "Leveraged Money",
@@ -58,6 +60,7 @@ impl CftcDetailedKind {
         }
     }
 
+    #[must_use]
     pub fn slow_money_label(self) -> &'static str {
         match self {
             Self::Tff => "Asset Managers",
@@ -67,6 +70,7 @@ impl CftcDetailedKind {
 }
 
 /// Maps each core macro CFTC contract code to either TFF (financials) or Disaggregated (commodities).
+#[must_use]
 pub fn detailed_report_kind(contract_code: &str) -> CftcDetailedKind {
     match contract_code.trim() {
         "088691" | "067651" | "085692" => CftcDetailedKind::Disaggregated,
@@ -195,6 +199,7 @@ pub async fn fetch_cftc_detailed_cot(
 
 /// Enriches Legacy Combined COT rows with matching TFF/Disaggregated positioning by `report_date`.
 /// Detailed-only dates are omitted because their non-commercial fields are not legacy positioning.
+#[must_use]
 pub fn merge_legacy_and_detailed_cot(
     legacy_rows: Vec<CftcCotRecord>,
     detailed_rows: Vec<CftcCotRecord>,

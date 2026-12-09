@@ -26,7 +26,7 @@ impl Db {
         let url = url.map(str::to_string);
         self.with_conn(move |conn| {
             conn.execute(
-                r#"
+                r"
                 INSERT INTO ticker_event_links (symbol, venue, external_id, title, relation, url, active)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)
                 ON CONFLICT(symbol, venue, external_id) DO UPDATE SET
@@ -34,7 +34,7 @@ impl Db {
                     relation = excluded.relation,
                     url = COALESCE(excluded.url, ticker_event_links.url),
                     active = 1
-                "#,
+                ",
                 params![symbol, venue, external_id, title, relation, url],
             )?;
             conn.query_row(
@@ -97,10 +97,10 @@ impl Db {
         self.with_conn(move |conn| {
             let tx = conn.transaction()?;
             tx.execute(
-                r#"
+                r"
                 INSERT INTO prediction_snapshots (link_id, captured_at, yes_prob, volume_usd, spread)
                 VALUES (?1, ?2, ?3, ?4, ?5)
-                "#,
+                ",
                 params![link_id, captured_at, yes_prob, volume_usd, spread],
             )?;
             tx.execute(
@@ -120,12 +120,12 @@ impl Db {
     ) -> Result<Vec<PredictionSnapshotRecord>> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT id, link_id, captured_at, yes_prob, volume_usd, spread
                 FROM prediction_snapshots
                 WHERE link_id = ?1 AND captured_at >= ?2
                 ORDER BY captured_at ASC
-                "#,
+                ",
             )?;
             let rows = stmt
                 .query_map(params![link_id, since_ts], |r| {
@@ -153,7 +153,7 @@ impl Db {
             let tx = conn.transaction()?;
             {
                 let mut stmt = tx.prepare(
-                    r#"
+                    r"
                     INSERT INTO cftc_cot_reports
                         (contract_code, report_date, market_name, open_interest, noncomm_long, noncomm_short, noncomm_net, comm_long, comm_short, report_type, fast_money_long, fast_money_short, fast_money_net, slow_money_long, slow_money_short, slow_money_net, updated_at)
                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
@@ -173,7 +173,7 @@ impl Db {
                         slow_money_short = COALESCE(excluded.slow_money_short, cftc_cot_reports.slow_money_short),
                         slow_money_net = COALESCE(excluded.slow_money_net, cftc_cot_reports.slow_money_net),
                         updated_at = excluded.updated_at
-                    "#,
+                    ",
                 )?;
                 for row in &rows {
                     stmt.execute(params![
@@ -215,14 +215,14 @@ impl Db {
             let tx = conn.transaction()?;
             {
                 let mut stmt = tx.prepare(
-                    r#"
+                    r"
                     INSERT INTO macro_series_observations
                         (series_id, observation_date, value, fetched_at)
                     VALUES (?1, ?2, ?3, ?4)
                     ON CONFLICT(series_id, observation_date) DO UPDATE SET
                         value = excluded.value,
                         fetched_at = excluded.fetched_at
-                    "#,
+                    ",
                 )?;
                 for row in &rows {
                     stmt.execute(params![
@@ -248,12 +248,12 @@ impl Db {
         let since_date = since_date.to_string();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT series_id, observation_date, value, fetched_at
                 FROM macro_series_observations
                 WHERE series_id = ?1 AND observation_date >= ?2
                 ORDER BY observation_date ASC
-                "#,
+                ",
             )?;
             let rows = stmt
                 .query_map(params![series_id, since_date], |r| {
@@ -278,7 +278,7 @@ impl Db {
         let contract_code = contract_code.to_string();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT contract_code, report_date, market_name, open_interest, noncomm_long,
                        noncomm_short, noncomm_net, comm_long, comm_short, report_type,
                        fast_money_long, fast_money_short, fast_money_net,
@@ -294,7 +294,7 @@ impl Db {
                     LIMIT ?2
                 )
                 ORDER BY report_date ASC
-                "#,
+                ",
             )?;
             let rows = stmt
                 .query_map(params![contract_code, limit], |r| {

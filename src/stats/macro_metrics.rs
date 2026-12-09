@@ -45,6 +45,7 @@ pub const DERIVED_VIX_VIX3M_SPEC: FredSeriesSpec = FredSeriesSpec {
 /// Computes US Net Liquidity (`WALCL - WTREGEN - RRPONTSYD`) in USD bn aligned to weekly `WALCL`
 /// observation dates using the latest same-week `WTREGEN` (<=3d lag) and `RRPONTSYD` (<=5d lag)
 /// values on or before each date.
+#[must_use]
 pub fn compute_net_liquidity_series(
     walcl: &[MacroSeriesObservationRecord],
     wtregen: &[MacroSeriesObservationRecord],
@@ -91,6 +92,7 @@ pub fn compute_net_liquidity_series(
 }
 
 /// Computes the HY-IG corporate credit spread (`BAMLH0A0HYM2 - BAMLC0A0CM`) in percentage points.
+#[must_use]
 pub fn compute_hy_ig_spread_series(
     hy_oas: &[MacroSeriesObservationRecord],
     ig_oas: &[MacroSeriesObservationRecord],
@@ -101,6 +103,7 @@ pub fn compute_hy_ig_spread_series(
 }
 
 /// Computes the SOFR-IORB overnight funding stress spread `(SOFR - IORB) * 100` in basis points.
+#[must_use]
 pub fn compute_sofr_iorb_spread_series(
     sofr: &[MacroSeriesObservationRecord],
     iorb: &[MacroSeriesObservationRecord],
@@ -112,6 +115,7 @@ pub fn compute_sofr_iorb_spread_series(
 
 /// Computes the VIX / VIX3M volatility term-structure ratio (`VIXCLS / VIX3M`).
 /// Values >= 1.00 indicate backwardation (acute near-term stress); < 0.90 indicates normal contango.
+#[must_use]
 pub fn compute_vix_vix3m_ratio_series(
     vix: &[MacroSeriesObservationRecord],
     vix3m: &[MacroSeriesObservationRecord],
@@ -387,6 +391,7 @@ pub enum MacroDiffWindow {
 }
 
 impl MacroDiffWindow {
+    #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "7d" => Some(Self::Days7),
@@ -395,6 +400,7 @@ impl MacroDiffWindow {
         }
     }
 
+    #[must_use]
     pub fn days(self) -> i64 {
         match self {
             Self::Days7 => 7,
@@ -402,6 +408,7 @@ impl MacroDiffWindow {
         }
     }
 
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Days7 => "7d",
@@ -444,6 +451,7 @@ pub struct MacroHistoricalDiff {
 }
 
 /// Computes historical diffs across FRED/derived/Treasury observation histories and CFTC COT history.
+#[must_use]
 pub fn compute_macro_historical_diff(
     window: MacroDiffWindow,
     as_of_date: NaiveDate,
@@ -561,6 +569,7 @@ pub struct MacroCatalystDate {
 /// Builds the upcoming FOMC, CPI, NFP, and PCE catalyst calendar, using the official Federal
 /// Reserve Day-2 decision calendar for FOMC and preferring official FRED release dates for
 /// CPI/NFP/PCE with US-holiday-aware deterministic fallbacks.
+#[must_use]
 pub fn build_upcoming_macro_catalysts(
     today: NaiveDate,
     fred_dates: &BTreeMap<String, NaiveDate>,
@@ -633,6 +642,7 @@ const SCHEDULED_FOMC: &[(i32, u32, u32)] = &[
 ];
 
 /// Returns the official scheduled FOMC Day-2 rate-decision date for `(year, month)` when listed.
+#[must_use]
 pub fn fomc_decision_date_for_month(year: i32, month: u32) -> Option<NaiveDate> {
     SCHEDULED_FOMC
         .iter()
@@ -713,6 +723,7 @@ fn next_business_day(mut date: NaiveDate) -> NaiveDate {
 }
 
 /// Returns true if `date` is an observed US federal holiday (OPM rules).
+#[must_use]
 pub fn is_us_federal_holiday(date: NaiveDate) -> bool {
     let y = date.year();
     date == observed_fixed_holiday(y, 1, 1)
@@ -748,18 +759,18 @@ fn next_month(year: i32, month: u32) -> (i32, u32) {
 
 fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, nth: u32) -> NaiveDate {
     let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
-    let offset = (weekday.num_days_from_monday() as i64
-        - first.weekday().num_days_from_monday() as i64)
-        .rem_euclid(7);
-    first + Duration::days(offset + ((nth.saturating_sub(1)) as i64) * 7)
+    let offset = (i64::from(weekday.num_days_from_monday())
+        - i64::from(first.weekday().num_days_from_monday()))
+    .rem_euclid(7);
+    first + Duration::days(offset + i64::from(nth.saturating_sub(1)) * 7)
 }
 
 fn last_weekday_of_month(year: i32, month: u32, weekday: Weekday) -> NaiveDate {
     let (ny, nm) = next_month(year, month);
     let last = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap() - Duration::days(1);
-    let back = (last.weekday().num_days_from_monday() as i64
-        - weekday.num_days_from_monday() as i64)
-        .rem_euclid(7);
+    let back = (i64::from(last.weekday().num_days_from_monday())
+        - i64::from(weekday.num_days_from_monday()))
+    .rem_euclid(7);
     last - Duration::days(back)
 }
 

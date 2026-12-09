@@ -42,7 +42,7 @@ pub(crate) struct GetWatchlistDiffArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct ScanWatchlistArgs {
-    /// Sort criterion: flag_count (default), wiki_pct_desc, news_vel_desc, short_pct_desc, insider_buys_desc, odds_move_desc, analyst_buy_desc, analyst_buy_asc, pe_asc, fcf_yield_desc
+    /// Sort criterion: `flag_count` (default), `wiki_pct_desc`, `news_vel_desc`, `short_pct_desc`, `insider_buys_desc`, `odds_move_desc`, `analyst_buy_desc`, `analyst_buy_asc`, `pe_asc`, `fcf_yield_desc`
     #[serde(default = "default_sort")]
     pub sort_by: String,
     /// Maximum number of watchlist rows to return (default: 25)
@@ -66,7 +66,7 @@ pub(crate) struct SearchMarketsArgs {
 pub(crate) struct LinkMarketArgs {
     /// Ticker symbol to attach the contract to (e.g. NVDA, AAPL)
     pub symbol: String,
-    /// Polymarket CLOB token_id/slug or Kalshi market ticker (from search_prediction_markets)
+    /// Polymarket CLOB `token_id/slug` or Kalshi market ticker (from `search_prediction_markets`)
     pub contract_id: String,
     /// Directional relation of a YES outcome to the ticker: bullish, bearish, or macro
     #[serde(default = "default_relation")]
@@ -79,7 +79,7 @@ pub(crate) struct ManageWatchlistArgs {
     pub action: String,
     /// Ticker symbol (required for add, update, remove)
     pub symbol: Option<String>,
-    /// Optional Wikipedia article slug override (e.g. "Nvidia", "Apple_Inc.")
+    /// Optional Wikipedia article slug override (e.g. "Nvidia", "`Apple_Inc`.")
     pub wiki_slug: Option<String>,
 }
 

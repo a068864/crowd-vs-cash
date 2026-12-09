@@ -220,14 +220,12 @@ impl CvcService {
             .db
             .get_macro_series_observations("BAMLH0A0HYM2", &since)
             .await
-            .map(latest)
-            .unwrap_or(None);
+            .map_or(None, latest);
         let ig = self
             .db
             .get_macro_series_observations("BAMLC0A0CM", &since)
             .await
-            .map(latest)
-            .unwrap_or(None);
+            .map_or(None, latest);
         Ok((hy, ig))
     }
 
@@ -299,7 +297,7 @@ impl CvcService {
             "wiki_pct_desc" => sort_rows_by_f64(&mut rows, |r| r.wiki_90d_pctl, true),
             "short_pct_desc" => sort_rows_by_f64(&mut rows, |r| r.finra_short_90d_pctl, true),
             "insider_buys_desc" => {
-                sort_rows_by_f64(&mut rows, |r| r.insider_discretionary_buys_usd_90d, true)
+                sort_rows_by_f64(&mut rows, |r| r.insider_discretionary_buys_usd_90d, true);
             }
             "odds_move_desc" => sort_rows_by_f64(&mut rows, |r| r.max_odds_delta_7d_pp, true),
             "analyst_buy_desc" => sort_rows_by_f64(&mut rows, |r| r.analyst_buy_pct, true),
@@ -466,15 +464,15 @@ impl CvcService {
             .get_text_evidence_since(&ticker.symbol, &["finnhub"], since_90d_ts, 3000)
             .await?;
         let rss_sources = self.config.rss_news_sources();
-        let (raw_vel_rows, vel_source) = if !raw_finnhub_news.is_empty() {
-            (raw_finnhub_news, "finnhub")
-        } else {
+        let (raw_vel_rows, vel_source) = if raw_finnhub_news.is_empty() {
             (
                 self.db
                     .get_text_evidence_since(&ticker.symbol, rss_sources, since_90d_ts, 1000)
                     .await?,
                 "rss_local",
             )
+        } else {
+            (raw_finnhub_news, "finnhub")
         };
         let vel_rows: Vec<TextEvidenceRecord> = raw_vel_rows
             .into_iter()
@@ -810,9 +808,10 @@ fn build_recent_filings_stats(rows: Vec<TextEvidenceRecord>) -> RecentFilingsSta
     let mut table_rows = Vec::with_capacity(rows.len());
     let mut latest_date: Option<String> = None;
     for r in rows {
-        let date = DateTime::from_timestamp(r.published_at, 0)
-            .map(|dt| dt.format("%Y-%m-%d").to_string())
-            .unwrap_or_else(|| "unknown".to_string());
+        let date = DateTime::from_timestamp(r.published_at, 0).map_or_else(
+            || "unknown".to_string(),
+            |dt| dt.format("%Y-%m-%d").to_string(),
+        );
         if latest_date.is_none() && date != "unknown" {
             latest_date = Some(date.clone());
         }
@@ -848,6 +847,7 @@ fn latest_filing_identifier(rows: &[TextEvidenceRecord], form: &str) -> Option<S
 /// clusters, selects one representative per cluster, ranks clusters by parameter-free Borda Count
 /// (`rank_publishers + rank_recency`), and assigns sequential IDs (`H1..`) to untrusted headlines.
 /// Original article URLs remain in the separate `url` column.
+#[must_use]
 pub fn build_untrusted_text_table(
     rows: Vec<TextEvidenceRecord>,
     id_prefix: &str,
@@ -1096,9 +1096,10 @@ fn build_untrusted_text_table_with_company(
 
         deduped += cluster.raw_count.saturating_sub(1);
 
-        let date = DateTime::from_timestamp(rep.record.published_at, 0)
-            .map(|dt| dt.format("%Y-%m-%d").to_string())
-            .unwrap_or_else(|| "unknown".to_string());
+        let date = DateTime::from_timestamp(rep.record.published_at, 0).map_or_else(
+            || "unknown".to_string(),
+            |dt| dt.format("%Y-%m-%d").to_string(),
+        );
         if date != "unknown" {
             latest_date = match latest_date {
                 Some(cur) if cur >= date => Some(cur),

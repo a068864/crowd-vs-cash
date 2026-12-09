@@ -824,7 +824,7 @@ fn untrusted_text_borda_edge_cases_empty_single_and_uniform_publishers() {
     // Empty input
     let (empty_tbl, empty_deduped, empty_latest, empty_sources) =
         build_untrusted_text_table(Vec::new(), "H", 10);
-    assert!(empty_tbl.rows.is_empty());
+    assert_eq!(empty_tbl.rows, [] as [std::vec::Vec<serde_json::Value>; 0]);
     assert_eq!(empty_deduped, 0);
     assert!(empty_latest.is_none());
     assert!(empty_sources.is_empty());
@@ -850,7 +850,7 @@ fn untrusted_text_borda_edge_cases_empty_single_and_uniform_publishers() {
     ];
     let (disc_tbl, disc_deduped, disc_latest, disc_sources) =
         build_untrusted_text_table(discarded, "H", 10);
-    assert!(disc_tbl.rows.is_empty());
+    assert_eq!(disc_tbl.rows, [] as [std::vec::Vec<serde_json::Value>; 0]);
     assert_eq!(disc_deduped, 0);
     assert!(disc_latest.is_none());
     assert!(disc_sources.is_empty());
@@ -1025,7 +1025,10 @@ fn snapshot_diff_handles_availability_zero_baselines_and_minor_changes() {
     .fingerprint;
     let minor = diff_snapshots(&previous, &minor);
     assert_eq!(minor.severity, DiffSeverity::Minor);
-    assert!(minor.material_metric_moves.is_empty());
+    assert_eq!(
+        minor.material_metric_moves,
+        [] as [crowd_vs_cash::stats::MetricMove; 0]
+    );
 
     // Zero-baseline insider buy is actionable; tiny near-zero dollar noise and aging-out filings are not.
     let quiet_insider = TickerSnapshot::new(
@@ -1086,7 +1089,10 @@ fn snapshot_diff_handles_availability_zero_baselines_and_minor_changes() {
     );
     let small_diff = diff_snapshots(&small_prev, &small_curr);
     assert_eq!(small_diff.severity, DiffSeverity::Minor);
-    assert!(small_diff.material_metric_moves.is_empty());
+    assert_eq!(
+        small_diff.material_metric_moves,
+        [] as [crowd_vs_cash::stats::MetricMove; 0]
+    );
 }
 
 #[test]
@@ -1143,8 +1149,7 @@ fn ticker_dossier_json_schema_has_descriptions_on_every_field() {
                 let has_desc = v
                     .get("description")
                     .and_then(|d| d.as_str())
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false);
+                    .is_some_and(|s| !s.trim().is_empty());
                 assert!(has_desc, "missing schemars description on {field_path}");
                 check_properties(v, &field_path);
             }
@@ -1649,7 +1654,7 @@ fn form4_rejects_non_issuer_holding_company_trades_and_handles_per_tx_10b5_1_neg
 
 #[test]
 fn form4_other_filers_are_excluded_and_cluster_windows_do_not_chain() {
-    let xml = r#"<ownershipDocument>
+    let xml = r"<ownershipDocument>
       <issuer><issuerCik>0001045810</issuerCik><issuerTradingSymbol>NVDA</issuerTradingSymbol></issuer>
       <reportingOwner>
         <reportingOwnerId><rptOwnerName>OTHER FILER</rptOwnerName></reportingOwnerId>
@@ -1666,7 +1671,7 @@ fn form4_other_filers_are_excluded_and_cluster_windows_do_not_chain() {
           <transactionPricePerShare><value>10</value></transactionPricePerShare>
         </transactionAmounts>
       </nonDerivativeTransaction></nonDerivativeTable>
-    </ownershipDocument>"#;
+    </ownershipDocument>";
     let parsed = edgar::parse_form4_xml_strict(
         xml,
         "0001045810-26-000001",
@@ -1703,13 +1708,13 @@ fn form4_other_filers_are_excluded_and_cluster_windows_do_not_chain() {
 
 #[test]
 fn deterministic_8k_summary_strips_ixbrl_hidden_and_extracts_exhibit_99_1() {
-    let html_502 = r#"<html><head><style>.x{color:red}</style></head><body>
+    let html_502 = r"<html><head><style>.x{color:red}</style></head><body>
       <ix:header><ix:hidden>0001045810 2026-11-20 FALSE 8-K</ix:hidden></ix:header>
       <p>Item 5.02 Departure of Directors or Certain Officers; Election of Directors.</p>
       <p>On November 18, 2026, Acme Corp appointed Jane Doe as Chief Financial Officer effective December 1, 2026, succeeding retiring CFO John Smith. Additional compensation terms follow.</p>
       <p>The information furnished under this item shall not be deemed filed for purposes of Section 18.</p>
       <p>SIGNATURES</p>
-    </body></html>"#;
+    </body></html>";
 
     let summary = edgar::extract_8k_one_line_summary(html_502, &["5.02".to_string()]).unwrap();
     assert!(summary.contains("appointed Jane Doe as Chief Financial Officer"));
@@ -1727,12 +1732,12 @@ fn deterministic_8k_summary_strips_ixbrl_hidden_and_extracts_exhibit_99_1() {
         Some("acme-ex99_1.htm")
     );
 
-    let ex99 = r#"<html><body>
+    let ex99 = r"<html><body>
       <p>Exhibit 99.1</p>
       <p>FOR IMMEDIATE RELEASE</p>
       <h1>Acme Corp Reports Q3 FY26 Revenue of $3.12 Billion (+14% YoY) and Raises Full-Year Margin Guidance</h1>
       <p>Investor Contact: ir@acme.example</p>
-    </body></html>"#;
+    </body></html>";
     let headline = edgar::extract_exhibit_99_1_headline(ex99).unwrap();
     assert!(headline.contains("Reports Q3 FY26 Revenue of $3.12 Billion"));
 }
@@ -2248,7 +2253,7 @@ async fn hygiene_valuation_tables_and_issuer_replace_roundtrip() {
     .unwrap();
 
     let poisoned = edgar::parse_form4_xml(
-        r#"<ownershipDocument><reportingOwner><reportingOwnerId><rptOwnerName>BERKSHIRE</rptOwnerName></reportingOwnerId></reportingOwner><nonDerivativeTable><nonDerivativeTransaction><transactionDate><value>2026-11-20</value></transactionDate><transactionCoding><transactionCode>P</transactionCode></transactionCoding><transactionAmounts><transactionShares><value>100</value></transactionShares><transactionPricePerShare><value>50</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction></nonDerivativeTable></ownershipDocument>"#,
+        r"<ownershipDocument><reportingOwner><reportingOwnerId><rptOwnerName>BERKSHIRE</rptOwnerName></reportingOwnerId></reportingOwner><nonDerivativeTable><nonDerivativeTransaction><transactionDate><value>2026-11-20</value></transactionDate><transactionCoding><transactionCode>P</transactionCode></transactionCoding><transactionAmounts><transactionShares><value>100</value></transactionShares><transactionPricePerShare><value>50</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction></nonDerivativeTable></ownershipDocument>",
         "acc_old",
         "BRK.B",
         "2026-11-21",
@@ -2277,20 +2282,20 @@ async fn hygiene_valuation_tables_and_issuer_replace_roundtrip() {
 
 #[test]
 fn edgar_8k_strips_head_title_and_item_header_boilerplate() {
-    let ex99 = r#"<html><head><title>a8-kex991q4202609262026.htm</title></head><body>
+    let ex99 = r"<html><head><title>a8-kex991q4202609262026.htm</title></head><body>
       <p>Exhibit 99.1</p>
       <p>Apple Reports Fourth Quarter Record Revenue of $102 Billion</p>
       <p>CUPERTINO, California -- Today Apple announced results...</p>
-    </body></html>"#;
+    </body></html>";
     let headline = edgar::extract_exhibit_99_1_headline(ex99).unwrap();
     assert!(!headline.contains(".htm"), "got {headline}");
     assert!(headline.contains("Apple Reports Fourth Quarter Record Revenue"));
 
-    let primary_502 = r#"<html><head><title>a8-k2026.htm</title></head><body>
+    let primary_502 = r"<html><head><title>a8-k2026.htm</title></head><body>
       <p>Item 5.02 Departure of Directors or Certain Officers; Election of Directors; Appointment of Certain Officers.</p>
       <p>Departure of Directors or Certain Officers; Election of Directors; Appointment of Certain Officers.</p>
       <p>On November 12, 2026, Apple Inc. announced that Chief Operating Officer Jane Doe will retire effective January 2027.</p>
-    </body></html>"#;
+    </body></html>";
     let summary = edgar::extract_8k_one_line_summary(primary_502, &["5.02".into()]).unwrap();
     assert!(
         !summary.starts_with("Departure of Directors"),
@@ -3055,7 +3060,7 @@ fn ttm_sum_uses_four_consecutive_quarters_over_older_fy() {
         xbrl_row("2025-12-31", "FY"),
         xbrl_row("2025-12-31", "Q4"),
     ];
-    for row in rows.iter_mut() {
+    for row in &mut rows {
         if row.fiscal_period == "FY" {
             row.revenue_usd = Some(1_000.0);
             row.operating_income_usd = Some(100.0);
@@ -3171,7 +3176,7 @@ fn syndicated_story_cluster_stays_anchored_to_first_article() {
             id: format!("syndicated_{i}"),
             symbol: "ACME".into(),
             source: "finnhub".into(),
-            published_at: now_ts - (4 - i as i64) * 36 * 3_600,
+            published_at: now_ts - (4 - i64::from(i)) * 36 * 3_600,
             title_or_text: "Acme announces semiconductor partnership".into(),
             url: Some(format!("https://news.test/story?publisher={i}")),
         })
@@ -3672,8 +3677,9 @@ fn financial_sector_label_excludes_ev_ebitda_and_says_so_in_reason() {
 #[test]
 fn empirical_flags_doc_parity_is_exact() {
     use std::collections::BTreeSet;
-    let flags_src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/stats/flags.rs"))
-        .expect("flags.rs");
+    let flags_src =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/stats/flags.rs"))
+            .expect("flags.rs");
     let mut emitted: BTreeSet<String> = BTreeSet::new();
     for line in flags_src.lines() {
         let mut rest = line;
@@ -3726,7 +3732,7 @@ fn empirical_flags_doc_parity_is_exact() {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
                 && name.contains('_'))
-                .then(|| name.to_string())
+            .then(|| name.to_string())
         })
         .collect();
     let undocumented: Vec<_> = emitted.difference(&bullet_names).collect();
@@ -3741,8 +3747,7 @@ fn empirical_flags_doc_parity_is_exact() {
         .step_by(2)
         .filter(|t| {
             t.contains('_')
-                && t
-                    .chars()
+                && t.chars()
                     .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
         })
         .filter(|t| !flags_src.contains(t))
@@ -3831,7 +3836,7 @@ fn percentiles_probabilities_and_poisson_tails_stay_in_range() {
     }
     // log_mad_z never leaks NaN for extreme but valid counts.
     let z = crowd_vs_cash::stats::log_mad_z(&[1.0, 2.0, 3.0], 1e12);
-    assert!(z.is_none_or(|v| v.is_finite()));
+    assert!(z.is_none_or(f64::is_finite));
 }
 
 #[test]
@@ -4189,19 +4194,17 @@ fn implied_fed_path_normalizes_cut_hold_hike_and_merges_cross_venue_spreads() {
 fn cross_venue_merge_never_fuses_distinct_fomc_meetings() {
     use crowd_vs_cash::sources::polymarket::{MarketSignals, PredictionMarketCandidate};
     use crowd_vs_cash::stats::merge_cross_venue_macro_markets;
-    let mk = |venue: &str, id: &str, title: &str, prob: f64, vol: f64| {
-        PredictionMarketCandidate {
-            venue: venue.into(),
-            external_id: id.into(),
-            title: title.into(),
-            yes_prob: Some(prob),
-            volume_usd: Some(vol),
-            end_date: Some("2026-09-16T18:00:00Z".into()),
-            url: Some(format!("https://{venue}.example/{id}")),
-            matched_query: Some("Rates".into()),
-            signals: MarketSignals::default(),
-            sibling_count: 0,
-        }
+    let mk = |venue: &str, id: &str, title: &str, prob: f64, vol: f64| PredictionMarketCandidate {
+        venue: venue.into(),
+        external_id: id.into(),
+        title: title.into(),
+        yes_prob: Some(prob),
+        volume_usd: Some(vol),
+        end_date: Some("2026-09-16T18:00:00Z".into()),
+        url: Some(format!("https://{venue}.example/{id}")),
+        matched_query: Some("Rates".into()),
+        signals: MarketSignals::default(),
+        sibling_count: 0,
     };
     // Same action, different meetings: a June cut and a September cut are
     // different questions and must never fuse into one "consensus" row.
@@ -4619,7 +4622,7 @@ fn news_velocity_nulls_ratio_on_cold_start_and_truncated_provider_baselines() {
             id: format!("cold_{i}"),
             symbol: "NVDA".into(),
             source: "finnhub".into(),
-            published_at: now_ts - (i as i64) * 600,
+            published_at: now_ts - i64::from(i) * 600,
             title_or_text: format!("[Reuters] Nvidia story #{i} unique topic word_{i}"),
             url: None,
         });
@@ -5960,10 +5963,10 @@ fn golden_reit_is_not_applicable_across_fcf_frameworks() {
     ));
 }
 
-fn compute_forensics_input<'a>(
-    rows: &'a [SecXbrlQuarterRecord],
+fn compute_forensics_input(
+    rows: &[SecXbrlQuarterRecord],
     issuer: IssuerClass,
-) -> crowd_vs_cash::stats::ForensicsInput<'a> {
+) -> crowd_vs_cash::stats::ForensicsInput<'_> {
     crowd_vs_cash::stats::ForensicsInput {
         rows,
         issuer,

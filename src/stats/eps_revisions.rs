@@ -78,7 +78,7 @@ pub fn compute_eps_revision_stats(
         };
     };
 
-    let earliest_date = deduped.first().map(|(d, _)| *d).unwrap_or(latest_date);
+    let earliest_date = deduped.first().map_or(latest_date, |(d, _)| *d);
     let span_days = (latest_date - earliest_date).num_days().max(0) as usize;
 
     let find_prior = |days_ago: i64| -> Option<&EpsEstimateSnapshotRecord> {

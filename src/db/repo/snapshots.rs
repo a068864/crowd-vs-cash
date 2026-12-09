@@ -10,7 +10,7 @@ impl Db {
         let snapshot = snapshot.clone();
         self.with_conn(move |conn| {
             conn.execute(
-                r#"
+                r"
                 INSERT INTO ticker_snapshots (
                     symbol, snapshot_date, captured_at, schema_version,
                     active_flags_json, metrics_json, fingerprint
@@ -22,7 +22,7 @@ impl Db {
                     active_flags_json = excluded.active_flags_json,
                     metrics_json = excluded.metrics_json,
                     fingerprint = excluded.fingerprint
-                "#,
+                ",
                 params![
                     snapshot.symbol,
                     snapshot.snapshot_date,

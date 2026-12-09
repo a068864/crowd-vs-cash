@@ -197,6 +197,7 @@ pub struct UrlOutputArgs {
 }
 
 impl UrlOutputArgs {
+    #[must_use]
     pub fn show_urls(self) -> bool {
         self.urls && !self.no_urls
     }
@@ -302,7 +303,7 @@ pub enum Commands {
         no_cache: bool,
         #[command(flatten)]
         url_output: UrlOutputArgs,
-        /// Print structured markets and source_errors for scripts
+        /// Print structured markets and `source_errors` for scripts
         #[arg(long)]
         json: bool,
     },
@@ -319,7 +320,7 @@ pub enum Commands {
         /// YES-outcome relation to the ticker: bullish, bearish, or macro
         #[arg(long, default_value = "macro", value_name = "RELATION")]
         relation: String,
-        /// Print structured link, initial_snapshot, and source_errors
+        /// Print structured link, `initial_snapshot`, and `source_errors`
         #[arg(long)]
         json: bool,
     },
@@ -391,7 +392,7 @@ pub enum WatchAction {
     Add {
         /// US ticker symbol, such as NVDA
         symbol: String,
-        /// Optional Wikipedia article slug, such as Nvidia or Apple_Inc.
+        /// Optional Wikipedia article slug, such as Nvidia or `Apple_Inc`.
         #[arg(long, value_name = "SLUG")]
         wiki_slug: Option<String>,
         /// Print the unchanged structured ticker record (JSON is forced when stdout is redirected)

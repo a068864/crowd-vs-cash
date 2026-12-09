@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cli_format::truncate_words;
 
+#[must_use]
 pub fn decode_html_entities(raw: &str) -> String {
     raw.replace("&amp;", "&")
         .replace("&quot;", "\"")
@@ -24,6 +25,7 @@ pub fn decode_html_entities(raw: &str) -> String {
         .replace("&gt;", ">")
 }
 
+#[must_use]
 pub fn strip_html_tags(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(64_000));
     let mut rest = raw;
@@ -46,6 +48,7 @@ pub fn strip_html_tags(raw: &str) -> String {
     out
 }
 
+#[must_use]
 pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
     let decoded = decode_html_entities(&strip_html_tags(raw));
     // Strip any tags that appeared after entity decoding (e.g. &lt;p&gt;)
@@ -75,6 +78,7 @@ pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
 
 /// Strips `[Publisher] `, trailing ` - Publisher`, and optional wire prefixes,
 /// returning normalized text and token set for deduplication/clustering.
+#[must_use]
 pub fn normalize_headline_tokens(
     text: &str,
     sym_low: Option<&str>,
@@ -108,6 +112,7 @@ pub fn normalize_headline_tokens(
     (norm, set)
 }
 
+#[must_use]
 pub fn token_overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> (f64, f64) {
     let min_len = a.len().min(b.len());
     if min_len == 0 {
@@ -125,6 +130,7 @@ pub fn token_overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> (f64, f64) {
 }
 
 /// Shared normalized-headline duplicate check used by narrative output and story clustering.
+#[must_use]
 pub fn is_duplicate_headline(
     previous_norm: &str,
     previous_tokens: &BTreeSet<String>,
@@ -153,8 +159,7 @@ fn wire_source_priority(headline: &str) -> u8 {
     let low = headline.to_ascii_lowercase();
     let suffix = [" - ", " | ", " — ", " – "]
         .iter()
-        .filter_map(|sep| low.rfind(sep).map(|idx| &low[idx + sep.len()..]))
-        .next()
+        .find_map(|sep| low.rfind(sep).map(|idx| &low[idx + sep.len()..]))
         .unwrap_or(low.as_str());
     const PRIMARY_WIRES: &[&str] = &[
         "reuters",
@@ -169,11 +174,7 @@ fn wire_source_priority(headline: &str) -> u8 {
         "bureau of labor statistics",
         "bea",
     ];
-    if PRIMARY_WIRES.iter().any(|wire| suffix.contains(wire)) {
-        0
-    } else {
-        1
-    }
+    u8::from(!PRIMARY_WIRES.iter().any(|wire| suffix.contains(wire)))
 }
 
 /// Collapses syndicated/duplicate headlines using normalized title equality or token-set
@@ -249,6 +250,7 @@ where
 }
 
 /// Convenience wrapper for deduplicating `TextEvidenceRecord` macro headlines.
+#[must_use]
 pub fn deduplicate_macro_headlines(
     items: Vec<crate::db::repo::TextEvidenceRecord>,
 ) -> Vec<crate::db::repo::TextEvidenceRecord> {
@@ -788,6 +790,7 @@ pub fn candidate_matches_query(title: &str, query: &str, is_ticker: bool) -> boo
 
 /// Canonicalizes a news article URL for cross-feed deduplication by lowercasing the host/path,
 /// dropping `www.`, fragments, trailing slashes, and common tracking query parameters.
+#[must_use]
 pub fn canonicalize_news_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

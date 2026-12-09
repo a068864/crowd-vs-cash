@@ -245,6 +245,7 @@ pub fn compute_quote_stats(rec: Option<&MarketQuoteRecord>) -> MarketQuoteStats 
     }
 }
 
+#[must_use]
 pub fn compute_analyst_rating_stats(rows: &[AnalystRecommendationRecord]) -> AnalystRatingStats {
     let mut ordered: Vec<&AnalystRecommendationRecord> = rows.iter().collect();
     ordered.sort_by(|a, b| b.period.cmp(&a.period));
@@ -330,6 +331,7 @@ pub fn compute_analyst_rating_stats(rows: &[AnalystRecommendationRecord]) -> Ana
     }
 }
 
+#[must_use]
 pub fn compute_earnings_stats(rows: &[EarningsRecord]) -> EarningsStats {
     if rows.is_empty() {
         return EarningsStats {

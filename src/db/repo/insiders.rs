@@ -38,7 +38,7 @@ impl Db {
             )?;
             {
                 let mut stmt = tx.prepare(
-                    r#"
+                    r"
                     INSERT INTO insider_transactions
                         (accession_no, line_idx, symbol, filing_date, trade_date, insider_name, insider_title,
                          tx_code, shares, price, usd_value, is_10b5_1,
@@ -69,7 +69,7 @@ impl Db {
                         is_plan_flagged = excluded.is_plan_flagged,
                         is_footnote_10b5_1 = excluded.is_footnote_10b5_1,
                         is_tax_withholding = excluded.is_tax_withholding
-                    "#,
+                    ",
                 )?;
                 for row in &txs {
                     stmt.execute(params![
@@ -84,18 +84,18 @@ impl Db {
                         row.shares,
                         row.price,
                         row.usd_value,
-                        if row.is_10b5_1 { 1_i64 } else { 0_i64 },
-                        if row.is_corporate_insider { 1_i64 } else { 0_i64 },
-                        if row.is_ten_pct_owner { 1_i64 } else { 0_i64 },
+                        i64::from(row.is_10b5_1),
+                        i64::from(row.is_corporate_insider),
+                        i64::from(row.is_ten_pct_owner),
                         row.ownership_type,
                         row.nature_of_ownership,
                         row.post_tx_shares,
                         row.rpt_owner_cik,
-                        if row.is_amendment { 1_i64 } else { 0_i64 },
+                        i64::from(row.is_amendment),
                         row.pre_tx_shares,
-                        if row.is_plan_flagged { 1_i64 } else { 0_i64 },
-                        if row.is_footnote_10b5_1 { 1_i64 } else { 0_i64 },
-                        if row.is_tax_withholding { 1_i64 } else { 0_i64 },
+                        i64::from(row.is_plan_flagged),
+                        i64::from(row.is_footnote_10b5_1),
+                        i64::from(row.is_tax_withholding),
                     ])?;
                 }
             }
@@ -114,7 +114,7 @@ impl Db {
         let since_date = since_date.to_string();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT accession_no, line_idx, symbol, filing_date, trade_date, insider_name,
                        insider_title, tx_code, shares, price, usd_value, is_10b5_1,
                        is_corporate_insider, is_ten_pct_owner, ownership_type, nature_of_ownership,
@@ -123,7 +123,7 @@ impl Db {
                 FROM insider_transactions
                 WHERE symbol = ?1 AND trade_date >= ?2
                 ORDER BY trade_date DESC, usd_value DESC
-                "#,
+                ",
             )?;
             let rows = stmt
                 .query_map(params![symbol, since_date], |r| {
@@ -163,18 +163,18 @@ impl Db {
         let meta = meta.clone();
         self.with_conn(move |conn| {
             conn.execute(
-                r#"
+                r"
                 INSERT INTO insider_sync_meta (symbol, skipped_non_issuer_filings, truncated_by_fetch_cap, updated_at)
                 VALUES (?1, ?2, ?3, ?4)
                 ON CONFLICT(symbol) DO UPDATE SET
                     skipped_non_issuer_filings = excluded.skipped_non_issuer_filings,
                     truncated_by_fetch_cap = excluded.truncated_by_fetch_cap,
                     updated_at = excluded.updated_at
-                "#,
+                ",
                 params![
                     meta.symbol,
                     meta.skipped_non_issuer_filings,
-                    if meta.truncated_by_fetch_cap { 1_i64 } else { 0_i64 },
+                    i64::from(meta.truncated_by_fetch_cap),
                     meta.updated_at,
                 ],
             )?;

@@ -205,6 +205,7 @@ enum FedActionBucket {
 
 /// Groups FOMC rate-decision contracts by meeting date and normalizes their YES probabilities
 /// into a single `Cut / Hold / Hike` summary summing to 100%.
+#[must_use]
 pub fn compute_implied_fed_path(
     markets: &[PredictionMarketCandidate],
 ) -> Vec<ImpliedFedMeetingPath> {
@@ -215,6 +216,7 @@ pub fn compute_implied_fed_path(
 /// and past FOMC meetings relative to `as_of`, when provided), normalizes each venue independently
 /// before volume-/equal-weighting across venues, and applies largest-remainder rounding so
 /// `Cut + Hold + Hike == 100.00%` without assigning dust to zero-probability buckets.
+#[must_use]
 pub fn compute_implied_fed_path_as_of(
     markets: &[PredictionMarketCandidate],
     as_of: Option<NaiveDate>,

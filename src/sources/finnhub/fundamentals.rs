@@ -256,7 +256,7 @@ pub fn parse_basic_financials_json(
 
 fn get_f64_any(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
     for k in keys {
-        if let Some(val) = map.get(*k).and_then(|v| v.as_f64())
+        if let Some(val) = map.get(*k).and_then(serde_json::Value::as_f64)
             && val.is_finite()
         {
             return Some(val);

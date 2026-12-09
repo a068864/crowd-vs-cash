@@ -181,7 +181,7 @@ pub struct InsiderTxRecord {
     pub post_tx_shares: Option<f64>,
     pub rpt_owner_cik: Option<String>,
     pub is_amendment: bool,
-    /// Shares held immediately before the transaction (post_tx_shares minus shares) when computable.
+    /// Shares held immediately before the transaction (`post_tx_shares` minus shares) when computable.
     pub pre_tx_shares: Option<f64>,
     /// Line is flagged as part of a Rule 10b5-1 pre-scheduled plan (any transaction code).
     pub is_plan_flagged: bool,
@@ -276,7 +276,7 @@ pub struct TextEvidenceRecord {
     pub url: Option<String>,
 }
 
-/// One row of `edgar_filing_text_diffs`: a section-level YoY filing text diff,
+/// One row of `edgar_filing_text_diffs`: a section-level `YoY` filing text diff,
 /// a DEF 14A section excerpt, or an 8-K priority-item watcher event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilingTextDiffRecord {

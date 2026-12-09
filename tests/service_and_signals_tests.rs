@@ -475,14 +475,14 @@ async fn sync_and_status_dry_run_excludes_macro_and_strips_db_path() {
     let status = svc.sync_and_status(None, true).await.unwrap();
     assert_eq!(status.db_path, "custom_cvc.db");
     assert_eq!(status.tracked_tickers, 1);
-    assert!(status.synced_symbols.is_empty());
+    assert_eq!(status.synced_symbols, [] as [std::string::String; 0]);
     assert!(status.source_errors.is_empty());
 
     let explicit = svc
         .sync_and_status(Some(vec!["UNKNOWN".into()]), true)
         .await
         .unwrap();
-    assert!(explicit.synced_symbols.is_empty());
+    assert_eq!(explicit.synced_symbols, [] as [std::string::String; 0]);
     assert!(db.get_ticker("UNKNOWN").await.unwrap().is_none());
 }
 

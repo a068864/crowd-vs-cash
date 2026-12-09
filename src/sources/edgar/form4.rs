@@ -31,7 +31,7 @@ enum Footnote10b51 {
 }
 
 pub(super) fn normalize_cik_10(raw: &str) -> Option<String> {
-    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
     let num: u64 = digits.parse().ok()?;
     if num == 0 {
         None
@@ -41,6 +41,7 @@ pub(super) fn normalize_cik_10(raw: &str) -> Option<String> {
 }
 
 /// Pure XML parser for SEC EDGAR Form 4 filings (backward-compatible helper without CIK gating).
+#[must_use]
 pub fn parse_form4_xml(
     xml: &str,
     accession_no: &str,
@@ -159,7 +160,7 @@ pub fn parse_form4_xml_strict(
                     continue;
                 }
 
-                let tail = path.last().map(|s| s.as_str()).unwrap_or("");
+                let tail = path.last().map_or("", std::string::String::as_str);
                 let parent = if path.len() >= 2 {
                     path[path.len() - 2].as_str()
                 } else {
@@ -182,16 +183,16 @@ pub fn parse_form4_xml_strict(
                         "rptOwnerCik" if owner.cik.is_none() => owner.cik = normalize_cik_10(&text),
                         "rptOwnerName" if owner.name.is_empty() => owner.name = text,
                         "officerTitle" if owner.officer_title.is_empty() => {
-                            owner.officer_title = text
+                            owner.officer_title = text;
                         }
                         "isDirector" => {
-                            owner.is_director = text == "1" || text.eq_ignore_ascii_case("true")
+                            owner.is_director = text == "1" || text.eq_ignore_ascii_case("true");
                         }
                         "isOfficer" => {
-                            owner.is_officer = text == "1" || text.eq_ignore_ascii_case("true")
+                            owner.is_officer = text == "1" || text.eq_ignore_ascii_case("true");
                         }
                         "isTenPercentOwner" => {
-                            owner.is_ten_pct = text == "1" || text.eq_ignore_ascii_case("true")
+                            owner.is_ten_pct = text == "1" || text.eq_ignore_ascii_case("true");
                         }
                         _ => {}
                     }
@@ -199,7 +200,7 @@ pub fn parse_form4_xml_strict(
                     match tail {
                         "transactionCode" => tx.code = text,
                         "equitySwapInvolved" => {
-                            tx.equity_swap = text == "1" || text.eq_ignore_ascii_case("true")
+                            tx.equity_swap = text == "1" || text.eq_ignore_ascii_case("true");
                         }
                         "value" => match parent {
                             "transactionDate" => tx.date = text,
@@ -446,6 +447,7 @@ fn classify_footnote_10b5_1(text: &str) -> Footnote10b51 {
 /// owner CIK — owner identity keeps distinct insiders from collapsing.
 type IndirectDedupKey = (String, String, i64, i64, String, Option<String>);
 
+#[must_use]
 pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxRecord> {
     if txs.len() <= 1 {
         return txs;

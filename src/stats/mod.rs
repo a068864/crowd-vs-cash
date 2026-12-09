@@ -126,6 +126,7 @@ pub struct CompactTable {
 }
 
 impl CompactTable {
+    #[must_use]
     pub fn new(columns: &[&str], rows: Vec<Vec<Value>>) -> Self {
         Self {
             columns: columns.iter().map(|s| (*s).to_string()).collect(),
@@ -133,6 +134,7 @@ impl CompactTable {
         }
     }
 
+    #[must_use]
     pub fn cell<'a>(&self, row: &'a [Value], column: &str) -> Option<&'a Value> {
         self.columns
             .iter()

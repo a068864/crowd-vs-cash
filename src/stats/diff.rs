@@ -101,7 +101,7 @@ pub struct SnapshotDiffReport {
     pub symbol: String,
     /// Canonical requested baseline: last, Nd, or YYYY-MM-DD.
     pub since: String,
-    /// Ready, no_snapshots, or no_baseline read result.
+    /// Ready, `no_snapshots`, or `no_baseline` read result.
     pub status: SnapshotDiffStatus,
     /// Latest stored snapshot date when one exists.
     pub current_snapshot_date: Option<String>,
@@ -111,10 +111,12 @@ pub struct SnapshotDiffReport {
     pub diff: Option<SnapshotDiff>,
 }
 
+#[must_use]
 pub fn diff_snapshots(previous: &TickerSnapshot, current: &TickerSnapshot) -> SnapshotDiff {
     diff_snapshots_with_thresholds(previous, current, DiffThresholds::default())
 }
 
+#[must_use]
 pub fn diff_snapshots_with_thresholds(
     previous: &TickerSnapshot,
     current: &TickerSnapshot,

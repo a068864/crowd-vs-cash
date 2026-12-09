@@ -11,9 +11,9 @@ pub const DEFAULT_MAX_WIDTH: usize = 116;
 pub const MIN_WIDTH: usize = 40;
 
 fn detect_max_width() -> usize {
-    terminal_size::terminal_size()
-        .map(|(cols, _)| (cols.0 as usize).clamp(MIN_WIDTH, DEFAULT_MAX_WIDTH))
-        .unwrap_or(DEFAULT_MAX_WIDTH)
+    terminal_size::terminal_size().map_or(DEFAULT_MAX_WIDTH, |(cols, _)| {
+        (cols.0 as usize).clamp(MIN_WIDTH, DEFAULT_MAX_WIDTH)
+    })
 }
 
 /// Shared terminal styling and ANSI-safe layout configuration.
@@ -30,6 +30,7 @@ pub struct Theme {
 
 impl Theme {
     /// Detect terminal color support and width from stdout TTY status, `NO_COLOR`, and terminal size.
+    #[must_use]
     pub fn detect() -> Self {
         let is_tty = std::io::stdout().is_terminal();
         let no_color = std::env::var_os("NO_COLOR");
@@ -41,6 +42,7 @@ impl Theme {
     }
 
     /// Plain unstyled theme for tests, pipes, and `NO_COLOR`.
+    #[must_use]
     pub const fn plain() -> Self {
         Self {
             color: false,
@@ -50,6 +52,7 @@ impl Theme {
     }
 
     /// Force ANSI color output (primarily for unit tests).
+    #[must_use]
     pub const fn colored() -> Self {
         Self {
             color: true,
@@ -58,20 +61,24 @@ impl Theme {
         }
     }
 
+    #[must_use]
     pub const fn is_colored(&self) -> bool {
         self.color
     }
 
+    #[must_use]
     pub const fn max_width(&self) -> usize {
         self.max_width
     }
 
     /// True when stdout is an interactive terminal; decorative spacing
     /// (e.g. the macro dashboard's leading blank line) is TTY-only.
+    #[must_use]
     pub const fn is_tty(&self) -> bool {
         self.tty
     }
 
+    #[must_use]
     pub fn with_max_width(self, width: usize) -> Self {
         Self {
             max_width: width.clamp(MIN_WIDTH, DEFAULT_MAX_WIDTH),
@@ -89,41 +96,49 @@ impl Theme {
     }
 
     /// Bold cyan for section titles and command banners.
+    #[must_use]
     pub fn header(&self, text: &str) -> String {
         self.apply(Some(AnsiColor::Cyan), Effects::BOLD, text)
     }
 
     /// Bold default foreground for ticker symbols, market titles, and primary identifiers.
+    #[must_use]
     pub fn symbol(&self, text: &str) -> String {
         self.apply(None, Effects::BOLD, text)
     }
 
     /// Dim gray for `$0`, `Not reported`, `—`, dividers, timestamps/metadata, and neutral percentiles.
+    #[must_use]
     pub fn muted(&self, text: &str) -> String {
         self.apply(Some(AnsiColor::BrightBlack), Effects::new(), text)
     }
 
     /// Green for bullish/contrarian signals, bottom-20% valuation multiples, and success states.
+    #[must_use]
     pub fn positive(&self, text: &str) -> String {
         self.apply(Some(AnsiColor::Green), Effects::new(), text)
     }
 
     /// Yellow for crowding, caution, or `CHECK SOURCE` states.
+    #[must_use]
     pub fn warning(&self, text: &str) -> String {
         self.apply(Some(AnsiColor::Yellow), Effects::new(), text)
     }
 
     /// Red for heavy insider selling, top-10% short volume, top-20% expensive multiples, or errors.
+    #[must_use]
     pub fn danger(&self, text: &str) -> String {
         self.apply(Some(AnsiColor::Red), Effects::new(), text)
     }
 
     /// Identity styling helper (for unstyled values passed into `pad_left`/`pad_right`).
+    #[must_use]
     pub fn plain_text(&self, text: &str) -> String {
         text.to_string()
     }
 
     /// Indented second-line detail row: `{indent}└─ {text}`.
+    #[must_use]
     pub fn detail_line(&self, indent: usize, text: &str) -> String {
         let pad = " ".repeat(indent);
         let branch = self.muted("└─ ");
@@ -132,6 +147,7 @@ impl Theme {
 
     /// Muted horizontal rule of `width` box-drawing characters (`─`), clamped
     /// to the theme width so narrow terminals never get overflowing rules.
+    #[must_use]
     pub fn divider(&self, width: usize) -> String {
         self.muted(&"─".repeat(width.min(self.max_width)))
     }
@@ -139,6 +155,7 @@ impl Theme {
 
 /// Evaluate whether color should be enabled given TTY status and `NO_COLOR`.
 /// `CLICOLOR_FORCE=1` or `FORCE_COLOR` forces color even for redirected output.
+#[must_use]
 pub fn should_enable_color(is_tty: bool, no_color: Option<&OsStr>) -> bool {
     color_decision(
         is_tty,
@@ -170,6 +187,7 @@ fn color_decision(
 }
 
 /// Compute visible display width (in terminal display columns), ignoring ANSI CSI escape sequences.
+#[must_use]
 pub fn visible_width(s: &str) -> usize {
     let mut width = 0usize;
     let mut chars = s.chars().peekable();
@@ -215,6 +233,7 @@ where
 /// Wrap plain text at whitespace boundaries into lines fitting within `first_width` (line 0)
 /// and `cont_width` (subsequent lines), preserving full text without truncation.
 /// ANSI escape sequences are invisible, so they add nothing to the measured width.
+#[must_use]
 pub fn wrap_plain_text(text: &str, first_width: usize, cont_width: usize) -> Vec<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -254,6 +273,7 @@ pub fn wrap_plain_text(text: &str, first_width: usize, cont_width: usize) -> Vec
 }
 
 /// Wrap pre-styled items joined by `sep` (e.g., `"; "` or `", "`) without breaking inside any item.
+#[must_use]
 pub fn wrap_styled_items(
     items: &[String],
     sep: &str,
@@ -312,6 +332,7 @@ pub fn wrap_styled_items(
 }
 
 /// Format an indented wrapped detail block starting with `{indent}└─ ` and continuing at `indent + 3`.
+#[must_use]
 pub fn format_wrapped_detail(theme: &Theme, indent: usize, text: &str, max_width: usize) -> String {
     let content_width = max_width.saturating_sub(indent + 3).max(20);
     let wrapped = wrap_plain_text(text, content_width, content_width);

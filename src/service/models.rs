@@ -281,6 +281,7 @@ pub struct TickerSnapshot {
 }
 
 impl TickerSnapshot {
+    #[must_use]
     pub fn new(
         symbol: String,
         snapshot_date: String,
@@ -302,6 +303,7 @@ impl TickerSnapshot {
         snapshot
     }
 
+    #[must_use]
     pub fn to_record(&self) -> TickerSnapshotRecord {
         let (active_flags_json, metrics_json, fingerprint) = self.canonical_parts();
         TickerSnapshotRecord {
@@ -328,6 +330,7 @@ impl TickerSnapshot {
         })
     }
 
+    #[must_use]
     pub fn canonical_parts(&self) -> (String, String, String) {
         let metrics = self.metrics.normalized();
         let active_flags_json = serde_json::to_string(&self.active_flags)
@@ -454,6 +457,7 @@ pub enum MacroSection {
 }
 
 impl MacroSection {
+    #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "odds" => Some(Self::Odds),
@@ -488,6 +492,7 @@ pub struct FredSeriesSummary {
     pub percentile_52w: Option<f64>,
 }
 
+#[must_use]
 pub fn summarize_fred_series(
     spec: &FredSeriesSpec,
     rows: &[MacroSeriesObservationRecord],
@@ -529,8 +534,7 @@ pub fn summarize_fred_series(
         .collect();
     let span_days = window
         .first()
-        .map(|(first_date, _)| (latest_date - *first_date).num_days())
-        .unwrap_or(0);
+        .map_or(0, |(first_date, _)| (latest_date - *first_date).num_days());
     // Require both >=26 observations and >=175 calendar days (~26 weekly intervals) so daily
     // series with only ~5 weeks of observations cannot emit a misleading "52w percentile".
     let percentile_52w = if window.len() >= 26 && span_days >= 175 {

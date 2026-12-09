@@ -223,9 +223,10 @@ pub fn compute_news_velocity_stats(
         if norm_text.is_empty() {
             continue;
         }
-        let day = DateTime::from_timestamp(r.published_at, 0)
-            .map(|dt| dt.format("%Y-%m-%d").to_string())
-            .unwrap_or_else(|| "unknown".to_string());
+        let day = DateTime::from_timestamp(r.published_at, 0).map_or_else(
+            || "unknown".to_string(),
+            |dt| dt.format("%Y-%m-%d").to_string(),
+        );
 
         let matched_idx = clusters.iter().rposition(|c| {
             if (r.published_at - c.latest_article_at).abs() > STORY_CLUSTER_WINDOW_SECS {
@@ -314,9 +315,7 @@ pub fn compute_news_velocity_stats(
     // For full-archive Finnhub sync (90d queried), sample_days uses the earliest cached item;
     // for local RSS accumulation, clamp to when local collection started for this ticker.
     let effective_earliest_ts = if baseline_source == "rss_local" {
-        collection_started_at
-            .map(|started| earliest_ts.max(started))
-            .unwrap_or(earliest_ts)
+        collection_started_at.map_or(earliest_ts, |started| earliest_ts.max(started))
     } else {
         earliest_ts
     };
@@ -507,6 +506,7 @@ pub fn compute_news_velocity_stats(
 }
 
 /// Deterministic 6-class catalyst event classifier with SEC 8-K item cross-check within ±2 days.
+#[must_use]
 pub fn classify_headline_event_type(
     headline: &str,
     headline_day: &str,
@@ -520,8 +520,7 @@ pub fn classify_headline_event_type(
         let Some(hd) = h_date else { return false };
         recent_8k_dates_items.iter().any(|(f_date, text)| {
             NaiveDate::parse_from_str(f_date, "%Y-%m-%d")
-                .map(|fd| (hd - fd).num_days().abs() <= 2 && text.contains(code))
-                .unwrap_or(false)
+                .is_ok_and(|fd| (hd - fd).num_days().abs() <= 2 && text.contains(code))
         })
     };
 
@@ -771,6 +770,7 @@ fn upper_trimmed_mean(values: &[f64], trim_frac: f64) -> f64 {
 }
 
 /// Computes exact Poisson upper-tail probability `P(X >= k | lambda)` safely without overflow.
+#[must_use]
 pub fn poisson_upper_tail(k: usize, lambda: f64) -> f64 {
     if k == 0 {
         return 1.0;
@@ -902,6 +902,7 @@ const MACRO_NARRATIVE_THEMES: &[(&str, &[&str])] = &[
 
 /// Applies deduplicated story-cluster velocity to macro headlines over a 30-day window
 /// (excluding the trailing 3d window from its own baseline) to detect macro narrative surges.
+#[must_use]
 pub fn compute_macro_news_velocity(
     rows: &[TextEvidenceRecord],
     now_ts: i64,
@@ -969,7 +970,7 @@ pub fn compute_macro_news_velocity(
         };
     }
 
-    let earliest_ts = clusters.first().map(|c| c.0).unwrap_or(now_ts);
+    let earliest_ts = clusters.first().map_or(now_ts, |c| c.0);
     let sample_days = (((now_ts - earliest_ts).max(0)) / 86_400 + 1) as usize;
     let recent_cutoff = now_ts - 3 * 86_400;
     let baseline_start = recent_cutoff - 30 * 86_400;

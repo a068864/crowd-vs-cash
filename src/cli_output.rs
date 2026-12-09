@@ -54,6 +54,7 @@ pub struct FormattedHeadline {
 
 /// Standardizes, deduplicates, and sequentially numbers news headlines into
 /// `[H01] YYYY-MM-DD [Publisher] <Clean Headline>`.
+#[must_use]
 pub fn format_headlines(items: &[HeadlineInput<'_>]) -> Vec<FormattedHeadline> {
     format_headlines_from(items, 1)
 }
@@ -258,7 +259,7 @@ fn extract_publisher_and_title(cleaned: &str, raw_source: Option<&str>) -> (Stri
                 && !s.eq_ignore_ascii_case("not reported")
         })
         .map(canonicalize_publisher);
-    let source_is_aggregator = provider.as_ref().map(|(_, is_agg)| *is_agg).unwrap_or(true);
+    let source_is_aggregator = provider.as_ref().is_none_or(|(_, is_agg)| *is_agg);
 
     let mut extracted: Option<(String, bool)> = None;
     let mut text = cleaned.trim();
@@ -443,10 +444,7 @@ fn lookup_canonical_publisher(raw: &str) -> Option<(&'static str, bool)> {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
-    let compact: String = spaced
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
+    let compact: String = spaced.chars().filter(char::is_ascii_alphanumeric).collect();
 
     match spaced.as_str() {
         "finnhub" => Some(("Finnhub", true)),
@@ -701,46 +699,41 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         let rows: Vec<(&str, String)> = vec![
             (
                 "Market cap",
-                v.market_cap_usd.map(fmt_compact_usd).unwrap_or_default(),
+                v.market_cap_usd.map_or_default(fmt_compact_usd),
             ),
             (
                 "Enterprise value",
-                v.enterprise_value_usd
-                    .map(fmt_compact_usd)
-                    .unwrap_or_default(),
+                v.enterprise_value_usd.map_or_default(fmt_compact_usd),
             ),
             ("P/E", pe_row),
             (
                 "Forward P/E",
-                v.forward_pe.map(|x| fmt_f64(x, 1)).unwrap_or_default(),
+                v.forward_pe.map_or_default(|x| fmt_f64(x, 1)),
             ),
             ("Price / book", pb_row),
             ("EV / EBITDA", ev_row),
             (
                 "FCF yield",
                 v.fcf_yield_pct
-                    .map(|x| style_missing_or_zero(&fmt_pct(x), Some(x), theme))
-                    .unwrap_or_default(),
+                    .map_or_default(|x| style_missing_or_zero(&fmt_pct(x), Some(x), theme)),
             ),
             (
                 "Operating margin",
-                v.operating_margin_ttm_pct.map(fmt_pct).unwrap_or_default(),
+                v.operating_margin_ttm_pct.map_or_default(fmt_pct),
             ),
             (
                 "Net cash / cap",
-                v.net_cash_pct_mcap.map(fmt_pct).unwrap_or_default(),
+                v.net_cash_pct_mcap.map_or_default(fmt_pct),
             ),
             (
                 "Gross buyback",
                 v.gross_buyback_yield_pct
-                    .map(|x| style_missing_or_zero(&fmt_pct(x), Some(x), theme))
-                    .unwrap_or_default(),
+                    .map_or_default(|x| style_missing_or_zero(&fmt_pct(x), Some(x), theme)),
             ),
             (
                 "Share change YoY",
                 v.net_diluted_share_chg_yoy_pct
-                    .map(|x| fmt_opt_signed_pct(Some(x)))
-                    .unwrap_or_default(),
+                    .map_or_default(|x| fmt_opt_signed_pct(Some(x))),
             ),
         ];
         let mut missing: Vec<&str> = Vec::new();
@@ -1034,12 +1027,10 @@ fn append_earnings_section(
             "{} · {}",
             earnings
                 .beats_count
-                .map(|b| plural(b, "beat", "beats"))
-                .unwrap_or_else(|| MISSING.to_string()),
+                .map_or_else(|| MISSING.to_string(), |b| plural(b, "beat", "beats")),
             earnings
                 .misses_count
-                .map(|m| plural(m, "miss", "misses"))
-                .unwrap_or_else(|| MISSING.to_string()),
+                .map_or_else(|| MISSING.to_string(), |m| plural(m, "miss", "misses")),
         );
         kv_line(out, "  ", 20, "History", &history, theme);
     }
@@ -1327,7 +1318,7 @@ fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: 
 }
 
 /// Short (<=16 char) filing-diff item label so form + item stays within the
-/// 20-char kv_line label column and never loses its separator.
+/// 20-char `kv_line` label column and never loses its separator.
 fn diff_item_short_label(item_code: &str) -> &str {
     match item_code {
         "risk_factors" => "Risk factors",
@@ -1372,14 +1363,10 @@ fn append_market_quote(out: &mut String, q: &MarketQuoteStats, theme: &Theme) {
     );
     // `-$7.94 (-5.7%)`: the percent leg is parenthetical, so it joins with a
     // space instead of the `·` separator.
-    let usd_leg = q
-        .change_usd
-        .map(|v| fmt_opt_signed_usd(Some(v)))
-        .unwrap_or_default();
+    let usd_leg = q.change_usd.map_or_default(|v| fmt_opt_signed_usd(Some(v)));
     let pct_leg = q
         .change_pct
-        .map(|v| format!("({})", fmt_opt_signed_pct(Some(v))))
-        .unwrap_or_default();
+        .map_or_default(|v| format!("({})", fmt_opt_signed_pct(Some(v))));
     let change_plain = match (usd_leg.is_empty(), pct_leg.is_empty()) {
         (false, false) => format!("{usd_leg} {pct_leg}"),
         (false, true) => usd_leg,
@@ -1952,8 +1939,7 @@ pub(crate) fn render_markets(
         let end_str = m
             .end_date
             .as_deref()
-            .map(fmt_timestamp)
-            .unwrap_or_else(|| MISSING.to_string());
+            .map_or_else(|| MISSING.to_string(), fmt_timestamp);
 
         let row1 = format!(
             "{} {}  {}  {}  {}",
@@ -2097,8 +2083,7 @@ pub(crate) fn render_link(
         let updated = snapshot
             .as_of_utc
             .as_deref()
-            .map(fmt_timestamp)
-            .unwrap_or_else(|| MISSING.to_string());
+            .map_or_else(|| MISSING.to_string(), fmt_timestamp);
         kv_line(&mut out, "  ", 13, "Updated", &theme.muted(&updated), theme);
     } else {
         kv_line(
@@ -2155,8 +2140,7 @@ pub(crate) fn render_watch_added(record: &TickerRecord, theme: &Theme) -> String
         &record
             .cik
             .as_deref()
-            .map(str::to_string)
-            .unwrap_or_else(|| theme.warning("Not found yet")),
+            .map_or_else(|| theme.warning("Not found yet"), str::to_string),
         theme,
     );
     kv_line(
@@ -2167,8 +2151,7 @@ pub(crate) fn render_watch_added(record: &TickerRecord, theme: &Theme) -> String
         &record
             .wiki_slug
             .as_deref()
-            .map(str::to_string)
-            .unwrap_or_else(|| theme.warning("Not found yet")),
+            .map_or_else(|| theme.warning("Not found yet"), str::to_string),
         theme,
     );
     kv_line(
@@ -2671,13 +2654,11 @@ pub(crate) fn render_macro_with_options(
                 let market = fmt_cot_market_name(&c.market_name);
                 let net_str = c
                     .noncomm_net_contracts
-                    .map(|v| fmt_signed_f64_commas(v, 0))
-                    .unwrap_or_else(|| MISSING.to_string());
+                    .map_or_else(|| MISSING.to_string(), |v| fmt_signed_f64_commas(v, 0));
                 let oi_str = fmt_opt_signed_pct(c.noncomm_net_pct_oi);
                 let chg_str = c
                     .noncomm_net_4w_change_contracts
-                    .map(|v| fmt_signed_f64_commas(v, 0))
-                    .unwrap_or_else(|| MISSING.to_string());
+                    .map_or_else(|| MISSING.to_string(), |v| fmt_signed_f64_commas(v, 0));
                 let pctl_str = fmt_pctl_bar(c.percentile_52w);
 
                 let market_fit = visible_width(&market) <= market_w;
@@ -2722,17 +2703,14 @@ pub(crate) fn render_macro_with_options(
                     c.fast_money_net_pct_oi,
                     c.slow_money_net_pct_oi,
                 ) {
-                    let div_note = c
-                        .fast_vs_slow_divergence_pp
-                        .map(|d| {
-                            let note = format!("{d:+.1} pp");
-                            if d.abs() >= 25.0 {
-                                format!(" · {}", theme.warning(&note))
-                            } else {
-                                format!(" · {note}")
-                            }
-                        })
-                        .unwrap_or_default();
+                    let div_note = c.fast_vs_slow_divergence_pp.map_or_default(|d| {
+                        let note = format!("{d:+.1} pp");
+                        if d.abs() >= 25.0 {
+                            format!(" · {}", theme.warning(&note))
+                        } else {
+                            format!(" · {note}")
+                        }
+                    });
                     let split_text = format!(
                         "Split: {fast_lbl} {fast_pct:+.1}% OI vs. {slow_lbl} {slow_pct:+.1}% OI{div_note}"
                     );
@@ -3250,8 +3228,10 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
         let env_path = db_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.join(".env").display().to_string().replace('\\', "/"))
-            .unwrap_or_else(|| "~/.crowd-vs-cash/.env".to_string());
+            .map_or_else(
+                || "~/.crowd-vs-cash/.env".to_string(),
+                |p| p.join(".env").display().to_string().replace('\\', "/"),
+            );
         writeln!(out, "\n{}", theme.header("How to fix:")).unwrap();
         if !finnhub {
             writeln!(
@@ -3858,9 +3838,7 @@ fn style_flag(flag: &str, label: &str, theme: &Theme) -> String {
 }
 
 fn unavailable(reason: Option<&str>) -> String {
-    reason
-        .map(human_reason)
-        .unwrap_or_else(|| "Not available".to_string())
+    reason.map_or_else(|| "Not available".to_string(), human_reason)
 }
 
 fn human_reason(reason: &str) -> String {
@@ -3946,9 +3924,7 @@ fn json_f64(value: Option<&Value>) -> Option<f64> {
 }
 
 fn fmt_opt_f64(value: Option<f64>, decimals: usize) -> String {
-    value
-        .map(|v| fmt_f64(v, decimals))
-        .unwrap_or_else(|| MISSING.to_string())
+    value.map_or_else(|| MISSING.to_string(), |v| fmt_f64(v, decimals))
 }
 
 fn fmt_f64(value: f64, decimals: usize) -> String {
@@ -3961,7 +3937,7 @@ fn fmt_f64(value: f64, decimals: usize) -> String {
 }
 
 fn fmt_opt_i64(value: Option<i64>) -> String {
-    value.map(fmt_i64).unwrap_or_else(|| MISSING.to_string())
+    value.map_or_else(|| MISSING.to_string(), fmt_i64)
 }
 
 fn fmt_i64(value: i64) -> String {
@@ -3980,17 +3956,16 @@ fn fmt_i64(value: i64) -> String {
 fn fmt_opt_count_f64(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
-        .map(|v| fmt_i64(v.round() as i64))
-        .unwrap_or_else(|| MISSING.to_string())
+        .map_or_else(|| MISSING.to_string(), |v| fmt_i64(v.round() as i64))
 }
 
 fn fmt_opt_pct(value: Option<f64>) -> String {
-    value.map(fmt_pct).unwrap_or_else(|| MISSING.to_string())
+    value.map_or_else(|| MISSING.to_string(), fmt_pct)
 }
 
 fn fmt_pct(value: f64) -> String {
     if value.is_finite() {
-        format!("{:.1}%", value)
+        format!("{value:.1}%")
     } else {
         MISSING.to_string()
     }
@@ -3999,15 +3974,13 @@ fn fmt_pct(value: f64) -> String {
 fn fmt_opt_signed_pct(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
-        .map(|v| format!("{v:+.1}%"))
-        .unwrap_or_else(|| MISSING.to_string())
+        .map_or_else(|| MISSING.to_string(), |v| format!("{v:+.1}%"))
 }
 
 fn fmt_opt_pp(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
-        .map(|v| format!("{v:+.1} pp"))
-        .unwrap_or_else(|| MISSING.to_string())
+        .map_or_else(|| MISSING.to_string(), |v| format!("{v:+.1} pp"))
 }
 
 fn fmt_signed_i64(value: i64) -> String {
@@ -4086,12 +4059,11 @@ fn format_fred_change(series: &FredSeriesSummary) -> String {
 fn fmt_opt_probability(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
-        .map(|v| format!("{:.1}%", v * 100.0))
-        .unwrap_or_else(|| MISSING.to_string())
+        .map_or_else(|| MISSING.to_string(), |v| format!("{:.1}%", v * 100.0))
 }
 
 fn fmt_opt_pctl_short(value: Option<f64>) -> String {
-    value.map(fmt_pctl).unwrap_or_else(|| MISSING.to_string())
+    value.map_or_else(|| MISSING.to_string(), fmt_pctl)
 }
 
 fn fmt_pctl_bar(value: Option<f64>) -> String {
@@ -4128,7 +4100,7 @@ fn fmt_pctl(value: f64) -> String {
 }
 
 fn fmt_opt_ratio(value: Option<f64>) -> String {
-    value.map(fmt_ratio).unwrap_or_else(|| MISSING.to_string())
+    value.map_or_else(|| MISSING.to_string(), fmt_ratio)
 }
 
 fn fmt_ratio(value: f64) -> String {
@@ -4140,35 +4112,33 @@ fn fmt_ratio(value: f64) -> String {
 }
 
 fn fmt_opt_usd(value: Option<f64>) -> String {
-    value
-        .filter(|v| v.is_finite())
-        .map(|v| {
+    value.filter(|v| v.is_finite()).map_or_else(
+        || MISSING.to_string(),
+        |v| {
             if v < 0.0 {
                 format!("-${:.2}", v.abs())
             } else {
                 format!("${v:.2}")
             }
-        })
-        .unwrap_or_else(|| MISSING.to_string())
+        },
+    )
 }
 
 fn fmt_opt_signed_usd(value: Option<f64>) -> String {
-    value
-        .filter(|v| v.is_finite())
-        .map(|v| {
+    value.filter(|v| v.is_finite()).map_or_else(
+        || MISSING.to_string(),
+        |v| {
             if v < 0.0 {
                 format!("-${:.2}", v.abs())
             } else {
                 format!("+${v:.2}")
             }
-        })
-        .unwrap_or_else(|| MISSING.to_string())
+        },
+    )
 }
 
 fn fmt_opt_compact_usd(value: Option<f64>) -> String {
-    value
-        .map(fmt_compact_usd)
-        .unwrap_or_else(|| MISSING.to_string())
+    value.map_or_else(|| MISSING.to_string(), fmt_compact_usd)
 }
 
 fn fmt_compact_usd(value: f64) -> String {
@@ -4191,10 +4161,10 @@ fn fmt_compact_usd(value: f64) -> String {
 }
 
 fn fmt_opt_signed_contracts(value: Option<f64>) -> String {
-    value
-        .filter(|v| v.is_finite())
-        .map(|v| format!("{} contracts", fmt_signed_i64(v.round() as i64)))
-        .unwrap_or_else(|| MISSING.to_string())
+    value.filter(|v| v.is_finite()).map_or_else(
+        || MISSING.to_string(),
+        |v| format!("{} contracts", fmt_signed_i64(v.round() as i64)),
+    )
 }
 
 pub(crate) fn fmt_timestamp(raw: &str) -> String {
@@ -4211,9 +4181,10 @@ pub(crate) fn fmt_timestamp(raw: &str) -> String {
 }
 
 fn fmt_unix_timestamp(timestamp: i64) -> String {
-    DateTime::<Utc>::from_timestamp(timestamp, 0)
-        .map(|v| v.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| MISSING.to_string())
+    DateTime::<Utc>::from_timestamp(timestamp, 0).map_or_else(
+        || MISSING.to_string(),
+        |v| v.format("%Y-%m-%d %H:%M UTC").to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -5933,7 +5904,10 @@ mod tests {
                 visible_width(line)
             );
         }
-        let debug_lines: Vec<String> = colored.lines().map(|l| l.to_string()).collect();
+        let debug_lines: Vec<String> = colored
+            .lines()
+            .map(std::string::ToString::to_string)
+            .collect();
         let cot_widths: Vec<usize> = colored
             .lines()
             .filter(|l| l.contains("Code") || l.contains("13874A") || l.contains("042601"))
@@ -5978,8 +5952,7 @@ mod tests {
         assert_eq!(wiki_lines.len(), 1);
         assert!(
             wiki_lines[0].contains("A_Very_Long_Wikipedia_Article_Slug"),
-            "slug wrapped prematurely due to ANSI bytes: {:?}",
-            wl
+            "slug wrapped prematurely due to ANSI bytes: {wl:?}"
         );
 
         let fred_series = vec![

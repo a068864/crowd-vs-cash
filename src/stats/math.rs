@@ -1,6 +1,7 @@
 use chrono::NaiveDate;
 
 /// Computes empirical median of a non-empty slice of finite f64 values.
+#[must_use]
 pub fn median(values: &[f64]) -> Option<f64> {
     let mut clean: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
     if clean.is_empty() {
@@ -17,6 +18,7 @@ pub fn median(values: &[f64]) -> Option<f64> {
 
 /// Computes empirical percentile rank (`0.0..=100.0`) of `target` within `series`
 /// using the mid-rank formula: `(count_less + 0.5 * count_equal) / n * 100`.
+#[must_use]
 pub fn empirical_percentile(series: &[f64], target: f64) -> Option<f64> {
     let clean: Vec<f64> = series.iter().copied().filter(|v| v.is_finite()).collect();
     if clean.is_empty() || !target.is_finite() {
@@ -36,6 +38,7 @@ pub fn empirical_percentile(series: &[f64], target: f64) -> Option<f64> {
     Some(round2(rank.clamp(0.0, 100.0)))
 }
 
+#[must_use]
 pub fn mean(values: &[f64]) -> Option<f64> {
     let clean: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
     if clean.is_empty() {
@@ -45,6 +48,7 @@ pub fn mean(values: &[f64]) -> Option<f64> {
 }
 
 /// Rolling means over dated observations, rejecting duplicate, invalid, or overly distant dates.
+#[must_use]
 pub fn rolling_dated_means(values: &[(&str, f64)], window: usize, max_gap_days: i64) -> Vec<f64> {
     if window == 0 || values.len() < window {
         return Vec::new();
@@ -125,21 +129,25 @@ pub fn bisect_monotone(f: impl Fn(f64) -> f64, lo: f64, hi: f64) -> Option<f64> 
     }
 }
 
+#[must_use]
 pub fn round1(v: f64) -> f64 {
     let r = (v * 10.0).round() / 10.0;
     if r == 0.0 { 0.0 } else { r }
 }
 
+#[must_use]
 pub fn round2(v: f64) -> f64 {
     let r = (v * 100.0).round() / 100.0;
     if r == 0.0 { 0.0 } else { r }
 }
 
+#[must_use]
 pub fn round4(v: f64) -> f64 {
     let r = (v * 10000.0).round() / 10000.0;
     if r == 0.0 { 0.0 } else { r }
 }
 
+#[must_use]
 pub fn log_mad_z(series: &[f64], value: f64) -> Option<f64> {
     // ln(1 + x) is undefined for x <= -1: reject corrupt inputs up front
     // instead of leaking NaN or silently shrinking the median basis.

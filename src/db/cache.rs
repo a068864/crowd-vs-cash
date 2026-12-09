@@ -50,14 +50,14 @@ impl Db {
         let expires_at = now + ttl_secs;
         self.with_conn(move |conn| {
             conn.execute(
-                r#"
+                r"
                 INSERT INTO raw_http_cache (cache_key, body_text, fetched_at, expires_at)
                 VALUES (?1, ?2, ?3, ?4)
                 ON CONFLICT(cache_key) DO UPDATE SET
                     body_text = excluded.body_text,
                     fetched_at = excluded.fetched_at,
                     expires_at = excluded.expires_at
-                "#,
+                ",
                 params![key, body_text, now, expires_at],
             )?;
             Ok(())
@@ -104,12 +104,12 @@ impl Db {
         let period_key = period_key.to_string();
         self.with_conn(move |conn| {
             conn.execute(
-                r#"
+                r"
                 INSERT INTO api_quota_ledger (source, period_key, call_count)
                 VALUES (?1, ?2, ?3)
                 ON CONFLICT(source, period_key) DO UPDATE SET
                     call_count = api_quota_ledger.call_count + ?3
-                "#,
+                ",
                 params![source, period_key, delta],
             )?;
             let count: i64 = conn.query_row(

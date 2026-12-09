@@ -322,10 +322,10 @@ impl CvcService {
                 .unwrap_or_default();
 
             if raw_headlines.is_empty() && fetch_news_if_empty {
-                let gnews_q = if !company_name.eq_ignore_ascii_case(symbol) {
-                    format!("{company_name} {symbol}")
-                } else {
+                let gnews_q = if company_name.eq_ignore_ascii_case(symbol) {
                     format!("{symbol} stock")
+                } else {
+                    format!("{company_name} {symbol}")
                 };
                 if let Ok(items) = social::fetch_google_news_rss(
                     &self.clients,
@@ -474,7 +474,7 @@ impl CvcService {
                 if min_volume_usd <= 0.0 {
                     return true;
                 }
-                c.volume_usd.map(|v| v >= min_volume_usd).unwrap_or(false)
+                c.volume_usd.is_some_and(|v| v >= min_volume_usd)
             })
             .collect();
 
@@ -766,6 +766,7 @@ fn validate_contract_id(raw: &str) -> Result<&str> {
 }
 
 /// Filters out low-volume or overly distant novelty contracts for the macro dashboard.
+#[must_use]
 pub fn filter_macro_market_candidates(
     items: Vec<PredictionMarketCandidate>,
     now_ts: i64,
@@ -777,6 +778,7 @@ pub fn filter_macro_market_candidates(
 }
 
 /// Ranks candidates by lifetime volume, keeping at most one contract per event.
+#[must_use]
 pub fn rank_and_dedupe_candidates(
     items: Vec<(u8, PredictionMarketCandidate)>,
     limit: usize,
@@ -784,6 +786,7 @@ pub fn rank_and_dedupe_candidates(
     rank_and_dedupe_candidates_by(items, limit, "volume", 1)
 }
 
+#[must_use]
 pub fn rank_and_dedupe_candidates_by(
     mut items: Vec<(u8, PredictionMarketCandidate)>,
     limit: usize,
@@ -844,8 +847,10 @@ fn candidate_event_key(candidate: &PredictionMarketCandidate) -> String {
         .as_deref()
         .map(str::trim)
         .filter(|url| !url.is_empty())
-        .map(|url| url.trim_end_matches('/').to_lowercase())
-        .unwrap_or_else(|| format!("{}:{}", candidate.venue, candidate.external_id))
+        .map_or_else(
+            || format!("{}:{}", candidate.venue, candidate.external_id),
+            |url| url.trim_end_matches('/').to_lowercase(),
+        )
 }
 
 fn close_timestamp(candidate: &PredictionMarketCandidate) -> Option<i64> {
@@ -894,10 +899,10 @@ fn market_matches_filters(
         return false;
     }
     if let Some(maximum) = options.max_days
-        && !candidate
+        && candidate
             .signals
             .days_to_close
-            .is_some_and(|days| days <= maximum)
+            .is_none_or(|days| days > maximum)
     {
         return false;
     }

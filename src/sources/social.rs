@@ -229,14 +229,17 @@ pub async fn fetch_seeking_alpha_market_news_rss(
     Ok(items)
 }
 
+#[must_use]
 pub fn parse_google_news_rss(xml: &str, symbol: &str, limit: usize) -> Vec<TextEvidenceRecord> {
     parse_rss_feed(xml, symbol, "google_news", "gnews", limit)
 }
 
+#[must_use]
 pub fn parse_seeking_alpha_rss(xml: &str, symbol: &str, limit: usize) -> Vec<TextEvidenceRecord> {
     parse_rss_feed(xml, symbol, "seeking_alpha", "sa_rss", limit)
 }
 
+#[must_use]
 pub fn parse_rss_feed(
     xml: &str,
     symbol: &str,

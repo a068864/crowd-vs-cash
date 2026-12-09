@@ -143,12 +143,13 @@ impl CvcError {
 
 /// Renders actionable CLI text without changing the machine-facing `Display` messages used by MCP.
 pub fn render_cli_error(error: &anyhow::Error) -> String {
-    error.downcast_ref::<CvcError>().map(CvcError::cli_message).unwrap_or_else(|| {
+    error.downcast_ref::<CvcError>().map_or_else(|| {
         "The command could not be completed.\n\nHow to fix:\n  Retry the command. If the problem continues, run with CVC_LOG=debug for technical details.".to_string()
-    })
+    }, CvcError::cli_message)
 }
 
 /// Short, actionable wording for non-fatal source warnings in human output.
+#[must_use]
 pub fn format_source_warning(source: &str, message: &str) -> String {
     let label = source_label(source);
     let message = sanitize_error_message(message);
@@ -196,6 +197,7 @@ pub fn format_source_warning(source: &str, message: &str) -> String {
 }
 
 /// True when a source-error message indicates the local database/file could not be written.
+#[must_use]
 pub fn is_storage_error(message: &str) -> bool {
     let trimmed = message.trim_start();
     if source_http_status(trimmed).is_some() {

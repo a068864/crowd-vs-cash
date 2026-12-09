@@ -29,6 +29,7 @@ pub struct EmpiricalFlagInputs<'a> {
 
 /// Unified entry point for emitting purely factual, sample-guarded empirical flags across
 /// all attention, positioning, prediction-market, consensus, and valuation dimensions.
+#[must_use]
 pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String> {
     let mut flags = Vec::new();
 
@@ -137,7 +138,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
     {
         // Require a minimum mention floor (>=5) on percentile triggers so a single mention
         // after 29 zero-mention days cannot fire a false retail chatter spike.
-        let pctl_spike = chatter.percentile_90d.map(|p| p >= 90.0).unwrap_or(false)
+        let pctl_spike = chatter.percentile_90d.is_some_and(|p| p >= 90.0)
             && chatter.mentions_24h.unwrap_or(0) >= 5; // zero-fill: no data -> no spike flag
         let rank_surge = match (chatter.rank, chatter.mentions_24h, chatter.mentions_24h_ago) {
             (Some(r), Some(m), Some(prev)) => r <= 25 && m >= (prev.max(10) * 2),
@@ -185,11 +186,11 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         if let Some(rev) = inputs.eps_revisions
             && rev.status == MetricStatus::Ok
         {
-            let rising = rev.rev_30d_pct.map(|r| r >= 2.0).unwrap_or(false);
+            let rising = rev.rev_30d_pct.is_some_and(|r| r >= 2.0);
             // Do not fire falling-estimate flags when 30d revisions have actively turned positive.
             let falling = !rising
-                && (rev.rev_30d_pct.map(|r| r <= -3.0).unwrap_or(false)
-                    || rev.rev_90d_pct.map(|r| r <= -5.0).unwrap_or(false));
+                && (rev.rev_30d_pct.is_some_and(|r| r <= -3.0)
+                    || rev.rev_90d_pct.is_some_and(|r| r <= -5.0));
             if cheap_multiple && rising {
                 flags.push("valuation_dislocation_positive_revisions".to_string());
             } else if cheap_multiple && falling {
@@ -220,8 +221,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         }
         if let MetricValue::Computed { value: ref v, .. } = f.piotroski
             && v.score <= 3
-            && (v.available_components == 9
-                || v.score + (9 - v.available_components) <= 3)
+            && (v.available_components == 9 || v.score + (9 - v.available_components) <= 3)
         {
             flags.push("piotroski_weak".to_string());
         }
@@ -544,8 +544,8 @@ pub fn evaluate_macro_regime_synthesis(
         };
         divergence_flags.push(format!(
             "Equities vs. commodities: crowded equity longs ({equity_detail}) vs. washed-out cyclicals (Copper {} / WTI {})",
-            copper_pctl.map(fmt_ordinal).unwrap_or_else(|| "n/a".into()),
-            wti_pctl.map(fmt_ordinal).unwrap_or_else(|| "n/a".into()),
+            copper_pctl.map_or_else(|| "n/a".into(), fmt_ordinal),
+            wti_pctl.map_or_else(|| "n/a".into(), fmt_ordinal),
         ));
     }
 
@@ -587,7 +587,12 @@ pub fn evaluate_macro_regime_synthesis(
 
     // Build concise 3-5 line banner.
     let mut banner_lines = Vec::new();
-    if !extreme_flags.is_empty() {
+    if extreme_flags.is_empty() {
+        banner_lines.push(
+            "Extremes: No FRED indicators or CFTC contracts at <=10th or >=90th 52w percentile."
+                .to_string(),
+        );
+    } else {
         let preview = extreme_flags
             .iter()
             .take(3)
@@ -601,21 +606,16 @@ pub fn evaluate_macro_regime_synthesis(
             String::new()
         };
         banner_lines.push(format!("Extremes: {preview}{suffix}"));
-    } else {
-        banner_lines.push(
-            "Extremes: No FRED indicators or CFTC contracts at <=10th or >=90th 52w percentile."
-                .to_string(),
-        );
     }
 
-    if !divergence_flags.is_empty() {
-        for div in divergence_flags.iter().take(2) {
-            banner_lines.push(format!("Divergence: {div}"));
-        }
-    } else {
+    if divergence_flags.is_empty() {
         banner_lines.push(
             "Divergences: No major cross-source Crowd-vs-Cash divergences triggered.".to_string(),
         );
+    } else {
+        for div in divergence_flags.iter().take(2) {
+            banner_lines.push(format!("Divergence: {div}"));
+        }
     }
 
     if !curve_states.is_empty() {
@@ -626,8 +626,7 @@ pub fn evaluate_macro_regime_synthesis(
                 let chg = c
                     .change_4w_pp
                     // zero-fill: absent 4w change renders without the suffix
-                    .map(|v| format!(" · 4w {} pp", fmt_signed_f64(v, 2)))
-                    .unwrap_or_default();
+                    .map_or_default(|v| format!(" · 4w {} pp", fmt_signed_f64(v, 2)));
                 format!(
                     "{} {:+.2}%{chg} ({}){inv}",
                     c.curve, c.latest_spread_pct, c.regime_label

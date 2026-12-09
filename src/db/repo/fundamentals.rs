@@ -20,7 +20,7 @@ impl Db {
             let tx = conn.transaction()?;
             {
                 let mut stmt = tx.prepare(
-                    r#"
+                    r"
                     INSERT INTO sec_xbrl_quarters
                         (symbol, period_end, fiscal_period, form, revenue_usd, eps_diluted,
                          operating_income_usd, da_usd, net_income_usd, ocf_usd, capex_usd, buybacks_usd,
@@ -73,7 +73,7 @@ impl Db {
                         currency = COALESCE(excluded.currency, sec_xbrl_quarters.currency),
                         filed_date = COALESCE(excluded.filed_date, sec_xbrl_quarters.filed_date),
                         updated_at = excluded.updated_at
-                    "#,
+                    ",
                 )?;
                 for row in &rows {
                     stmt.execute(params![
@@ -135,7 +135,7 @@ impl Db {
         let symbol = symbol.to_string();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT symbol, period_end, fiscal_period, form, revenue_usd, eps_diluted,
                        operating_income_usd, da_usd, net_income_usd, ocf_usd, capex_usd, buybacks_usd,
                        cash_st_inv_usd, total_debt_usd, equity_usd, diluted_shares,
@@ -151,7 +151,7 @@ impl Db {
                 WHERE symbol = ?1
                 ORDER BY period_end DESC, fiscal_period DESC
                 LIMIT ?2
-                "#,
+                ",
             )?;
             let rows = stmt
                 .query_map(params![symbol, limit], |r| {
@@ -209,7 +209,7 @@ impl Db {
         let rec = rec.clone();
         self.with_conn(move |conn| {
             conn.execute(
-                r#"
+                r"
                 INSERT INTO company_valuation_cache
                     (symbol, source, currency, finnhub_industry, market_cap_usd, shares_outstanding,
                      pe_ttm, forward_pe, pb_annual, equity_p_fcf_ttm, ev_to_ebitda_ttm,
@@ -231,7 +231,7 @@ impl Db {
                     week_52_low = COALESCE(excluded.week_52_low, company_valuation_cache.week_52_low),
                     series_json = COALESCE(excluded.series_json, company_valuation_cache.series_json),
                     updated_at = excluded.updated_at
-                "#,
+                ",
                 params![
                     rec.symbol,
                     rec.source,
@@ -263,13 +263,13 @@ impl Db {
         let symbol = symbol.to_string();
         self.with_conn(move |conn| {
             conn.query_row(
-                r#"
+                r"
                 SELECT symbol, source, currency, finnhub_industry, market_cap_usd, shares_outstanding,
                        pe_ttm, forward_pe, pb_annual, equity_p_fcf_ttm, ev_to_ebitda_ttm,
                        operating_margin_ttm_pct, week_52_high, week_52_low, series_json, updated_at
                 FROM company_valuation_cache
                 WHERE symbol = ?1
-                "#,
+                ",
                 params![symbol],
                 |r| {
                     Ok(CompanyValuationRecord {
@@ -309,14 +309,14 @@ impl Db {
             let tx = conn.transaction()?;
             {
                 let mut stmt = tx.prepare(
-                    r#"
+                    r"
                     INSERT INTO eps_estimate_snapshots
                         (symbol, target_period, captured_date, eps_estimate, revenue_est)
                     VALUES (?1, ?2, ?3, ?4, ?5)
                     ON CONFLICT(symbol, target_period, captured_date) DO UPDATE SET
                         eps_estimate = excluded.eps_estimate,
                         revenue_est = COALESCE(excluded.revenue_est, eps_estimate_snapshots.revenue_est)
-                    "#,
+                    ",
                 )?;
                 for row in &rows {
                     stmt.execute(params![
@@ -343,12 +343,12 @@ impl Db {
         let target_period = target_period.to_string();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT symbol, target_period, captured_date, eps_estimate, revenue_est
                 FROM eps_estimate_snapshots
                 WHERE symbol = ?1 AND target_period = ?2
                 ORDER BY captured_date ASC
-                "#,
+                ",
             )?;
             let rows = stmt
                 .query_map(params![symbol, target_period], |r| {
@@ -390,7 +390,7 @@ impl Db {
             let tx = conn.transaction()?;
             {
                 let mut stmt = tx.prepare(
-                    r#"
+                    r"
                     INSERT INTO analyst_recommendations
                         (symbol, period, strong_buy, buy, hold, sell, strong_sell, updated_at)
                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -401,7 +401,7 @@ impl Db {
                         sell = excluded.sell,
                         strong_sell = excluded.strong_sell,
                         updated_at = excluded.updated_at
-                    "#,
+                    ",
                 )?;
                 for row in &rows {
                     stmt.execute(params![
@@ -430,13 +430,13 @@ impl Db {
         let symbol = symbol.to_string();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT symbol, period, strong_buy, buy, hold, sell, strong_sell, updated_at
                 FROM analyst_recommendations
                 WHERE symbol = ?1
                 ORDER BY period DESC
                 LIMIT ?2
-                "#,
+                ",
             )?;
             let rows = stmt
                 .query_map(params![symbol, limit], |r| {
@@ -495,13 +495,13 @@ impl Db {
         let symbol = symbol.to_string();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT symbol, period, record_type, quarter, year, actual_eps, estimate_eps,
                        surprise, surprise_pct, revenue_estimate, revenue_actual, hour, updated_at
                 FROM earnings_records
                 WHERE symbol = ?1
                 ORDER BY period DESC
-                "#,
+                ",
             )?;
             let rows = stmt
                 .query_map(params![symbol], |r| {
@@ -531,7 +531,7 @@ impl Db {
         let q = q.clone();
         self.with_conn(move |conn| {
             conn.execute(
-                r#"
+                r"
                 INSERT INTO market_quotes
                     (symbol, source, price, change, change_pct, high, low, open, prev_close, quote_ts, updated_at)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -546,7 +546,7 @@ impl Db {
                     prev_close = excluded.prev_close,
                     quote_ts = excluded.quote_ts,
                     updated_at = excluded.updated_at
-                "#,
+                ",
                 params![
                     q.symbol,
                     q.source,
@@ -570,11 +570,11 @@ impl Db {
         let symbol = symbol.to_string();
         self.with_conn(move |conn| {
             conn.query_row(
-                r#"
+                r"
                 SELECT symbol, source, price, change, change_pct, high, low, open, prev_close, quote_ts, updated_at
                 FROM market_quotes
                 WHERE symbol = ?1
-                "#,
+                ",
                 params![symbol],
                 |r| {
                     Ok(MarketQuoteRecord {
@@ -603,7 +603,7 @@ fn upsert_earnings_records_tx(
     rows: &[EarningsRecord],
 ) -> rusqlite::Result<()> {
     let mut stmt = tx.prepare(
-        r#"
+        r"
         INSERT INTO earnings_records
             (symbol, period, record_type, quarter, year, actual_eps, estimate_eps, surprise, surprise_pct, revenue_estimate, revenue_actual, hour, updated_at)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
@@ -618,7 +618,7 @@ fn upsert_earnings_records_tx(
             revenue_actual = COALESCE(excluded.revenue_actual, earnings_records.revenue_actual),
             hour = COALESCE(excluded.hour, earnings_records.hour),
             updated_at = excluded.updated_at
-        "#,
+        ",
     )?;
     for row in rows {
         stmt.execute(params![

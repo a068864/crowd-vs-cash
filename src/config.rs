@@ -63,8 +63,7 @@ impl AppConfig {
     pub fn load() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let data_dir = env::var("CVC_DATA_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| home.join(DEFAULT_DATA_DIR_NAME));
+            .map_or_else(|_| home.join(DEFAULT_DATA_DIR_NAME), PathBuf::from);
 
         // Load trusted ~/.crowd-vs-cash/.env only (do not load untrusted CWD .env)
         let global_env = data_dir.join(".env");
@@ -75,8 +74,7 @@ impl AppConfig {
         }
 
         let db_path = env::var("CVC_DB_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| data_dir.join(DEFAULT_DB_FILENAME));
+            .map_or_else(|_| data_dir.join(DEFAULT_DB_FILENAME), PathBuf::from);
 
         let sec_env = non_empty_env("SEC_USER_AGENT");
         let wiki_env = non_empty_env("WIKI_USER_AGENT");
@@ -99,6 +97,7 @@ impl AppConfig {
         }
     }
 
+    #[must_use]
     pub fn active_optional_sources(&self) -> Vec<&'static str> {
         let mut v = Vec::new();
         if self.finnhub_api_key.is_some() {
@@ -110,14 +109,17 @@ impl AppConfig {
         v
     }
 
+    #[must_use]
     pub fn rss_news_sources(&self) -> &'static [&'static str] {
         RSS_NEWS_SOURCES
     }
 
+    #[must_use]
     pub fn all_news_sources(&self) -> &'static [&'static str] {
         ALL_NEWS_SOURCES
     }
 
+    #[must_use]
     pub fn macro_news_sources(&self) -> &'static [&'static str] {
         MACRO_NEWS_SOURCES
     }
@@ -146,7 +148,7 @@ mod tests {
     #[test]
     fn default_config_is_isolated_from_host_environment() {
         let config = AppConfig::default();
-        assert!(config.active_optional_sources().is_empty());
+        assert_eq!(config.active_optional_sources(), [] as [&str; 0]);
         assert!(!config.has_custom_sec_ua);
         assert!(!config.has_custom_wiki_ua);
     }

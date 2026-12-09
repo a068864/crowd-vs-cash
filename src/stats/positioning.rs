@@ -405,6 +405,7 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
 }
 
 /// Counts non-overlapping 14-calendar-day clusters involving `>= 2` distinct insiders.
+#[must_use]
 pub fn count_14d_clusters(txs: &[&InsiderTxRecord]) -> usize {
     let mut dated: Vec<(i32, String)> = txs
         .iter()
@@ -647,13 +648,14 @@ pub fn compute_insider_stats(
     let net_30d_window_end = latest_trade_date.map(|d| d.format("%Y-%m-%d").to_string());
     let net_30d_usd = if has_cik {
         let net = latest_trade_date
-            .map(|latest| {
+            // zero-fill: reachable only when no P/S trade parses a date; the
+            // window filter above then sums an empty set
+            .map_or(0.0, |latest| {
                 let start = latest - chrono::Duration::days(29);
                 txs.iter()
                     .filter(|tx| {
                         NaiveDate::parse_from_str(&tx.trade_date, "%Y-%m-%d")
-                            .ok()
-                            .is_some_and(|date| date >= start && date <= latest)
+                            .is_ok_and(|date| date >= start && date <= latest)
                     })
                     .map(|tx| match tx.tx_code.as_str() {
                         "P" => tx.usd_value,
@@ -661,10 +663,7 @@ pub fn compute_insider_stats(
                         _ => 0.0,
                     })
                     .sum::<f64>()
-            })
-            // zero-fill: reachable only when no P/S trade parses a date; the
-            // window filter above then sums an empty set
-            .unwrap_or(0.0);
+            });
         Some(round2(net))
     } else {
         None

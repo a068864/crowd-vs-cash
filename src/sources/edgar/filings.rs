@@ -78,8 +78,7 @@ pub(super) fn extract_material_filings_from_entries(
         let published_at = NaiveDate::parse_from_str(filing_date, "%Y-%m-%d")
             .ok()
             .and_then(|d| d.and_hms_opt(16, 0, 0))
-            .map(|dt| dt.and_utc().timestamp())
-            .unwrap_or_else(|| Utc::now().timestamp());
+            .map_or_else(|| Utc::now().timestamp(), |dt| dt.and_utc().timestamp());
 
         out.push(TextEvidenceRecord {
             id: evidence_id("sec_filing", acc),
@@ -93,6 +92,7 @@ pub(super) fn extract_material_filings_from_entries(
     out
 }
 
+#[must_use]
 pub fn is_priority_8k_item(code: &str) -> bool {
     matches!(
         code.trim(),
@@ -123,6 +123,7 @@ pub(super) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
 
 /// Strips `<head>`, `<title>`, `<script>`, `<style>`, `<ix:header>`, and `<ix:hidden>` blocks,
 /// converts block HTML tags to newlines, decodes entities, and returns clean plain text paragraphs.
+#[must_use]
 pub fn html_to_clean_lines(html: &str) -> Vec<String> {
     let mut cleaned = strip_html_blocks(
         html,
@@ -207,6 +208,7 @@ fn is_8k_boilerplate(line: &str) -> bool {
 }
 
 /// Deterministically extracts a concise 1-line summary for target 8-K item codes from primary 8-K HTML.
+#[must_use]
 pub fn extract_8k_one_line_summary(html: &str, item_codes: &[String]) -> Option<String> {
     let lines = html_to_clean_lines(html);
     if lines.is_empty() {
@@ -258,6 +260,7 @@ pub fn extract_8k_one_line_summary(html: &str, item_codes: &[String]) -> Option<
 }
 
 /// Finds a relative `.htm` / `.html` Exhibit 99.1 href inside an 8-K HTML document.
+#[must_use]
 pub fn find_exhibit_99_1_href(html: &str) -> Option<String> {
     let low = html.to_ascii_lowercase();
     let mut pos = 0usize;
@@ -296,6 +299,7 @@ pub fn find_exhibit_99_1_href(html: &str) -> Option<String> {
 }
 
 /// Extracts the leading substantive press-release headline from an Exhibit 99.1 HTML slice.
+#[must_use]
 pub fn extract_exhibit_99_1_headline(html_slice: &str) -> Option<String> {
     let lines = html_to_clean_lines(html_slice);
     for line in lines.iter().take(25) {

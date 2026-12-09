@@ -10,6 +10,7 @@ pub const DASH: &str = "—";
 
 /// Joins only the present parts with ` · `, dropping absent legs entirely so
 /// output never contains dangling `· —` or `· Not reported` tokens.
+#[must_use]
 pub fn join_present(parts: &[Option<String>]) -> String {
     parts
         .iter()
@@ -21,6 +22,7 @@ pub fn join_present(parts: &[Option<String>]) -> String {
 }
 
 /// `1 company` / `3 companies` — never a hardcoded plural on a count.
+#[must_use]
 pub fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
@@ -30,6 +32,7 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// Capitalizes the first letter of a note/reason fragment.
+#[must_use]
 pub fn capitalize_first(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -39,6 +42,7 @@ pub fn capitalize_first(text: &str) -> String {
 }
 
 /// Formal filing-type names — raw slugs never reach stdout.
+#[must_use]
 pub fn fmt_filing_type(event: &str) -> String {
     match event {
         "form4" | "form_4" => "SEC Form 4".to_string(),
@@ -52,6 +56,7 @@ pub fn fmt_filing_type(event: &str) -> String {
 
 /// Human-readable prediction-market reference: venue name plus a shortened
 /// contract id (full ids are 40+ characters of screen noise).
+#[must_use]
 pub fn fmt_market_ref(raw: &str) -> String {
     let (venue, id) = match raw.split_once(':') {
         Some((venue, rest)) => (venue, rest),
@@ -79,12 +84,12 @@ pub fn truncate_words(text: &str, max_chars: usize) -> String {
     let head: String = text.chars().take(max_chars.saturating_sub(1)).collect();
     let cut = head
         .rfind(char::is_whitespace)
-        .map(|idx| head[..idx].trim_end())
-        .unwrap_or(head.as_str());
+        .map_or(head.as_str(), |idx| head[..idx].trim_end());
     format!("{cut}…")
 }
 
 /// Display-shortened identifier: `…` plus the last 6 characters.
+#[must_use]
 pub fn id_tail(id: &str) -> String {
     let chars: Vec<char> = id.chars().collect();
     let start = chars.len().saturating_sub(6);
@@ -93,6 +98,7 @@ pub fn id_tail(id: &str) -> String {
 
 /// Signed number with zero sign-normalization: `fmt_signed_f64(0.004, 2)` is
 /// `"0.00"`, never `"+0.00"` or `"-0.00"`.
+#[must_use]
 pub fn fmt_signed_f64(value: f64, decimals: usize) -> String {
     let scale = 10f64.powi(decimals as i32);
     let rounded = (value * scale).round() / scale;
@@ -105,6 +111,7 @@ pub fn fmt_signed_f64(value: f64, decimals: usize) -> String {
 
 /// Strips upstream Markdown markers and noisy venue outcome suffixes from
 /// prediction-market titles at render time; `--json` keeps raw titles.
+#[must_use]
 pub fn sanitize_market_title(title: &str) -> String {
     let mut text = title.replace("**", "").trim().to_string();
     while let Some(open) = text.rfind('(').filter(|_| text.ends_with(')')) {
@@ -123,6 +130,7 @@ pub fn sanitize_market_title(title: &str) -> String {
 
 /// Cleans raw CFTC contract market labels for display; raw names stay in
 /// `--json` and the COT `Code` column keeps the raw contract code.
+#[must_use]
 pub fn fmt_cot_market_name(raw: &str) -> String {
     match raw {
         "E-MINI S&P 500" => "E-Mini S&P 500".to_string(),
@@ -136,6 +144,7 @@ pub fn fmt_cot_market_name(raw: &str) -> String {
 /// Human market reference resolved against linked/cached market titles
 /// (keys are the raw `venue:external_id` metric keys). Falls back to the
 /// shortened-id form when the title is unknown.
+#[must_use]
 pub fn fmt_market_ref_resolved(raw: &str, titles: &BTreeMap<String, String>) -> String {
     match titles.get(raw) {
         Some(title) if !title.trim().is_empty() => title.trim().to_string(),

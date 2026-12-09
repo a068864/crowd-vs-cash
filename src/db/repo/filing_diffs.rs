@@ -15,7 +15,7 @@ impl Db {
             let tx = conn.transaction()?;
             {
                 let mut stmt = tx.prepare(
-                    r#"
+                    r"
                     INSERT INTO edgar_filing_text_diffs (
                         symbol, form, period_key, item_code, accession_no, prev_accession,
                         filing_date, added_paragraphs, removed_paragraphs, jaccard_churn,
@@ -34,7 +34,7 @@ impl Db {
                         extraction_confidence = excluded.extraction_confidence,
                         provenance_json = excluded.provenance_json,
                         updated_at = excluded.updated_at
-                    "#,
+                    ",
                 )?;
                 for r in &rows {
                     stmt.execute(params![
@@ -72,7 +72,7 @@ impl Db {
         let limit = limit as i64;
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                r#"
+                r"
                 SELECT symbol, form, period_key, item_code, accession_no, prev_accession,
                        filing_date, added_paragraphs, removed_paragraphs, jaccard_churn,
                        risk_keywords, excerpt, extraction_confidence, provenance_json, updated_at
@@ -80,7 +80,7 @@ impl Db {
                 WHERE symbol = ?1
                 ORDER BY filing_date DESC, form ASC, item_code ASC
                 LIMIT ?2
-                "#,
+                ",
             )?;
             let rows = stmt
                 .query_map(params![symbol, limit], |row| {

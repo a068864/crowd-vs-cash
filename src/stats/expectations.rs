@@ -25,6 +25,7 @@ pub enum TerminalValue {
 }
 
 impl TerminalValue {
+    #[must_use]
     pub fn as_label(&self) -> String {
         match self {
             TerminalValue::ExitMultiple(m) => format!("exit_{m}x"),
@@ -35,6 +36,7 @@ impl TerminalValue {
 
 /// Forward DCF present value of `years` of FCF growing at `fcf_cagr` from
 /// `base_fcf_usd`, discounted at `hurdle_rate`, plus the discounted terminal value.
+#[must_use]
 pub fn forward_dcf(
     base_fcf_usd: f64,
     years: u32,
@@ -57,6 +59,7 @@ pub fn forward_dcf(
 
 /// Solves for the FCF CAGR the market is implicitly paying for: the growth `g`
 /// at which the forward DCF reproduces `ev_usd` exactly.
+#[must_use]
 pub fn implied_fcf_cagr(
     ev_usd: Option<f64>,
     base_fcf_usd: Option<f64>,
@@ -166,6 +169,7 @@ const PROJECTION_YEARS: u32 = 10;
 /// Builds the expectations profile. Free-cash-flow DCFs do not describe banks,
 /// insurers, or REITs (capital structure / depreciation conventions differ),
 /// so those issuers get a typed `NotApplicable` rather than a number.
+#[must_use]
 pub fn compute_expectations(
     ev_usd: Option<f64>,
     base_fcf_usd: Option<f64>,
