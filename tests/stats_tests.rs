@@ -1160,49 +1160,6 @@ fn ticker_dossier_json_schema_has_descriptions_on_every_field() {
 }
 
 #[tokio::test]
-async fn sqlite_migrations_snapshot_diff_and_untrusted_text_last_work() {
-    let db = common::db().await;
-    let rec = TickerRecord {
-        symbol: "NVDA".into(),
-        name: "Nvidia".into(),
-        cik: Some("0001045810".into()),
-        wiki_slug: Some("Nvidia".into()),
-        added_at: 1_796_000_000,
-    };
-    db.upsert_ticker(&rec).await.unwrap();
-    let fetched = db.get_ticker("NVDA").await.unwrap().unwrap();
-    assert_eq!(fetched.cik.as_deref(), Some("0001045810"));
-
-    db.cache_put("k1", "{\"ok\":true}", 3600).await.unwrap();
-    let hit = db.cache_get("k1", false).await.unwrap().unwrap();
-    assert_eq!(hit.body_text, "{\"ok\":true}");
-
-    // End-to-end dossier build: same-day scans have no strictly-previous baseline,
-    // no linked markets -> status=missing, and `untrusted_text` is the LAST JSON key.
-    let svc = common::svc_with_db(db);
-
-    let d1 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
-    assert_eq!(d1.schema, TICKER_DOSSIER_SCHEMA);
-    assert!(d1.changes_since_last_scan.is_none());
-    assert_eq!(d1.prediction_markets.status, MetricStatus::Missing);
-    assert!(d1.prediction_markets.contracts.is_none());
-
-    let raw_json = serde_json::to_string(&d1).unwrap();
-    let untrusted_pos = raw_json.rfind("\"untrusted_text\":").unwrap();
-    let source_err_pos = raw_json.rfind("\"source_errors\":").unwrap();
-    assert!(
-        untrusted_pos > source_err_pos,
-        "untrusted_text must be serialized last in TickerDossier"
-    );
-
-    let d2 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
-    assert!(
-        d2.changes_since_last_scan.is_none(),
-        "a same-day rerun must not diff against itself"
-    );
-}
-
-#[tokio::test]
 async fn snapshot_diff_services_support_baselines_statuses_and_watchlists_without_writes() {
     let db = common::db().await;
     for symbol in ["NVDA", "AMD"] {
@@ -2603,6 +2560,21 @@ fn obituary_headlines_share_class_mismatch_and_mixed_valuation_quintiles_are_cau
 #[tokio::test]
 async fn dossier_same_day_reruns_upsert_one_row_and_use_a_strictly_previous_baseline() {
     let db = common::db().await;
+    // Round-trip coverage migrated from the deleted sqlite_migrations_snapshot_diff test.
+    let roundtrip_rec = TickerRecord {
+        symbol: "NVDA".into(),
+        name: "Nvidia".into(),
+        cik: Some("0001045810".into()),
+        wiki_slug: Some("Nvidia".into()),
+        added_at: 1_796_000_000,
+    };
+    db.upsert_ticker(&roundtrip_rec).await.unwrap();
+    let fetched = db.get_ticker("NVDA").await.unwrap().unwrap();
+    assert_eq!(fetched.cik.as_deref(), Some("0001045810"));
+    db.cache_put("k1", "{\"ok\":true}", 3600).await.unwrap();
+    let hit = db.cache_get("k1", false).await.unwrap().unwrap();
+    assert_eq!(hit.body_text, "{\"ok\":true}");
+
     let rec = TickerRecord {
         symbol: "ACME".into(),
         name: "Acme Corp".into(),
@@ -2614,7 +2586,16 @@ async fn dossier_same_day_reruns_upsert_one_row_and_use_a_strictly_previous_base
     let svc = common::svc_with_db(db.clone());
 
     let d1 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+    assert_eq!(d1.schema, TICKER_DOSSIER_SCHEMA);
+    assert_eq!(d1.prediction_markets.status, MetricStatus::Missing);
+    assert!(d1.prediction_markets.contracts.is_none());
     let json1 = serde_json::to_string(&d1).unwrap();
+    let untrusted_pos = json1.rfind("\"untrusted_text\":").unwrap();
+    let source_err_pos = json1.rfind("\"source_errors\":").unwrap();
+    assert!(
+        untrusted_pos > source_err_pos,
+        "untrusted_text must be serialized last in TickerDossier"
+    );
     assert!(!json1.contains("\"cik\":null"));
     assert!(!json1.contains("\"changes_since_last_scan\":null"));
     assert!(!json1.contains("\"avg_10d_short_pct\":null"));

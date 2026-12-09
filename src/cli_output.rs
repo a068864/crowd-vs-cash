@@ -2329,11 +2329,6 @@ fn append_wiki_detail(out: &mut String, as_branch: bool, wiki_slug: Option<&str>
     }
 }
 
-#[cfg(test)]
-pub(crate) fn render_macro(r: &MacroRegimeReport, show_urls: bool) -> String {
-    render_macro_with_options(r, show_urls, None, false, &Theme::plain())
-}
-
 pub(crate) fn render_macro_with_options(
     r: &MacroRegimeReport,
     show_urls: bool,
@@ -4224,6 +4219,10 @@ fn fmt_unix_timestamp(timestamp: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_macro(r: &MacroRegimeReport, show_urls: bool) -> String {
+        render_macro_with_options(r, show_urls, None, false, &Theme::plain())
+    }
 
     #[test]
     fn source_warnings_dedupe_rendered_aliases() {
