@@ -1,0 +1,1084 @@
+use std::collections::{BTreeMap, HashSet};
+
+use chrono::{Datelike, NaiveDate};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::db::repo::{CftcCotRecord, DailyMetricRow, InsiderSyncMetaRecord, InsiderTxRecord};
+
+use super::{
+    CFTC_MIN_SAMPLE_WEEKS, CompactTable, FINRA_MIN_SAMPLE_DAYS, MetricStatus, empirical_percentile,
+    mean, median, rolling_dated_means, round1, round2,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "90-day FINRA Reg SHO consolidated off-exchange daily short-sale volume summary with 20-day sample guard."
+)]
+pub struct FinraShortStats {
+    #[schemars(
+        description = "Hygiene status: ok, thin (<20 trading days or a gapped latest 10-trading-day window), or missing (no FINRA rows)."
+    )]
+    pub status: MetricStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Human-readable explanation when status is not ok.")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Latest ISO trade date (YYYY-MM-DD) reported by FINRA Reg SHO.")]
+    pub as_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Trailing 10-trading-day mean daily short-sale volume share of total volume (0..100%)."
+    )]
+    pub avg_10d_short_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "90-day empirical median daily short-sale volume share of total volume (0..100%)."
+    )]
+    pub median_90d_short_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Latest single trading day short-sale volume share (latest_short_vol_shares / latest_total_vol_shares * 100, 0..100%)."
+    )]
+    pub latest_short_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Divergence between latest single-day short % and trailing 10-day average short % (percentage points)."
+    )]
+    pub latest_vs_10d_avg_pp: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Latest trading day consolidated off-exchange short volume (shares)."
+    )]
+    pub latest_short_vol_shares: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Latest trading day consolidated off-exchange total volume (shares)."
+    )]
+    pub latest_total_vol_shares: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Empirical 90-day mid-rank percentile (0..100 scale) of trailing 10-day average short %; null when sample_days < 20."
+    )]
+    pub percentile_90d: Option<f64>,
+    #[schemars(description = "Number of FINRA Reg SHO trading days in the 90-day window.")]
+    pub sample_days: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Pre-aggregated SEC Form 4 open-market transaction bucket over the 90-day window."
+)]
+pub struct InsiderBucket {
+    #[schemars(description = "Number of open-market Form 4 transaction lines in this bucket.")]
+    pub tx_count: usize,
+    #[schemars(description = "Aggregate dollar value of transactions in this bucket (USD).")]
+    pub total_usd: f64,
+    #[schemars(description = "Number of distinct reporting insiders in this bucket.")]
+    pub distinct_insiders: usize,
+    #[schemars(
+        description = "Number of non-overlapping 14-calendar-day clusters involving at least 2 distinct insiders in this bucket."
+    )]
+    pub cluster_count_14d: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Summary of outside 10%-owner-only open-market Form 4 transactions separated from corporate officer/director buckets."
+)]
+pub struct TenPctOwnerSummary {
+    #[schemars(
+        description = "Aggregate 90-day open-market purchases by non-officer/non-director 10% owners (USD)."
+    )]
+    pub buys_usd: f64,
+    #[schemars(
+        description = "Aggregate 90-day open-market sales by non-officer/non-director 10% owners (USD)."
+    )]
+    pub sells_usd: f64,
+    #[schemars(
+        description = "Count of distinct outside 10%-owner entities trading in the 90-day window."
+    )]
+    pub distinct_owners: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "90-day SEC EDGAR Form 4 issuer-verified open-market insider positioning pre-aggregated into corporate discretionary buys, 10b5-1 plan sales, other sales, and separated outside 10%-owner activity."
+)]
+pub struct InsiderStats {
+    #[schemars(
+        description = "Hygiene status: ok, thin (truncated by fetch cap), missing (unresolved CIK), or suspect (sales concentrated in thin post-IPO window)."
+    )]
+    pub status: MetricStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Human-readable explanation when status is not ok or when no open-market Form 4 trades occurred."
+    )]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Latest ISO trade date (YYYY-MM-DD) among cached Form 4 open-market transactions, if any."
+    )]
+    pub as_of: Option<String>,
+    #[schemars(
+        description = "Net open-market purchases minus sales over the latest cached 30-calendar-day Form 4 window (USD)."
+    )]
+    pub net_30d_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Trade date (YYYY-MM-DD) the 30-day net window is anchored to; compare against the reference date to judge staleness."
+    )]
+    pub net_30d_window_end: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Accession number of the latest cached Form 4 filing.")]
+    pub latest_accession_no: Option<String>,
+    #[schemars(description = "Lookback window in calendar days (90).")]
+    pub window_days: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Categorical hygiene flag ('issuer_cik_verified', 'fetch_cap_truncated', 'post_ipo_window')."
+    )]
+    pub confidence_flag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Count of Form 4 XML filings skipped because `<issuerCik>` did not match this issuer (e.g., holding-company portfolio trades)."
+    )]
+    pub skipped_non_issuer_filings: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "True if the Form 4 XML fetch cap was reached before exhausting the 90-day window."
+    )]
+    pub truncated_by_fetch_cap: Option<bool>,
+    #[schemars(
+        description = "Corporate officer/director discretionary open-market purchases (code P, is_10b5_1=false)."
+    )]
+    pub discretionary_buys: InsiderBucket,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Pre-scheduled 10b5-1 open-market purchases (code P, is_10b5_1=true); omitted when empty."
+    )]
+    pub plan_10b5_1_buys: Option<InsiderBucket>,
+    #[schemars(
+        description = "Corporate officer/director pre-scheduled Rule 10b5-1 plan open-market sales (code S, is_10b5_1=true)."
+    )]
+    pub plan_10b5_1_sells: InsiderBucket,
+    #[schemars(
+        description = "Corporate officer/director other (non-10b5-1 / discretionary) open-market sales (code S, is_10b5_1=false)."
+    )]
+    pub other_sells: InsiderBucket,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Aggregate USD footprint of option exercises (M), conversions (C), awards/gifts (A/G) and derivative (I) lines in the 90-day window — non-signal noise excluded from the buckets above; omitted when none."
+    )]
+    pub exercise_award_noise_90d_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Aggregate USD footprint of code-F tax-withholding lines (issuer-withheld shares, usually zero value); omitted when none."
+    )]
+    pub tax_withholding_noise_90d_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Portion of discretionary (non-10b5-1) corporate sale USD made within 30 days after that insider's own option exercise/conversion/award (M/C/A) — exercise-financing noise rather than conviction selling; omitted when none."
+    )]
+    pub exercise_financed_sells_90d_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Separated summary of outside 10%-owner-only open-market Form 4 trades (excluded from officer/director cluster flags); omitted when empty."
+    )]
+    pub ten_pct_owner_summary: Option<TenPctOwnerSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Compact table of up to 5 notable corporate Form 4 rows prioritizing discretionary buys, then distinct-insider non-10b5-1 sales, then largest 10b5-1 sales."
+    )]
+    pub notable_rows: Option<CompactTable>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "CFTC Commitments of Traders Legacy Combined speculative (non-commercial) futures positioning with 26-week sample guard."
+)]
+pub struct CftcCotStats {
+    #[schemars(description = "Hygiene status: ok, thin (<26 weekly reports), or missing.")]
+    pub status: MetricStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Human-readable explanation when status is not ok.")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Latest ISO CFTC report date (YYYY-MM-DD).")]
+    pub as_of: Option<String>,
+    #[schemars(description = "CFTC contract market code (e.g. '13874A' for E-mini S&P 500).")]
+    pub contract_code: String,
+    #[schemars(description = "CFTC contract market name.")]
+    pub market_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Total reportable futures+options open interest (contracts).")]
+    pub open_interest_contracts: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Non-commercial (speculative) long positioning (contracts).")]
+    pub noncomm_long_contracts: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Non-commercial (speculative) short positioning (contracts).")]
+    pub noncomm_short_contracts: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Non-commercial (speculative) net positioning: long minus short (contracts)."
+    )]
+    pub noncomm_net_contracts: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Non-commercial net position as a percentage of total open interest (-100..100%)."
+    )]
+    pub noncomm_net_pct_oi: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "4-week change in non-commercial net contracts (contracts).")]
+    pub noncomm_net_4w_change_contracts: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Empirical 52-week mid-rank percentile (0..100 scale) of noncomm_net_pct_oi; null when sample_weeks < 26."
+    )]
+    pub percentile_52w: Option<f64>,
+    #[schemars(description = "Number of weekly CFTC COT reports in the lookback window.")]
+    pub sample_weeks: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Detailed CFTC report classification when available ('tff' for financial futures or 'disaggregated' for commodities)."
+    )]
+    pub report_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Fast-money cohort label ('Leveraged Money' or 'Managed Money').")]
+    pub fast_money_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Slow-money cohort label ('Asset Managers' or 'Producer/Merchant').")]
+    pub slow_money_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Fast-money (Leveraged/Managed) net positioning (contracts).")]
+    pub fast_money_net_contracts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Fast-money net position as a percentage of total open interest.")]
+    pub fast_money_net_pct_oi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Empirical 52-week percentile of fast_money_net_pct_oi; null when sample < 26 weeks."
+    )]
+    pub fast_money_percentile_52w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Slow-money (Asset Manager/Producer-Merchant) net positioning (contracts)."
+    )]
+    pub slow_money_net_contracts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Slow-money net position as a percentage of total open interest.")]
+    pub slow_money_net_pct_oi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Empirical 52-week percentile of slow_money_net_pct_oi; null when sample < 26 weeks."
+    )]
+    pub slow_money_percentile_52w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Spread in percentage points of open interest between fast-money net % OI and slow-money net % OI."
+    )]
+    pub fast_vs_slow_divergence_pp: Option<f64>,
+}
+
+pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
+    let has_any_raw = rows.iter().any(|r| {
+        r.finra_short_ratio.is_some()
+            || (r.finra_short_vol.is_some() && r.finra_total_vol.is_some())
+    });
+    let valid_rows: Vec<(&DailyMetricRow, f64)> = rows
+        .iter()
+        .filter_map(|r| {
+            let ratio = match (r.finra_short_vol, r.finra_total_vol) {
+                (Some(sv), Some(tv))
+                    if sv.is_finite() && tv.is_finite() && sv >= 0.0 && tv > 0.0 =>
+                {
+                    Some((sv / tv).clamp(0.0, 1.0))
+                }
+                _ => r
+                    .finra_short_ratio
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 1.0)),
+            }?;
+            Some((r, ratio))
+        })
+        .collect();
+    let Some(&(last, latest_ratio)) = valid_rows.last() else {
+        return FinraShortStats {
+            status: if has_any_raw {
+                MetricStatus::Thin
+            } else {
+                MetricStatus::Missing
+            },
+            reason: Some(if has_any_raw {
+                "FINRA Reg SHO rows present but contain no finite short-volume ratios".to_string()
+            } else {
+                "no FINRA Reg SHO short-volume rows cached".to_string()
+            }),
+            as_of: None,
+            avg_10d_short_pct: None,
+            median_90d_short_pct: None,
+            latest_short_pct: None,
+            latest_vs_10d_avg_pp: None,
+            latest_short_vol_shares: None,
+            latest_total_vol_shares: None,
+            percentile_90d: None,
+            sample_days: 0,
+        };
+    };
+
+    let dated_ratios: Vec<(&str, f64)> = valid_rows
+        .iter()
+        .map(|(r, ratio)| (r.trade_date.as_str(), *ratio))
+        .collect();
+    let ratios: Vec<f64> = valid_rows.iter().map(|(_, ratio)| *ratio).collect();
+    let rolling_10d = rolling_dated_means(&dated_ratios, 10, 7);
+    let avg_10d = if ratios.len() < 10 {
+        mean(&ratios)
+    } else {
+        rolling_dated_means(&dated_ratios[dated_ratios.len() - 10..], 10, 7)
+            .last()
+            .copied()
+    };
+    let med_90d = median(&ratios);
+
+    let avg_10d_pct = avg_10d.map(|avg| round2(avg * 100.0));
+    let med_90d_pct = med_90d.map(|med| round2(med * 100.0));
+    let latest_short_pct = Some(round2(latest_ratio * 100.0));
+    let latest_vs_10d_avg_pp = latest_short_pct
+        .zip(avg_10d_pct)
+        .map(|(lp, avg)| round2(lp - avg));
+
+    let sample_days = ratios.len();
+    let meets_guard = sample_days >= FINRA_MIN_SAMPLE_DAYS;
+    let (status, reason) = if !meets_guard {
+        (
+            MetricStatus::Thin,
+            Some(format!(
+                "sample_days ({sample_days}) below {FINRA_MIN_SAMPLE_DAYS}-day guard"
+            )),
+        )
+    } else if avg_10d.is_none() {
+        (
+            MetricStatus::Thin,
+            Some("latest 10-trading-day FINRA window has a gap over 7 calendar days".into()),
+        )
+    } else if rolling_10d.len() < 10 {
+        (
+            MetricStatus::Thin,
+            Some(format!(
+                "valid 10-day FINRA windows ({}) below 10-window guard",
+                rolling_10d.len()
+            )),
+        )
+    } else {
+        (MetricStatus::Ok, None)
+    };
+    let percentile_90d = match (status, avg_10d) {
+        (MetricStatus::Ok, Some(avg)) => empirical_percentile(&rolling_10d, avg),
+        _ => None,
+    };
+
+    FinraShortStats {
+        status,
+        reason,
+        as_of: Some(last.trade_date.clone()),
+        avg_10d_short_pct: avg_10d_pct,
+        median_90d_short_pct: med_90d_pct,
+        latest_short_pct,
+        latest_vs_10d_avg_pp,
+        latest_short_vol_shares: last.finra_short_vol.map(round2),
+        latest_total_vol_shares: last.finra_total_vol.map(round2),
+        percentile_90d,
+        sample_days,
+    }
+}
+
+/// Counts non-overlapping 14-calendar-day clusters involving `>= 2` distinct insiders.
+#[must_use]
+pub fn count_14d_clusters(txs: &[&InsiderTxRecord]) -> usize {
+    let mut dated: Vec<(i32, String)> = txs
+        .iter()
+        .filter_map(|t| {
+            NaiveDate::parse_from_str(t.trade_date.trim(), "%Y-%m-%d")
+                .ok()
+                .map(|d| (d.num_days_from_ce(), t.insider_name.trim().to_uppercase()))
+        })
+        .collect();
+    if dated.len() < 2 {
+        return 0;
+    }
+    dated.sort_by_key(|(day, _)| *day);
+
+    let mut clusters = 0usize;
+    let mut start_idx = 0usize;
+    while start_idx < dated.len() {
+        let win_start = dated[start_idx].0;
+        let mut insiders: HashSet<&str> = HashSet::new();
+        let mut end_idx = start_idx;
+        while end_idx < dated.len() && dated[end_idx].0 - win_start <= 14 {
+            insiders.insert(dated[end_idx].1.as_str());
+            end_idx += 1;
+        }
+        if insiders.len() >= 2 {
+            // Non-overlapping cluster anchored to the cluster's first trade date.
+            clusters += 1;
+            start_idx = end_idx;
+        } else {
+            // Single-insider trade does not anchor a cluster; slide forward so later trades can pair.
+            start_idx += 1;
+        }
+    }
+    clusters
+}
+
+fn build_insider_bucket(txs: &[&InsiderTxRecord]) -> InsiderBucket {
+    let mut total_usd = 0.0f64;
+    let mut names: HashSet<String> = HashSet::new();
+    for t in txs {
+        total_usd += t.usd_value;
+        names.insert(t.insider_name.trim().to_uppercase());
+    }
+    InsiderBucket {
+        tx_count: txs.len(),
+        total_usd: round2(total_usd),
+        distinct_insiders: names.len(),
+        cluster_count_14d: count_14d_clusters(txs),
+    }
+}
+
+pub fn compute_insider_stats(
+    txs: &[InsiderTxRecord],
+    has_cik: bool,
+    finra_sample_days: usize,
+) -> InsiderStats {
+    if !has_cik && txs.is_empty() {
+        return InsiderStats {
+            status: MetricStatus::Missing,
+            reason: Some("SEC CIK unresolved".to_string()),
+            as_of: None,
+            net_30d_usd: None,
+            net_30d_window_end: None,
+            latest_accession_no: None,
+            window_days: 90,
+            confidence_flag: None,
+            skipped_non_issuer_filings: None,
+            truncated_by_fetch_cap: None,
+            discretionary_buys: InsiderBucket::default(),
+            plan_10b5_1_buys: None,
+            plan_10b5_1_sells: InsiderBucket::default(),
+            other_sells: InsiderBucket::default(),
+            exercise_award_noise_90d_usd: None,
+            tax_withholding_noise_90d_usd: None,
+            exercise_financed_sells_90d_usd: None,
+            ten_pct_owner_summary: None,
+            notable_rows: None,
+        };
+    }
+
+    // Partition corporate officers/directors, outside 10%-owner blockholders, and other filers in 1 pass.
+    let mut corp_txs: Vec<&InsiderTxRecord> = Vec::with_capacity(txs.len());
+    let mut ten_pct_only_txs: Vec<&InsiderTxRecord> = Vec::new();
+    let mut has_other_filer_txs = false;
+    for t in txs {
+        if t.is_corporate_insider {
+            corp_txs.push(t);
+        } else if t.is_ten_pct_owner {
+            ten_pct_only_txs.push(t);
+        } else {
+            has_other_filer_txs = true;
+        }
+    }
+
+    let ten_pct_owner_summary = if ten_pct_only_txs.is_empty() {
+        None
+    } else {
+        let mut buys_usd = 0.0;
+        let mut sells_usd = 0.0;
+        let mut owners: HashSet<String> = HashSet::new();
+        for t in &ten_pct_only_txs {
+            owners.insert(t.insider_name.trim().to_uppercase());
+            if t.tx_code == "P" {
+                buys_usd += t.usd_value;
+            } else if t.tx_code == "S" {
+                sells_usd += t.usd_value;
+            }
+        }
+        Some(TenPctOwnerSummary {
+            buys_usd: round2(buys_usd),
+            sells_usd: round2(sells_usd),
+            distinct_owners: owners.len(),
+        })
+    };
+
+    let mut disc_buys: Vec<&InsiderTxRecord> = Vec::new();
+    let mut plan_buys: Vec<&InsiderTxRecord> = Vec::new();
+    let mut plan_sells: Vec<&InsiderTxRecord> = Vec::new();
+    let mut other_sells: Vec<&InsiderTxRecord> = Vec::new();
+    let mut exercise_noise_sum = 0.0;
+    let mut tax_noise_sum = 0.0;
+    let mut corp_open_market: Vec<&InsiderTxRecord> = Vec::new();
+
+    for &t in &corp_txs {
+        if matches!(t.tx_code.as_str(), "M" | "C" | "A" | "G" | "I") {
+            exercise_noise_sum += t.usd_value;
+        }
+        if t.tx_code == "F" || t.is_tax_withholding {
+            tax_noise_sum += t.usd_value;
+        }
+        if matches!(t.tx_code.as_str(), "P" | "S")
+            && !t.is_tax_withholding
+            && t.usd_value.is_finite()
+        {
+            corp_open_market.push(t);
+        }
+        match (t.tx_code.as_str(), t.is_10b5_1, t.is_tax_withholding) {
+            ("P", false, _) => disc_buys.push(t),
+            ("P", true, _) => plan_buys.push(t),
+            ("S", true, false) => plan_sells.push(t),
+            ("S", false, false) => other_sells.push(t),
+            _ => {}
+        }
+    }
+
+    let discretionary_buys = build_insider_bucket(&disc_buys);
+    let plan_10b5_1_buys = if plan_buys.is_empty() {
+        None
+    } else {
+        Some(build_insider_bucket(&plan_buys))
+    };
+    let plan_10b5_1_sells = build_insider_bucket(&plan_sells);
+    let other_sells_bucket = build_insider_bucket(&other_sells);
+
+    // Noise accounting: M/C/A/G/I exercises, awards, gifts and derivatives, plus code-F
+    // tax withholding, are stored but excluded from every signal bucket above.
+    let exercise_award_noise_90d_usd =
+        (exercise_noise_sum > 0.0).then(|| round2(exercise_noise_sum));
+    let tax_withholding_noise_90d_usd = (tax_noise_sum > 0.0).then(|| round2(tax_noise_sum));
+    let exercise_financed_sells_90d_usd = {
+        let sum = summarize_exercise_financed_sells(&corp_txs);
+        (sum > 0.0).then(|| round2(sum))
+    };
+
+    let mut notable: Vec<&InsiderTxRecord> = Vec::with_capacity(5);
+    let mut picked_ids: HashSet<(&str, i64)> = HashSet::new();
+
+    pick_notable_from_group(&disc_buys, 2, &mut notable, &mut picked_ids);
+    pick_notable_from_group(&other_sells, 3, &mut notable, &mut picked_ids);
+    if notable.len() < 5 {
+        let rem = 5 - notable.len();
+        pick_notable_from_group(&plan_sells, rem, &mut notable, &mut picked_ids);
+    }
+    if notable.len() < 5 && !plan_buys.is_empty() {
+        let rem = 5 - notable.len();
+        pick_notable_from_group(&plan_buys, rem, &mut notable, &mut picked_ids);
+    }
+    notable.truncate(5);
+
+    let notable_rows = if notable.is_empty() {
+        None
+    } else {
+        let rows = notable
+            .into_iter()
+            .map(|t| {
+                let stake_chg_pct = compute_stake_change_pct(t);
+                vec![
+                    json!(t.trade_date),
+                    json!(t.insider_name),
+                    json!(t.insider_title),
+                    json!(t.tx_code),
+                    json!(round2(t.shares)),
+                    json!(round2(t.price)),
+                    json!(round2(t.usd_value)),
+                    json!(stake_chg_pct),
+                    json!(t.is_10b5_1),
+                ]
+            })
+            .collect();
+        Some(CompactTable::new(
+            &[
+                "trade_date",
+                "insider",
+                "title",
+                "side",
+                "shares",
+                "price_usd",
+                "value_usd",
+                "stake_chg_pct",
+                "is_10b5_1",
+            ],
+            rows,
+        ))
+    };
+
+    let as_of = corp_open_market
+        .iter()
+        .map(|t| t.trade_date.as_str())
+        .max()
+        .or_else(|| txs.iter().map(|t| t.trade_date.as_str()).max())
+        .map(String::from);
+    let latest_accession_no = txs
+        .iter()
+        .max_by(|a, b| {
+            a.filing_date
+                .cmp(&b.filing_date)
+                .then_with(|| a.accession_no.cmp(&b.accession_no))
+                .then_with(|| a.line_idx.cmp(&b.line_idx))
+        })
+        .map(|tx| tx.accession_no.clone());
+    let latest_trade_date = if has_cik {
+        corp_open_market
+            .iter()
+            .filter_map(|tx| NaiveDate::parse_from_str(&tx.trade_date, "%Y-%m-%d").ok())
+            .max()
+    } else {
+        None
+    };
+    let net_30d_window_end = latest_trade_date.map(|d| d.format("%Y-%m-%d").to_string());
+    let net_30d_usd = if has_cik {
+        let net = latest_trade_date
+            // zero-fill: reachable only when no corporate open-market P/S trade exists in 90d
+            .map_or(0.0, |latest| {
+                let start = latest - chrono::Duration::days(29);
+                corp_open_market
+                    .iter()
+                    .filter(|tx| {
+                        NaiveDate::parse_from_str(&tx.trade_date, "%Y-%m-%d")
+                            .is_ok_and(|date| date >= start && date <= latest)
+                    })
+                    .map(|tx| match tx.tx_code.as_str() {
+                        "P" => tx.usd_value,
+                        "S" => -tx.usd_value,
+                        _ => 0.0,
+                    })
+                    .sum::<f64>()
+            });
+        Some(round2(net))
+    } else {
+        None
+    };
+
+    let (status, reason, confidence_flag) = if corp_open_market.is_empty()
+        && ten_pct_only_txs.is_empty()
+        && !has_other_filer_txs
+    {
+        (
+            MetricStatus::Ok,
+            Some("no open-market Form 4 P/S trades in 90d".to_string()),
+            Some("issuer_cik_verified".to_string()),
+        )
+    } else if corp_open_market.is_empty() {
+        (
+            MetricStatus::Ok,
+            Some("no corporate officer/director open-market Form 4 trades in 90d (outside 10%-owner trades separated)".to_string()),
+            Some("issuer_cik_verified".to_string()),
+        )
+    } else if finra_sample_days > 0
+        && finra_sample_days < FINRA_MIN_SAMPLE_DAYS
+        && other_sells_bucket.tx_count > 0
+    {
+        (
+            MetricStatus::Suspect,
+            Some(
+                "sales occurred during thin post-IPO trading window; may reflect offering liquidity"
+                    .to_string(),
+            ),
+            Some("post_ipo_window".to_string()),
+        )
+    } else {
+        (
+            MetricStatus::Ok,
+            None,
+            Some("issuer_cik_verified".to_string()),
+        )
+    };
+
+    InsiderStats {
+        status,
+        reason,
+        as_of,
+        net_30d_usd,
+        net_30d_window_end,
+        latest_accession_no,
+        window_days: 90,
+        confidence_flag,
+        skipped_non_issuer_filings: None,
+        truncated_by_fetch_cap: None,
+        discretionary_buys,
+        plan_10b5_1_buys,
+        plan_10b5_1_sells,
+        other_sells: other_sells_bucket,
+        exercise_award_noise_90d_usd,
+        tax_withholding_noise_90d_usd,
+        exercise_financed_sells_90d_usd,
+        ten_pct_owner_summary,
+        notable_rows,
+    }
+}
+
+fn summarize_exercise_financed_sells(corp_txs: &[&InsiderTxRecord]) -> f64 {
+    let exercises: Vec<(i32, String)> = corp_txs
+        .iter()
+        .filter(|t| matches!(t.tx_code.as_str(), "M" | "C" | "A"))
+        .filter_map(|t| {
+            NaiveDate::parse_from_str(t.trade_date.trim(), "%Y-%m-%d")
+                .ok()
+                .map(|d| (d.num_days_from_ce(), t.insider_name.trim().to_uppercase()))
+        })
+        .collect();
+    if exercises.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for t in corp_txs.iter().filter(|t| t.tx_code == "S" && !t.is_10b5_1) {
+        let Ok(d) = NaiveDate::parse_from_str(t.trade_date.trim(), "%Y-%m-%d") else {
+            continue;
+        };
+        let day = d.num_days_from_ce();
+        let name = t.insider_name.trim().to_uppercase();
+        let financed = exercises
+            .iter()
+            .any(|(ex_day, ex_name)| *ex_name == name && day >= *ex_day && day - *ex_day <= 30);
+        if financed {
+            total += t.usd_value;
+        }
+    }
+    total
+}
+
+fn compute_stake_change_pct(t: &InsiderTxRecord) -> Option<f64> {
+    let post = t.post_tx_shares?;
+    if !post.is_finite() || post < 0.0 || t.shares <= 0.0 {
+        return None;
+    }
+    if t.tx_code == "P" {
+        let pre = post - t.shares;
+        if pre > 1e-6 {
+            Some(round2((t.shares / pre) * 100.0))
+        } else if pre >= -1e-6 && post > 0.0 {
+            Some(100.0)
+        } else {
+            None
+        }
+    } else if t.tx_code == "S" {
+        let pre = post + t.shares;
+        if pre > 1e-6 {
+            Some(round2(-(t.shares / pre) * 100.0))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Attaches Form 4 sync hygiene metadata (non-issuer skips and fetch-cap truncation) to `InsiderStats`.
+pub fn apply_insider_sync_meta(insiders: &mut InsiderStats, meta: Option<&InsiderSyncMetaRecord>) {
+    let Some(m) = meta else { return };
+    if m.skipped_non_issuer_filings > 0 {
+        insiders.skipped_non_issuer_filings = Some(m.skipped_non_issuer_filings);
+    }
+    if m.truncated_by_fetch_cap {
+        insiders.truncated_by_fetch_cap = Some(true);
+        let trunc_note = if m.skipped_non_issuer_filings > 0 {
+            format!(
+                "Form 4 fetch cap reached after skipping {} non-issuer filings; 90-day coverage may be incomplete",
+                m.skipped_non_issuer_filings
+            )
+        } else {
+            "Form 4 fetch cap reached; 90-day coverage may be incomplete".to_string()
+        };
+        if insiders.status == MetricStatus::Ok {
+            insiders.confidence_flag = Some("fetch_cap_truncated".to_string());
+            insiders.status = MetricStatus::Thin;
+            insiders.reason = Some(trunc_note);
+        } else {
+            if insiders.confidence_flag.is_none() {
+                insiders.confidence_flag = Some("fetch_cap_truncated".to_string());
+            }
+            insiders.reason = Some(match insiders.reason.take() {
+                Some(existing) => format!("{existing}; {trunc_note}"),
+                None => trunc_note,
+            });
+        }
+    }
+}
+
+fn pick_notable_from_group<'a>(
+    group: &[&'a InsiderTxRecord],
+    limit: usize,
+    out: &mut Vec<&'a InsiderTxRecord>,
+    picked_ids: &mut HashSet<(&'a str, i64)>,
+) {
+    if group.is_empty() || limit == 0 {
+        return;
+    }
+    let mut sorted: Vec<&'a InsiderTxRecord> = group.to_vec();
+    sorted.sort_by(|a, b| {
+        b.usd_value
+            .partial_cmp(&a.usd_value)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.trade_date.cmp(&a.trade_date))
+            .then_with(|| a.accession_no.cmp(&b.accession_no))
+            .then_with(|| a.line_idx.cmp(&b.line_idx))
+    });
+
+    let mut added = 0usize;
+    let mut seen_insiders: HashSet<String> = HashSet::new();
+    // Pass 1: one largest row per distinct insider
+    for t in &sorted {
+        if added >= limit {
+            break;
+        }
+        let key = (t.accession_no.as_str(), t.line_idx);
+        let name = t.insider_name.trim().to_uppercase();
+        if !picked_ids.contains(&key) && seen_insiders.insert(name) {
+            picked_ids.insert(key);
+            out.push(*t);
+            added += 1;
+        }
+    }
+    // Pass 2: backfill largest remaining rows within the group
+    if added < limit {
+        for t in &sorted {
+            if added >= limit {
+                break;
+            }
+            let key = (t.accession_no.as_str(), t.line_idx);
+            if picked_ids.insert(key) {
+                out.push(*t);
+                added += 1;
+            }
+        }
+    }
+}
+
+pub fn compute_cftc_cot_stats(
+    rows: &[CftcCotRecord],
+    fallback_code: &str,
+    fallback_name: &str,
+) -> CftcCotStats {
+    // Sort chronologically by parsed report date, keeping the last row per date.
+    let by_date: BTreeMap<NaiveDate, &CftcCotRecord> = rows
+        .iter()
+        .filter_map(|r| {
+            NaiveDate::parse_from_str(&r.report_date, "%Y-%m-%d")
+                .ok()
+                .map(|d| (d, r))
+        })
+        .collect();
+    let deduped: Vec<(NaiveDate, &CftcCotRecord)> = by_date.into_iter().collect();
+
+    let Some(&(latest_dt, last)) = deduped.last() else {
+        return CftcCotStats {
+            status: MetricStatus::Missing,
+            reason: Some("no CFTC COT weekly reports cached".to_string()),
+            as_of: None,
+            contract_code: fallback_code.to_string(),
+            market_name: fallback_name.to_string(),
+            open_interest_contracts: None,
+            noncomm_long_contracts: None,
+            noncomm_short_contracts: None,
+            noncomm_net_contracts: None,
+            noncomm_net_pct_oi: None,
+            noncomm_net_4w_change_contracts: None,
+            percentile_52w: None,
+            sample_weeks: 0,
+            report_type: None,
+            fast_money_label: None,
+            slow_money_label: None,
+            fast_money_net_contracts: None,
+            fast_money_net_pct_oi: None,
+            fast_money_percentile_52w: None,
+            slow_money_net_contracts: None,
+            slow_money_net_pct_oi: None,
+            slow_money_percentile_52w: None,
+            fast_vs_slow_divergence_pp: None,
+        };
+    };
+
+    if !last.open_interest.is_finite() || last.open_interest <= 0.0 || !last.noncomm_net.is_finite()
+    {
+        return CftcCotStats {
+            status: MetricStatus::Suspect,
+            reason: Some("latest CFTC COT open interest is non-positive".to_string()),
+            as_of: Some(last.report_date.clone()),
+            contract_code: last.contract_code.clone(),
+            market_name: last.market_name.clone(),
+            open_interest_contracts: last
+                .open_interest
+                .is_finite()
+                .then(|| round2(last.open_interest)),
+            noncomm_long_contracts: last
+                .noncomm_long
+                .is_finite()
+                .then(|| round2(last.noncomm_long)),
+            noncomm_short_contracts: last
+                .noncomm_short
+                .is_finite()
+                .then(|| round2(last.noncomm_short)),
+            noncomm_net_contracts: last
+                .noncomm_net
+                .is_finite()
+                .then(|| round2(last.noncomm_net)),
+            noncomm_net_pct_oi: None,
+            noncomm_net_4w_change_contracts: None,
+            percentile_52w: None,
+            sample_weeks: 0,
+            report_type: last.report_type.clone(),
+            fast_money_label: None,
+            slow_money_label: None,
+            fast_money_net_contracts: last.fast_money_net.filter(|v| v.is_finite()).map(round2),
+            fast_money_net_pct_oi: None,
+            fast_money_percentile_52w: None,
+            slow_money_net_contracts: last.slow_money_net.filter(|v| v.is_finite()).map(round2),
+            slow_money_net_pct_oi: None,
+            slow_money_percentile_52w: None,
+            fast_vs_slow_divergence_pp: None,
+        };
+    }
+
+    let cutoff_52w = latest_dt - chrono::Duration::days(364);
+    let window_52w: Vec<&CftcCotRecord> = deduped
+        .iter()
+        .filter(|(dt, _)| *dt >= cutoff_52w)
+        .map(|(_, r)| *r)
+        .collect();
+
+    let pct_series: Vec<f64> = window_52w
+        .iter()
+        .filter(|r| {
+            r.open_interest.is_finite() && r.open_interest > 0.0 && r.noncomm_net.is_finite()
+        })
+        .map(|r| (r.noncomm_net / r.open_interest) * 100.0)
+        .collect();
+
+    let latest_pct = (last.noncomm_net / last.open_interest) * 100.0;
+    let sample_weeks = pct_series.len();
+    let meets_guard = sample_weeks >= CFTC_MIN_SAMPLE_WEEKS;
+    let (status, reason) = if meets_guard {
+        (MetricStatus::Ok, None)
+    } else {
+        (
+            MetricStatus::Thin,
+            Some(format!(
+                "sample_weeks ({sample_weeks}) below {CFTC_MIN_SAMPLE_WEEKS}-week guard"
+            )),
+        )
+    };
+
+    let percentile_52w = if meets_guard {
+        empirical_percentile(&pct_series, latest_pct)
+    } else {
+        None
+    };
+
+    let target_4w = latest_dt - chrono::Duration::days(28);
+    let noncomm_net_4w_change_contracts = deduped
+        .iter()
+        .take(deduped.len().saturating_sub(1))
+        .filter_map(|(d, r)| {
+            if !r.noncomm_net.is_finite() || *d >= latest_dt {
+                return None;
+            }
+            let diff = (*d - target_4w).num_days().abs();
+            (diff <= 7).then_some((diff, r.noncomm_net))
+        })
+        .min_by_key(|(diff, _)| *diff)
+        .map(|(_, prev_net)| round2(last.noncomm_net - prev_net));
+
+    let report_type = last.report_type.clone();
+    let (fast_money_label, slow_money_label) = match report_type.as_deref() {
+        Some("tff") => (
+            Some("Leveraged Money".to_string()),
+            Some("Asset Managers".to_string()),
+        ),
+        Some("disaggregated") => (
+            Some("Managed Money".to_string()),
+            Some("Producer/Merchant".to_string()),
+        ),
+        _ => (None, None),
+    };
+
+    let fast_pct_series: Vec<f64> = window_52w
+        .iter()
+        .filter(|r| r.open_interest.is_finite() && r.open_interest > 0.0)
+        .filter_map(|r| {
+            r.fast_money_net
+                .filter(|v| v.is_finite())
+                .map(|net| (net / r.open_interest) * 100.0)
+        })
+        .collect();
+    let slow_pct_series: Vec<f64> = window_52w
+        .iter()
+        .filter(|r| r.open_interest.is_finite() && r.open_interest > 0.0)
+        .filter_map(|r| {
+            r.slow_money_net
+                .filter(|v| v.is_finite())
+                .map(|net| (net / r.open_interest) * 100.0)
+        })
+        .collect();
+
+    let fast_money_net_pct_oi = last
+        .fast_money_net
+        .filter(|v| v.is_finite())
+        .map(|net| (net / last.open_interest) * 100.0);
+    let slow_money_net_pct_oi = last
+        .slow_money_net
+        .filter(|v| v.is_finite())
+        .map(|net| (net / last.open_interest) * 100.0);
+
+    let fast_money_percentile_52w = fast_money_net_pct_oi.and_then(|latest_fast| {
+        if fast_pct_series.len() >= CFTC_MIN_SAMPLE_WEEKS {
+            empirical_percentile(&fast_pct_series, latest_fast)
+        } else {
+            None
+        }
+    });
+    let slow_money_percentile_52w = slow_money_net_pct_oi.and_then(|latest_slow| {
+        if slow_pct_series.len() >= CFTC_MIN_SAMPLE_WEEKS {
+            empirical_percentile(&slow_pct_series, latest_slow)
+        } else {
+            None
+        }
+    });
+    let fast_vs_slow_divergence_pp = match (fast_money_net_pct_oi, slow_money_net_pct_oi) {
+        // Displayed-arithmetic rule: derive the divergence from the operands at
+        // their displayed 1-decimal precision so the split line adds up.
+        (Some(f), Some(s)) => Some(round2(round1(f) - round1(s))),
+        _ => None,
+    };
+
+    CftcCotStats {
+        status,
+        reason,
+        as_of: Some(last.report_date.clone()),
+        contract_code: last.contract_code.clone(),
+        market_name: last.market_name.clone(),
+        open_interest_contracts: Some(round2(last.open_interest)),
+        noncomm_long_contracts: last
+            .noncomm_long
+            .is_finite()
+            .then(|| round2(last.noncomm_long)),
+        noncomm_short_contracts: last
+            .noncomm_short
+            .is_finite()
+            .then(|| round2(last.noncomm_short)),
+        noncomm_net_contracts: Some(round2(last.noncomm_net)),
+        noncomm_net_pct_oi: Some(round2(latest_pct)),
+        noncomm_net_4w_change_contracts,
+        percentile_52w,
+        sample_weeks,
+        report_type,
+        fast_money_label,
+        slow_money_label,
+        fast_money_net_contracts: last.fast_money_net.filter(|v| v.is_finite()).map(round2),
+        fast_money_net_pct_oi: fast_money_net_pct_oi.map(round2),
+        fast_money_percentile_52w,
+        slow_money_net_contracts: last.slow_money_net.filter(|v| v.is_finite()).map(round2),
+        slow_money_net_pct_oi: slow_money_net_pct_oi.map(round2),
+        slow_money_percentile_52w,
+        fast_vs_slow_divergence_pp,
+    }
+}

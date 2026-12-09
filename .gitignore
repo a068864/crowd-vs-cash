@@ -1,0 +1,16 @@
+/target
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+reports/
+openwiki/
+AGENTS.md
+.github/workflows/openwiki-update.yml
