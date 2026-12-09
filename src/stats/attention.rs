@@ -403,10 +403,7 @@ pub fn apply_wiki_spike_filter(
     if wiki.status != MetricStatus::Ok {
         return;
     }
-    // zero-fill: missing percentile/ratio means "not spiking"
-    let is_spiking = wiki.percentile_90d.unwrap_or(0.0) >= 90.0
-        || wiki.ratio_7d_to_90d_median.unwrap_or(0.0) >= 1.75;
-    if !is_spiking {
+    if !super::is_wiki_spiking(wiki) {
         wiki.spike_context = Some(WikiSpikeContext::Normal);
         return;
     }
@@ -419,6 +416,7 @@ pub fn apply_wiki_spike_filter(
             wiki.status = MetricStatus::Suspect;
             wiki.ratio_7d_to_90d_median = None;
             wiki.percentile_90d = None;
+            wiki.log_mad_z = None;
             wiki.spike_context = Some(WikiSpikeContext::UnconfirmedCulturalOrBrand);
             wiki.reason = Some(format!(
                 "Wikipedia article '{}' categorized as non-company/media/disambiguation page; re-link the article with `cvc watch add <SYMBOL> --wiki-slug <SLUG>`",

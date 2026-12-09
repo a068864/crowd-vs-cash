@@ -1191,3 +1191,184 @@ async fn untrusted_text_boundary_is_pinned_and_attached_to_dossier_text() {
         UNTRUSTED_TEXT_BOUNDARY
     );
 }
+
+#[tokio::test]
+async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_respects_issuer_class() {
+    let (svc, db) = common::svc().await;
+    let now_ts = Utc::now().timestamp();
+
+    // 1. Leveraged industrial: Market Cap = $10B, Net Debt = $10B (EV = $20B), Levered FCF = $1.05B.
+    // Reverse DCF must invert Market Cap ($10B) against Levered FCF ($1.05B) at 10% equity hurdle
+    // (~-4.3% implied CAGR), NOT EV ($20B) against Levered FCF (~+4.95% implied CAGR).
+    db.upsert_ticker(&TickerRecord {
+        symbol: "LEVR".into(),
+        name: "Levered Industrial".into(),
+        cik: Some("0000111111".into()),
+        wiki_slug: None,
+        added_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "LEVR".into(),
+        source: "finnhub".into(),
+        price: 100.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_sec_xbrl_quarters(&[SecXbrlQuarterRecord {
+        symbol: "LEVR".into(),
+        period_end: "2025-12-31".into(),
+        fiscal_period: "FY".into(),
+        form: "10-K".into(),
+        revenue_usd: Some(8_000_000_000.0),
+        eps_diluted: Some(10.0),
+        operating_income_usd: Some(2_000_000_000.0),
+        da_usd: Some(400_000_000.0),
+        net_income_usd: Some(1_050_000_000.0),
+        ocf_usd: Some(1_450_000_000.0),
+        capex_usd: Some(400_000_000.0),
+        buybacks_usd: None,
+        cash_st_inv_usd: Some(1_000_000_000.0),
+        total_debt_usd: Some(11_000_000_000.0),
+        equity_usd: Some(5_000_000_000.0),
+        diluted_shares: Some(100_000_000.0), // 100M * $100 = $10B Market Cap
+        total_assets_usd: Some(20_000_000_000.0),
+        current_assets_usd: None,
+        current_liabilities_usd: None,
+        accounts_receivable_usd: None,
+        inventory_usd: None,
+        ppe_net_usd: None,
+        goodwill_intangibles_usd: None,
+        operating_lease_liability_usd: None,
+        sbc_usd: None,
+        interest_expense_usd: Some(600_000_000.0),
+        cogs_usd: None,
+        sga_usd: None,
+        total_liabilities_usd: None,
+        dividends_paid_usd: None,
+        acquisitions_usd: None,
+        debt_repayment_usd: None,
+        debt_issuance_usd: None,
+        cash_change_usd: None,
+        preferred_stock_usd: None,
+        minority_interest_usd: None,
+        accession_no: Some("0000111111-26-000001".into()),
+        fact_provenance_json: None,
+        currency: Some("USD".into()),
+        filed_date: Some("2026-02-15".into()),
+        updated_at: now_ts,
+    }])
+    .await
+    .unwrap();
+
+    let ctx = svc.get_fundamental_forensics("LEVR").await.unwrap();
+    let exp = match ctx.expectations {
+        crowd_vs_cash::stats::MetricValue::Computed { value, .. } => value,
+        other => panic!("expected computed expectations: {other:?}"),
+    };
+    let base_cell = exp
+        .cells
+        .iter()
+        .find(|c| (c.hurdle_rate - 0.10).abs() < 1e-9 && c.terminal == "exit_18x")
+        .unwrap();
+    let implied = *base_cell.implied_fcf_cagr.as_value().unwrap();
+    assert!(
+        implied < 0.0,
+        "Market Cap ($10B) / Levered FCF ($1.05B) = 9.52x must imply negative growth (~-4.3%), not EV-mismatched +4.95%: got {implied}"
+    );
+
+    // 2. Bank classified via SEC SIC (IssuerClass::BankOrInsurer) WITHOUT Finnhub cache must
+    // suppress EV, EV/EBITDA, FCF yield, and net cash % mcap in dossier valuation.
+    let bank_rec = TickerRecord {
+        symbol: "BNKX".into(),
+        name: "Bank Example".into(),
+        cik: Some("0000222222".into()),
+        wiki_slug: None,
+        added_at: now_ts,
+    };
+    db.upsert_ticker(&bank_rec).await.unwrap();
+    db.set_issuer_class(
+        "BNKX",
+        Some(crowd_vs_cash::stats::IssuerClass::BankOrInsurer.as_str()),
+    )
+        .await
+        .unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "BNKX".into(),
+        source: "finnhub".into(),
+        price: 50.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_sec_xbrl_quarters(&[SecXbrlQuarterRecord {
+        symbol: "BNKX".into(),
+        period_end: "2025-12-31".into(),
+        fiscal_period: "FY".into(),
+        form: "10-K".into(),
+        revenue_usd: Some(50_000_000_000.0),
+        eps_diluted: Some(5.0),
+        operating_income_usd: Some(15_000_000_000.0),
+        da_usd: Some(1_000_000_000.0),
+        net_income_usd: Some(10_000_000_000.0),
+        ocf_usd: Some(12_000_000_000.0),
+        capex_usd: Some(1_000_000_000.0),
+        buybacks_usd: None,
+        cash_st_inv_usd: Some(300_000_000_000.0),
+        total_debt_usd: Some(250_000_000_000.0),
+        equity_usd: Some(100_000_000_000.0),
+        diluted_shares: Some(2_000_000_000.0),
+        total_assets_usd: None,
+        current_assets_usd: None,
+        current_liabilities_usd: None,
+        accounts_receivable_usd: None,
+        inventory_usd: None,
+        ppe_net_usd: None,
+        goodwill_intangibles_usd: None,
+        operating_lease_liability_usd: None,
+        sbc_usd: None,
+        interest_expense_usd: None,
+        cogs_usd: None,
+        sga_usd: None,
+        total_liabilities_usd: None,
+        dividends_paid_usd: None,
+        acquisitions_usd: None,
+        debt_repayment_usd: None,
+        debt_issuance_usd: None,
+        cash_change_usd: None,
+        preferred_stock_usd: None,
+        minority_interest_usd: None,
+        accession_no: Some("0000222222-26-000001".into()),
+        fact_provenance_json: None,
+        currency: Some("USD".into()),
+        filed_date: Some("2026-02-15".into()),
+        updated_at: now_ts,
+    }])
+    .await
+    .unwrap();
+
+    let bank_dossier = svc
+        .build_ticker_dossier(&bank_rec, false, vec![])
+        .await
+        .unwrap();
+    assert_eq!(bank_dossier.market_context.valuation.enterprise_value_usd, None);
+    assert_eq!(bank_dossier.market_context.valuation.ev_ebitda, None);
+    assert_eq!(bank_dossier.market_context.valuation.fcf_yield_pct, None);
+    assert_eq!(bank_dossier.market_context.valuation.net_cash_pct_mcap, None);
+}

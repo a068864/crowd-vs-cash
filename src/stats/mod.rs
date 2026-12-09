@@ -46,8 +46,9 @@ pub use filing_diff::{
     compute_filing_text_diffs, diff_section, extract_section, new_priority_8k_items,
 };
 pub use flags::{
+    ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, COT_SPLIT_MIN_DIV_PP,
     EmpiricalFlagInputs, MacroRegimeSynthesis, evaluate_empirical_flags,
-    evaluate_macro_regime_synthesis,
+    evaluate_macro_regime_synthesis, is_piotroski_weak, is_wiki_spiking,
 };
 pub use forensics::{
     BeneishComponents, BeneishProfile, DilutionProfile, ForensicsInput, ForensicsStats,
@@ -93,7 +94,7 @@ pub use positioning::{
     compute_insider_stats, count_14d_clusters,
 };
 pub use retail_chatter::{RetailChatterStats, compute_retail_chatter_stats};
-pub use valuation::{ValuationStats, compute_valuation_stats};
+pub use valuation::{ValuationStats, compute_valuation_stats, compute_valuation_stats_for_issuer};
 
 pub const WIKI_MIN_SAMPLE_DAYS: usize = 30;
 pub const FINRA_MIN_SAMPLE_DAYS: usize = 20;

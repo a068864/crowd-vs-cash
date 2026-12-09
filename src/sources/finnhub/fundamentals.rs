@@ -210,9 +210,11 @@ pub fn parse_basic_financials_json(
         ],
     );
     let operating_margin_ttm_pct = get_f64_any(m, &["operatingMarginTTM", "operatingMarginAnnual"]);
-    let week_52_high = get_f64_any(m, &["52WeekHigh"]);
-    let week_52_low = get_f64_any(m, &["52WeekLow"]);
-    let mcap = get_f64_any(m, &["marketCapitalization"]).map(|v| v * 1_000_000.0);
+    let week_52_high = get_f64_any(m, &["52WeekHigh"]).filter(|v| *v > 0.0);
+    let week_52_low = get_f64_any(m, &["52WeekLow"]).filter(|v| *v > 0.0);
+    let mcap = get_f64_any(m, &["marketCapitalization"])
+        .filter(|v| *v > 0.0)
+        .map(|v| v * 1_000_000.0);
 
     let series = extract_metric_series(root.get("series"));
     let has_series = !series.pe.is_empty() || !series.pb.is_empty() || !series.ev_ebitda.is_empty();

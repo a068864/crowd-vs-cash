@@ -266,8 +266,9 @@ pub fn compute_filing_text_diffs(
             continue;
         };
         // zero-fill: an absent prior section diffs as all-new lines
-        let (prev_body, prev_truncated) =
-            extract_section(&previous.lines, spec).unwrap_or((Vec::new(), false));
+        let prev_extracted = extract_section(&previous.lines, spec);
+        let prior_missing = prev_extracted.is_none();
+        let (prev_body, prev_truncated) = prev_extracted.unwrap_or((Vec::new(), false));
         let diff = diff_section(spec.item_code, &prev_body, &curr_body);
         let truncated_head = curr_truncated || prev_truncated;
         let provenance = serde_json::json!({
@@ -279,6 +280,7 @@ pub fn compute_filing_text_diffs(
             "lines_examined_curr": curr_body.len(),
             "lines_examined_prev": prev_body.len(),
             "truncated_head": truncated_head,
+            "prior_missing": prior_missing,
         })
         .to_string();
         rows.push(FilingTextDiffRecord {
@@ -291,10 +293,13 @@ pub fn compute_filing_text_diffs(
             filing_date: current.filing_date.clone(),
             added_paragraphs: diff.added_paragraphs as i64,
             removed_paragraphs: diff.removed_paragraphs as i64,
-            jaccard_churn: Some(diff.jaccard_churn),
-            risk_keywords: (!diff.risk_keywords.is_empty()).then(|| diff.risk_keywords.join(",")),
+            jaccard_churn: (!prior_missing).then_some(diff.jaccard_churn),
+            risk_keywords: (!prior_missing && !diff.risk_keywords.is_empty())
+                .then(|| diff.risk_keywords.join(",")),
             excerpt: diff.excerpt,
-            extraction_confidence: if truncated_head {
+            extraction_confidence: if prior_missing {
+                "prior_missing".to_string()
+            } else if truncated_head {
                 "truncated_head".to_string()
             } else {
                 "full".to_string()

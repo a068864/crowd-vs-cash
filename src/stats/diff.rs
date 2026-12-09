@@ -174,6 +174,19 @@ pub fn diff_snapshots_with_thresholds(
             previous.metrics.ev_ebitda,
             current.metrics.ev_ebitda,
         ),
+    ] {
+        push_relative_move(
+            &mut diff,
+            name,
+            previous_value,
+            current_value,
+            thresholds.valuation_relative_pct,
+        );
+    }
+
+    // Signed percentage-point metrics can cross zero; use absolute pp deltas
+    // instead of relative % changes to avoid near-zero false alarms and zero blind spots.
+    for (name, previous_value, current_value) in [
         (
             "fcf_yield_pct",
             previous.metrics.fcf_yield_pct,
@@ -195,13 +208,7 @@ pub fn diff_snapshots_with_thresholds(
             current.metrics.yoy_revenue_growth_pct,
         ),
     ] {
-        push_relative_move(
-            &mut diff,
-            name,
-            previous_value,
-            current_value,
-            thresholds.valuation_relative_pct,
-        );
+        push_absolute_move(&mut diff, name, previous_value, current_value, 2.0);
     }
 
     push_absolute_move(

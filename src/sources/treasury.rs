@@ -69,7 +69,7 @@ pub async fn fetch_daily_tga_with_base(
     let start_date =
         (Utc::now().date_naive() - Duration::days(TREASURY_LOOKBACK_DAYS)).format("%Y-%m-%d");
     let url = format!(
-        "{}/v1/accounting/dts/operating_cash_balance?fields=record_date,account_type,open_today_bal,close_today_bal&filter=record_date:gte:{start_date}&sort=-record_date&page[size]=1000",
+        "{}/v1/accounting/dts/operating_cash_balance?fields=record_date,account_type,open_today_bal,close_today_bal&filter=record_date:gte:{start_date}&sort=-record_date&page[size]=2500",
         base_url.trim_end_matches('/'),
     );
     let cache_key = "treasury:dts:tga:v1";

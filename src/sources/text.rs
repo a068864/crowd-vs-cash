@@ -845,9 +845,11 @@ pub fn headline_matches_ticker(headline: &str, symbol: &str, company_name: Optio
     let sym_upper = symbol.trim().to_uppercase();
     if !sym_upper.is_empty() {
         const COMMON_WORD_TICKERS: &[&str] = &[
-            "ALL", "ARE", "BEST", "BIG", "BILL", "CASH", "COST", "FAST", "FIVE", "GOOD", "HOPE",
-            "LIFE", "LOVE", "MIND", "NEXT", "NOW", "OPEN", "PLAY", "REAL", "SAFE", "SAVE", "TEAM",
-            "TECH", "TIME", "TRUE", "VIEW", "WELL", "WISH", "WORK",
+            "ALL", "ARE", "BEST", "BIG", "BILL", "CASH", "COIN", "COST", "DASH", "DECK", "FAST",
+            "FIVE", "GOLD", "GOOD", "HOPE", "KEYS", "KIND", "LIFE", "LOVE", "MIND", "NEXT", "NOW",
+            "OPEN", "PATH", "PLAY", "POOL", "RACE", "REAL", "SAFE", "SAVE", "SHOP", "SITE", "SNOW",
+            "SPOT", "TEAM", "TECH", "TIME", "TREE", "TRIP", "TRUE", "VIEW", "WELL", "WING", "WISH",
+            "WORK",
         ];
         let require_exact_upper =
             sym_upper.len() <= 3 || COMMON_WORD_TICKERS.contains(&sym_upper.as_str());

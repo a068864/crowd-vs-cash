@@ -141,6 +141,20 @@ pub fn compute_valuation_stats(
     val_cache: Option<&CompanyValuationRecord>,
     xbrl_rows: &[SecXbrlQuarterRecord],
 ) -> ValuationStats {
+    compute_valuation_stats_for_issuer(
+        quote,
+        val_cache,
+        xbrl_rows,
+        super::IssuerClass::GeneralCorporate,
+    )
+}
+
+pub fn compute_valuation_stats_for_issuer(
+    quote: Option<&MarketQuoteRecord>,
+    val_cache: Option<&CompanyValuationRecord>,
+    xbrl_rows: &[SecXbrlQuarterRecord],
+    issuer_class: super::IssuerClass,
+) -> ValuationStats {
     if quote.is_none() && val_cache.is_none() && xbrl_rows.is_empty() {
         return ValuationStats {
             status: MetricStatus::Missing,
@@ -217,7 +231,11 @@ pub fn compute_valuation_stats(
             _ => false,
         };
         if prefer_fy {
-            return latest_fy.and_then(|fy| extract(fy).map(|v| (v, fy.period_end.clone())));
+            return latest_fy.and_then(|fy| {
+                extract(fy)
+                    .filter(|v| v.is_finite())
+                    .map(|v| (v, fy.period_end.clone()))
+            });
         }
 
         let four: Vec<&&SecXbrlQuarterRecord> = quarterly.iter().take(4).collect();
@@ -227,7 +245,7 @@ pub fn compute_valuation_stats(
                     NaiveDate::parse_from_str(&pair[0].period_end, "%Y-%m-%d"),
                     NaiveDate::parse_from_str(&pair[1].period_end, "%Y-%m-%d"),
                 ) {
-                    (Ok(newer), Ok(older)) => (60..=115).contains(&(newer - older).num_days()),
+                    (Ok(newer), Ok(older)) => (60..=125).contains(&(newer - older).num_days()),
                     _ => false,
                 }
             })
@@ -236,14 +254,20 @@ pub fn compute_valuation_stats(
                 NaiveDate::parse_from_str(&four[3].period_end, "%Y-%m-%d"),
             ) {
                 // Four consecutive quarter-ends span three quarter gaps (~273 days;
-                // 245..=300 tolerates 52/53-week fiscal calendars).
-                (Ok(newest), Ok(oldest)) => (245..=300).contains(&(newest - oldest).num_days()),
+                // 240..=305 tolerates 52/53-week fiscal calendars).
+                (Ok(newest), Ok(oldest)) => (240..=305).contains(&(newest - oldest).num_days()),
                 _ => false,
             };
         if consecutive {
-            let vals: Vec<f64> = four.iter().filter_map(|r| extract(r)).collect();
+            let vals: Vec<f64> = four
+                .iter()
+                .filter_map(|r| extract(r).filter(|v| v.is_finite()))
+                .collect();
             if vals.len() == 4 {
-                return Some((vals.iter().sum(), four[0].period_end.clone()));
+                let sum: f64 = vals.iter().sum();
+                if sum.is_finite() {
+                    return Some((sum, four[0].period_end.clone()));
+                }
             }
         }
 
@@ -259,7 +283,11 @@ pub fn compute_valuation_stats(
             _ => false,
         };
         if fy_is_recent {
-            latest_fy.and_then(|fy| extract(fy).map(|v| (v, fy.period_end.clone())))
+            latest_fy.and_then(|fy| {
+                extract(fy)
+                    .filter(|v| v.is_finite())
+                    .map(|v| (v, fy.period_end.clone()))
+            })
         } else {
             None
         }
@@ -350,19 +378,23 @@ pub fn compute_valuation_stats(
 
     let market_cap_usd = finnhub_mcap.or(implied_xbrl_mcap);
 
-    let is_financial_sector = val_cache
-        .and_then(|v| v.finnhub_industry.as_deref())
-        .map(|ind| {
-            let l = ind.to_lowercase();
-            l.contains("bank")
-                || l.contains("insurance")
-                || l.contains("financial")
-                || l.contains("reit")
-                || l.contains("real estate")
-        })
-        .unwrap_or(false);
+    let is_bank_or_insurer = issuer_class == super::IssuerClass::BankOrInsurer
+        || (issuer_class == super::IssuerClass::GeneralCorporate
+            && val_cache
+                .and_then(|v| v.finnhub_industry.as_deref())
+                .is_some_and(|ind| {
+                    let l = ind.to_lowercase();
+                    l.contains("bank") || l.contains("insurance") || l.contains("financial")
+                }));
+    let is_reit = issuer_class == super::IssuerClass::Reit
+        || (issuer_class == super::IssuerClass::GeneralCorporate
+            && val_cache
+                .and_then(|v| v.finnhub_industry.as_deref())
+                .is_some_and(|ind| ind.to_lowercase().contains("reit")));
+    let is_financial_sector = is_bank_or_insurer || is_reit;
 
-    let missing_debt_for_ev = !is_currency_mismatch
+    let missing_debt_for_ev = !is_bank_or_insurer
+        && !is_currency_mismatch
         && market_cap_usd.is_some()
         && cash_st.is_some()
         && total_debt.is_none();
@@ -375,13 +407,13 @@ pub fn compute_valuation_stats(
     let preferred_stock = latest_bs.and_then(|b| b.preferred_stock_usd.filter(|v| v.is_finite()));
     let minority_interest =
         latest_bs.and_then(|b| b.minority_interest_usd.filter(|v| v.is_finite()));
-    if preferred_stock.or(minority_interest).is_some() {
+    if !is_bank_or_insurer && preferred_stock.or(minority_interest).is_some() {
         notes.push(
             "enterprise value includes preferred stock and/or minority interest".to_string(),
         );
     }
 
-    let enterprise_value_usd = if !is_currency_mismatch {
+    let enterprise_value_usd = if !is_bank_or_insurer && !is_currency_mismatch {
         match (market_cap_usd, total_debt, cash_st) {
             (Some(mc), Some(debt), Some(cash)) => Some(round2(enterprise_value(
                 mc,
@@ -397,11 +429,12 @@ pub fn compute_valuation_stats(
     };
 
     // Multiples: prefer Finnhub normalized when available or non-USD, else compute entity-level from XBRL
+    let non_pos_xbrl_ni = !is_currency_mismatch && ttm_ni.is_some_and(|ni| ni <= 0.0);
     let xbrl_pe = if !is_currency_mismatch {
         match (market_cap_usd, ttm_ni) {
             (Some(mc), Some(ni)) if ni.is_finite() && ni > 0.0 => {
                 let pe = mc / ni;
-                if pe.is_finite() && pe <= 200.0 {
+                if pe.is_finite() && pe > 0.0 && pe <= 200.0 {
                     Some(round2(pe))
                 } else {
                     None
@@ -416,7 +449,15 @@ pub fn compute_valuation_stats(
         .and_then(|v| v.pe_ttm)
         .filter(|v| v.is_finite() && *v > 0.0 && *v <= 200.0)
         .map(round2);
-    let pe_ttm = finnhub_pe.or(xbrl_pe);
+    let pe_ttm = if non_pos_xbrl_ni {
+        notes.push("non-positive TTM net income in SEC XBRL; P/E nulled".to_string());
+        None
+    } else {
+        finnhub_pe.or(xbrl_pe)
+    };
+    if is_reit && pe_ttm.is_some() {
+        notes.push("REIT GAAP P/E is distorted by real-estate D&A; evaluate alongside FFO/AFFO".to_string());
+    }
 
     let forward_pe = val_cache
         .and_then(|v| v.forward_pe)
@@ -428,18 +469,25 @@ pub fn compute_valuation_stats(
         .filter(|v| v.is_finite() && *v > 0.0 && *v <= 200.0)
         .map(round2);
     let mut pb = None;
+    let mut has_negative_book_equity = false;
+    let mut xbrl_pb_extreme = false;
     if !is_currency_mismatch && let Some(eq) = equity {
         if eq <= 0.0 {
+            has_negative_book_equity = true;
             if confidence_flag.is_none() {
                 confidence_flag = Some("negative_book_equity".to_string());
             }
             notes.push("negative book equity; P/B nulled".to_string());
         } else if let Some(mc) = market_cap_usd {
             let multiple = mc / eq;
-            pb = (multiple > 0.0 && multiple <= 200.0).then(|| round2(multiple));
+            if multiple.is_finite() && multiple > 200.0 {
+                xbrl_pb_extreme = true;
+            } else if multiple.is_finite() && multiple > 0.0 {
+                pb = Some(round2(multiple));
+            }
         }
     }
-    if pb.is_none() && confidence_flag.as_deref() != Some("negative_book_equity") {
+    if pb.is_none() && !has_negative_book_equity && !xbrl_pb_extreme {
         pb = finnhub_pb;
     }
 
@@ -461,21 +509,35 @@ pub fn compute_valuation_stats(
         notes.push("non-positive EV or EBITDA in SEC XBRL; EV/EBITDA nulled".to_string());
         None
     } else {
+        let mut xbrl_ev_extreme = false;
         let xbrl_ev_ebitda = if !is_currency_mismatch {
             match (enterprise_value_usd, xbrl_ebitda) {
                 (Some(ev), Some(eb)) if ev > 0.0 && eb > 0.0 => {
                     let multiple = ev / eb;
-                    (multiple <= 200.0).then(|| round2(multiple))
+                    if multiple.is_finite() && multiple > 200.0 {
+                        xbrl_ev_extreme = true;
+                        None
+                    } else if multiple.is_finite() && multiple > 0.0 {
+                        Some(round2(multiple))
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             }
         } else {
             None
         };
-        xbrl_ev_ebitda.or(finnhub_ev_ebitda)
+        if xbrl_ev_extreme {
+            None
+        } else {
+            xbrl_ev_ebitda.or(finnhub_ev_ebitda)
+        }
     };
 
-    let fcf_yield_pct = if !is_currency_mismatch {
+    let fcf_yield_pct = if is_financial_sector {
+        None
+    } else if !is_currency_mismatch {
         match (ttm_fcf, market_cap_usd) {
             (Some(fcf), Some(mc)) if fcf.is_finite() && mc > 0.0 => {
                 Some(round2((fcf / mc) * 100.0))
@@ -503,7 +565,7 @@ pub fn compute_valuation_stats(
             .map(round2),
     };
 
-    let net_cash_pct_mcap = if !is_currency_mismatch {
+    let net_cash_pct_mcap = if !is_bank_or_insurer && !is_currency_mismatch {
         match (cash_st, total_debt, market_cap_usd) {
             (Some(cash), Some(debt), Some(mc)) if mc > 0.0 => {
                 Some(round2(((cash - debt) / mc) * 100.0))
@@ -516,7 +578,9 @@ pub fn compute_valuation_stats(
 
     let gross_buyback_yield_pct = if !is_currency_mismatch {
         match (ttm_buybacks, market_cap_usd) {
-            (Some(bb), Some(mc)) if mc > 0.0 && bb >= 0.0 => Some(round2((bb / mc) * 100.0)),
+            (Some(bb), Some(mc)) if bb.is_finite() && mc > 0.0 && bb >= 0.0 => {
+                Some(round2((bb / mc) * 100.0))
+            }
             _ => None,
         }
     } else {
@@ -530,15 +594,20 @@ pub fn compute_valuation_stats(
         // zero-fill: unparseable series history renders as empty history
         .unwrap_or_default();
 
-    let (pe_ttm_5y_median, pe_ttm_5y_pctl) = compute_series_5y_stats(&series.pe, finnhub_pe);
+    let (pe_ttm_5y_median, pe_ttm_5y_pctl) =
+        compute_series_5y_stats(&series.pe, finnhub_pe.filter(|_| !non_pos_xbrl_ni));
     let (pb_5y_median, pb_5y_pctl) = compute_series_5y_stats(
         &series.pb,
-        finnhub_pb.filter(|_| confidence_flag.as_deref() != Some("negative_book_equity")),
+        finnhub_pb.filter(|_| !has_negative_book_equity),
     );
-    let (ev_ebitda_5y_median, ev_ebitda_5y_pctl) = compute_series_5y_stats(
-        &series.ev_ebitda,
-        finnhub_ev_ebitda.filter(|_| !is_financial_sector && !non_pos_xbrl_ev_ebitda),
-    );
+    let (ev_ebitda_5y_median, ev_ebitda_5y_pctl) = if is_financial_sector {
+        (None, None)
+    } else {
+        compute_series_5y_stats(
+            &series.ev_ebitda,
+            finnhub_ev_ebitda.filter(|_| !non_pos_xbrl_ev_ebitda),
+        )
+    };
 
     let has_any_multiple = pe_ttm.is_some()
         || forward_pe.is_some()
@@ -557,8 +626,14 @@ pub fn compute_valuation_stats(
         MetricStatus::Ok
     };
 
-    let week_52_high_usd = val_cache.and_then(|v| v.week_52_high).map(round2);
-    let week_52_low_usd = val_cache.and_then(|v| v.week_52_low).map(round2);
+    let week_52_high_usd = val_cache
+        .and_then(|v| v.week_52_high)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(round2);
+    let week_52_low_usd = val_cache
+        .and_then(|v| v.week_52_low)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(round2);
     if let (Some(px), Some(lo), Some(hi)) = (
         quote.map(|q| q.price).filter(|v| *v > 0.0),
         week_52_low_usd.filter(|v| *v > 0.0),

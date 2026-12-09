@@ -44,6 +44,7 @@ struct KalshiSingleMarketResp {
 #[derive(Debug, Deserialize)]
 pub(super) struct KalshiMarket {
     pub(super) ticker: String,
+    status: Option<String>,
     event_ticker: Option<String>,
     title: Option<String>,
     subtitle: Option<String>,
@@ -423,6 +424,9 @@ pub fn parse_kalshi_events_filtered(
         .to_lowercase();
 
         for m in ev.markets.unwrap_or_default() {
+            if !is_kalshi_market_open(&m) {
+                continue;
+            }
             let m_title = m
                 .title
                 .clone()
@@ -457,6 +461,9 @@ pub fn parse_kalshi_markets_json(
 
     let mut out = Vec::new();
     for m in parsed.markets.unwrap_or_default() {
+        if !is_kalshi_market_open(&m) {
+            continue;
+        }
         let hay = format!(
             "{} {} {} {}",
             m.ticker.to_lowercase(),
@@ -504,9 +511,10 @@ fn kalshi_market_to_candidate(m: KalshiMarket, fallback_title: &str) -> Predicti
     };
     let bid = extract_bid(&m);
     let ask = extract_ask(&m);
-    let spread = bid
-        .zip(ask)
-        .and_then(|(bid, ask)| Some(ask - bid).filter(|spread| ask > 0.0 && *spread >= 0.0));
+    // Require a genuine two-sided book (bid > 0 and ask > 0) before computing spread/midpoint.
+    let spread = bid.zip(ask).and_then(|(bid, ask)| {
+        (bid > 0.0 && ask > 0.0 && ask >= bid).then_some(ask - bid)
+    });
     let last_prob = extract_kalshi_last_prob(&m);
     let prob = match (bid, ask, spread) {
         (Some(bid), Some(ask), Some(spread)) if spread <= 0.10 => {
@@ -553,10 +561,23 @@ fn kalshi_market_url(event_or_series: Option<&str>) -> Option<String> {
         .map(|ticker| format!("https://kalshi.com/markets/{}", ticker.to_lowercase()))
 }
 
+fn is_kalshi_market_open(m: &KalshiMarket) -> bool {
+    if let Some(status) = m.status.as_deref().map(str::trim)
+        && !status.is_empty()
+        && !matches!(
+            status.to_ascii_lowercase().as_str(),
+            "open" | "active" | "initialized"
+        )
+    {
+        return false;
+    }
+    true
+}
+
 fn extract_kalshi_volume(m: &KalshiMarket) -> Option<f64> {
     m.volume
         .or_else(|| m.volume_fp.as_deref().and_then(|s| s.parse::<f64>().ok()))
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 fn extract_kalshi_volume_24h(m: &KalshiMarket) -> Option<f64> {
@@ -566,7 +587,7 @@ fn extract_kalshi_volume_24h(m: &KalshiMarket) -> Option<f64> {
                 .as_deref()
                 .and_then(|s| s.parse::<f64>().ok())
         })
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 fn extract_bid(m: &KalshiMarket) -> Option<f64> {
@@ -574,7 +595,7 @@ fn extract_bid(m: &KalshiMarket) -> Option<f64> {
         .as_deref()
         .and_then(|s| s.parse::<f64>().ok())
         .or_else(|| m.yes_bid.map(cents_or_prob))
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
 }
 
 fn extract_ask(m: &KalshiMarket) -> Option<f64> {
@@ -582,12 +603,12 @@ fn extract_ask(m: &KalshiMarket) -> Option<f64> {
         .as_deref()
         .and_then(|s| s.parse::<f64>().ok())
         .or_else(|| m.yes_ask.map(cents_or_prob))
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
 }
 
 fn extract_kalshi_prob(m: &KalshiMarket) -> Option<f64> {
     let mid = match (extract_bid(m), extract_ask(m)) {
-        (Some(b), Some(a)) if a > 0.0 && a >= b => Some((b, a, a - b)),
+        (Some(b), Some(a)) if b > 0.0 && a > 0.0 && a >= b => Some((b, a, a - b)),
         _ => None,
     };
     if let Some((b, a, spread)) = mid
@@ -595,25 +616,25 @@ fn extract_kalshi_prob(m: &KalshiMarket) -> Option<f64> {
     {
         return Some(((b + a) / 2.0).clamp(0.0, 1.0));
     }
-    extract_kalshi_last_prob(m).or_else(|| mid.map(|(b, a, _)| ((b + a) / 2.0).clamp(0.0, 1.0)))
+    extract_kalshi_last_prob(m)
 }
 
 fn extract_kalshi_last_prob(m: &KalshiMarket) -> Option<f64> {
+    // Kalshi returns 0 / "0.0000" as an untraded sentinel; reject <= 0.0.
     m.last_price_dollars
         .as_deref()
         .and_then(|s| s.parse::<f64>().ok())
         .or_else(|| m.last_price.map(cents_or_prob))
-        .filter(|v| v.is_finite())
-        .map(|p| p.clamp(0.0, 1.0))
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
 }
 
 fn extract_kalshi_previous_prob(m: &KalshiMarket) -> Option<f64> {
+    // Kalshi returns 0 / "0.0000" on newly listed or previously untraded contracts.
     m.previous_price_dollars
         .as_deref()
         .and_then(|s| s.parse::<f64>().ok())
         .or_else(|| m.previous_price.map(cents_or_prob))
-        .filter(|v| v.is_finite())
-        .map(|p| p.clamp(0.0, 1.0))
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
 }
 
 fn cents_or_prob(v: f64) -> f64 {
@@ -653,7 +674,8 @@ fn compute_kalshi_candle_deltas(
                 .close_dollars
                 .as_deref()
                 .and_then(|s| s.parse::<f64>().ok())
-                .or_else(|| pr.close.map(cents_or_prob));
+                .or_else(|| pr.close.map(cents_or_prob))
+                .filter(|p| p.is_finite() && (0.0..=1.0).contains(p));
             if let Some(p) = val {
                 pts.push((c.end_period_ts, p));
             }

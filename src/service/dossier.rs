@@ -20,8 +20,9 @@ use crate::stats::{
     compute_eps_revision_stats, compute_expectations, compute_finra_short_stats, compute_forensics,
     compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
     compute_quote_stats, compute_retail_chatter_stats, compute_sec_fundamentals_stats,
-    compute_valuation_stats, compute_wiki_stats, detect_financial_co_movement, diff_snapshots,
-    evaluate_empirical_flags, extract_publisher_name, fcf_cagr_5y, fcf_provenance, ttm_fcf_usd,
+    compute_valuation_stats_for_issuer, compute_wiki_stats, detect_financial_co_movement,
+    diff_snapshots, evaluate_empirical_flags, extract_publisher_name, fcf_cagr_5y, fcf_provenance,
+    ttm_fcf_usd,
 };
 
 use super::{
@@ -33,7 +34,7 @@ use super::{
 /// Computes the three fundamental stat blocks shared by the dossier and the
 /// standalone `get_fundamental_forensics` reader.
 fn compute_fundamental_stats(
-    ev_usd: Option<f64>,
+    market_cap_usd: Option<f64>,
     quote_rec: Option<&MarketQuoteRecord>,
     q_rows: &[SecXbrlQuarterRecord],
     issuer_class: IssuerClass,
@@ -46,8 +47,10 @@ fn compute_fundamental_stats(
         issuer: issuer_class,
         cik,
     });
+    // Match equity valuation (market cap) to levered equity FCF (OCF - |CapEx|)
+    // and equity hurdle rates (10%/12%).
     let expectations = compute_expectations(
-        ev_usd,
+        market_cap_usd,
         ttm_fcf_usd(q_rows),
         fcf_cagr_5y(q_rows),
         issuer_class,
@@ -182,16 +185,21 @@ impl CvcService {
         let q_rows = self.db.get_sec_xbrl_quarters(&ticker.symbol, 32).await?;
         let quote_rec = self.db.get_market_quote(&ticker.symbol).await?;
         let val_cache = self.db.get_company_valuation(&ticker.symbol).await?;
-        let valuation = compute_valuation_stats(quote_rec.as_ref(), val_cache.as_ref(), &q_rows);
         let issuer_class = self
             .db
             .get_issuer_class(&ticker.symbol)
             .await?
             .and_then(|label| IssuerClass::from_label(&label))
             .unwrap_or_default();
+        let valuation = compute_valuation_stats_for_issuer(
+            quote_rec.as_ref(),
+            val_cache.as_ref(),
+            &q_rows,
+            issuer_class,
+        );
         let (hy_oas_pct, ig_oas_pct) = self.latest_credit_spreads().await?;
         let (forensics, expectations, capital) = compute_fundamental_stats(
-            valuation.enterprise_value_usd,
+            valuation.market_cap_usd,
             quote_rec.as_ref(),
             &q_rows,
             issuer_class,
@@ -209,13 +217,15 @@ impl CvcService {
         })
     }
 
-    /// Latest cached FRED credit spreads feeding refinancing stress tiers.
+    /// Latest cached FRED credit spreads feeding refinancing stress tiers (guarded to <=21d fresh).
     async fn latest_credit_spreads(&self) -> Result<(Option<f64>, Option<f64>)> {
-        let since = (Utc::now() - Duration::days(400))
+        let today = Utc::now().date_naive();
+        let since = (today - Duration::days(21))
             .format("%Y-%m-%d")
             .to_string();
-        let latest =
-            |rows: Vec<crate::db::repo::MacroSeriesObservationRecord>| rows.last().map(|r| r.value);
+        let latest = |rows: Vec<crate::db::repo::MacroSeriesObservationRecord>| {
+            rows.last().map(|r| r.value).filter(|v| v.is_finite())
+        };
         let hy = self
             .db
             .get_macro_series_observations("BAMLH0A0HYM2", &since)
@@ -425,17 +435,21 @@ impl CvcService {
         let q_rows = self.db.get_sec_xbrl_quarters(&ticker.symbol, 32).await?;
         let val_cache = self.db.get_company_valuation(&ticker.symbol).await?;
         let sec_fundamentals = compute_sec_fundamentals_stats(&q_rows);
-        let valuation = compute_valuation_stats(quote_rec.as_ref(), val_cache.as_ref(), &q_rows);
-
         let issuer_class = self
             .db
             .get_issuer_class(&ticker.symbol)
             .await?
             .and_then(|label| IssuerClass::from_label(&label))
             .unwrap_or_default();
+        let valuation = compute_valuation_stats_for_issuer(
+            quote_rec.as_ref(),
+            val_cache.as_ref(),
+            &q_rows,
+            issuer_class,
+        );
         let (hy_oas_pct, ig_oas_pct) = self.latest_credit_spreads().await?;
         let (forensics, expectations, capital) = compute_fundamental_stats(
-            valuation.enterprise_value_usd,
+            valuation.market_cap_usd,
             quote_rec.as_ref(),
             &q_rows,
             issuer_class,
@@ -513,7 +527,12 @@ impl CvcService {
         );
         apply_wiki_spike_filter(&mut wiki, wiki_audit.as_ref(), has_fin_comove);
 
-        let insider_flag_reference = daily.last().map(|row| row.trade_date.clone());
+        let today_str = Utc::now().date_naive().format("%Y-%m-%d").to_string();
+        let insider_flag_reference = daily
+            .last()
+            .map(|row| row.trade_date.clone())
+            .map(|d| if d > today_str { d } else { today_str.clone() })
+            .or(Some(today_str));
         let empirical_flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
             wiki: Some(&wiki),
             finra: Some(&short_volume),
@@ -1177,7 +1196,7 @@ fn sort_rows_by_f64(
 ) {
     rows.sort_by(|a, b| match (key(a), key(b)) {
         (Some(av), Some(bv)) => {
-            let ord = av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal);
+            let ord = av.total_cmp(&bv);
             if descending { ord.reverse() } else { ord }
         }
         (Some(_), None) => std::cmp::Ordering::Less,

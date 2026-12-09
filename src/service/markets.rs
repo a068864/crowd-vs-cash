@@ -649,12 +649,18 @@ impl CvcService {
             external_id: link.external_id.clone(),
             title: link.title.clone(),
             relation: link.relation.clone(),
-            yes_prob_pct: Some(round2(q.yes_prob * 100.0)),
-            delta_24h_pp: q.delta_24h.map(|d| round2(d * 100.0)),
-            delta_7d_pp: q.delta_7d.map(|d| round2(d * 100.0)),
-            delta_14d_pp: q.delta_14d.map(|d| round2(d * 100.0)),
-            volume_usd: q.volume_usd.map(round2),
-            spread_pp: q.spread.map(|s| round2(s * 100.0)),
+            yes_prob_pct: q
+                .yes_prob
+                .is_finite()
+                .then(|| round2(q.yes_prob.clamp(0.0, 1.0) * 100.0)),
+            delta_24h_pp: q.delta_24h.filter(|d| d.is_finite()).map(|d| round2(d * 100.0)),
+            delta_7d_pp: q.delta_7d.filter(|d| d.is_finite()).map(|d| round2(d * 100.0)),
+            delta_14d_pp: q.delta_14d.filter(|d| d.is_finite()).map(|d| round2(d * 100.0)),
+            volume_usd: q.volume_usd.filter(|v| v.is_finite() && *v >= 0.0).map(round2),
+            spread_pp: q
+                .spread
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .map(|s| round2(s * 100.0)),
             as_of_utc: Some(as_of_utc),
             url: q.url.or_else(|| link.url.clone()),
         }
@@ -707,14 +713,22 @@ impl CvcService {
         &self,
         link: &EventLinkRecord,
     ) -> Option<LinkedMarketStats> {
-        let since = Utc::now().timestamp() - 20 * 86_400;
+        let now_ts = Utc::now().timestamp();
+        let since = now_ts - 20 * 86_400;
         let snaps = self
             .db
             .get_prediction_snapshots(link.id, since)
             .await
             .ok()?;
         let latest = snaps.last()?;
-        let find_delta_pp = |days: i64| find_snapshot_delta_pp(&snaps, latest, days);
+        let is_stale = now_ts - latest.captured_at > 3 * 86_400;
+        let find_delta_pp = |days: i64| {
+            if is_stale {
+                None
+            } else {
+                find_snapshot_delta_pp(&snaps, latest, days)
+            }
+        };
         let as_of_utc = DateTime::from_timestamp(latest.captured_at, 0)
             .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string());
 
@@ -723,12 +737,21 @@ impl CvcService {
             external_id: link.external_id.clone(),
             title: link.title.clone(),
             relation: link.relation.clone(),
-            yes_prob_pct: Some(round2(latest.yes_prob * 100.0)),
+            yes_prob_pct: latest
+                .yes_prob
+                .is_finite()
+                .then(|| round2(latest.yes_prob.clamp(0.0, 1.0) * 100.0)),
             delta_24h_pp: find_delta_pp(1),
             delta_7d_pp: find_delta_pp(7),
             delta_14d_pp: find_delta_pp(14),
-            volume_usd: latest.volume_usd.map(round2),
-            spread_pp: latest.spread.map(|s| round2(s * 100.0)),
+            volume_usd: latest
+                .volume_usd
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(round2),
+            spread_pp: latest
+                .spread
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .map(|s| round2(s * 100.0)),
             as_of_utc,
             url: link.url.clone(),
         })

@@ -53,9 +53,30 @@ pub fn compute_eps_revision_stats(
     snapshots: &[EpsEstimateSnapshotRecord],
     target_period: Option<&str>,
 ) -> EpsRevisionStats {
+    let resolved_period: Option<String> = target_period
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            snapshots
+                .iter()
+                .filter(|s| s.eps_estimate.is_finite())
+                .filter_map(|s| {
+                    NaiveDate::parse_from_str(&s.captured_date, "%Y-%m-%d")
+                        .ok()
+                        .map(|d| (d, s.target_period.as_str()))
+                })
+                .max_by_key(|(d, _)| *d)
+                .map(|(_, tp)| tp.to_string())
+        });
     let by_date: BTreeMap<NaiveDate, &EpsEstimateSnapshotRecord> = snapshots
         .iter()
-        .filter(|s| s.eps_estimate.is_finite())
+        .filter(|s| {
+            s.eps_estimate.is_finite()
+                && resolved_period
+                    .as_deref()
+                    .is_none_or(|tp| s.target_period == tp)
+        })
         .filter_map(|s| {
             NaiveDate::parse_from_str(&s.captured_date, "%Y-%m-%d")
                 .ok()

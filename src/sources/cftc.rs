@@ -236,18 +236,26 @@ pub fn parse_cftc_cot_json(body: &str) -> Result<Vec<CftcCotRecord>> {
         let Some(raw_date) = r.report_date_as_yyyy_mm_dd else {
             continue;
         };
-        let report_date = if raw_date.is_ascii() && raw_date.len() >= 10 {
-            raw_date[..10].to_string()
-        } else {
-            continue;
+        let report_date = match raw_date
+            .is_ascii()
+            .then(|| raw_date.get(..10))
+            .flatten()
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        {
+            Some(d) => d.format("%Y-%m-%d").to_string(),
+            None => continue,
         };
         let Some(open_interest) = parse_json_f64(r.open_interest_all.as_ref()) else {
             continue;
         };
-        let Some(noncomm_long) = parse_json_f64(r.noncomm_positions_long_all.as_ref()) else {
+        let Some(noncomm_long) =
+            parse_json_f64(r.noncomm_positions_long_all.as_ref()).filter(|v| *v >= 0.0)
+        else {
             continue;
         };
-        let Some(noncomm_short) = parse_json_f64(r.noncomm_positions_short_all.as_ref()) else {
+        let Some(noncomm_short) =
+            parse_json_f64(r.noncomm_positions_short_all.as_ref()).filter(|v| *v >= 0.0)
+        else {
             continue;
         };
         if open_interest <= 0.0 {
@@ -298,10 +306,14 @@ pub fn parse_cftc_tff_json(body: &str) -> Result<Vec<CftcCotRecord>> {
         let Some(raw_date) = r.report_date_as_yyyy_mm_dd else {
             continue;
         };
-        let report_date = if raw_date.is_ascii() && raw_date.len() >= 10 {
-            raw_date[..10].to_string()
-        } else {
-            continue;
+        let report_date = match raw_date
+            .is_ascii()
+            .then(|| raw_date.get(..10))
+            .flatten()
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        {
+            Some(d) => d.format("%Y-%m-%d").to_string(),
+            None => continue,
         };
         let Some(open_interest) = parse_json_f64(r.open_interest_all.as_ref()) else {
             continue;
@@ -310,13 +322,17 @@ pub fn parse_cftc_tff_json(body: &str) -> Result<Vec<CftcCotRecord>> {
             continue;
         }
         let lev_long = parse_json_f64(r.lev_money_positions_long.as_ref())
-            .or_else(|| parse_json_f64(r.lev_money_positions_long_all.as_ref()));
+            .or_else(|| parse_json_f64(r.lev_money_positions_long_all.as_ref()))
+            .filter(|v| *v >= 0.0);
         let lev_short = parse_json_f64(r.lev_money_positions_short.as_ref())
-            .or_else(|| parse_json_f64(r.lev_money_positions_short_all.as_ref()));
+            .or_else(|| parse_json_f64(r.lev_money_positions_short_all.as_ref()))
+            .filter(|v| *v >= 0.0);
         let asset_long = parse_json_f64(r.asset_mgr_positions_long.as_ref())
-            .or_else(|| parse_json_f64(r.asset_mgr_positions_long_all.as_ref()));
+            .or_else(|| parse_json_f64(r.asset_mgr_positions_long_all.as_ref()))
+            .filter(|v| *v >= 0.0);
         let asset_short = parse_json_f64(r.asset_mgr_positions_short.as_ref())
-            .or_else(|| parse_json_f64(r.asset_mgr_positions_short_all.as_ref()));
+            .or_else(|| parse_json_f64(r.asset_mgr_positions_short_all.as_ref()))
+            .filter(|v| *v >= 0.0);
 
         let (Some(fl), Some(fs)) = (lev_long, lev_short) else {
             continue;
@@ -371,10 +387,14 @@ pub fn parse_cftc_disaggregated_json(body: &str) -> Result<Vec<CftcCotRecord>> {
         let Some(raw_date) = r.report_date_as_yyyy_mm_dd else {
             continue;
         };
-        let report_date = if raw_date.is_ascii() && raw_date.len() >= 10 {
-            raw_date[..10].to_string()
-        } else {
-            continue;
+        let report_date = match raw_date
+            .is_ascii()
+            .then(|| raw_date.get(..10))
+            .flatten()
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        {
+            Some(d) => d.format("%Y-%m-%d").to_string(),
+            None => continue,
         };
         let Some(open_interest) = parse_json_f64(r.open_interest_all.as_ref()) else {
             continue;
@@ -383,13 +403,17 @@ pub fn parse_cftc_disaggregated_json(body: &str) -> Result<Vec<CftcCotRecord>> {
             continue;
         }
         let mm_long = parse_json_f64(r.m_money_positions_long_all.as_ref())
-            .or_else(|| parse_json_f64(r.m_money_positions_long.as_ref()));
+            .or_else(|| parse_json_f64(r.m_money_positions_long.as_ref()))
+            .filter(|v| *v >= 0.0);
         let mm_short = parse_json_f64(r.m_money_positions_short_all.as_ref())
-            .or_else(|| parse_json_f64(r.m_money_positions_short.as_ref()));
+            .or_else(|| parse_json_f64(r.m_money_positions_short.as_ref()))
+            .filter(|v| *v >= 0.0);
         let pm_long = parse_json_f64(r.prod_merc_positions_long.as_ref())
-            .or_else(|| parse_json_f64(r.prod_merc_positions_long_all.as_ref()));
+            .or_else(|| parse_json_f64(r.prod_merc_positions_long_all.as_ref()))
+            .filter(|v| *v >= 0.0);
         let pm_short = parse_json_f64(r.prod_merc_positions_short.as_ref())
-            .or_else(|| parse_json_f64(r.prod_merc_positions_short_all.as_ref()));
+            .or_else(|| parse_json_f64(r.prod_merc_positions_short_all.as_ref()))
+            .filter(|v| *v >= 0.0);
 
         let (Some(fl), Some(fs)) = (mm_long, mm_short) else {
             continue;

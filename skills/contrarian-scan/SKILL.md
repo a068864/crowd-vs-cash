@@ -31,7 +31,7 @@ Use this skill for contrarian stock audits, hype-vs.-reality checks, watchlist t
 
 ## Single-Equity Audit Workflow
 
-1. **Hygiene, Flags & Diff:** Note `empirical_flags`, `source_errors`, stale `as_of` dates (`insiders.as_of` is latest trade date, not sync time), and `changes_since_last_scan` (`unchanged`, flag changes, metric/odds deltas).
+1. **Hygiene, Flags & Diff:** Note `empirical_flags`, `source_errors`, stale `as_of` dates (`insiders.as_of` is latest trade date, not sync time), and `changes_since_last_scan` (`severity` [`actionable`/`minor`/`unchanged`], `added_flags`/`removed_flags`, `new_primary_events`, `material_metric_moves`).
 2. **Priced-In Expectations & Actuals (`market_context`):** Anchor on `quote` and `valuation` (multiples vs. 5y medians/percentiles, `fcf_yield_pct`, margins, net cash, buybacks/dilution; watch `confidence_flag` values like `share_class_or_adr_mismatch`, `currency_mismatch`, `negative_book_equity`). Compare sell-side consensus (`analyst_ratings`, `eps_revisions`, `earnings` [non-GAAP actuals vs. street estimates]) against primary SEC actuals (`sec_fundamentals` [GAAP diluted EPS from EDGAR XBRL]) and `recent_filings` (`8-K`, `SC 13D`) without conflating GAAP and non-GAAP EPS.
 3. **Hard Skin-in-the-Game Positioning (`insiders`, `short_volume`, `prediction_markets`):**
    * **Form 4 (`insiders`):** Weigh corporate `discretionary_buys` and `other_sells` far more heavily than routine `plan_10b5_1_sells`; separate outside `ten_pct_owner_summary`; inspect `notable_rows` (`title`, `stake_chg_pct`, `is_10b5_1`), `skipped_non_issuer_filings`, and `truncated_by_fetch_cap`.

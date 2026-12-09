@@ -379,9 +379,9 @@ fn style_flag(flag: &str, label: &str, theme: &Theme) -> String {
         | "sloan_accruals_high"
         | "beneish_m_manipulation_window"
         | "high_sbc_burn"
-        | "shrine_dilution"
-        | "insider_exercise_financed_selling" => theme.danger(label),
-        "wiki_attention_spike"
+        | "shrine_dilution" => theme.danger(label),
+        "insider_exercise_financed_selling"
+        | "wiki_attention_spike"
         | "analyst_crowded_buy"
         | "news_volume_spike"
         | "news_narrative_spike_no_catalyst"

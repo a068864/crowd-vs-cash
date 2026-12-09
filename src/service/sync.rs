@@ -1231,9 +1231,8 @@ impl CvcService {
                         &ticker.symbol,
                         &ticker.name,
                     );
-                    let spiking = st.status == MetricStatus::Ok
-                        && (st.percentile_90d.unwrap_or(0.0) >= 90.0
-                            || st.ratio_7d_to_90d_median.unwrap_or(0.0) >= 1.75);
+                    let spiking =
+                        st.status == MetricStatus::Ok && crate::stats::is_wiki_spiking(&st);
                     if spiking {
                         match wikipedia::fetch_wiki_spike_audit(
                             &self.clients,

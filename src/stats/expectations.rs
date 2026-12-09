@@ -13,7 +13,7 @@ use super::{IssuerClass, MetricValue, Provenance, bisect_monotone, round4};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum TerminalValue {
-    /// FCF at year N × exit EV/FCF multiple.
+    /// FCF at year N × exit equity P/FCF multiple.
     ExitMultiple(f64),
     /// Perpetuity growth beyond year N (`Gordon { growth }`, must be < hurdle rate).
     Gordon {
@@ -92,6 +92,13 @@ pub fn implied_fcf_cagr(
             reason: "hurdle rate must be positive".into(),
         };
     }
+    if let TerminalValue::ExitMultiple(m) = terminal
+        && (!m.is_finite() || *m < 0.0)
+    {
+        return MetricValue::NotApplicable {
+            reason: "exit multiple must be finite and non-negative".into(),
+        };
+    }
     if let TerminalValue::Gordon { growth } = terminal
         && (!growth.is_finite() || *growth < 0.0 || *growth >= hurdle_rate)
     {
@@ -99,10 +106,10 @@ pub fn implied_fcf_cagr(
             reason: "terminal growth must be in [0, hurdle rate)".into(),
         };
     }
-    // EV is strictly increasing in g over the search window.
+    // Valuation is strictly increasing in g over the search window.
     let lo_ev = forward_dcf(base_fcf, years, hurdle_rate, terminal, -0.95);
     let hi_ev = forward_dcf(base_fcf, years, hurdle_rate, terminal, 15.0);
-    if ev < lo_ev || ev > hi_ev {
+    if !lo_ev.is_finite() || !hi_ev.is_finite() || ev < lo_ev || ev > hi_ev {
         return MetricValue::Unavailable {
             missing_inputs: vec!["no_solution_in_search_bounds".into()],
         };
@@ -133,7 +140,7 @@ pub struct ImpliedGrowthCell {
     #[schemars(description = "Terminal-value label, e.g. 'exit_18x' or 'gordon_2.5pct'.")]
     pub terminal: String,
     #[schemars(
-        description = "Implied FCF CAGR the current EV pays for under this (hurdle, terminal) pair."
+        description = "Implied equity FCF CAGR the current equity value pays for under this (hurdle, terminal) pair."
     )]
     pub implied_fcf_cagr: MetricValue<f64>,
 }
@@ -141,7 +148,7 @@ pub struct ImpliedGrowthCell {
 /// Reverse-DCF expectations profile: sensitivity matrix plus the historical gap.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
-    description = "Reverse DCF: growth implied by the current enterprise value across a small sensitivity grid, compared with realized 5-year FCF growth."
+    description = "Reverse DCF: equity FCF growth implied by current market cap (matched to levered OCF - |CapEx| and equity hurdle rates) across a small sensitivity grid, compared with realized 5-year FCF growth."
 )]
 pub struct ExpectationsStats {
     #[schemars(description = "TTM base FCF (OCF minus |CapEx|) feeding the DCF (USD).")]
@@ -188,12 +195,22 @@ pub fn compute_expectations(
         }
         IssuerClass::GeneralCorporate => {}
     }
-    let Some(base_fcf) = base_fcf_usd.filter(|v| v.is_finite() && *v > 0.0) else {
+    let Some(base_fcf) = base_fcf_usd.filter(|v| v.is_finite()) else {
         return MetricValue::unavailable(&["base_fcf_usd"]);
     };
-    let Some(ev) = ev_usd.filter(|v| v.is_finite() && *v > 0.0) else {
-        return MetricValue::unavailable(&["enterprise_value_usd"]);
+    if base_fcf <= 0.0 {
+        return MetricValue::NotApplicable {
+            reason: "base free cash flow is not positive".into(),
+        };
+    }
+    let Some(ev) = ev_usd.filter(|v| v.is_finite()) else {
+        return MetricValue::unavailable(&["market_cap_usd"]);
     };
+    if ev <= 0.0 {
+        return MetricValue::NotApplicable {
+            reason: "equity valuation is not positive".into(),
+        };
+    }
     let cells: Vec<ImpliedGrowthCell> = HURDLE_RATES
         .iter()
         .flat_map(|&hurdle| {
@@ -224,7 +241,7 @@ pub fn compute_expectations(
             provenance: provenance.clone(),
         },
         (Some(_), None) => MetricValue::unavailable(&["historical_fcf_cagr_5y"]),
-        (None, _) => MetricValue::unavailable(&["enterprise_value_usd"]),
+        (None, _) => MetricValue::unavailable(&["no_solution_in_search_bounds"]),
     };
     MetricValue::Computed {
         value: ExpectationsStats {
@@ -358,7 +375,7 @@ mod tests {
             compute_expectations(None, Some(100.0), None, IssuerClass::GeneralCorporate, None);
         match out {
             MetricValue::Unavailable { missing_inputs } => {
-                assert!(missing_inputs.iter().any(|m| m == "enterprise_value_usd"));
+                assert!(missing_inputs.iter().any(|m| m == "market_cap_usd"));
             }
             other => panic!("expected unavailable, got {other:?}"),
         }

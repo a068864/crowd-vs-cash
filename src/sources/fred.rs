@@ -29,10 +29,10 @@ pub struct FredSeriesSpec {
 /// `WTREGEN` and `WALCL` are reported by FRED in millions of USD and normalized to USD billions.
 #[must_use]
 pub fn fred_scale_divisor(series_id: &str) -> f64 {
-    match series_id {
-        "WTREGEN" | "WALCL" => 1_000.0,
-        _ => 1.0,
-    }
+    MACRO_FRED_SERIES
+        .iter()
+        .find(|s| s.id == series_id)
+        .map_or(1.0, |s| s.scale_divisor)
 }
 
 pub const MACRO_FRED_SERIES: &[FredSeriesSpec] = &[
@@ -327,7 +327,12 @@ pub async fn fetch_fred_next_release_date_with_base(
 pub fn parse_fred_release_dates_json(body: &str) -> Result<Vec<NaiveDate>> {
     let response: FredReleaseDatesResponse =
         parse_source_json("fred", "FRED release dates JSON", body)?;
-    let rows = response.release_dates.unwrap_or_default();
+    let rows = response.release_dates.ok_or_else(|| {
+        CvcError::source(
+            "fred",
+            "FRED release dates response missing release_dates array",
+        )
+    })?;
     let mut dates: Vec<NaiveDate> = rows
         .into_iter()
         .filter_map(|r| NaiveDate::parse_from_str(&r.date, "%Y-%m-%d").ok())

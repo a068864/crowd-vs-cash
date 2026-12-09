@@ -45,7 +45,7 @@ pub struct CapitalStats {
 )]
 pub struct WaterfallStep {
     #[schemars(
-        description = "Ordered line label (ocf, capex, fcf, sbc, dividends_paid, buybacks, acquisitions, debt_repayment, debt_issuance, net_cash_change)."
+        description = "Ordered line label (operating_cash_flow, capex, free_cash_flow, stock_based_compensation, dividends_paid, buybacks, acquisitions, debt_repayment, debt_issuance, net_cash_change)."
     )]
     pub label: String,
     #[schemars(description = "Line amount (USD); None when the XBRL tag is absent.")]
@@ -186,8 +186,14 @@ fn compute_waterfall(
     let mut steps = Vec::with_capacity(STEPS.len());
     for (key, label) in STEPS {
         if *key == "fcf" {
-            let ocf = recs.iter().filter_map(|r| field(r, "ocf")).sum::<f64>();
-            let capex = recs.iter().filter_map(|r| field(r, "capex")).sum::<f64>();
+            let ocf = recs
+                .iter()
+                .filter_map(|r| field(r, "ocf"))
+                .sum::<f64>();
+            let capex = recs
+                .iter()
+                .filter_map(|r| field(r, "capex").map(f64::abs))
+                .sum::<f64>();
             steps.push(WaterfallStep {
                 label: (*label).to_string(),
                 usd: Some(round2(ocf - capex)),
@@ -238,26 +244,35 @@ fn compute_buyback_efficiency(
             !(0.5..=2.0).contains(&r)
         })
     };
+    let q_attempt = if fq.len() == 4 {
+        let b: Option<f64> = fq[1..]
+            .iter()
+            .map(|r| r.buybacks_usd.filter(|v| v.is_finite()).map(f64::abs))
+            .sum::<Option<f64>>()
+            .filter(|v| v.is_finite());
+        let sh: Option<Vec<f64>> = fq
+            .iter()
+            .map(|r| r.diluted_shares.filter(|v| v.is_finite() && *v > 0.0))
+            .collect();
+        if let Some(ref s) = sh
+            && has_split(s)
+        {
+            return MetricValue::unavailable(&["split_consistent_shares"]);
+        }
+        let retired = sh.map(|s| s[0] - s[s.len() - 1]);
+        match (b, retired) {
+            (Some(b), Some(r)) => Some((b, r, fq.to_vec())),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let (buybacks, shares_retired, recs): (Option<f64>, Option<f64>, Vec<&SecXbrlQuarterRecord>) =
-        if fq.len() == 4 {
-            // fq[0]..=fq[3] spans 3 quarters of share-count change, so sum fq[1..4]
-            // buybacks to match the exact 3-quarter share delta.
-            let b: Option<f64> = fq[1..].iter().map(|r| r.buybacks_usd).sum::<Option<f64>>();
-            let sh: Option<Vec<f64>> = fq
-                .iter()
-                .map(|r| r.diluted_shares.filter(|v| v.is_finite() && *v > 0.0))
-                .collect();
-            if let Some(ref s) = sh
-                && has_split(s)
-            {
-                return MetricValue::unavailable(&["split_consistent_shares"]);
-            }
-            let retired = sh.map(|s| s[0] - s[s.len() - 1]);
-            (b, retired, fq.to_vec())
-        } else if fy_rows.len() >= 2 {
-            // Latest 1-year FY pair: 1 year of buyback spend over 1 year of share delta.
-            let prev = fy_rows[fy_rows.len() - 2];
-            let curr = fy_rows[fy_rows.len() - 1];
+        if let Some((b, r, recs)) = q_attempt {
+            (Some(b), Some(r), recs)
+        } else if let Some((curr, prev)) = super::forensics::consecutive_fy_pair(fy_rows) {
+            // Latest consecutive 1-year FY pair: 1 year of buyback spend over 1 year of share delta.
             let sh = match (prev.diluted_shares, curr.diluted_shares) {
                 (Some(s0), Some(s1))
                     if s0.is_finite() && s1.is_finite() && s0 > 0.0 && s1 > 0.0 =>
@@ -270,7 +285,7 @@ fn compute_buyback_efficiency(
                 _ => None,
             };
             (
-                curr.buybacks_usd.filter(|v| v.is_finite()),
+                curr.buybacks_usd.filter(|v| v.is_finite()).map(f64::abs),
                 sh,
                 vec![prev, curr],
             )
@@ -329,13 +344,14 @@ fn compute_refinancing(
         let da: Option<f64> = fq.iter().map(|r| r.da_usd).sum::<Option<f64>>();
         let ix: Option<f64> = fq
             .iter()
-            .map(|r| r.interest_expense_usd)
+            .map(|r| r.interest_expense_usd.filter(|v| v.is_finite()))
             .sum::<Option<f64>>()
+            .filter(|v| v.is_finite())
             .map(f64::abs);
         let debt = fq
             .last()
             .and_then(|r| r.total_debt_usd)
-            .filter(|v| v.is_finite());
+            .filter(|v| v.is_finite() && *v >= 0.0);
         let ebitda = oi.zip(da).map(|(o, d)| o + d).filter(|v| v.is_finite());
         match (ebitda, debt) {
             (Some(e), Some(d)) => Some((e, ix, d, fq.last().copied())),
@@ -355,28 +371,33 @@ fn compute_refinancing(
             (Some(o), Some(d)) if o.is_finite() && d.is_finite() => Some(o + d),
             _ => None,
         };
-        let debt = latest.total_debt_usd.filter(|v| v.is_finite());
+        let debt = latest.total_debt_usd.filter(|v| v.is_finite() && *v >= 0.0);
         match (ebitda, debt) {
             (Some(e), Some(d)) => (
                 e,
-                latest.interest_expense_usd.map(f64::abs),
+                latest
+                    .interest_expense_usd
+                    .filter(|v| v.is_finite())
+                    .map(f64::abs),
                 d,
                 Some(latest),
             ),
             _ => return unavailable_fields(&["operating_income", "da", "total_debt"]),
         }
     };
-    if ebitda <= 0.0 {
+    if !ebitda.is_finite() || ebitda <= 0.0 {
         return MetricValue::unavailable(&["positive_ebitda"]);
     }
 
     let debt_ebitda = round2(total_debt / ebitda);
-    let interest_coverage = interest.filter(|i| *i > 0.0).map(|i| round2(ebitda / i));
+    let interest_coverage = interest
+        .filter(|i| i.is_finite() && *i > 0.0)
+        .map(|i| round2(ebitda / i));
 
     // Tier: leverage and coverage guardrails, relaxed when credit spreads are wide.
     let stress_debt = debt_ebitda > 5.0 || interest_coverage.is_some_and(|c| c < 2.5);
     let elevated_debt = debt_ebitda > 3.0 || interest_coverage.is_some_and(|c| c < 4.0);
-    let spreads_wide = input.hy_oas_pct.is_some_and(|h| h > 5.0);
+    let spreads_wide = input.hy_oas_pct.is_some_and(|h| h.is_finite() && h > 5.0);
     let tier = if stress_debt || (elevated_debt && spreads_wide) {
         "stressed"
     } else if elevated_debt || spreads_wide {

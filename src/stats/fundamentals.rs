@@ -230,18 +230,34 @@ pub fn compute_quote_stats(rec: Option<&MarketQuoteRecord>) -> MarketQuoteStats 
         .and_then(|ts| DateTime::from_timestamp(ts, 0))
         .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string());
 
+    if !rec.price.is_finite() || rec.price <= 0.0 {
+        return MarketQuoteStats {
+            status: MetricStatus::Suspect,
+            reason: Some("cached market quote price is non-positive or non-finite".to_string()),
+            as_of,
+            source: Some(rec.source.clone()),
+            price_usd: None,
+            change_usd: None,
+            change_pct: None,
+            high_usd: None,
+            low_usd: None,
+            open_usd: None,
+            prev_close_usd: None,
+        };
+    }
+
     MarketQuoteStats {
         status: MetricStatus::Ok,
         reason: None,
         as_of,
         source: Some(rec.source.clone()),
         price_usd: Some(round2(rec.price)),
-        change_usd: rec.change.map(round2),
-        change_pct: rec.change_pct.map(round2),
-        high_usd: rec.high.map(round2),
-        low_usd: rec.low.map(round2),
-        open_usd: rec.open.map(round2),
-        prev_close_usd: rec.prev_close.map(round2),
+        change_usd: rec.change.filter(|v| v.is_finite()).map(round2),
+        change_pct: rec.change_pct.filter(|v| v.is_finite()).map(round2),
+        high_usd: rec.high.filter(|v| v.is_finite()).map(round2),
+        low_usd: rec.low.filter(|v| v.is_finite()).map(round2),
+        open_usd: rec.open.filter(|v| v.is_finite()).map(round2),
+        prev_close_usd: rec.prev_close.filter(|v| v.is_finite()).map(round2),
     }
 }
 
@@ -288,20 +304,22 @@ pub fn compute_analyst_rating_stats(rows: &[AnalystRecommendationRecord]) -> Ana
 
     let buy_pct = ((latest.strong_buy + latest.buy) as f64 / total as f64) * 100.0;
     let sell_pct = ((latest.sell + latest.strong_sell) as f64 / total as f64) * 100.0;
-    let buy_pct_delta_1m_pp = ordered.get(1).and_then(|prev| {
-        let cur_dt = NaiveDate::parse_from_str(&latest.period, "%Y-%m-%d").ok()?;
-        let prev_dt = NaiveDate::parse_from_str(&prev.period, "%Y-%m-%d").ok()?;
-        if !(20..=45).contains(&(cur_dt - prev_dt).num_days()) {
-            return None;
-        }
-        let pt = prev.strong_buy + prev.buy + prev.hold + prev.sell + prev.strong_sell;
-        if pt > 0 {
-            let prev_pct = ((prev.strong_buy + prev.buy) as f64 / pt as f64) * 100.0;
-            Some(round2(buy_pct - prev_pct))
-        } else {
-            None
-        }
-    });
+    let buy_pct_delta_1m_pp = NaiveDate::parse_from_str(&latest.period, "%Y-%m-%d")
+        .ok()
+        .and_then(|cur_dt| {
+            let prev = ordered.iter().skip(1).find(|p| {
+                NaiveDate::parse_from_str(&p.period, "%Y-%m-%d")
+                    .ok()
+                    .is_some_and(|prev_dt| (20..=45).contains(&(cur_dt - prev_dt).num_days()))
+            })?;
+            let pt = prev.strong_buy + prev.buy + prev.hold + prev.sell + prev.strong_sell;
+            if pt > 0 && prev.strong_buy >= 0 && prev.buy >= 0 {
+                let prev_pct = ((prev.strong_buy + prev.buy) as f64 / pt as f64) * 100.0;
+                Some(round2(buy_pct - prev_pct))
+            } else {
+                None
+            }
+        });
 
     let (status, reason) = if total < ANALYST_MIN_COUNT {
         (

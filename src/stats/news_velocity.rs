@@ -184,7 +184,26 @@ pub fn compute_news_velocity_stats(
         .filter(|r| r.published_at >= cutoff_90d && r.published_at <= now_ts + 86_400)
         .collect();
     if filtered.is_empty() {
-        filtered = rows.iter().collect();
+        return NewsVelocityStats {
+            status: MetricStatus::Missing,
+            reason: Some("no news items within trailing 90d window".to_string()),
+            as_of: None,
+            baseline_source: Some(baseline_source.to_string()),
+            sample_days: 0,
+            confidence_flag: None,
+            unique_clusters_3d: None,
+            raw_articles_3d: None,
+            syndication_ratio_3d: None,
+            distinct_publishers_3d: None,
+            median_90d_3d_clusters: None,
+            ratio_3d_to_90d_median: None,
+            percentile_90d: None,
+            log_mad_z: None,
+            poisson_tail_p: None,
+            dominant_event_type: None,
+            catalyst_share_pct: None,
+            event_breakdown_3d: None,
+        };
     }
     filtered.sort_by(|a, b| {
         a.published_at
@@ -229,7 +248,11 @@ pub fn compute_news_velocity_stats(
         );
 
         let matched_idx = clusters.iter().rposition(|c| {
-            if (r.published_at - c.latest_article_at).abs() > STORY_CLUSTER_WINDOW_SECS {
+            // Allow syndicated reprints within 48h of the latest reprint while capping
+            // total cluster span at 7 days so recurring headlines cannot chain indefinitely.
+            if (r.published_at - c.latest_article_at).abs() > STORY_CLUSTER_WINDOW_SECS
+                || (r.published_at - c.published_at).abs() > 7 * 86_400
+            {
                 return false;
             }
             if let Some(u) = canon_url.as_deref()
@@ -381,8 +404,13 @@ pub fn compute_news_velocity_stats(
             // Strict `>` keeps the first (hard-catalyst) category on ties.
             .reduce(|best, cur| if cur.1 > best.1 { cur } else { best })
             .map(|(name, _)| (*name).to_string());
-        let non_unclass = unique_clusters_3d.saturating_sub(breakdown.unclassified_narrative);
-        let share = round2((non_unclass as f64 / unique_clusters_3d as f64) * 100.0);
+        // Count only hard corporate/regulatory/analyst catalysts (excluding obituaries/cultural
+        // and unclassified narrative so obituary spikes cannot self-certify as financial catalysts).
+        let hard_catalysts = breakdown.earnings_guidance
+            + breakdown.ma_corporate_action
+            + breakdown.regulatory_legal
+            + breakdown.analyst_action;
+        let share = round2((hard_catalysts as f64 / unique_clusters_3d as f64) * 100.0);
         (dom, Some(share))
     } else {
         (None, None)
@@ -923,7 +951,13 @@ pub fn compute_macro_news_velocity(
         .filter(|r| r.published_at >= cutoff_33d && r.published_at <= now_ts + 86_400)
         .collect();
     if filtered.is_empty() {
-        filtered = rows.iter().collect();
+        return MacroNewsVelocityStats {
+            status: MetricStatus::Missing,
+            reason: Some("no macro headlines within trailing 33d window".to_string()),
+            sample_days: 0,
+            total_clusters_3d: 0,
+            theme_surges: Vec::new(),
+        };
     }
     filtered.sort_by(|a, b| {
         a.published_at
@@ -990,7 +1024,7 @@ pub fn compute_macro_news_velocity(
         let mut recent_cnt = 0_usize;
         let mut baseline_cnt = 0_usize;
         for (ts, _, _, low_text) in &clusters {
-            if !keywords.iter().any(|kw| low_text.contains(kw)) {
+            if !contains_any_word(low_text, keywords) {
                 continue;
             }
             if *ts >= recent_cutoff {

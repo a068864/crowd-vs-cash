@@ -278,23 +278,26 @@ async fn fetch_finra_prefix(
     Ok((batch, net_errors, last_err))
 }
 
-fn finra_symbol_aliases(sym: &str) -> Vec<String> {
+fn finra_symbol_aliases(sym: &str) -> Vec<(String, u8)> {
     let up = sym.trim().to_uppercase();
-    let mut aliases = vec![up.clone()];
+    // Priority 0 = exact symbol; Priority 1 = separator-delimited share class;
+    // Priority 2 = separator-less concatenation (fallback only, so MET-A is never
+    // overwritten by META when MET A exists in the same file).
+    let mut aliases = vec![(up.clone(), 0u8)];
     if let Some((base, cls)) = up.split_once('-').or_else(|| up.split_once('.'))
         && !base.is_empty()
         && cls.len() == 1
         && cls.chars().all(|c| c.is_ascii_alphabetic())
     {
-        for candidate in [
-            format!("{base}-{cls}"),
-            format!("{base}.{cls}"),
-            format!("{base}/{cls}"),
-            format!("{base} {cls}"),
-            format!("{base}{cls}"),
+        for (candidate, prio) in [
+            (format!("{base}-{cls}"), 1u8),
+            (format!("{base}.{cls}"), 1u8),
+            (format!("{base}/{cls}"), 1u8),
+            (format!("{base} {cls}"), 1u8),
+            (format!("{base}{cls}"), 2u8),
         ] {
-            if !aliases.contains(&candidate) {
-                aliases.push(candidate);
+            if !aliases.iter().any(|(a, _)| a == &candidate) {
+                aliases.push((candidate, prio));
             }
         }
     }
@@ -310,22 +313,24 @@ pub fn parse_finra_short_vol_txt(
     content: &str,
     filter_symbols: Option<&HashSet<String>>,
 ) -> Vec<FinraShortRow> {
-    let alias_map: Option<HashMap<String, String>> = filter_symbols.map(|wanted| {
-        let mut map = HashMap::with_capacity(wanted.len() * 2);
-        // Insert expanded aliases first, then exact requested symbols so exact matches win.
+    let alias_map: Option<HashMap<String, (String, u8)>> = filter_symbols.map(|wanted| {
+        let mut map: HashMap<String, (String, u8)> = HashMap::with_capacity(wanted.len() * 2);
         for sym in wanted {
             let canonical = sym.trim().to_uppercase();
-            for alias in finra_symbol_aliases(&canonical) {
-                map.entry(alias).or_insert_with(|| canonical.clone());
+            for (alias, prio) in finra_symbol_aliases(&canonical) {
+                map.entry(alias)
+                    .and_modify(|cur| {
+                        if prio < cur.1 {
+                            *cur = (canonical.clone(), prio);
+                        }
+                    })
+                    .or_insert_with(|| (canonical.clone(), prio));
             }
-        }
-        for sym in wanted {
-            let canonical = sym.trim().to_uppercase();
-            map.insert(canonical.clone(), canonical);
         }
         map
     });
-    let mut out = Vec::new();
+    let mut by_key: std::collections::BTreeMap<(String, String), (u8, FinraShortRow)> =
+        std::collections::BTreeMap::new();
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -346,23 +351,31 @@ pub fn parse_finra_short_vol_txt(
         if raw_symbol.is_empty() {
             continue;
         }
-        let symbol = match &alias_map {
+        let (symbol, match_prio) = match &alias_map {
             Some(map) => match map.get(&raw_symbol) {
-                Some(canonical) => canonical.clone(),
+                Some((canonical, prio)) => (canonical.clone(), *prio),
                 None => continue,
             },
-            None => raw_symbol,
+            None => (raw_symbol, 0u8),
         };
 
-        let short_vol: f64 = match cols[2].trim().parse() {
-            Ok(v) if v >= 0.0 => v,
+        let short_vol: f64 = match cols[2].trim().parse::<f64>() {
+            Ok(v) if v.is_finite() && v >= 0.0 => v,
             _ => continue,
         };
-        let short_exempt_vol: f64 = cols[3].trim().parse().unwrap_or(0.0);
-        let total_vol: f64 = match cols[4].trim().parse() {
-            Ok(v) if v > 0.0 => v,
+        let short_exempt_vol: f64 = cols[3]
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let total_vol: f64 = match cols[4].trim().parse::<f64>() {
+            Ok(v) if v.is_finite() && v > 0.0 => v,
             _ => continue,
         };
+        if short_vol > total_vol * (1.0 + 1e-6) {
+            continue;
+        }
 
         let trade_date = match NaiveDate::parse_from_str(raw_date, "%Y%m%d") {
             Ok(d) => d.format("%Y-%m-%d").to_string(),
@@ -370,15 +383,22 @@ pub fn parse_finra_short_vol_txt(
         };
 
         let short_ratio = (short_vol / total_vol).clamp(0.0, 1.0);
-        out.push(FinraShortRow {
+        let key = (symbol.clone(), trade_date.clone());
+        let row = FinraShortRow {
             trade_date,
             symbol,
             short_vol,
             short_exempt_vol,
             total_vol,
             short_ratio,
-        });
+        };
+        match by_key.get(&key) {
+            Some((existing_prio, _)) if *existing_prio < match_prio => {}
+            _ => {
+                by_key.insert(key, (match_prio, row));
+            }
+        }
     }
 
-    out
+    by_key.into_values().map(|(_, row)| row).collect()
 }

@@ -139,14 +139,27 @@ pub fn compute_retail_chatter_stats(
         })
         .collect();
     let has_any_mentions = mentions_series.iter().any(|&m| m > 0.0);
-    let latest_mentions = by_date
-        .get(&latest_date)
-        .and_then(|row| row.mentions_24h)
-        // zero-fill: ApeWisdom absence = 0 mentions by design (rank data)
-        .unwrap_or(0)
-        .max(0) as f64;
+    let latest_mentions_opt: Option<f64> = match by_date.get(&latest_date) {
+        Some(row) => row.mentions_24h.map(|m| m.max(0) as f64),
+        // Absent from top-200 on a synced date means 0 mentions by design (rank data).
+        None => Some(0.0),
+    };
     let mentions_log_mad_z = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_any_mentions {
-        log_mad_z(&mentions_series, latest_mentions).map(round2)
+        latest_mentions_opt.and_then(|latest_m| {
+            log_mad_z(&mentions_series, latest_m)
+                .or_else(|| {
+                    // Iglewicz-Hoaglin zero-MAD fallback for sparse viral breakouts
+                    // where >=50% of synced days sit outside the top-200 (0 mentions).
+                    let logged: Vec<f64> = mentions_series.iter().map(|v| v.ln_1p()).collect();
+                    let med = crate::stats::median(&logged)?;
+                    let mean_ad = logged.iter().map(|v| (v - med).abs()).sum::<f64>()
+                        / logged.len().max(1) as f64;
+                    let scale = (1.2533 * mean_ad).max(0.25);
+                    let z = (latest_m.ln_1p() - med) / scale;
+                    z.is_finite().then_some(z)
+                })
+                .map(round2)
+        })
     } else {
         None
     };

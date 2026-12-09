@@ -53,8 +53,8 @@ struct InstantPoint {
 }
 
 const REVENUE_CONCEPTS: &[&str] = &[
-    "RevenueFromContractWithCustomerExcludingAssessedTax",
     "Revenues",
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
     "SalesRevenueNet",
     "RevenueFromContractWithCustomerIncludingAssessedTax",
     "RevenueFromContractWithCustomer",
@@ -116,11 +116,9 @@ const ST_INV_CONCEPTS: &[&str] = &[
 ];
 const LT_DEBT_NONCURRENT_CONCEPTS: &[&str] = &[
     "LongTermDebtNoncurrent",
+    "LongTermDebtAndCapitalLeaseObligations",
     "LongTermNotesAndLoans",
     "LongTermNotesPayable",
-    "OtherLongTermDebtNoncurrent",
-    "UnsecuredLongTermDebt",
-    "SeniorNotes",
     "NoncurrentPortionOfNoncurrentBorrowings",
     "LongtermBorrowings",
 ];
@@ -128,7 +126,12 @@ const LT_DEBT_NONCURRENT_CONCEPTS: &[&str] = &[
 const LT_DEBT_INCLUSIVE_CONCEPTS: &[&str] = &[
     "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
     "LongTermDebt",
-    "LongTermDebtAndCapitalLeaseObligations",
+];
+// Footnote-only debt slices: used only when neither primary noncurrent nor inclusive LT-debt tags exist.
+const LT_DEBT_FOOTNOTE_CONCEPTS: &[&str] = &[
+    "OtherLongTermDebtNoncurrent",
+    "UnsecuredLongTermDebt",
+    "SeniorNotes",
 ];
 const ST_DEBT_COMBINED_CONCEPTS: &[&str] = &[
     "DebtCurrent",
@@ -175,15 +178,19 @@ const PPE_CONCEPTS: &[&str] = &[
 ];
 const GOODWILL_CONCEPTS: &[&str] = &["Goodwill"];
 const INTANGIBLES_CONCEPTS: &[&str] = &[
-    "FiniteLivedIntangibleAssetsNet",
     "IntangibleAssetsNetExcludingGoodwill",
-    "IndefiniteLivedIntangibleAssets",
     "IntangibleAssetsNet",
+    "FiniteLivedIntangibleAssetsNet",
+    "IndefiniteLivedIntangibleAssets",
 ];
-const OPERATING_LEASE_LIAB_CONCEPTS: &[&str] = &[
-    "OperatingLeaseLiability",
+const OPERATING_LEASE_LIAB_COMBINED_CONCEPTS: &[&str] = &["OperatingLeaseLiability"];
+const OPERATING_LEASE_LIAB_NONCURRENT_CONCEPTS: &[&str] = &[
     "OperatingLeaseLiabilityNoncurrent",
     "OperatingLeaseLiabilitiesNoncurrent",
+];
+const OPERATING_LEASE_LIAB_CURRENT_CONCEPTS: &[&str] = &[
+    "OperatingLeaseLiabilityCurrent",
+    "OperatingLeaseLiabilitiesCurrent",
 ];
 const SBC_CONCEPTS: &[&str] = &[
     "ShareBasedCompensation",
@@ -196,23 +203,23 @@ const INTEREST_EXPENSE_CONCEPTS: &[&str] = &[
     "InterestExpenseLongTermDebt",
 ];
 const DIVIDENDS_PAID_CONCEPTS: &[&str] = &[
-    "PaymentsOfDividendsCommonStock",
     "PaymentsOfDividends",
+    "PaymentsOfDividendsCommonStock",
     "PaymentsOfDividendsPreferredStock",
 ];
 const ACQUISITIONS_CONCEPTS: &[&str] = &[
-    "PaymentsToAcquireBusinessesGross",
     "PaymentsToAcquireBusinessesNetOfCashAcquired",
     "PaymentsToAcquireBusinesses",
+    "PaymentsToAcquireBusinessesGross",
 ];
 const DEBT_REPAYMENT_CONCEPTS: &[&str] = &[
-    "RepaymentsOfLongTermDebt",
     "RepaymentsOfDebt",
+    "RepaymentsOfLongTermDebt",
     "RepaymentsOfShortTermDebt",
 ];
 const DEBT_ISSUANCE_CONCEPTS: &[&str] = &[
-    "ProceedsFromIssuanceOfLongTermDebt",
     "ProceedsFromIssuanceOfDebt",
+    "ProceedsFromIssuanceOfLongTermDebt",
     "ProceedsFromIssuanceOfNotes",
 ];
 const CASH_CHANGE_CONCEPTS: &[&str] = &[
@@ -232,6 +239,7 @@ const TOTAL_LIABILITIES_CONCEPTS: &[&str] = &["Liabilities"];
 const PREFERRED_STOCK_CONCEPTS: &[&str] = &["PreferredStockValue"];
 const MINORITY_INTEREST_CONCEPTS: &[&str] = &[
     "MinorityInterest",
+    "NoncontrollingInterests",
     "StockholdersEquityAttributableToNoncontrollingStockholders",
     "RedeemableNoncontrollingInterestEquityCarryingAmount",
 ];
@@ -258,6 +266,7 @@ struct ResolvedFlow {
 
 #[derive(Debug, Default)]
 struct XbrlPeriodBucket {
+    fiscal_period: String,
     form: String,
     filed_date: String,
     revenue: Option<f64>,
@@ -320,40 +329,41 @@ pub fn parse_xbrl_company_facts_json(
     let ni_flows = collect_flow_points(facts, NET_INCOME_CONCEPTS, &ccy_slice, false);
     let eps_flows = collect_flow_points(facts, EPS_CONCEPTS, &eps_slice, false);
     let shares_flows = collect_flow_points(facts, DILUTED_SHARES_CONCEPTS, &["shares"], false);
-    let da_flows = collect_flow_points(facts, DA_COMBINED_CONCEPTS, &ccy_slice, true);
+    let da_flows = collect_flow_points(facts, DA_COMBINED_CONCEPTS, &ccy_slice, false);
     let ocf_flows = collect_flow_points(facts, OCF_CONCEPTS, &ccy_slice, false);
-    let capex_flows = collect_flow_points(facts, CAPEX_CONCEPTS, &ccy_slice, true);
-    let buyback_flows = collect_flow_points(facts, BUYBACK_CONCEPTS, &ccy_slice, true);
+    let capex_flows = collect_flow_points(facts, CAPEX_CONCEPTS, &ccy_slice, false);
+    let buyback_flows = collect_flow_points(facts, BUYBACK_CONCEPTS, &ccy_slice, false);
     let sbc_flows = collect_flow_points(facts, SBC_CONCEPTS, &ccy_slice, false);
-    let interest_flows = collect_flow_points(facts, INTEREST_EXPENSE_CONCEPTS, &ccy_slice, true);
-    let dividends_flows = collect_flow_points(facts, DIVIDENDS_PAID_CONCEPTS, &ccy_slice, true);
-    let acquisitions_flows = collect_flow_points(facts, ACQUISITIONS_CONCEPTS, &ccy_slice, true);
-    let debt_repay_flows = collect_flow_points(facts, DEBT_REPAYMENT_CONCEPTS, &ccy_slice, true);
+    let interest_flows = collect_flow_points(facts, INTEREST_EXPENSE_CONCEPTS, &ccy_slice, false);
+    let dividends_flows = collect_flow_points(facts, DIVIDENDS_PAID_CONCEPTS, &ccy_slice, false);
+    let acquisitions_flows = collect_flow_points(facts, ACQUISITIONS_CONCEPTS, &ccy_slice, false);
+    let debt_repay_flows = collect_flow_points(facts, DEBT_REPAYMENT_CONCEPTS, &ccy_slice, false);
     let debt_issue_flows = collect_flow_points(facts, DEBT_ISSUANCE_CONCEPTS, &ccy_slice, false);
     let cash_change_flows = collect_flow_points(facts, CASH_CHANGE_CONCEPTS, &ccy_slice, false);
-    let cogs_flows = collect_flow_points(facts, COGS_CONCEPTS, &ccy_slice, true);
-    let sga_flows = collect_flow_points(facts, SGA_CONCEPTS, &ccy_slice, true);
+    let cogs_flows = collect_flow_points(facts, COGS_CONCEPTS, &ccy_slice, false);
+    let sga_flows = collect_flow_points(facts, SGA_CONCEPTS, &ccy_slice, false);
 
     // Resolve standalone quarters (including derived Q2/Q3/Q4 from YTD & FY) + FY
-    let rev_resolved = resolve_flow_series(&rev_flows, true);
-    let opinc_resolved = resolve_flow_series(&opinc_flows, true);
-    let ni_resolved = resolve_flow_series(&ni_flows, true);
+    let rev_resolved = resolve_flow_series(&rev_flows, true, false);
+    let opinc_resolved = resolve_flow_series(&opinc_flows, true, false);
+    let ni_resolved = resolve_flow_series(&ni_flows, true, false);
     // Standalone 3M EPS from 10-Q takes precedence; derive missing Q4 EPS as FY - 9M YTD.
-    let eps_resolved = resolve_flow_series(&eps_flows, true);
-    let shares_resolved = resolve_flow_series(&shares_flows, false); // non-additive weighted avg
-    let da_resolved = resolve_flow_series(&da_flows, true);
-    let ocf_resolved = resolve_flow_series(&ocf_flows, true);
-    let capex_resolved = resolve_flow_series(&capex_flows, true);
-    let buyback_resolved = resolve_flow_series(&buyback_flows, true);
-    let sbc_resolved = resolve_flow_series(&sbc_flows, true);
-    let interest_resolved = resolve_flow_series(&interest_flows, true);
-    let dividends_resolved = resolve_flow_series(&dividends_flows, true);
-    let acquisitions_resolved = resolve_flow_series(&acquisitions_flows, true);
-    let debt_repay_resolved = resolve_flow_series(&debt_repay_flows, true);
-    let debt_issue_resolved = resolve_flow_series(&debt_issue_flows, true);
-    let cash_change_resolved = resolve_flow_series(&cash_change_flows, true);
-    let cogs_resolved = resolve_flow_series(&cogs_flows, true);
-    let sga_resolved = resolve_flow_series(&sga_flows, true);
+    let eps_resolved = resolve_flow_series(&eps_flows, true, false);
+    let shares_resolved = resolve_flow_series(&shares_flows, false, false); // non-additive weighted avg
+    let da_resolved = resolve_flow_series(&da_flows, true, true);
+    let ocf_resolved = resolve_flow_series(&ocf_flows, true, false);
+    let capex_resolved = resolve_flow_series(&capex_flows, true, true);
+    let buyback_resolved = resolve_flow_series(&buyback_flows, true, true);
+    let sbc_resolved = resolve_flow_series(&sbc_flows, true, false);
+    let interest_resolved = resolve_flow_series(&interest_flows, true, true);
+    let dividends_resolved = resolve_flow_series(&dividends_flows, true, true);
+    // Net-of-cash acquisitions is signed (negative = net cash inflow when target cash > price).
+    let acquisitions_resolved = resolve_flow_series(&acquisitions_flows, true, false);
+    let debt_repay_resolved = resolve_flow_series(&debt_repay_flows, true, true);
+    let debt_issue_resolved = resolve_flow_series(&debt_issue_flows, true, false);
+    let cash_change_resolved = resolve_flow_series(&cash_change_flows, true, false);
+    let cogs_resolved = resolve_flow_series(&cogs_flows, true, true);
+    let sga_resolved = resolve_flow_series(&sga_flows, true, true);
 
     // Balance-sheet instant snapshots keyed by `end` date
     let cash_combined = collect_instant_points(facts, CASH_COMBINED_CONCEPTS, &ccy_slice);
@@ -361,6 +371,7 @@ pub fn parse_xbrl_company_facts_json(
     let st_inv = collect_instant_points(facts, ST_INV_CONCEPTS, &ccy_slice);
     let lt_debt_noncurrent = collect_instant_points(facts, LT_DEBT_NONCURRENT_CONCEPTS, &ccy_slice);
     let lt_debt_inclusive = collect_instant_points(facts, LT_DEBT_INCLUSIVE_CONCEPTS, &ccy_slice);
+    let lt_debt_footnote = collect_instant_points(facts, LT_DEBT_FOOTNOTE_CONCEPTS, &ccy_slice);
     let st_debt_combined = collect_instant_points(facts, ST_DEBT_COMBINED_CONCEPTS, &ccy_slice);
     let st_debt_curr_lt = collect_instant_points(facts, ST_DEBT_CURR_LT_CONCEPTS, &ccy_slice);
     let st_debt_borrow = collect_instant_points(facts, ST_DEBT_BORROWINGS_CONCEPTS, &ccy_slice);
@@ -375,19 +386,34 @@ pub fn parse_xbrl_company_facts_json(
     let ppe_inst = collect_instant_points(facts, PPE_CONCEPTS, &ccy_slice);
     let goodwill_inst = collect_instant_points(facts, GOODWILL_CONCEPTS, &ccy_slice);
     let intangibles_inst = collect_instant_points(facts, INTANGIBLES_CONCEPTS, &ccy_slice);
-    let lease_liab_inst = collect_instant_points(facts, OPERATING_LEASE_LIAB_CONCEPTS, &ccy_slice);
+    let lease_liab_combined =
+        collect_instant_points(facts, OPERATING_LEASE_LIAB_COMBINED_CONCEPTS, &ccy_slice);
+    let lease_liab_noncurrent =
+        collect_instant_points(facts, OPERATING_LEASE_LIAB_NONCURRENT_CONCEPTS, &ccy_slice);
+    let lease_liab_current =
+        collect_instant_points(facts, OPERATING_LEASE_LIAB_CURRENT_CONCEPTS, &ccy_slice);
     let total_liabilities_inst =
         collect_instant_points(facts, TOTAL_LIABILITIES_CONCEPTS, &ccy_slice);
     let preferred_stock_inst = collect_instant_points(facts, PREFERRED_STOCK_CONCEPTS, &ccy_slice);
     let minority_interest_inst =
         collect_instant_points(facts, MINORITY_INTEREST_CONCEPTS, &ccy_slice);
 
-    let mut buckets: HashMap<(String, String), XbrlPeriodBucket> = HashMap::new();
+    // Key buckets by (period_end, is_annual) so at most one quarterly bucket exists per
+    // period_end and filing-level `fp` differences can never split one quarter into two rows.
+    let mut buckets: HashMap<(String, bool), XbrlPeriodBucket> = HashMap::new();
 
     macro_rules! merge_series {
         ($series:expr, $field:ident) => {
-            for ((end_str, fp), rf) in $series {
-                let b = buckets.entry((end_str, fp)).or_default();
+            for ((end_str, is_annual), (fp, rf)) in $series {
+                let b = buckets.entry((end_str, is_annual)).or_default();
+                if is_annual {
+                    b.fiscal_period = "FY".to_string();
+                } else if fp_specificity(&fp, &rf.form) > fp_specificity(&b.fiscal_period, &b.form)
+                {
+                    b.fiscal_period = fp;
+                } else if b.fiscal_period.is_empty() {
+                    b.fiscal_period = fp;
+                }
                 b.$field = Some(rf.val);
                 b.fact_meta.insert(
                     stringify!($field).to_string(),
@@ -398,7 +424,17 @@ pub fn parse_xbrl_company_facts_json(
                         concept: rf.concept.clone(),
                     },
                 );
-                if b.filed_date.is_empty() || rf.filed >= b.filed_date {
+                let newer_filing = b.filed_date.is_empty()
+                    || (
+                        rf.filed.as_str(),
+                        is_amendment_form(&rf.form),
+                        rf.accn.as_str(),
+                    ) > (
+                        b.filed_date.as_str(),
+                        is_amendment_form(&b.form),
+                        b.accession_no.as_str(),
+                    );
+                if newer_filing {
                     b.form = rf.form.clone();
                     b.filed_date = rf.filed.clone();
                     b.accession_no = rf.accn.clone();
@@ -446,13 +482,15 @@ pub fn parse_xbrl_company_facts_json(
         };
         let lt_noncurrent_part = lt_debt_noncurrent.get(end_str).map(|d| d.val.max(0.0));
         let lt_inclusive_part = lt_debt_inclusive.get(end_str).map(|d| d.val.max(0.0));
+        let lt_footnote_part = lt_debt_footnote.get(end_str).map(|d| d.val.max(0.0));
         let st_borrow_part = st_debt_borrow.get(end_str).map(|d| d.val.max(0.0));
         b.total_debt = match (lt_noncurrent_part, lt_inclusive_part, st_part) {
             (Some(lt), _, Some(st)) => Some(lt + st),
             (Some(lt), _, None) => Some(lt),
             (None, Some(lt_inc), _) => Some(lt_inc + st_borrow_part.unwrap_or(0.0)),
-            (None, None, Some(st)) => Some(st),
-            (None, None, None) => debt_fallback.get(end_str).map(|d| d.val.max(0.0)),
+            (None, None, Some(st)) => Some(st + lt_footnote_part.unwrap_or(0.0)),
+            (None, None, None) => lt_footnote_part
+                .or_else(|| debt_fallback.get(end_str).map(|d| d.val.max(0.0))),
         };
 
         b.equity = equity_inst.get(end_str).map(|e| e.val);
@@ -472,7 +510,33 @@ pub fn parse_xbrl_company_facts_json(
         b.accounts_receivable = set(b, "accounts_receivable", &ar_inst);
         b.inventory = set(b, "inventory", &inventory_inst);
         b.ppe_net = set(b, "ppe_net", &ppe_inst);
-        b.operating_lease_liability = set(b, "operating_lease_liability", &lease_liab_inst);
+        b.operating_lease_liability = if let Some(pt) = lease_liab_combined.get(end_str) {
+            attach_instant_meta(b, "operating_lease_liability", pt);
+            Some(pt.val)
+        } else {
+            match (
+                lease_liab_noncurrent.get(end_str),
+                lease_liab_current.get(end_str),
+            ) {
+                (Some(nc), Some(cur)) => {
+                    let dom = if nc.filed >= cur.filed { nc } else { cur };
+                    attach_instant_meta(b, "operating_lease_liability", dom);
+                    if let Some(meta) = b.fact_meta.get_mut("operating_lease_liability") {
+                        meta.concept = format!("{},{}", nc.concept, cur.concept);
+                    }
+                    Some(nc.val + cur.val)
+                }
+                (Some(nc), None) => {
+                    attach_instant_meta(b, "operating_lease_liability", nc);
+                    Some(nc.val)
+                }
+                (None, Some(cur)) => {
+                    attach_instant_meta(b, "operating_lease_liability", cur);
+                    Some(cur.val)
+                }
+                (None, None) => None,
+            }
+        };
         b.total_liabilities = set(b, "total_liabilities", &total_liabilities_inst);
         b.preferred_stock = set(b, "preferred_stock", &preferred_stock_inst);
         b.minority_interest = set(b, "minority_interest", &minority_interest_inst);
@@ -508,7 +572,14 @@ pub fn parse_xbrl_company_facts_json(
     let mut quarterly: Vec<SecXbrlQuarterRecord> = Vec::new();
     let mut annual: Vec<SecXbrlQuarterRecord> = Vec::new();
 
-    for ((period_end, fiscal_period), b) in buckets {
+    for ((period_end, is_annual), b) in buckets {
+        let fiscal_period = if is_annual {
+            "FY".to_string()
+        } else if b.fiscal_period.is_empty() {
+            "Q".to_string()
+        } else {
+            b.fiscal_period
+        };
         let rec = SecXbrlQuarterRecord {
             symbol: sym.clone(),
             period_end,
@@ -617,14 +688,34 @@ fn detect_primary_currency(facts: &serde_json::Value) -> String {
         .map_or_else(|| "USD".to_string(), |(k, _)| k)
 }
 
+fn is_amendment_form(form: &str) -> bool {
+    form.trim().ends_with("/A")
+}
+
+fn fp_specificity(fp: &str, form: &str) -> u8 {
+    match fp {
+        "Q1" | "Q2" | "Q3" | "Q4" => {
+            if form.starts_with("10-Q") || form.is_empty() {
+                3
+            } else {
+                2
+            }
+        }
+        "Q" => 1,
+        _ => 0,
+    }
+}
+
 fn collect_flow_points(
     facts: &serde_json::Value,
     concepts: &[&str],
     unit_keys: &[&str],
     take_abs: bool,
 ) -> Vec<FlowPoint> {
-    // Deduplicate by (start, end, span): prefer newer `filed` date, and on equal `filed` date prefer lower `priority` index.
-    let mut best: HashMap<(NaiveDate, NaiveDate, FlowSpan), FlowPoint> = HashMap::new();
+    // Pass 1: Deduplicate within each (concept, start, end, span) by (filed, is_amendment, accn)
+    // so restatements and same-day /A amendments win within their own concept.
+    let mut per_concept: HashMap<(usize, NaiveDate, NaiveDate, FlowSpan), FlowPoint> =
+        HashMap::new();
 
     for taxonomy in ["us-gaap", "ifrs-full"] {
         let Some(tax_obj) = facts.get(taxonomy).and_then(|v| v.as_object()) else {
@@ -643,26 +734,63 @@ fn collect_flow_points(
                 if take_abs {
                     pt.val = pt.val.abs();
                 }
-                let key = (pt.start, pt.end, pt.span);
-                match best.get(&key) {
+                let key = (priority, pt.start, pt.end, pt.span);
+                match per_concept.get(&key) {
                     Some(cur) => {
-                        let better = pt.filed > cur.filed
-                            || (pt.filed == cur.filed && pt.priority < cur.priority);
+                        let better = (
+                            pt.filed.as_str(),
+                            is_amendment_form(&pt.form),
+                            pt.accn.as_str(),
+                        ) > (
+                            cur.filed.as_str(),
+                            is_amendment_form(&cur.form),
+                            cur.accn.as_str(),
+                        );
                         if better {
-                            best.insert(key, pt);
+                            per_concept.insert(key, pt);
                         }
                     }
                     None => {
-                        best.insert(key, pt);
+                        per_concept.insert(key, pt);
                     }
                 }
             }
         }
     }
+
+    // Pass 2: Across concepts for the same (start, end, span), prefer lower `priority`
+    // (broadest consolidated primary tag beats narrower footnote tag even if mentioned later).
+    let mut best: HashMap<(NaiveDate, NaiveDate, FlowSpan), FlowPoint> = HashMap::new();
+    for pt in per_concept.into_values() {
+        let key = (pt.start, pt.end, pt.span);
+        match best.get(&key) {
+            Some(cur) => {
+                let better = pt.priority < cur.priority
+                    || (pt.priority == cur.priority
+                        && (
+                            pt.filed.as_str(),
+                            is_amendment_form(&pt.form),
+                            pt.accn.as_str(),
+                        ) > (
+                            cur.filed.as_str(),
+                            is_amendment_form(&cur.form),
+                            cur.accn.as_str(),
+                        ));
+                if better {
+                    best.insert(key, pt);
+                }
+            }
+            None => {
+                best.insert(key, pt);
+            }
+        }
+    }
+
     let mut pts: Vec<FlowPoint> = best.into_values().collect();
     pts.sort_by(|a, b| {
         b.filed
             .cmp(&a.filed)
+            .then_with(|| is_amendment_form(&b.form).cmp(&is_amendment_form(&a.form)))
             .then_with(|| b.end.cmp(&a.end))
             .then_with(|| a.priority.cmp(&b.priority))
             .then_with(|| a.start.cmp(&b.start))
@@ -675,7 +803,8 @@ fn collect_instant_points(
     concepts: &[&str],
     unit_keys: &[&str],
 ) -> HashMap<String, InstantPoint> {
-    let mut best: HashMap<String, InstantPoint> = HashMap::new();
+    // Pass 1: Latest (filed, is_amendment, accn) within each (concept, end_str).
+    let mut per_concept: HashMap<(usize, String), InstantPoint> = HashMap::new();
     for taxonomy in ["us-gaap", "ifrs-full"] {
         let Some(tax_obj) = facts.get(taxonomy).and_then(|v| v.as_object()) else {
             continue;
@@ -694,7 +823,7 @@ fn collect_instant_points(
                 let Some(form) = e.form.as_deref().map(str::trim) else {
                     continue;
                 };
-                if !matches!(form, "10-Q" | "10-K" | "10-Q/A" | "10-K/A" | "20-F") {
+                if !matches!(form, "10-Q" | "10-K" | "10-Q/A" | "10-K/A" | "20-F" | "20-F/A") {
                     continue;
                 }
                 let Some(end_str) = e.end.as_deref().map(str::trim).filter(|s| s.len() == 10)
@@ -710,18 +839,52 @@ fn collect_instant_points(
                     priority,
                     val,
                 };
-                match best.get(end_str) {
+                let key = (priority, end_str.to_string());
+                match per_concept.get(&key) {
                     Some(cur) => {
-                        let better = pt.filed > cur.filed
-                            || (pt.filed == cur.filed && pt.priority < cur.priority);
+                        let better = (
+                            pt.filed.as_str(),
+                            is_amendment_form(&pt.form),
+                            pt.accn.as_str(),
+                        ) > (
+                            cur.filed.as_str(),
+                            is_amendment_form(&cur.form),
+                            cur.accn.as_str(),
+                        );
                         if better {
-                            best.insert(end_str.to_string(), pt);
+                            per_concept.insert(key, pt);
                         }
                     }
                     None => {
-                        best.insert(end_str.to_string(), pt);
+                        per_concept.insert(key, pt);
                     }
                 }
+            }
+        }
+    }
+
+    // Pass 2: Choose lowest-priority (primary consolidated) concept per end_str.
+    let mut best: HashMap<String, InstantPoint> = HashMap::new();
+    for ((_, end_str), pt) in per_concept {
+        match best.get(&end_str) {
+            Some(cur) => {
+                let better = pt.priority < cur.priority
+                    || (pt.priority == cur.priority
+                        && (
+                            pt.filed.as_str(),
+                            is_amendment_form(&pt.form),
+                            pt.accn.as_str(),
+                        ) > (
+                            cur.filed.as_str(),
+                            is_amendment_form(&cur.form),
+                            cur.accn.as_str(),
+                        ));
+                if better {
+                    best.insert(end_str, pt);
+                }
+            }
+            None => {
+                best.insert(end_str, pt);
             }
         }
     }
@@ -730,11 +893,13 @@ fn collect_instant_points(
 
 /// Resolves standalone `Q1`–`Q4` and `FY` buckets from collected flow points,
 /// optionally deriving missing standalone `Q2`/`Q3` (from YTD diffs) and `Q4` (from `FY - 9M YTD`).
+/// Keyed by `(period_end, is_annual)` so one quarter can never split across mismatched `fp` labels.
 fn resolve_flow_series(
     points: &[FlowPoint],
     derive_from_ytd: bool,
-) -> HashMap<(String, String), ResolvedFlow> {
-    let mut out: HashMap<(String, String), ResolvedFlow> = HashMap::new();
+    take_abs: bool,
+) -> HashMap<(String, bool), (String, ResolvedFlow)> {
+    let mut out: HashMap<(String, bool), (String, ResolvedFlow)> = HashMap::new();
     let mut q3m_list: Vec<&FlowPoint> = Vec::new();
     let mut ytd6_list: Vec<&FlowPoint> = Vec::new();
     let mut ytd9_list: Vec<&FlowPoint> = Vec::new();
@@ -744,18 +909,43 @@ fn resolve_flow_series(
         match p.span {
             FlowSpan::Q3m => {
                 q3m_list.push(p);
-                let key = (p.end_str.clone(), p.fiscal_period.clone());
-                let replace = out.get(&key).is_none_or(|rf| p.filed > rf.filed);
+                let key = (p.end_str.clone(), false);
+                let val = if take_abs { p.val.abs() } else { p.val };
+                let replace = out.get(&key).is_none_or(|(_, rf)| {
+                    (
+                        p.filed.as_str(),
+                        is_amendment_form(&p.form),
+                        p.accn.as_str(),
+                    ) > (
+                        rf.filed.as_str(),
+                        is_amendment_form(&rf.form),
+                        rf.accn.as_str(),
+                    )
+                });
                 if replace {
+                    // Preserve a more specific 10-Q/frame quarter label if the replacing 10-K/A
+                    // comparative fact lacked a frame label.
+                    let chosen_fp = match out.get(&key) {
+                        Some((old_fp, old_rf))
+                            if fp_specificity(old_fp, &old_rf.form)
+                                > fp_specificity(&p.fiscal_period, &p.form) =>
+                        {
+                            old_fp.clone()
+                        }
+                        _ => p.fiscal_period.clone(),
+                    };
                     out.insert(
                         key,
-                        ResolvedFlow {
-                            form: p.form.clone(),
-                            filed: p.filed.clone(),
-                            accn: p.accn.clone(),
-                            concept: p.concept.clone(),
-                            val: p.val,
-                        },
+                        (
+                            chosen_fp,
+                            ResolvedFlow {
+                                form: p.form.clone(),
+                                filed: p.filed.clone(),
+                                accn: p.accn.clone(),
+                                concept: p.concept.clone(),
+                                val,
+                            },
+                        ),
                     );
                 }
             }
@@ -763,18 +953,32 @@ fn resolve_flow_series(
             FlowSpan::Ytd9m => ytd9_list.push(p),
             FlowSpan::Fy12m => {
                 fy_list.push(p);
-                let key = (p.end_str.clone(), "FY".to_string());
-                let replace = out.get(&key).is_none_or(|rf| p.filed > rf.filed);
+                let key = (p.end_str.clone(), true);
+                let val = if take_abs { p.val.abs() } else { p.val };
+                let replace = out.get(&key).is_none_or(|(_, rf)| {
+                    (
+                        p.filed.as_str(),
+                        is_amendment_form(&p.form),
+                        p.accn.as_str(),
+                    ) > (
+                        rf.filed.as_str(),
+                        is_amendment_form(&rf.form),
+                        rf.accn.as_str(),
+                    )
+                });
                 if replace {
                     out.insert(
                         key,
-                        ResolvedFlow {
-                            form: p.form.clone(),
-                            filed: p.filed.clone(),
-                            accn: p.accn.clone(),
-                            concept: p.concept.clone(),
-                            val: p.val,
-                        },
+                        (
+                            "FY".to_string(),
+                            ResolvedFlow {
+                                form: p.form.clone(),
+                                filed: p.filed.clone(),
+                                accn: p.accn.clone(),
+                                concept: p.concept.clone(),
+                                val,
+                            },
+                        ),
                     );
                 }
             }
@@ -785,44 +989,54 @@ fn resolve_flow_series(
         return out;
     }
 
-    let same_fy_start = |a: NaiveDate, b: NaiveDate| (a - b).num_days().abs() <= 5;
+    fn find_matching<'a>(candidates: &[&'a FlowPoint], target: &FlowPoint) -> Option<&'a FlowPoint> {
+        let same_fy_start = |a: NaiveDate, b: NaiveDate| (a - b).num_days().abs() <= 5;
+        candidates
+            .iter()
+            .copied()
+            .find(|c| {
+                c.concept == target.concept
+                    && same_fy_start(c.start, target.start)
+                    && (60..=125).contains(&(target.end - c.end).num_days())
+            })
+            .or_else(|| {
+                candidates.iter().copied().find(|c| {
+                    same_fy_start(c.start, target.start)
+                        && (60..=125).contains(&(target.end - c.end).num_days())
+                })
+            })
+    }
 
     // Derive standalone Q2 = YTD_6M - Q1(3M) when missing
     for y6 in &ytd6_list {
-        let already = out.keys().any(|(e, fp)| e == &y6.end_str && fp != "FY");
-        if already {
+        let key = (y6.end_str.clone(), false);
+        if out.contains_key(&key) {
             continue;
         }
-        if let Some(q1) = q3m_list.iter().find(|q| {
-            same_fy_start(q.start, y6.start) && (60..=115).contains(&(y6.end - q.end).num_days())
-        }) {
-            out.insert((y6.end_str.clone(), "Q2".to_string()), derived_diff(y6, q1));
+        if let Some(q1) = find_matching(&q3m_list, y6) {
+            out.insert(key, ("Q2".to_string(), derived_diff(y6, q1, take_abs)));
         }
     }
 
     // Derive standalone Q3 = YTD_9M - YTD_6M when missing
     for y9 in &ytd9_list {
-        let already = out.keys().any(|(e, fp)| e == &y9.end_str && fp != "FY");
-        if already {
+        let key = (y9.end_str.clone(), false);
+        if out.contains_key(&key) {
             continue;
         }
-        if let Some(y6) = ytd6_list.iter().find(|y| {
-            same_fy_start(y.start, y9.start) && (60..=115).contains(&(y9.end - y.end).num_days())
-        }) {
-            out.insert((y9.end_str.clone(), "Q3".to_string()), derived_diff(y9, y6));
+        if let Some(y6) = find_matching(&ytd6_list, y9) {
+            out.insert(key, ("Q3".to_string(), derived_diff(y9, y6, take_abs)));
         }
     }
 
     // Derive standalone Q4 = FY_12M - YTD_9M when missing
     for fy in &fy_list {
-        let already = out.keys().any(|(e, fp)| e == &fy.end_str && fp != "FY");
-        if already {
+        let key = (fy.end_str.clone(), false);
+        if out.contains_key(&key) {
             continue;
         }
-        if let Some(y9) = ytd9_list.iter().find(|y| {
-            same_fy_start(y.start, fy.start) && (60..=115).contains(&(fy.end - y.end).num_days())
-        }) {
-            out.insert((fy.end_str.clone(), "Q4".to_string()), derived_diff(fy, y9));
+        if let Some(y9) = find_matching(&ytd9_list, fy) {
+            out.insert(key, ("Q4".to_string(), derived_diff(fy, y9, take_abs)));
         }
     }
 
@@ -831,18 +1045,31 @@ fn resolve_flow_series(
 
 /// Derived YTD-diff value: provenance carries both component tags and the later-filed
 /// filing so derived numbers remain auditable.
-fn derived_diff(minuend: &FlowPoint, subtrahend: &FlowPoint) -> ResolvedFlow {
-    let dominant = if minuend.filed >= subtrahend.filed {
+fn derived_diff(minuend: &FlowPoint, subtrahend: &FlowPoint, take_abs: bool) -> ResolvedFlow {
+    let dominant = if (
+        minuend.filed.as_str(),
+        is_amendment_form(&minuend.form),
+        minuend.accn.as_str(),
+    ) >= (
+        subtrahend.filed.as_str(),
+        is_amendment_form(&subtrahend.form),
+        subtrahend.accn.as_str(),
+    ) {
         minuend
     } else {
         subtrahend
+    };
+    let raw_diff = if take_abs && minuend.val <= 0.0 && subtrahend.val <= 0.0 {
+        (-minuend.val) - (-subtrahend.val)
+    } else {
+        minuend.val - subtrahend.val
     };
     ResolvedFlow {
         form: minuend.form.clone(),
         filed: dominant.filed.clone(),
         accn: dominant.accn.clone(),
         concept: format!("{} - {}", minuend.concept, subtrahend.concept),
-        val: clean_diff(minuend.val - subtrahend.val),
+        val: clean_diff(raw_diff),
     }
 }
 
@@ -886,7 +1113,7 @@ fn extract_unit_entries(
 fn classify_flow_entry(e: &XbrlFactEntry, priority: usize, concept: String) -> Option<FlowPoint> {
     let val = e.val.filter(|v| v.is_finite())?;
     let form = e.form.as_deref()?.trim();
-    if !matches!(form, "10-Q" | "10-K" | "10-Q/A" | "10-K/A" | "20-F") {
+    if !matches!(form, "10-Q" | "10-K" | "10-Q/A" | "10-K/A" | "20-F" | "20-F/A") {
         return None;
     }
     let start_str = e.start.as_deref()?.trim();
@@ -898,26 +1125,29 @@ fn classify_flow_entry(e: &XbrlFactEntry, priority: usize, concept: String) -> O
     let raw_fp = e.fp.as_deref().unwrap_or("").trim().to_uppercase();
     let frame = e.frame.as_deref().unwrap_or("").trim().to_uppercase();
 
-    let (span, fiscal_period) = if (60..=115).contains(&days) {
-        let fp = if matches!(raw_fp.as_str(), "Q1" | "Q2" | "Q3" | "Q4") {
-            raw_fp
-        } else if frame.ends_with("Q1") {
+    let (span, fiscal_period) = if (60..=125).contains(&days) {
+        // Prefer fact-level `frame` over filing-level `fp` so 10-K/Q3 comparative 3M facts
+        // never mislabel an earlier quarter.
+        let fp = if frame.ends_with("Q1") {
             "Q1".to_string()
         } else if frame.ends_with("Q2") {
             "Q2".to_string()
         } else if frame.ends_with("Q3") {
             "Q3".to_string()
-        } else if frame.ends_with("Q4") || raw_fp == "FY" {
+        } else if frame.ends_with("Q4") {
             "Q4".to_string()
+        } else if form.starts_with("10-Q") && matches!(raw_fp.as_str(), "Q1" | "Q2" | "Q3" | "Q4") {
+            raw_fp
         } else {
             "Q".to_string()
         };
         (FlowSpan::Q3m, fp)
     } else if (155..=205).contains(&days) {
         (FlowSpan::Ytd6m, "YTD6".to_string())
-    } else if (245..=295).contains(&days) {
+    } else if (240..=295).contains(&days) {
         (FlowSpan::Ytd9m, "YTD9".to_string())
-    } else if (330..=400).contains(&days) && (form.starts_with("10-K") || form == "20-F") {
+    } else if (330..=400).contains(&days) && (form.starts_with("10-K") || form.starts_with("20-F"))
+    {
         (FlowSpan::Fy12m, "FY".to_string())
     } else {
         return None;

@@ -106,8 +106,8 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
     let max_abs_delta_7d_pp = markets
         .iter()
         .filter(|m| is_liquid_quote(m))
-        .filter_map(|m| m.delta_7d_pp.map(f64::abs))
-        .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .filter_map(|m| m.delta_7d_pp.filter(|v| v.is_finite()).map(f64::abs))
+        .max_by(f64::total_cmp)
         .map(round2);
 
     let has_liquid_quote = markets.iter().any(is_liquid_quote);
@@ -169,10 +169,12 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
 }
 
 fn is_liquid_quote(m: &LinkedMarketStats) -> bool {
-    m.yes_prob_pct.is_some()
+    m.yes_prob_pct
+        .is_some_and(|p| p.is_finite() && (0.0..=100.0).contains(&p))
         && m.volume_usd
-            .is_some_and(|v| v >= PREDICTION_MIN_LIQUIDITY_USD)
-        && m.spread_pp.is_some_and(|s| s <= PREDICTION_MAX_SPREAD_PP)
+            .is_some_and(|v| v.is_finite() && v >= PREDICTION_MIN_LIQUIDITY_USD)
+        && m.spread_pp
+            .is_some_and(|s| s.is_finite() && (0.0..=PREDICTION_MAX_SPREAD_PP).contains(&s))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -226,6 +228,7 @@ pub fn compute_implied_fed_path_as_of(
         cut_sum: f64,
         hold_sum: f64,
         hike_sum: f64,
+        buckets_mask: u8,
         contract_count: usize,
         volume_usd: f64,
         has_volume: bool,
@@ -247,8 +250,11 @@ pub fn compute_implied_fed_path_as_of(
         };
         if let Some(today) = as_of
             && let Some(end_date) = m.end_date.as_deref()
-            && let Ok(dt) = DateTime::parse_from_rfc3339(end_date)
-            && dt.naive_utc().date() < today
+            && let Some(end_d) = DateTime::parse_from_rfc3339(end_date)
+                .ok()
+                .map(|dt| dt.naive_utc().date())
+                .or_else(|| NaiveDate::parse_from_str(end_date.trim(), "%Y-%m-%d").ok())
+            && end_d < today
         {
             continue;
         }
@@ -266,20 +272,27 @@ pub fn compute_implied_fed_path_as_of(
         {
             continue;
         }
-        let dedup_key = (
-            m.venue.to_ascii_lowercase(),
-            m.external_id.to_ascii_lowercase(),
-        );
+        let venue_lower = m.venue.to_ascii_lowercase();
+        let dedup_key = (venue_lower.clone(), m.external_id.to_ascii_lowercase());
         if !seen_contracts.insert(dedup_key) {
             continue;
         }
 
         let acc = meetings.entry(ym).or_default();
-        let venue_entry = acc.by_venue.entry(m.venue.clone()).or_default();
+        let venue_entry = acc.by_venue.entry(venue_lower).or_default();
         match bucket {
-            FedActionBucket::Cut => venue_entry.cut_sum += prob,
-            FedActionBucket::Hold => venue_entry.hold_sum += prob,
-            FedActionBucket::Hike => venue_entry.hike_sum += prob,
+            FedActionBucket::Cut => {
+                venue_entry.cut_sum += prob;
+                venue_entry.buckets_mask |= 0b001;
+            }
+            FedActionBucket::Hold => {
+                venue_entry.hold_sum += prob;
+                venue_entry.buckets_mask |= 0b010;
+            }
+            FedActionBucket::Hike => {
+                venue_entry.hike_sum += prob;
+                venue_entry.buckets_mask |= 0b100;
+            }
         }
         venue_entry.contract_count += 1;
         if let Some(v) = m.volume_usd.filter(|v| v.is_finite() && *v > 0.0) {
@@ -295,7 +308,14 @@ pub fn compute_implied_fed_path_as_of(
             .iter()
             .filter_map(|(name, v)| {
                 let total = v.cut_sum + v.hold_sum + v.hike_sum;
-                (v.contract_count >= 2 && total >= 0.50).then_some((name, v, total))
+                // Require at least 2 distinct action buckets (preventing single-bucket
+                // 100% hallucinations) and a plausible probability sum (0.50..=1.35) to
+                // reject overlapping binary + ladder double-counting while tolerating
+                // normal venue overrounds.
+                (v.contract_count >= 2
+                    && v.buckets_mask.count_ones() >= 2
+                    && (0.50..=1.35).contains(&total))
+                .then_some((name, v, total))
             })
             .collect();
 
@@ -452,15 +472,6 @@ fn classify_fed_action(title: &str, external_id: &str) -> Option<FedActionBucket
     {
         return Some(FedActionBucket::Hold);
     }
-    if low.contains("cut")
-        || low.contains("decrease")
-        || low.contains("lower")
-        || low.contains("reduce")
-        || low.contains("-c25")
-        || low.contains("-c50")
-    {
-        return Some(FedActionBucket::Cut);
-    }
     if low.contains("hike")
         || low.contains("increase")
         || low.contains("raise")
@@ -468,6 +479,16 @@ fn classify_fed_action(title: &str, external_id: &str) -> Option<FedActionBucket
         || low.contains("-h50")
     {
         return Some(FedActionBucket::Hike);
+    }
+    if low.contains("cut")
+        || low.contains("decrease")
+        || low.contains("lower rate")
+        || low.contains("lower interest")
+        || low.contains("reduce")
+        || low.contains("-c25")
+        || low.contains("-c50")
+    {
+        return Some(FedActionBucket::Cut);
     }
     None
 }
@@ -814,22 +835,23 @@ fn macro_event_match_score(a: &MacroEventSignature, b: &MacroEventSignature) -> 
     if a.topic.is_some() && b.topic.is_some() && a.topic != b.topic {
         return None;
     }
-    // Fed/GDP/recession meeting contracts must agree on the meeting month:
-    // a June cut and a September cut are different questions and must never
-    // fuse into one consensus row.
+    // Fed/GDP/recession meeting contracts must agree on horizon:
+    // month-scoped vs full-year, different months, or "in June" vs "by June"
+    // are different questions and must never fuse into one consensus row.
     if let (Some(ta), Some(tb)) = (a.topic, b.topic)
         && matches!(ta, "fed" | "gdp" | "recession")
         && ta == tb
-        && let (Some(ma), Some(mb)) = (a.month, b.month)
-        && (ma != mb || a.month_qualifier != b.month_qualifier)
+        && (a.month != b.month || a.month_qualifier != b.month_qualifier)
     {
-        // Same month but "in June" (that meeting) vs "by June" (cumulative
-        // through June) are different questions and must not fuse either.
         return None;
     }
     let (jaccard, containment) = crate::sources::token_overlap(&a.tokens, &b.tokens);
-    // Exact same canonical topic + year for recession/gdp events (e.g. "US Recession in 2026?" vs "Will the US enter a recession in 2026?")
-    if matches!(a.topic, Some("recession")) && a.topic == b.topic && a.year.is_some() {
+    // Same US recession year with matching horizon (both full-year or same month)
+    if matches!(a.topic, Some("recession"))
+        && a.topic == b.topic
+        && a.year.is_some()
+        && (jaccard >= 0.40 || containment >= 0.60)
+    {
         return Some(jaccard.max(0.8));
     }
     if jaccard >= 0.55 || (containment >= 0.75 && a.tokens.len().min(b.tokens.len()) >= 3) {

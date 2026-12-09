@@ -16,9 +16,11 @@ use crate::db::repo::SecXbrlQuarterRecord;
 use super::issuers::{IssuerClass, MetricValue, PeriodBasis, Provenance};
 use super::{median, round2, round4};
 
-/// NOPAT proxy: operating income (pre-tax). Tax expense is not reliably tagged in
-/// `companyfacts`; documented simplification.
-const NOPAT_PROXY_NOTE: &str = "nopat proxy = operating income (pre-tax); cash taxes not tagged";
+/// NOPAT proxy: operating income * (1 - 21% US statutory tax rate) for positive EBIT.
+/// Cash taxes are not reliably tagged in `companyfacts`; documented simplification.
+const STATUTORY_TAX_RATE: f64 = 0.21;
+const NOPAT_PROXY_NOTE: &str =
+    "nopat proxy = operating income * (1 - 21% statutory tax rate); cash taxes not tagged; ASC 842 operating leases excluded from IC to match GAAP EBIT";
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
@@ -325,35 +327,49 @@ pub(crate) fn unavailable_fields<T>(fields: &[&str]) -> MetricValue<T> {
     }
 }
 
-/// TTM free cash flow (OCF minus capex, both positive-magnitude convention) from the
-/// best available window: summed TTM quarterly rows, else the latest annual FY row.
+/// TTM free cash flow (OCF minus |capex|) from the best available window:
+/// summed TTM quarterly rows (when complete and not shadowed by a newer FY), else the latest FY row.
 pub fn ttm_fcf_usd(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
     let fq = quarterly_rows(rows);
-    let (ocf, capex) = if fq.is_empty() {
-        let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
-            rows.iter().filter(|r| r.fiscal_period == "FY").collect();
-        fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
-        let f = fy(&fy_rows, 0)?;
-        (f.ocf_usd, f.capex_usd)
+    let q_fcf = if fq.len() == 4 {
+        let ocf = fq
+            .iter()
+            .map(|r| r.ocf_usd.filter(|v| v.is_finite()))
+            .sum::<Option<f64>>();
+        let capex = fq
+            .iter()
+            .map(|r| r.capex_usd.filter(|v| v.is_finite()).map(f64::abs))
+            .sum::<Option<f64>>();
+        ocf.zip(capex)
+            .map(|(o, c)| o - c)
+            .filter(|v| v.is_finite())
     } else {
-        (
-            fq.iter().map(|r| r.ocf_usd).sum::<Option<f64>>(),
-            fq.iter().map(|r| r.capex_usd).sum::<Option<f64>>(),
-        )
+        None
     };
-    let fcf = ocf? - capex?;
+    if let Some(fcf) = q_fcf {
+        return Some(fcf);
+    }
+    let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
+        rows.iter().filter(|r| r.fiscal_period == "FY").collect();
+    fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    let f = fy(&fy_rows, 0)?;
+    let fcf = f.ocf_usd.filter(|v| v.is_finite())? - f.capex_usd.filter(|v| v.is_finite())?.abs();
     fcf.is_finite().then_some(fcf)
 }
 
-/// Realized free-cash-flow CAGR (fraction) from annual rows spanning at least three
-/// fiscal years, rounded to 4 decimals; `None` when either endpoint is missing or
-/// not strictly positive (CAGR is undefined for negative bases).
+/// Realized free-cash-flow CAGR (fraction) from annual rows spanning 3..=5 trailing
+/// fiscal years (up to 6 annual rows), rounded to 4 decimals; `None` when either endpoint
+/// is missing or not strictly positive (CAGR is undefined for negative bases).
 pub fn fcf_cagr_5y(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
     let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
         rows.iter().filter(|r| r.fiscal_period == "FY").collect();
     fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    if fy_rows.len() > 6 {
+        fy_rows.drain(..fy_rows.len() - 6);
+    }
     let fcf = |r: &SecXbrlQuarterRecord| {
-        let v = r.ocf_usd? - r.capex_usd?;
+        let v =
+            r.ocf_usd.filter(|v| v.is_finite())? - r.capex_usd.filter(|v| v.is_finite())?.abs();
         v.is_finite().then_some(v).filter(|v| *v > 0.0)
     };
     let latest = fcf(fy_rows.last()?)?;
@@ -405,23 +421,50 @@ pub fn compute_forensics(input: ForensicsInput) -> ForensicsStats {
 }
 
 /// Quarterly rows sorted ascending, filtered to the most recent complete 4-quarter
-/// trailing window: the first-to-last quarter-end span must cover three quarters
-/// (240..=300 days; a calendar 4-quarter set spans ~273 days).
+/// trailing window: adjacent quarter-ends must be 60..=125 days apart, total span
+/// 240..=305 days, and not shadowed by a strictly newer annual FY row.
 pub(crate) fn quarterly_rows(rows: &[SecXbrlQuarterRecord]) -> Vec<&SecXbrlQuarterRecord> {
     let mut fq: Vec<&SecXbrlQuarterRecord> =
         rows.iter().filter(|r| r.fiscal_period != "FY").collect();
     fq.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    let latest_fy_end = rows
+        .iter()
+        .filter(|r| r.fiscal_period == "FY")
+        .map(|r| r.period_end.as_str())
+        .max();
     let n = fq.len();
-    let window_ok = n >= 4
-        && NaiveDate::parse_from_str(&fq[n - 4].period_end, "%Y-%m-%d")
-            .ok()
-            .zip(NaiveDate::parse_from_str(&fq[n - 1].period_end, "%Y-%m-%d").ok())
-            .is_some_and(|(first, last)| (240..=300).contains(&(last - first).num_days()));
-    if !window_ok {
+    if n < 4 {
         return Vec::new();
     }
-    fq.drain(..n - 4);
-    fq
+    let tail = &fq[n - 4..];
+    if latest_fy_end.is_some_and(|fy_end| fy_end > tail[3].period_end.as_str()) {
+        return Vec::new();
+    }
+    let dates: Option<Vec<NaiveDate>> = tail
+        .iter()
+        .map(|r| NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d").ok())
+        .collect();
+    let Some(dates) = dates else {
+        return Vec::new();
+    };
+    let pairwise_ok = dates
+        .windows(2)
+        .all(|w| (60..=125).contains(&(w[1] - w[0]).num_days()));
+    let span_ok = (240..=305).contains(&(dates[3] - dates[0]).num_days());
+    if !(pairwise_ok && span_ok) {
+        return Vec::new();
+    }
+    tail.to_vec()
+}
+
+pub(crate) fn consecutive_fy_pair<'a>(
+    fy_rows: &[&'a SecXbrlQuarterRecord],
+) -> Option<(&'a SecXbrlQuarterRecord, &'a SecXbrlQuarterRecord)> {
+    let t = fy(fy_rows, 0)?;
+    let p = fy(fy_rows, 1)?;
+    let dt = NaiveDate::parse_from_str(&t.period_end, "%Y-%m-%d").ok()?;
+    let dp = NaiveDate::parse_from_str(&p.period_end, "%Y-%m-%d").ok()?;
+    (330..=400).contains(&(dt - dp).num_days()).then_some((t, p))
 }
 
 pub(crate) fn fy<'a>(
@@ -484,7 +527,11 @@ fn sum_window(series: &[&[Option<f64>]], picks: &[usize]) -> Option<Vec<f64>> {
             if picks.iter().any(|&i| i >= s.len()) {
                 None
             } else {
-                picks.iter().map(|&i| s[i]).sum::<Option<f64>>()
+                picks
+                    .iter()
+                    .map(|&i| s[i].filter(|v| v.is_finite()))
+                    .sum::<Option<f64>>()
+                    .filter(|v| v.is_finite())
             }
         })
         .collect()
@@ -542,9 +589,16 @@ fn finish_sbc_fcf(
     basis: PeriodBasis,
     provenance: Option<Provenance>,
 ) -> MetricValue<SbcFcfProfile> {
-    if !(ocf.is_finite() && ocf.abs() > f64::EPSILON && revenue.is_finite() && revenue > 0.0) {
-        return unavailable_fields(&["ocf", "revenue"]);
+    if !(ocf.is_finite()
+        && ocf.abs() > f64::EPSILON
+        && capex.is_finite()
+        && sbc.is_finite()
+        && revenue.is_finite()
+        && revenue > 0.0)
+    {
+        return unavailable_fields(&["ocf", "capex", "sbc", "revenue"]);
     }
+    let capex = capex.abs();
     let fcf = ocf - capex;
     // OCF <= 0 makes an SBC/OCF ratio meaningless (sign inversion, near-zero
     // explosion); report null with an explicit basis note instead.
@@ -576,17 +630,25 @@ fn compute_dilution(
     fy_rows: &[&SecXbrlQuarterRecord],
     cik: Option<&str>,
 ) -> MetricValue<DilutionProfile> {
-    let counts: Vec<f64> = fy_rows
+    // Take the trailing contiguous suffix of annual rows with finite positive diluted shares
+    // so one missing oldest FY does not discard a valid recent 3y/5y profile.
+    let mut suffix_start = fy_rows.len();
+    for (idx, r) in fy_rows.iter().enumerate().rev() {
+        if r.diluted_shares.is_some_and(|v| v.is_finite() && v > 0.0) {
+            suffix_start = idx;
+        } else {
+            break;
+        }
+    }
+    let valid_fy = &fy_rows[suffix_start..];
+    let counts: Vec<f64> = valid_fy
         .iter()
-        .map(|r| r.diluted_shares)
-        .collect::<Option<Vec<_>>>()
-        // zero-fill: any missing share count empties the series, which the
-        // len < 3 guard below turns into Unavailable
-        .unwrap_or_default();
+        .filter_map(|r| r.diluted_shares.filter(|v| v.is_finite() && *v > 0.0))
+        .collect();
     if counts.len() < 3 {
         return unavailable_fields(&["diluted_shares"]);
     }
-    // Split handling: a >8x jump between consecutive annual counts means an unadjusted
+    // Split handling: a >=2x jump between consecutive annual counts means an unadjusted
     // split boundary; restrict CAGR windows to the consistent post-jump tail.
     let mut split_adjusted = false;
     let mut base = 0usize;
@@ -613,18 +675,19 @@ fn compute_dilution(
     let (net_change, gross_buybacks, cost_per_share) = if tail.len() >= 6 {
         let prior = tail[tail.len() - 6];
         let net = (prior > 0.0).then_some((latest - prior) / prior * 100.0);
-        let gross: Option<f64> = fy_rows[fy_rows.len() - 5..]
+        let gross: Option<f64> = valid_fy[valid_fy.len() - 5..]
             .iter()
-            .map(|r| r.buybacks_usd)
-            .sum::<Option<f64>>();
+            .map(|r| r.buybacks_usd.filter(|v| v.is_finite()).map(f64::abs))
+            .sum::<Option<f64>>()
+            .filter(|v| v.is_finite());
         let cost = match (gross, net) {
             (Some(g), Some(n)) if n < -0.5 && g > 0.0 => {
                 let retired = prior - latest;
-                Some(round2(g / retired)).filter(|c| *c > 0.0)
+                Some(round2(g / retired)).filter(|c| c.is_finite() && *c > 0.0)
             }
             _ => None,
         };
-        (net.map(round2), gross.map(|g| round2(g.abs())), cost)
+        (net.map(round2), gross.map(round2), cost)
     } else {
         (None, None, None)
     };
@@ -677,12 +740,12 @@ fn compute_sloan(
     if !missing.is_empty() {
         return unavailable_fields(&missing);
     }
-    let avg_ta = (ta.unwrap() + ta_prev.unwrap()) / 2.0;
-    // Avg TA must be positive and material: a negative average sign-inverts
-    // the accrual ratio (negative book equity).
-    if avg_ta < 1.0 {
+    let ta_val = ta.unwrap();
+    let ta_prev_val = ta_prev.unwrap();
+    if ta_val <= 1.0 || ta_prev_val <= 1.0 {
         return unavailable_fields(&["total_assets"]);
     }
+    let avg_ta = (ta_val + ta_prev_val) / 2.0;
     MetricValue::Computed {
         value: SloanProfile {
             ratio: round4((ni.unwrap() - ocf.unwrap()) / avg_ta),
@@ -693,29 +756,43 @@ fn compute_sloan(
         provenance: provenance(latest, &["net_income", "ocf", "total_assets"], cik),
     }
 }
-/// Leverage on one basis for both years: TL/TA when both years report
-/// Liabilities, else Debt/TA for both, else None. Mixing bases across years
-/// decides the comparison on data availability, not economics. Asset
-/// denominators must be positive: negative TA sign-inverts every ratio.
-fn leverage_pair(t: &SecXbrlQuarterRecord, p: &SecXbrlQuarterRecord) -> Option<(f64, f64)> {
+
+/// Piotroski F_ΔLEVER basis: prefers financial debt (`total_debt_usd / TA`) over
+/// total liabilities (`total_liabilities_usd / TA`) so operating-liability growth
+/// (AP, deferred revenue) does not masquerade as rising financial leverage.
+fn piotroski_leverage_pair(t: &SecXbrlQuarterRecord, p: &SecXbrlQuarterRecord) -> Option<(f64, f64)> {
+    let ta = t.total_assets_usd.filter(|v| v.is_finite() && *v > 1.0)?;
+    let pa = p.total_assets_usd.filter(|v| v.is_finite() && *v > 1.0)?;
     match (
-        (t.total_liabilities_usd, t.total_assets_usd),
-        (p.total_liabilities_usd, p.total_assets_usd),
+        t.total_debt_usd.filter(|v| v.is_finite() && *v >= 0.0),
+        p.total_debt_usd.filter(|v| v.is_finite() && *v >= 0.0),
     ) {
-        ((Some(tl), Some(ta)), (Some(pl), Some(pa)))
-            if ta.is_finite() && ta > 1.0 && pa.is_finite() && pa > 1.0 =>
-        {
-            Some((tl / ta, pl / pa))
-        }
+        (Some(td), Some(pd)) => Some((td / ta, pd / pa)),
         _ => match (
-            (t.total_debt_usd, t.total_assets_usd),
-            (p.total_debt_usd, p.total_assets_usd),
+            t.total_liabilities_usd.filter(|v| v.is_finite() && *v >= 0.0),
+            p.total_liabilities_usd.filter(|v| v.is_finite() && *v >= 0.0),
         ) {
-            ((Some(td), Some(ta)), (Some(pd), Some(pa)))
-                if ta.is_finite() && ta > 1.0 && pa.is_finite() && pa > 1.0 =>
-            {
-                Some((td / ta, pd / pa))
-            }
+            (Some(tl), Some(pl)) => Some((tl / ta, pl / pa)),
+            _ => None,
+        },
+    }
+}
+
+/// Beneish LVGI basis: `(CL + LTD) / TA` approximated by `TL / TA` when liabilities are
+/// reported on one basis for both years, else `Debt / TA` for both.
+fn beneish_leverage_pair(t: &SecXbrlQuarterRecord, p: &SecXbrlQuarterRecord) -> Option<(f64, f64)> {
+    let ta = t.total_assets_usd.filter(|v| v.is_finite() && *v > 1.0)?;
+    let pa = p.total_assets_usd.filter(|v| v.is_finite() && *v > 1.0)?;
+    match (
+        t.total_liabilities_usd.filter(|v| v.is_finite() && *v >= 0.0),
+        p.total_liabilities_usd.filter(|v| v.is_finite() && *v >= 0.0),
+    ) {
+        (Some(tl), Some(pl)) => Some((tl / ta, pl / pa)),
+        _ => match (
+            t.total_debt_usd.filter(|v| v.is_finite() && *v >= 0.0),
+            p.total_debt_usd.filter(|v| v.is_finite() && *v >= 0.0),
+        ) {
+            (Some(td), Some(pd)) => Some((td / ta, pd / pa)),
             _ => None,
         },
     }
@@ -729,41 +806,55 @@ fn compute_piotroski(
     if issuer != IssuerClass::GeneralCorporate {
         return MetricValue::not_applicable(issuer, "Piotroski F-Score");
     }
-    let (Some(t), Some(p)) = (fy(fy_rows, 0), fy(fy_rows, 1)) else {
+    let Some((t, p)) = consecutive_fy_pair(fy_rows) else {
         return unavailable_fields(&["net_income", "ocf", "total_assets"]);
     };
     let roa = |r: &SecXbrlQuarterRecord| match (r.net_income_usd, r.total_assets_usd) {
-        (Some(ni), Some(ta)) if ta.is_finite() && ta > 1.0 => Some(ni / ta),
+        (Some(ni), Some(ta)) if ni.is_finite() && ta.is_finite() && ta > 1.0 => Some(ni / ta),
         _ => None,
     };
-    // zero-fill: leverage basis handled by the shared `leverage_pair` (one basis, positive TA).
     let current_ratio =
         |r: &SecXbrlQuarterRecord| match (r.current_assets_usd, r.current_liabilities_usd) {
-            (Some(ca), Some(cl)) if cl.is_finite() && cl.abs() > 1.0 => Some(ca / cl),
+            (Some(ca), Some(cl)) if ca.is_finite() && cl.is_finite() && cl > 1.0 => Some(ca / cl),
             _ => None,
         };
     let gross_margin = |r: &SecXbrlQuarterRecord| match (r.revenue_usd, r.cogs_usd) {
-        (Some(rev), Some(cogs)) if rev.is_finite() && rev.abs() > 1.0 => Some((rev - cogs) / rev),
+        (Some(rev), Some(cogs)) if rev.is_finite() && cogs.is_finite() && rev > 1.0 => {
+            Some((rev - cogs) / rev)
+        }
         _ => None,
     };
     let turnover = |r: &SecXbrlQuarterRecord| match (r.revenue_usd, r.total_assets_usd) {
-        (Some(rev), Some(ta)) if ta.is_finite() && ta > 1.0 => Some(rev / ta),
+        (Some(rev), Some(ta)) if rev.is_finite() && ta.is_finite() && ta > 1.0 => Some(rev / ta),
         _ => None,
     };
-    let cmp_up = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(a, b)| a > b);
+    let cmp_up = |a: Option<f64>, b: Option<f64>| {
+        a.zip(b)
+            .filter(|(a, b)| a.is_finite() && b.is_finite())
+            .map(|(a, b)| a > b)
+    };
     let no_dilution = match (t.diluted_shares, p.diluted_shares) {
-        (Some(a), Some(b)) if a.is_finite() && b.is_finite() && b > 0.0 => Some(a <= b * 1.005),
+        (Some(a), Some(b)) if a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0 => {
+            let ratio = a / b;
+            // Unadjusted >=2x split jump makes YoY share comparison invalid.
+            if !(0.5..=2.0).contains(&ratio) {
+                None
+            } else {
+                Some(a <= b * 1.005)
+            }
+        }
         _ => None,
     };
     let components = PiotroskiComponents {
-        roa_positive: t.net_income_usd.map(|v| v > 0.0),
-        cfo_positive: t.ocf_usd.map(|v| v > 0.0),
+        roa_positive: t.net_income_usd.filter(|v| v.is_finite()).map(|v| v > 0.0),
+        cfo_positive: t.ocf_usd.filter(|v| v.is_finite()).map(|v| v > 0.0),
         roa_improving: cmp_up(roa(t), roa(p)),
         accruals_quality: match (t.ocf_usd, t.net_income_usd) {
             (Some(o), Some(n)) if o.is_finite() && n.is_finite() => Some(o > n),
             _ => None,
         },
-        leverage_decreasing: leverage_pair(t, p).map(|(lt, lp)| lt < lp),
+        leverage_decreasing: piotroski_leverage_pair(t, p)
+            .map(|(lt, lp)| lt < lp || (lt == 0.0 && lp == 0.0)),
         liquidity_improving: cmp_up(current_ratio(t), current_ratio(p)),
         margin_improving: cmp_up(gross_margin(t), gross_margin(p)),
         turnover_improving: cmp_up(turnover(t), turnover(p)),
@@ -864,16 +955,22 @@ fn compute_beneish(
     if issuer != IssuerClass::GeneralCorporate {
         return MetricValue::not_applicable(issuer, "Beneish M-Score");
     }
-    let (Some(t), Some(p)) = (fy(fy_rows, 0), fy(fy_rows, 1)) else {
+    let Some((t, p)) = consecutive_fy_pair(fy_rows) else {
         return unavailable_fields(&["accounts_receivable", "revenue", "total_assets"]);
     };
-    let ratio = |a: Option<f64>, b: Option<f64>| match (a, b) {
-        (Some(x), Some(y)) if y.is_finite() && y.abs() > f64::EPSILON => Some(x / y),
+    let pos_ratio = |a: Option<f64>, b: Option<f64>, min_denom: f64| match (a, b) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() && x >= 0.0 && y > min_denom => {
+            let v = x / y;
+            v.is_finite().then_some(v)
+        }
         _ => None,
     };
-    let ar_rev = |r: &SecXbrlQuarterRecord| ratio(r.accounts_receivable_usd, r.revenue_usd);
+    let ar_rev = |r: &SecXbrlQuarterRecord| pos_ratio(r.accounts_receivable_usd, r.revenue_usd, 1.0);
     let gm = |r: &SecXbrlQuarterRecord| match (r.revenue_usd, r.cogs_usd) {
-        (Some(rev), Some(cogs)) if rev.is_finite() && rev.abs() > 1.0 => Some((rev - cogs) / rev),
+        (Some(rev), Some(cogs)) if rev.is_finite() && cogs.is_finite() && rev > 1.0 => {
+            let m = (rev - cogs) / rev;
+            (m.is_finite() && m > 1e-4).then_some(m)
+        }
         _ => None,
     };
     let soft_assets = |r: &SecXbrlQuarterRecord| match (
@@ -881,20 +978,30 @@ fn compute_beneish(
         r.current_assets_usd,
         r.ppe_net_usd,
     ) {
-        (Some(ta), Some(ca), Some(ppe)) if ta.is_finite() && ta > 1.0 => {
-            Some(1.0 - (ca + ppe) / ta)
+        (Some(ta), Some(ca), Some(ppe))
+            if ta.is_finite() && ca.is_finite() && ppe.is_finite() && ta > 1.0 =>
+        {
+            let sa = 1.0 - (ca + ppe) / ta;
+            (sa.is_finite() && sa > 1e-4).then_some(sa)
         }
         _ => None,
     };
     let dep_ratio = |r: &SecXbrlQuarterRecord| match (r.da_usd, r.ppe_net_usd) {
-        (Some(da), Some(ppe)) if ppe.is_finite() && ppe.abs() > 1.0 => Some(da / (da + ppe)),
+        (Some(da), Some(ppe))
+            if da.is_finite() && ppe.is_finite() && da >= 0.0 && ppe > 1.0 && (da + ppe) > 1.0 =>
+        {
+            let d = da / (da + ppe);
+            (d.is_finite() && d > 1e-4).then_some(d)
+        }
         _ => None,
     };
-    let sga_rev = |r: &SecXbrlQuarterRecord| ratio(r.sga_usd, r.revenue_usd);
-    // zero-fill: leverage basis handled by the shared `leverage_pair` (one basis, positive TA).
+    let sga_rev = |r: &SecXbrlQuarterRecord| pos_ratio(r.sga_usd, r.revenue_usd, 1.0);
     let tata = |r: &SecXbrlQuarterRecord| match (r.net_income_usd, r.ocf_usd, r.total_assets_usd) {
-        (Some(ni), Some(ocf), Some(ta)) if ta.is_finite() && ta > 1.0 => {
-            Some((ni - ocf) / ta)
+        (Some(ni), Some(ocf), Some(ta))
+            if ni.is_finite() && ocf.is_finite() && ta.is_finite() && ta > 1.0 =>
+        {
+            let v = (ni - ocf) / ta;
+            v.is_finite().then_some(v)
         }
         _ => None,
     };
@@ -905,13 +1012,13 @@ fn compute_beneish(
         }
     };
     let components = BeneishComponents {
-        dsri: ratio(ar_rev(t), ar_rev(p)),
-        gmi: ratio(gm(p), gm(t)),
-        aqi: ratio(soft_assets(t), soft_assets(p)),
-        sgi: ratio(t.revenue_usd, p.revenue_usd),
-        depi: ratio(dep_ratio(p), dep_ratio(t)),
-        sgai: ratio(sga_rev(t), sga_rev(p)),
-        lvgi: leverage_pair(t, p).and_then(|(lt, lp)| ratio(Some(lt), Some(lp))),
+        dsri: pos_ratio(ar_rev(t), ar_rev(p), 1e-4),
+        gmi: pos_ratio(gm(p), gm(t), 1e-4),
+        aqi: pos_ratio(soft_assets(t), soft_assets(p), 1e-4),
+        sgi: pos_ratio(t.revenue_usd, p.revenue_usd, 1.0),
+        depi: pos_ratio(dep_ratio(p), dep_ratio(t), 1e-4),
+        sgai: pos_ratio(sga_rev(t), sga_rev(p), 1e-4),
+        lvgi: beneish_leverage_pair(t, p).and_then(|(lt, lp)| pos_ratio(Some(lt), Some(lp), 1e-4)),
         tata: tata(t),
     };
     push_missing("DSRI", components.dsri);
@@ -1039,27 +1146,65 @@ fn compute_roic(
     if issuer != IssuerClass::GeneralCorporate {
         return MetricValue::not_applicable(issuer, "ROIC");
     }
+    // Invested capital = Total Debt + Common Equity + Preferred Stock + Minority Interest
+    // - Excess Cash. Requires finite, present debt, equity, and cash (no silent zero-fill).
+    // ASC 842 operating lease liabilities are intentionally excluded to stay symmetric with
+    // GAAP operating income (which already deducts 100% of operating lease expense).
     let invested = |r: &SecXbrlQuarterRecord| -> Option<f64> {
-        // zero-fill: absent sum components (debt, cash, leases) contribute 0;
-        // the whole result is dropped when IC <= 0
-        let td = r.total_debt_usd.unwrap_or(0.0).max(0.0);
-        let eq = r.equity_usd?;
-        // zero-fill: same sum-component convention for cash and leases
-        let cash = r.cash_st_inv_usd.unwrap_or(0.0).max(0.0);
-        let ol = r.operating_lease_liability_usd.unwrap_or(0.0).max(0.0);
-        let ic = td + eq + ol - cash;
+        let td = r.total_debt_usd.filter(|v| v.is_finite() && *v >= 0.0)?;
+        let eq = r.equity_usd.filter(|v| v.is_finite())?;
+        let cash = r.cash_st_inv_usd.filter(|v| v.is_finite() && *v >= 0.0)?;
+        let pref = r
+            .preferred_stock_usd
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0); // zero-fill: optional balance-sheet component absent for most issuers
+        let nci = r
+            .minority_interest_usd
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0); // zero-fill: optional balance-sheet component absent for most issuers
+        // Reserve 2% of revenue as operating cash when revenue is available so cash-rich
+        // asset-light firms do not collapse IC to near-zero.
+        let operating_cash = r
+            .revenue_usd
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(0.0, |rev| 0.02 * rev);
+        let excess_cash = (cash - operating_cash).max(0.0);
+        let ic = td + eq + pref + nci - excess_cash;
         ic.is_finite().then_some(ic).filter(|v| *v > 0.0)
     };
+    let nopat_of = |r: &SecXbrlQuarterRecord| -> Option<f64> {
+        let ebit = r.operating_income_usd.filter(|v| v.is_finite())?;
+        Some(if ebit > 0.0 {
+            ebit * (1.0 - STATUTORY_TAX_RATE)
+        } else {
+            ebit
+        })
+    };
     let mut annual: Vec<(String, f64)> = Vec::new();
+    let mut prev_fy_ic: Option<(NaiveDate, f64)> = None;
     for r in fy_rows {
-        let Some(nopat) = r.operating_income_usd.filter(|v| v.is_finite()) else {
+        let ic_end = invested(r);
+        let cur_date = NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d").ok();
+        let avg_ic = match (prev_fy_ic, cur_date, ic_end) {
+            (Some((pd, pic)), Some(cd), Some(cic)) if (330..=400).contains(&(cd - pd).num_days()) => {
+                Some((pic + cic) / 2.0)
+            }
+            (_, _, Some(cic)) => Some(cic),
+            _ => None,
+        };
+        if let (Some(cd), Some(cic)) = (cur_date, ic_end) {
+            prev_fy_ic = Some((cd, cic));
+        }
+        let Some(nopat) = nopat_of(r) else {
             continue;
         };
-        let Some(ic) = invested(r) else { continue };
+        let Some(ic) = avg_ic.filter(|v| v.is_finite() && *v > 0.0) else {
+            continue;
+        };
         annual.push((r.period_end.clone(), round2(nopat / ic * 100.0)));
     }
     if annual.len() < 2 {
-        return unavailable_fields(&["operating_income", "equity", "total_debt"]);
+        return unavailable_fields(&["operating_income", "equity", "total_debt", "cash_st_inv"]);
     }
     let last5: Vec<f64> = annual.iter().rev().take(5).map(|(_, v)| *v).collect();
     let roic_5y_median = median(&last5).map(round2);
@@ -1070,12 +1215,22 @@ fn compute_roic(
         }
         let t = fy_rows[n - 1];
         let p = fy_rows[n - 1 - back];
-        let nopat_t = t.operating_income_usd.filter(|v| v.is_finite())?;
-        let nopat_p = p.operating_income_usd.filter(|v| v.is_finite())?;
+        let dt = NaiveDate::parse_from_str(&t.period_end, "%Y-%m-%d").ok()?;
+        let dp = NaiveDate::parse_from_str(&p.period_end, "%Y-%m-%d").ok()?;
+        let span_days = (dt - dp).num_days();
+        let min_days = (back as i64) * 330;
+        let max_days = (back as i64) * 400;
+        if !(min_days..=max_days).contains(&span_days) {
+            return None;
+        }
+        let nopat_t = nopat_of(t)?;
+        let nopat_p = nopat_of(p)?;
         let ic_t = invested(t)?;
         let ic_p = invested(p)?;
         let d_ic = ic_t - ic_p;
-        if d_ic.abs() < 1.0 {
+        // Incremental ROIC is only economically meaningful when invested capital actually grew;
+        // shrinking IC sign-inverts growing compounders and shrinking distressed firms.
+        if !d_ic.is_finite() || d_ic <= 1.0 || d_ic / ic_p < 0.01 {
             return None;
         }
         Some(round2((nopat_t - nopat_p) / d_ic * 100.0))
@@ -1162,6 +1317,7 @@ mod tests {
         // Ensure YoY improvements across the Piotroski signals (except no_dilution).
         let last = rows.last_mut().unwrap();
         last.total_assets_usd = Some(1300.0);
+        last.total_debt_usd = Some(234.0);
         last.total_liabilities_usd = Some(546.0);
         last.current_liabilities_usd = Some(364.0);
         last.cogs_usd = Some(336.0);

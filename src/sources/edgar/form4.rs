@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -371,10 +371,14 @@ pub fn parse_form4_xml_strict(
             pre_tx_shares: tx
                 .post_tx_shares
                 .filter(|v| v.is_finite() && *v >= 0.0)
-                .and_then(|post| match code.as_str() {
-                    "S" | "F" | "G" => Some(post + shares),
-                    "P" | "A" | "M" => Some((post - shares).max(0.0)),
-                    _ => None,
+                .and_then(|post| match tx.ad_code.as_str() {
+                    "D" => Some(post + shares),
+                    "A" => Some((post - shares).max(0.0)),
+                    _ => match code.as_str() {
+                        "S" | "F" | "G" => Some(post + shares),
+                        "P" | "A" | "M" => Some((post - shares).max(0.0)),
+                        _ => None,
+                    },
                 }),
             is_plan_flagged: is_10b5_1,
             is_footnote_10b5_1: has_affirm_fn,
@@ -410,30 +414,48 @@ fn classify_footnote_10b5_1(text: &str) -> Footnote10b51 {
     let Some(idx) = low.find("10b5-1") else {
         return Footnote10b51::None;
     };
-    // Inspect up to 55 bytes preceding `10b5-1` for explicit negation clauses
+    // Inspect up to 55 bytes preceding `10b5-1` for explicit plan-execution negation clauses.
+    // Avoid bare `"no "`/`"not "`/`"does not "` which false-trigger on affirmative plan prose
+    // ("had no discretion over timing", "cannot modify", "does not exercise control").
     let mut win_start = idx.saturating_sub(55);
     while win_start > 0 && !low.is_char_boundary(win_start) {
         win_start -= 1;
     }
     let window = &low[win_start..idx];
-    let negation_markers = [
-        "not ",
-        "not\t",
-        "no ",
-        "never ",
-        "without ",
+    let negation_phrases = [
+        "not pursuant to",
+        "not effected pursuant to",
+        "not effected under",
+        "not made pursuant to",
+        "not made under",
+        "not executed pursuant to",
+        "not executed under",
+        "not under a",
+        "not under any",
+        "not a rule ",
+        "not a ",
+        "not adopted under",
+        "outside of a ",
+        "outside a ",
         "outside ",
-        "does not ",
-        "did not ",
-        "was not ",
-        "were not ",
+        "without a ",
+        "without ",
         "non-10b5-1",
     ];
-    if negation_markers.iter().any(|m| window.contains(m))
+    let has_word_bounded = |hay: &str, phrase: &str| {
+        hay.match_indices(phrase).any(|(pos, _)| {
+            pos == 0
+                || !hay[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+        })
+    };
+    if negation_phrases.iter().any(|p| has_word_bounded(window, p))
         || low.contains("non-10b5-1")
-        || low.contains("not a rule 10b5-1")
-        || low.contains("not pursuant to a rule 10b5-1")
-        || low.contains("not pursuant to a 10b5-1")
+        || has_word_bounded(&low, "not a rule 10b5-1")
+        || has_word_bounded(&low, "not pursuant to a rule 10b5-1")
+        || has_word_bounded(&low, "not pursuant to a 10b5-1")
     {
         Footnote10b51::Negated
     } else {
@@ -485,10 +507,11 @@ pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxR
         }
     }
 
-    // Drop originals superseded by a 4/A matching same shares, same price+ownership (share-count
-    // correction), or unambiguous single-line original filed on/before the 4/A.
-    let mut amended_shares: HashSet<(String, String, String, i64)> = HashSet::new();
-    let mut amended_price: HashSet<(String, String, String, i64, String)> = HashSet::new();
+    // Drop originals and older 4/A amendments superseded by a newer 4/A matching same
+    // shares+ownership, same price+ownership (share-count correction), or unambiguous
+    // single-line original filed on/before the 4/A.
+    let mut amended_shares: HashMap<(String, String, String, i64, String), String> = HashMap::new();
+    let mut amended_price: HashMap<(String, String, String, i64, String), String> = HashMap::new();
     let mut amended_latest_filing: HashMap<(String, String, String, String), String> =
         HashMap::new();
     let mut after_amend = Vec::with_capacity(txs.len());
@@ -502,6 +525,7 @@ pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxR
             tx.trade_date.clone(),
             tx.tx_code.clone(),
             tx.shares.round() as i64,
+            tx.ownership_type.clone(),
         );
         let price_key = (
             owner_key.clone(),
@@ -517,8 +541,21 @@ pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxR
             tx.ownership_type.clone(),
         );
         if tx.is_amendment {
-            amended_shares.insert(shares_key);
-            amended_price.insert(price_key);
+            let superseded_by_newer_amendment = amended_shares
+                .get(&shares_key)
+                .is_some_and(|acc| acc != &tx.accession_no)
+                || amended_price
+                    .get(&price_key)
+                    .is_some_and(|acc| acc != &tx.accession_no);
+            if superseded_by_newer_amendment {
+                continue;
+            }
+            amended_shares
+                .entry(shares_key)
+                .or_insert_with(|| tx.accession_no.clone());
+            amended_price
+                .entry(price_key)
+                .or_insert_with(|| tx.accession_no.clone());
             amended_latest_filing
                 .entry(base_key)
                 .and_modify(|d| {
@@ -543,8 +580,8 @@ pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxR
                 && amended_latest_filing
                     .get(&base_key)
                     .is_some_and(|amend_dt| amend_dt >= &tx.filing_date);
-            if !amended_shares.contains(&shares_key)
-                && !amended_price.contains(&price_key)
+            if !amended_shares.contains_key(&shares_key)
+                && !amended_price.contains_key(&price_key)
                 && !single_orig_superseded
             {
                 after_amend.push(tx);

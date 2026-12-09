@@ -218,8 +218,14 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         // delta: `81.7% / 2.8% (71 analysts) · buy -14.0 pp MoM`.
         let pair = match (&r.buy_pct, &r.sell_pct) {
             (Some(b), Some(s)) => match *b {
-                b if b >= 80.0 => format!("{} / {}", theme.warning(&fmt_pct(b)), fmt_pct(*s)),
-                b if b <= 20.0 => format!("{} / {}", theme.positive(&fmt_pct(b)), fmt_pct(*s)),
+                b if r.status == MetricStatus::Ok && b >= crate::stats::ANALYST_CROWDED_BUY_PCT => {
+                    format!("{} / {}", theme.warning(&fmt_pct(b)), fmt_pct(*s))
+                }
+                b if r.status == MetricStatus::Ok
+                    && b <= crate::stats::ANALYST_CROWDED_SELL_HOLD_PCT =>
+                {
+                    format!("{} / {}", theme.positive(&fmt_pct(b)), fmt_pct(*s))
+                }
                 _ => format!("{} / {}", fmt_pct(*b), fmt_pct(*s)),
             },
             (Some(b), None) => fmt_pct(*b),
@@ -656,7 +662,7 @@ pub(super) fn render_fundamental_context(out: &mut String, fc: &FundamentalConte
         } else {
             format!("{}/{}", v.score, v.available_components)
         };
-        let styled = if v.available_components == 9 && v.score <= 3 {
+        let styled = if crate::stats::is_piotroski_weak(v) {
             theme.warning(&text)
         } else {
             text

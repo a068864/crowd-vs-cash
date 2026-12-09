@@ -100,8 +100,8 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
             }),
             pad_left(&buy_ratings_raw, 12, |s| match r.analyst_buy_pct {
                 None => theme.muted(s),
-                Some(b) if b >= 80.0 => theme.warning(s),
-                Some(b) if b <= 20.0 => theme.positive(s),
+                Some(b) if b >= crate::stats::ANALYST_CROWDED_BUY_PCT => theme.warning(s),
+                Some(b) if b <= crate::stats::ANALYST_CROWDED_SELL_HOLD_PCT => theme.positive(s),
                 _ => theme.plain_text(s),
             }),
             pad_left(&pe_raw, 12, |s| {

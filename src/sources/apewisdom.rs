@@ -3,7 +3,7 @@ use serde::Deserialize;
 
 use crate::db::Db;
 use crate::db::repo::RetailChatterRecord;
-use crate::error::{CvcError, Result};
+use crate::error::Result;
 use crate::sources::{FetchSpec, SourceClients, parse_json_i64, parse_source_json};
 
 const APEWISDOM_BASE: &str = "https://apewisdom.io/api/v1.0/filter/all-stocks/page";
@@ -17,7 +17,7 @@ struct ApeWisdomResp {
 
 #[derive(Debug, Deserialize)]
 struct ApeWisdomRow {
-    rank: Option<i64>,
+    rank: Option<serde_json::Value>,
     ticker: Option<String>,
     mentions: Option<serde_json::Value>,
     upvotes: Option<serde_json::Value>,
@@ -32,15 +32,16 @@ pub async fn fetch_apewisdom_retail_chatter(
     db: &Db,
     force_refresh: bool,
 ) -> Result<Vec<RetailChatterRecord>> {
-    let today = Utc::now().format("%Y-%m-%d").to_string();
-    let now = Utc::now().timestamp();
-    let mut all_rows: Vec<RetailChatterRecord> = Vec::new();
-    let mut last_err: Option<CvcError> = None;
+    let now_dt = Utc::now();
+    let today = now_dt.format("%Y-%m-%d").to_string();
+    let now = now_dt.timestamp();
+    let mut by_symbol: std::collections::BTreeMap<String, RetailChatterRecord> =
+        std::collections::BTreeMap::new();
 
     for page in 1..=APEWISDOM_PAGES {
         let url = format!("{APEWISDOM_BASE}/{page}");
         let cache_key = format!("apewisdom:all-stocks:{today}:p{page}");
-        match clients
+        let (rows, _) = clients
             .cached_get(
                 db,
                 &clients.default_http,
@@ -54,20 +55,13 @@ pub async fn fetch_apewisdom_retail_chatter(
                 ),
                 |body| parse_apewisdom_json(body, &today, now),
             )
-            .await
-        {
-            Ok((rows, _)) => all_rows.extend(rows),
-            Err(e) => last_err = Some(e),
+            .await?;
+        for row in rows {
+            by_symbol.entry(row.symbol.clone()).or_insert(row);
         }
     }
 
-    if all_rows.is_empty()
-        && let Some(err) = last_err
-    {
-        return Err(err);
-    }
-
-    Ok(all_rows)
+    Ok(by_symbol.into_values().collect())
 }
 
 /// Pure parser for `ApeWisdom` `all-stocks` JSON page.
@@ -91,7 +85,7 @@ pub fn parse_apewisdom_json(
             symbol: sym,
             trade_date: trade_date.to_string(),
             source: "apewisdom".to_string(),
-            rank: row.rank.filter(|r| *r > 0),
+            rank: parse_json_i64(row.rank.as_ref()).filter(|r| *r > 0),
             rank_24h_ago: parse_json_i64(row.rank_24h_ago.as_ref()).filter(|r| *r > 0),
             mentions_24h: parse_json_i64(row.mentions.as_ref()).filter(|m| *m >= 0),
             mentions_24h_ago: parse_json_i64(row.mentions_24h_ago.as_ref()).filter(|m| *m >= 0),

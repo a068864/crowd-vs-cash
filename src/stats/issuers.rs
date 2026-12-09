@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 #[schemars(
-    description = "Issuer classification from SEC SIC code: general_corporate (default), bank_or_insurer (SIC 6000-6499), or reit (SIC 6500-6798 REIT ranges)."
+    description = "Issuer classification from SEC SIC code: general_corporate (default), bank_or_insurer (SIC 6000-6499), or reit (SIC 6798)."
 )]
 pub enum IssuerClass {
     #[default]

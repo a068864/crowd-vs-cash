@@ -268,6 +268,7 @@ pub async fn fetch_form4_transactions(
         },
     ));
     let mut responses = requests.buffered(4);
+    let mut earliest_cutoff_clamp: Option<String> = None;
 
     while let Some((idx, acc, filing_date, is_amendment, result)) = responses.next().await {
         match result {
@@ -289,16 +290,43 @@ pub async fn fetch_form4_transactions(
             }
             Err(e) => {
                 tracing::warn!(symbol, accession = %acc, error = %e, "skipping unreadable Form 4 XML");
+                // Do not delete persisted rows on/before an unreadable filing's date.
+                if let Ok(d) = chrono::NaiveDate::parse_from_str(&filing_date, "%Y-%m-%d") {
+                    let next = (d + Duration::days(1)).format("%Y-%m-%d").to_string();
+                    if earliest_cutoff_clamp
+                        .as_ref()
+                        .is_none_or(|cur| next > *cur)
+                    {
+                        earliest_cutoff_clamp = Some(next);
+                    }
+                }
             }
         }
         if matched_issuer_filings >= MAX_ISSUER_FORM4_FILINGS {
-            truncated_by_fetch_cap |= entries[idx + 1..].iter().any(|entry| {
+            let has_more_in_window = entries[idx + 1..].iter().any(|entry| {
                 matches!(entry.form.as_str(), "4" | "4/A")
                     && entry.filing_date.as_str() >= cutoff.as_str()
             });
+            truncated_by_fetch_cap |= has_more_in_window;
+            if has_more_in_window
+                && let Ok(d) = chrono::NaiveDate::parse_from_str(&filing_date, "%Y-%m-%d")
+            {
+                let next = (d + Duration::days(1)).format("%Y-%m-%d").to_string();
+                if earliest_cutoff_clamp
+                    .as_ref()
+                    .is_none_or(|cur| next > *cur)
+                {
+                    earliest_cutoff_clamp = Some(next);
+                }
+            }
             break;
         }
     }
+
+    let effective_cutoff = match earliest_cutoff_clamp {
+        Some(clamped) if clamped > cutoff => clamped,
+        _ => cutoff,
+    };
 
     let deduped = dedup_form4_transactions(parsed_all);
     let sync_meta = InsiderSyncMetaRecord {
@@ -313,7 +341,7 @@ pub async fn fetch_form4_transactions(
     enrich_recent_8k_summaries(clients, db, &entries, cik_num, &mut material_filings).await;
 
     Ok(Form4SyncData {
-        cutoff_date: cutoff,
+        cutoff_date: effective_cutoff,
         transactions: deduped,
         sync_meta,
         material_filings,

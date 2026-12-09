@@ -83,6 +83,9 @@ pub fn rolling_dated_means(values: &[(&str, f64)], window: usize, max_gap_days: 
 /// Bisection root of a monotone-increasing `f` on `[lo, hi]` where `f(lo) <= 0 <= f(hi)`.
 /// Returns `None` when the sign change is absent or the function is non-finite at an endpoint.
 pub fn bisect_monotone(f: impl Fn(f64) -> f64, lo: f64, hi: f64) -> Option<f64> {
+    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+        return None;
+    }
     let mut lo = lo;
     let mut hi = hi;
     let mut f_lo = f(lo);
@@ -117,7 +120,7 @@ pub fn bisect_monotone(f: impl Fn(f64) -> f64, lo: f64, hi: f64) -> Option<f64> 
             hi = mid;
             f_hi = f_mid;
         }
-        if hi - lo <= 1e-12_f64.max(1e-12 * hi.abs()) {
+        if hi - lo <= 1e-12_f64.max(1e-12 * lo.abs().max(hi.abs())) {
             break;
         }
     }
@@ -162,7 +165,8 @@ pub fn log_mad_z(series: &[f64], value: f64) -> Option<f64> {
     if !mad.is_finite() || mad <= 0.0 {
         None
     } else {
-        Some(0.6745 * (value.ln_1p() - med) / mad)
+        let z = 0.6745 * (value.ln_1p() - med) / mad;
+        z.is_finite().then_some(z)
     }
 }
 #[cfg(test)]

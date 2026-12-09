@@ -2859,7 +2859,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 10);
+    assert_eq!(user_ver, 11);
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[
@@ -6006,5 +6006,539 @@ fn wiki_slug_near_zero_message_states_hypothesis_without_pageview_stats() {
         Some(
             "possible redirect or wrong article for slug 'Nebius Group N.V.'; re-link the article with `cvc watch add <SYMBOL> --wiki-slug <SLUG>`"
         )
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_xbrl_row(
+    period_end: &str,
+    fiscal_period: &str,
+    rev: f64,
+    ni: f64,
+    ocf: f64,
+    capex: f64,
+    buybacks: f64,
+    shares: f64,
+) -> SecXbrlQuarterRecord {
+    SecXbrlQuarterRecord {
+        symbol: "TEST".into(),
+        period_end: period_end.into(),
+        fiscal_period: fiscal_period.into(),
+        form: if fiscal_period == "FY" { "10-K" } else { "10-Q" }.into(),
+        revenue_usd: Some(rev),
+        eps_diluted: Some(ni / shares.max(1.0)),
+        operating_income_usd: Some(ni * 1.2),
+        da_usd: Some(50.0),
+        net_income_usd: Some(ni),
+        ocf_usd: Some(ocf),
+        capex_usd: Some(capex),
+        buybacks_usd: Some(buybacks),
+        cash_st_inv_usd: Some(100.0),
+        total_debt_usd: Some(200.0),
+        equity_usd: Some(500.0),
+        diluted_shares: Some(shares),
+        total_assets_usd: Some(1_000.0),
+        current_assets_usd: None,
+        current_liabilities_usd: None,
+        accounts_receivable_usd: None,
+        inventory_usd: None,
+        ppe_net_usd: None,
+        goodwill_intangibles_usd: None,
+        operating_lease_liability_usd: None,
+        sbc_usd: None,
+        interest_expense_usd: None,
+        cogs_usd: None,
+        sga_usd: None,
+        total_liabilities_usd: None,
+        dividends_paid_usd: None,
+        acquisitions_usd: None,
+        debt_repayment_usd: None,
+        debt_issuance_usd: None,
+        cash_change_usd: None,
+        preferred_stock_usd: None,
+        minority_interest_usd: None,
+        accession_no: Some("0000000000-26-000001".into()),
+        fact_provenance_json: None,
+        currency: Some("USD".into()),
+        filed_date: Some("2026-02-15".into()),
+        updated_at: 1,
+    }
+}
+
+#[test]
+fn audit_roic_rejects_missing_debt_cash_and_negative_dic_roiic_and_excludes_leases() {
+    let mk_fy = |end: &str, ebit: f64, eq: f64, debt: Option<f64>, cash: Option<f64>, lease: Option<f64>| {
+        let mut r = audit_xbrl_row(end, "FY", 10_000.0, 1_000.0, 500.0, 200.0, 50.0, 100.0);
+        r.operating_income_usd = Some(ebit);
+        r.equity_usd = Some(eq);
+        r.total_debt_usd = debt;
+        r.cash_st_inv_usd = cash;
+        r.operating_lease_liability_usd = lease;
+        r
+    };
+
+    // 1. Missing total_debt_usd must NOT silently coerce to 0.0 and double ROIC.
+    let missing_debt_rows = vec![
+        mk_fy("2024-12-31", 100.0, 500.0, None, Some(50.0), None),
+        mk_fy("2025-12-31", 120.0, 500.0, None, Some(50.0), None),
+    ];
+    let f_missing = compute_forensics(compute_forensics_input(
+        &missing_debt_rows,
+        IssuerClass::GeneralCorporate,
+    ));
+    assert!(
+        matches!(f_missing.roic, MetricValue::Unavailable { .. }),
+        "missing debt must yield Unavailable ROIC, not zero-filled IC: {:?}",
+        f_missing.roic
+    );
+
+    // 2. Operating lease liabilities must NOT depress ROIC when numerator is GAAP EBIT
+    // (which already deducted 100% of operating lease expense under ASC 842),
+    // and shrinking IC (d_ic < 0) must NOT emit sign-inverted negative roiic.
+    let rows = vec![
+        mk_fy("2022-12-31", 100.0, 1_000.0, Some(500.0), Some(100.0), Some(600.0)),
+        mk_fy("2023-12-31", 120.0, 950.0, Some(450.0), Some(100.0), Some(600.0)),
+        mk_fy("2024-12-31", 150.0, 900.0, Some(400.0), Some(100.0), Some(600.0)),
+        mk_fy("2025-12-31", 200.0, 800.0, Some(300.0), Some(100.0), Some(600.0)),
+    ];
+    let f = compute_forensics(compute_forensics_input(&rows, IssuerClass::GeneralCorporate));
+    let roic = match f.roic {
+        MetricValue::Computed { value, .. } => value,
+        other => panic!("expected computed ROIC: {other:?}"),
+    };
+    assert_eq!(
+        roic.roiic_3y_pct, None,
+        "negative delta IC must null roiic rather than emit sign-inverted negative ROIIC"
+    );
+    let latest_roic = roic.annual.last().unwrap().1;
+    assert!(
+        latest_roic > 13.0,
+        "ASC 842 leases must not inflate IC against GAAP EBIT: got {latest_roic}%"
+    );
+}
+
+#[test]
+fn audit_piotroski_debt_leverage_and_beneish_nan_depi_gmi_guards() {
+    let mut prev = audit_xbrl_row("2024-12-31", "FY", 1_000.0, 100.0, 120.0, 20.0, 10.0, 100.0);
+    prev.total_assets_usd = Some(1_000.0);
+    prev.total_liabilities_usd = Some(500.0);
+    prev.total_debt_usd = Some(250.0);
+    prev.current_assets_usd = Some(400.0);
+    prev.current_liabilities_usd = Some(200.0);
+    prev.accounts_receivable_usd = Some(100.0);
+    prev.ppe_net_usd = Some(300.0);
+    prev.da_usd = Some(30.0);
+    prev.cogs_usd = Some(600.0);
+    prev.sga_usd = Some(150.0);
+
+    let mut curr = prev.clone();
+    curr.period_end = "2025-12-31".into();
+    curr.total_debt_usd = Some(150.0);
+    curr.total_liabilities_usd = Some(550.0);
+
+    let f = compute_forensics(compute_forensics_input(
+        &[prev.clone(), curr.clone()],
+        IssuerClass::GeneralCorporate,
+    ));
+    let pio = match f.piotroski {
+        MetricValue::Computed { value, .. } => value,
+        other => panic!("piotroski must compute: {other:?}"),
+    };
+    assert_eq!(
+        pio.components.leverage_decreasing,
+        Some(true),
+        "Piotroski F_ΔLEVER must track financial debt leverage (250->150), not operating liabilities"
+    );
+
+    let mut corrupt = curr.clone();
+    corrupt.cogs_usd = Some(1_200.0);
+    corrupt.da_usd = Some(-300.0);
+    corrupt.net_income_usd = Some(f64::NAN);
+    let f_bad = compute_forensics(compute_forensics_input(
+        &[prev, corrupt],
+        IssuerClass::GeneralCorporate,
+    ));
+    if let MetricValue::Computed { value: p, .. } = f_bad.piotroski {
+        assert_eq!(
+            p.components.roa_positive, None,
+            "NaN net income must yield None, never Some(false)"
+        );
+    }
+    if let MetricValue::Computed { value: b, .. } = f_bad.beneish {
+        assert_eq!(b.components.gmi, None, "negative gross margin must null GMI");
+        assert_eq!(b.components.depi, None, "da+ppe==0 must null DEPI");
+    }
+}
+
+#[test]
+fn audit_eps_revisions_filters_by_target_period_and_diff_uses_pp_for_signed_pcts() {
+    let snaps = vec![
+        EpsEstimateSnapshotRecord {
+            symbol: "NVDA".into(),
+            target_period: "2026Q1".into(),
+            captured_date: "2026-03-01".into(),
+            eps_estimate: 1.00,
+            revenue_est: None,
+        },
+        EpsEstimateSnapshotRecord {
+            symbol: "NVDA".into(),
+            target_period: "2026Q2".into(),
+            captured_date: "2026-03-31".into(),
+            eps_estimate: 1.50,
+            revenue_est: None,
+        },
+    ];
+    let rev = compute_eps_revision_stats(&snaps, Some("2026Q2"));
+    assert_eq!(
+        rev.rev_30d_pct, None,
+        "must not diff 2026Q2 snapshot against a 2026Q1 snapshot: {rev:?}"
+    );
+
+    let prev_m = SnapshotMetrics {
+        operating_margin_ttm_pct: Some(0.0),
+        yoy_revenue_growth_pct: Some(0.10),
+        ..Default::default()
+    };
+    let curr_m = SnapshotMetrics {
+        operating_margin_ttm_pct: Some(15.0),
+        yoy_revenue_growth_pct: Some(0.11),
+        ..Default::default()
+    };
+    let prev_snap = TickerSnapshot::new(
+        "TEST".into(),
+        "2026-12-01".into(),
+        "2026-12-01T00:00:00Z".into(),
+        std::collections::BTreeSet::new(),
+        prev_m,
+    );
+    let curr_snap = TickerSnapshot::new(
+        "TEST".into(),
+        "2026-12-02".into(),
+        "2026-12-02T00:00:00Z".into(),
+        std::collections::BTreeSet::new(),
+        curr_m,
+    );
+    let diff = diff_snapshots(&prev_snap, &curr_snap);
+    assert!(
+        diff.material_metric_moves
+            .iter()
+            .any(|m| m.metric == "operating_margin_ttm_pct"),
+        "0% -> 15% operating margin inflection must be captured: {:?}",
+        diff.material_metric_moves
+    );
+    assert!(
+        !diff
+            .material_metric_moves
+            .iter()
+            .any(|m| m.metric == "yoy_revenue_growth_pct"),
+        "+0.10% -> +0.11% (1 bp) must not trigger a material move: {:?}",
+        diff.material_metric_moves
+    );
+}
+
+#[test]
+fn audit_form4_net30d_excludes_noise_anchor_and_outside_owners_and_fed_path_rejects_single_bucket() {
+    let mk_tx = |date: &str, code: &str, usd: f64, corp: bool, ten_pct: bool| InsiderTxRecord {
+        accession_no: format!("acc-{date}-{code}-{corp}"),
+        line_idx: 0,
+        symbol: "TEST".into(),
+        filing_date: date.into(),
+        trade_date: date.into(),
+        insider_name: if corp { "CEO" } else { "VC FUND" }.into(),
+        insider_title: if corp { "CEO" } else { "10% Owner" }.into(),
+        tx_code: code.into(),
+        shares: 1000.0,
+        price: usd / 1000.0,
+        usd_value: usd,
+        is_10b5_1: false,
+        is_corporate_insider: corp,
+        is_ten_pct_owner: ten_pct,
+        ownership_type: "D".into(),
+        nature_of_ownership: None,
+        post_tx_shares: Some(10_000.0),
+        pre_tx_shares: Some(9_000.0),
+        rpt_owner_cik: Some(if corp { "0001" } else { "0002" }.into()),
+        is_amendment: false,
+        is_plan_flagged: false,
+        is_footnote_10b5_1: false,
+        is_tax_withholding: code == "F",
+    };
+
+    let txs = vec![
+        mk_tx("2026-03-01", "P", 5_000_000.0, true, false),
+        mk_tx("2026-04-10", "A", 0.0, true, false),
+        mk_tx("2026-03-05", "S", 50_000_000.0, false, true),
+    ];
+    let stats = compute_insider_stats(&txs, true, 60);
+    assert_eq!(
+        stats.net_30d_window_end.as_deref(),
+        Some("2026-03-01"),
+        "noise code A must not advance net_30d_window_end past the latest P/S trade"
+    );
+    assert_eq!(
+        stats.net_30d_usd,
+        Some(5_000_000.0),
+        "net_30d_usd must anchor on corporate open-market P/S trades and exclude outside 10% owners"
+    );
+
+    let mk_mkt = |id: &str, title: &str, p: f64| crowd_vs_cash::sources::polymarket::PredictionMarketCandidate {
+        venue: "polymarket".into(),
+        external_id: id.into(),
+        title: title.into(),
+        yes_prob: Some(p),
+        volume_usd: Some(50_000.0),
+        end_date: Some("2027-06-20T18:00:00Z".into()),
+        url: None,
+        matched_query: None,
+        signals: Default::default(),
+        sibling_count: 0,
+    };
+    let single_bucket = vec![
+        mk_mkt("c25", "Fed cuts rates by 25 bps in June 2027?", 0.40),
+        mk_mkt("c50", "Fed cuts rates by 50 bps in June 2027?", 0.15),
+    ];
+    assert!(
+        crowd_vs_cash::stats::compute_implied_fed_path_as_of(&single_bucket, None).is_empty(),
+        "single-bucket (Cut-only) contracts must not hallucinate 100% Cut"
+    );
+    let overlapping = vec![
+        mk_mkt("bin", "Fed cuts rates in June 2027?", 0.60),
+        mk_mkt("c25", "Fed cuts rates by 25 bps in June 2027?", 0.50),
+        mk_mkt("c50", "Fed cuts rates by 50 bps in June 2027?", 0.10),
+        mk_mkt("h0", "Fed no change in June 2027?", 0.35),
+        mk_mkt("h25", "Fed hikes rates by 25 bps in June 2027?", 0.05),
+    ];
+    assert!(
+        crowd_vs_cash::stats::compute_implied_fed_path_as_of(&overlapping, None).is_empty(),
+        "overlapping binary + ladder contracts (sum=1.60) must be rejected"
+    );
+}
+
+#[test]
+fn audit_catalyst_share_excludes_obituaries_and_wiki_non_company_nulls_log_mad_z_and_macro_diff_march() {
+    let now_ts = chrono::DateTime::parse_from_rfc3339("2026-12-09T12:00:00Z")
+        .unwrap()
+        .timestamp();
+    let mk_news = |id: &str, days_ago: i64, title: &str| TextEvidenceRecord {
+        id: id.into(),
+        symbol: "ACME".into(),
+        source: "finnhub".into(),
+        published_at: now_ts - days_ago * 86_400,
+        title_or_text: title.into(),
+        url: None,
+    };
+    let news = vec![
+        mk_news("n1", 0, "Acme founder John Smith dies at 84; obituary and funeral tribute"),
+        mk_news("n2", 0, "Acme founder passes away after long illness"),
+        mk_news("n3", 1, "Acme stock trends on social media today"),
+        mk_news("n4", 1, "Analyst upgrades Acme price target to $200"),
+    ];
+    let nv = compute_news_velocity_stats(&news, "finnhub", "ACME", "Acme", &[], now_ts, None);
+    assert_eq!(
+        nv.catalyst_share_pct,
+        Some(25.0),
+        "executive_obituary_cultural must not count toward hard catalyst_share_pct: {nv:?}"
+    );
+
+    let mut wiki = crowd_vs_cash::stats::WikiStats {
+        status: MetricStatus::Ok,
+        reason: None,
+        as_of: Some("2026-12-08".into()),
+        slug: Some("Apex".into()),
+        slug_verified: true,
+        sample_days: 90,
+        avg_7d_views_per_day: Some(5000.0),
+        median_90d_views_per_day: Some(500.0),
+        ratio_7d_to_90d_median: Some(10.0),
+        percentile_90d: Some(99.0),
+        log_mad_z: Some(5.42),
+        spike_context: None,
+    };
+    let audit = crowd_vs_cash::db::repo::WikiSpikeAuditRecord {
+        symbol: "APX".into(),
+        slug: "Apex".into(),
+        updated_at: now_ts,
+        is_obituary_or_bio: false,
+        is_non_company_page: true,
+        has_cultural_edits: false,
+        has_financial_edits: false,
+        edits_7d: 1,
+        detail: None,
+    };
+    apply_wiki_spike_filter(&mut wiki, Some(&audit), false);
+    assert_eq!(wiki.status, MetricStatus::Suspect);
+    assert_eq!(
+        wiki.log_mad_z, None,
+        "Suspect non-company Wikipedia page must null log_mad_z"
+    );
+
+    let sahm_spec = *crowd_vs_cash::sources::fred::MACRO_FRED_SERIES
+        .iter()
+        .find(|s| s.id == "SAHMREALTIME")
+        .unwrap();
+    let sahm_rows = vec![
+        crowd_vs_cash::db::repo::MacroSeriesObservationRecord {
+            series_id: "SAHMREALTIME".into(),
+            observation_date: "2026-02-01".into(),
+            value: 0.20,
+            fetched_at: 1,
+        },
+        crowd_vs_cash::db::repo::MacroSeriesObservationRecord {
+            series_id: "SAHMREALTIME".into(),
+            observation_date: "2026-03-01".into(),
+            value: 0.35,
+            fetched_at: 2,
+        },
+    ];
+    let diff = crowd_vs_cash::stats::compute_macro_historical_diff(
+        crowd_vs_cash::stats::MacroDiffWindow::Days30,
+        NaiveDate::from_ymd_opt(2026, 3, 5).unwrap(),
+        &[(sahm_spec, sahm_rows)],
+        &[],
+    );
+    assert!(
+        diff.fred_changes.iter().any(|c| c.series_id == "SAHMREALTIME"),
+        "monthly SAHMREALTIME (28d Feb interval) must not vanish from March 30d diffs: {:?}",
+        diff.fred_changes
+    );
+
+    let cold_macro_news = vec![
+        TextEvidenceRecord {
+            id: "m1".into(),
+            symbol: "MACRO".into(),
+            source: "google_news".into(),
+            published_at: now_ts - 3600,
+            title_or_text: "Economists warn of recession risk in 2026".into(),
+            url: None,
+        },
+        TextEvidenceRecord {
+            id: "m2".into(),
+            symbol: "MACRO".into(),
+            source: "google_news".into(),
+            published_at: now_ts - 7200,
+            title_or_text: "Markets debate recession odds after GDP print".into(),
+            url: None,
+        },
+    ];
+    let macro_nv = crowd_vs_cash::stats::compute_macro_news_velocity(&cold_macro_news, now_ts);
+    assert_eq!(macro_nv.status, MetricStatus::Thin);
+    let icsa = crowd_vs_cash::service::FredSeriesSummary {
+        series_id: "ICSA".into(),
+        label: "Initial Jobless Claims".into(),
+        category: "Labor".into(),
+        unit: "persons".into(),
+        observation_date: "2026-12-05".into(),
+        latest_value: 210_000.0,
+        change_4w: Some(-5_000.0),
+        change_13w: None,
+        percentile_52w: Some(25.0),
+    };
+    let synth = crowd_vs_cash::stats::evaluate_macro_regime_synthesis(
+        &[icsa],
+        &[],
+        &[],
+        Some(&macro_nv),
+        &[],
+        &[],
+        None,
+    );
+    assert!(
+        !synth
+            .divergence_flags
+            .iter()
+            .any(|f| f.contains("Narrative vs. labor")),
+        "Thin cold-start macro news velocity must not trigger Narrative vs. labor divergence: {:?}",
+        synth.divergence_flags
+    );
+}
+
+#[test]
+fn audit_flags_negative_equity_pb_leak_and_exercise_financed_no_contradictory_heavy_selling() {
+    let quote = MarketQuoteRecord {
+        symbol: "TEST".into(),
+        source: "finnhub".into(),
+        price: 100.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: None,
+        updated_at: 1,
+    };
+    let val_cache = CompanyValuationRecord {
+        symbol: "TEST".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: Some("Software".into()),
+        market_cap_usd: Some(50_000_000_000.0),
+        shares_outstanding: Some(500_000_000.0),
+        pe_ttm: Some(20.0),
+        forward_pe: None,
+        pb_annual: Some(8.0),
+        equity_p_fcf_ttm: None,
+        ev_to_ebitda_ttm: None,
+        operating_margin_ttm_pct: None,
+        week_52_high: None,
+        week_52_low: None,
+        series_json: None,
+        updated_at: 1,
+    };
+    let mut row = audit_xbrl_row(
+        "2025-12-31",
+        "FY",
+        5_000_000_000.0,
+        500_000_000.0,
+        600_000_000.0,
+        50_000_000.0,
+        0.0,
+        100_000_000.0,
+    );
+    row.equity_usd = Some(-1_000_000_000.0);
+    let val = compute_valuation_stats(Some(&quote), Some(&val_cache), &[row]);
+    assert_eq!(
+        val.pb, None,
+        "negative book equity must null P/B even when share_class_or_adr_mismatch was set first"
+    );
+
+    let insiders = crowd_vs_cash::stats::InsiderStats {
+        status: MetricStatus::Ok,
+        reason: None,
+        confidence_flag: Some("issuer_cik_verified".into()),
+        as_of: Some("2026-12-08".into()),
+        latest_accession_no: None,
+        window_days: 90,
+        discretionary_buys: crowd_vs_cash::stats::InsiderBucket::default(),
+        plan_10b5_1_buys: None,
+        plan_10b5_1_sells: crowd_vs_cash::stats::InsiderBucket::default(),
+        other_sells: crowd_vs_cash::stats::InsiderBucket {
+            tx_count: 3,
+            distinct_insiders: 2,
+            total_usd: 3_000_000.0,
+            cluster_count_14d: 1,
+        },
+        ten_pct_owner_summary: None,
+        skipped_non_issuer_filings: Some(0),
+        truncated_by_fetch_cap: Some(false),
+        net_30d_usd: Some(-3_000_000.0),
+        net_30d_window_end: Some("2026-12-08".into()),
+        exercise_financed_sells_90d_usd: Some(2_700_000.0),
+        exercise_award_noise_90d_usd: None,
+        tax_withholding_noise_90d_usd: None,
+        notable_rows: None,
+    };
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        insiders: Some(&insiders),
+        as_of: Some("2026-12-09"),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(
+        flags.contains(&"insider_exercise_financed_selling".to_string()),
+        "{flags:?}"
+    );
+    assert!(
+        !flags.contains(&"insider_heavy_selling".to_string()),
+        "majority exercise-financed selling must suppress contradictory insider_heavy_selling: {flags:?}"
     );
 }

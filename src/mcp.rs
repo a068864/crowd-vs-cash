@@ -143,7 +143,7 @@ impl CvcMcpServer {
 impl CvcMcpServer {
     #[tool(
         name = "analyze_ticker",
-        description = "Return a compact `cvc.ticker_dossier` JSON for a US stock: attention (Wikipedia, 90d news_velocity, ApeWisdom retail_chatter), narrative counts, issuer-verified Form 4 insiders, FINRA short_volume, prediction_markets, market_context (quote, valuation + 5y percentiles, analyst ratings, EPS revisions, earnings, SEC XBRL, 8-K/13D filings with source URLs), changes_since_last_scan, and final untrusted_text (H1.. with optional article URLs). Linked prediction markets include optional venue URLs."
+        description = "Return a compact `cvc.ticker_dossier` JSON for a US stock: attention (Wikipedia, 90d news_velocity, ApeWisdom retail_chatter), narrative counts, issuer-verified Form 4 insiders, FINRA short_volume, prediction_markets, market_context (quote, valuation + 5y percentiles, analyst ratings, EPS revisions, earnings, SEC XBRL, 8-K/13D filings with source URLs), fundamental_context (XBRL forensics, reverse-DCF expectations, capital allocation, filing text diffs), changes_since_last_scan, and final untrusted_text (H1.. with optional article URLs). Linked prediction markets include optional venue URLs."
     )]
     async fn analyze_ticker(
         &self,

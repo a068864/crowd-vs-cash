@@ -268,6 +268,7 @@ pub fn parse_rss_feed_filtered(
     let mut cur_link = String::new();
     let mut cur_pub_date = String::new();
     let mut out = Vec::new();
+    let mut seen_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut buf = Vec::new();
 
     loop {
@@ -302,18 +303,34 @@ pub fn parse_rss_feed_filtered(
                         let title = clean_snippet(&cur_title, 220);
                         let relevant = company_name
                             .is_none_or(|name| headline_matches_ticker(&title, symbol, Some(name)));
+                        let trimmed_date = cur_pub_date.trim();
+                        let normalized_rfc2822 =
+                            if let Some(stripped) = trimmed_date.strip_suffix(" UTC") {
+                                format!("{stripped} GMT")
+                            } else {
+                                trimmed_date.to_string()
+                            };
                         if !title.is_empty()
                             && relevant
                             && let Ok(published_at) =
-                                DateTime::parse_from_rfc2822(cur_pub_date.trim())
-                                    .or_else(|_| DateTime::parse_from_rfc3339(cur_pub_date.trim()))
+                                DateTime::parse_from_rfc2822(&normalized_rfc2822)
+                                    .or_else(|_| DateTime::parse_from_rfc3339(trimmed_date))
                                     .map(|dt| dt.timestamp())
                         {
-                            let unique = if cur_link.is_empty() {
-                                title.clone()
-                            } else {
-                                cur_link.clone()
-                            };
+                            let (dedup_key, _) = crate::sources::normalize_headline_tokens(
+                                &title, None, None, true,
+                            );
+                            if !dedup_key.is_empty() && !seen_titles.insert(dedup_key) {
+                                continue;
+                            }
+                            let unique = crate::sources::canonicalize_news_url(&cur_link)
+                                .unwrap_or_else(|| {
+                                    if cur_link.is_empty() {
+                                        title.clone()
+                                    } else {
+                                        cur_link.clone()
+                                    }
+                                });
                             out.push(TextEvidenceRecord {
                                 id: evidence_id(id_prefix, &unique),
                                 symbol: symbol.to_uppercase(),

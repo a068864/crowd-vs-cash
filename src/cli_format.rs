@@ -100,6 +100,9 @@ pub fn id_tail(id: &str) -> String {
 /// `"0.00"`, never `"+0.00"` or `"-0.00"`.
 #[must_use]
 pub fn fmt_signed_f64(value: f64, decimals: usize) -> String {
+    if !value.is_finite() {
+        return "—".to_string();
+    }
     let scale = 10f64.powi(decimals as i32);
     let rounded = (value * scale).round() / scale;
     if rounded == 0.0 {

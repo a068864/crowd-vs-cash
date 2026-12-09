@@ -5,8 +5,8 @@ use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
     EPS_SNAPSHOT_RETENTION_DAYS, EarningsRecord, EpsEstimateSnapshotRecord, FilingTextDiffRecord,
-    InsiderSyncMetaRecord, MacroSeriesObservationRecord, RetailChatterRecord, TextEvidenceRecord,
-    TickerRecord, WikiSpikeAuditRecord,
+    InsiderSyncMetaRecord, InsiderTxRecord, MacroSeriesObservationRecord, RetailChatterRecord,
+    SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord, WikiSpikeAuditRecord,
 };
 use crowd_vs_cash::service::{SnapshotMetrics, TickerSnapshot};
 
@@ -422,7 +422,7 @@ async fn version_one_database_migrates_without_losing_text_evidence() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     let has_eps_table: i64 = db
         .with_conn(|conn| {
             conn.query_row(
@@ -499,7 +499,7 @@ async fn version_seven_database_gains_ticker_snapshots_without_losing_legacy_row
         })
         .await
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     assert_eq!(legacy_snapshot, "{\"legacy\":true}");
     assert!(db.get_latest_snapshot("NVDA").await.unwrap().is_none());
 
@@ -547,7 +547,7 @@ async fn version_three_event_links_gain_nullable_urls_without_data_loss() {
         .with_conn(|conn| conn.pragma_query_value(None, "user_version", |row| row.get(0)))
         .await
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
 
     let linked = db
         .upsert_event_link(
@@ -1001,7 +1001,7 @@ async fn version_six_database_gains_sync_indexes_without_data_loss() {
         })
         .await
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     assert!(!old_index_exists);
     assert!(
         eps_plan.contains("idx_eps_snapshots_captured_date"),
@@ -1284,4 +1284,155 @@ async fn sync_prunes_old_eps_estimate_snapshots_and_handles_empty_prune_safely()
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn audit_xbrl_upsert_updates_ev_components_and_clears_stale_fields_on_conflict() {
+    let db = common::db().await;
+    let now = Utc::now().timestamp();
+    db.upsert_ticker(&TickerRecord {
+        symbol: "JPM".into(),
+        name: "JPMorgan Chase".into(),
+        cik: Some("0000019617".into()),
+        wiki_slug: None,
+        added_at: now,
+    })
+    .await
+    .unwrap();
+
+    // Initial insert (simulating pre-0010 row with NULL preferred/minority and a stale field).
+    let mut row = SecXbrlQuarterRecord {
+        symbol: "JPM".into(),
+        period_end: "2025-12-31".into(),
+        fiscal_period: "FY".into(),
+        form: "10-K".into(),
+        revenue_usd: Some(100_000_000_000.0),
+        eps_diluted: Some(15.0),
+        operating_income_usd: None,
+        da_usd: None,
+        net_income_usd: Some(50_000_000_000.0),
+        ocf_usd: None,
+        capex_usd: None,
+        buybacks_usd: None,
+        cash_st_inv_usd: Some(500_000_000_000.0),
+        total_debt_usd: Some(400_000_000_000.0),
+        preferred_stock_usd: None,
+        minority_interest_usd: None,
+        equity_usd: Some(320_000_000_000.0),
+        diluted_shares: Some(2_800_000_000.0),
+        total_assets_usd: None,
+        current_assets_usd: None,
+        current_liabilities_usd: None,
+        accounts_receivable_usd: None,
+        inventory_usd: Some(999_000.0),
+        ppe_net_usd: None,
+        goodwill_intangibles_usd: None,
+        operating_lease_liability_usd: None,
+        sbc_usd: None,
+        interest_expense_usd: None,
+        cogs_usd: None,
+        sga_usd: None,
+        total_liabilities_usd: None,
+        dividends_paid_usd: None,
+        acquisitions_usd: None,
+        debt_repayment_usd: None,
+        debt_issuance_usd: None,
+        cash_change_usd: None,
+        accession_no: Some("0000019617-26-000001".into()),
+        fact_provenance_json: Some("{\"inventory\":\"old\"}".into()),
+        currency: Some("USD".into()),
+        filed_date: Some("2026-02-15".into()),
+        updated_at: now,
+    };
+    db.upsert_sec_xbrl_quarters(&[row.clone()]).await.unwrap();
+
+    // Conflict update: populates preferred/minority and drops stale inventory.
+    row.preferred_stock_usd = Some(27_000_000_000.0);
+    row.minority_interest_usd = Some(1_500_000_000.0);
+    row.inventory_usd = None;
+    row.fact_provenance_json = Some("{\"preferred_stock\":\"us-gaap:PreferredStockValue\"}".into());
+    row.updated_at = now + 10;
+    db.upsert_sec_xbrl_quarters(&[row]).await.unwrap();
+
+    let stored = db.get_sec_xbrl_quarters("JPM", 4).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0].preferred_stock_usd,
+        Some(27_000_000_000.0),
+        "preferred_stock_usd must update on ON CONFLICT"
+    );
+    assert_eq!(
+        stored[0].minority_interest_usd,
+        Some(1_500_000_000.0),
+        "minority_interest_usd must update on ON CONFLICT"
+    );
+    assert_eq!(
+        stored[0].inventory_usd, None,
+        "stale field must clear to NULL on full XBRL re-upsert"
+    );
+}
+
+#[tokio::test]
+async fn audit_dual_class_tickers_keep_independent_insider_transactions() {
+    let db = common::db().await;
+    let now = Utc::now().timestamp();
+    for (sym, name) in [("GOOG", "Alphabet Class C"), ("GOOGL", "Alphabet Class A")] {
+        db.upsert_ticker(&TickerRecord {
+            symbol: sym.into(),
+            name: name.into(),
+            cik: Some("0001652044".into()),
+            wiki_slug: None,
+            added_at: now,
+        })
+        .await
+        .unwrap();
+    }
+
+    let make_tx = |sym: &str| InsiderTxRecord {
+        accession_no: "0001652044-26-000123".into(),
+        line_idx: 0,
+        symbol: sym.into(),
+        filing_date: "2026-11-10".into(),
+        trade_date: "2026-11-08".into(),
+        insider_name: "SUNDAR PICHAI".into(),
+        insider_title: "CEO".into(),
+        tx_code: "S".into(),
+        shares: 10_000.0,
+        price: 180.0,
+        usd_value: 1_800_000.0,
+        is_10b5_1: true,
+        is_corporate_insider: true,
+        is_ten_pct_owner: false,
+        ownership_type: "D".into(),
+        nature_of_ownership: None,
+        post_tx_shares: Some(200_000.0),
+        pre_tx_shares: Some(210_000.0),
+        rpt_owner_cik: Some("0001534757".into()),
+        is_amendment: false,
+        is_plan_flagged: true,
+        is_footnote_10b5_1: true,
+        is_tax_withholding: false,
+    };
+
+    db.replace_insider_transactions_for_symbol("GOOG", "2026-09-01", &[make_tx("GOOG")])
+        .await
+        .unwrap();
+    db.replace_insider_transactions_for_symbol("GOOGL", "2026-09-01", &[make_tx("GOOGL")])
+        .await
+        .unwrap();
+
+    let goog_rows = db
+        .get_insider_transactions("GOOG", "2026-09-01")
+        .await
+        .unwrap();
+    let googl_rows = db
+        .get_insider_transactions("GOOGL", "2026-09-01")
+        .await
+        .unwrap();
+    assert_eq!(
+        goog_rows.len(),
+        1,
+        "syncing GOOGL must not steal GOOG's Form 4 rows"
+    );
+    assert_eq!(googl_rows.len(), 1);
 }

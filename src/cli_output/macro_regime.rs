@@ -18,7 +18,11 @@ pub(crate) fn render_macro_with_options(
         "{}",
         theme.muted(&format!("As of {}", fmt_timestamp(&r.as_of_utc)))
     );
-    append_data_status(&mut out, &[], &r.source_errors, false, theme);
+    let mut section_statuses: Vec<MetricStatus> = r.cftc_macro_cot.iter().map(|c| c.status).collect();
+    if let Some(nv) = &r.macro_news_velocity {
+        section_statuses.push(nv.status);
+    }
+    append_data_status(&mut out, &section_statuses, &r.source_errors, false, theme);
     let _ = writeln!(out, "{}", theme.divider(108));
 
     // Regime & Divergence Synthesis Banner (always shown right below Data status)
@@ -192,7 +196,7 @@ pub(crate) fn render_macro_with_options(
                         |s| theme.symbol(s),
                     );
                     let detail = if let Some(spread) = m.spread_pp {
-                        let spread_s = format!("{spread:+.1} pp");
+                        let spread_s = format!("{spread:.1} pp");
                         let spread_styled = if spread >= 5.0 {
                             theme.warning(&spread_s)
                         } else {
@@ -485,7 +489,8 @@ pub(crate) fn render_macro_with_options(
                     .join(" · ");
                 append_kv_wrapped(&mut out, "Narrative surges (3d)", &tags, 21, theme);
                 wrote_velocity_context = true;
-            } else if let Some(reason) = &nv.reason {
+            }
+            if let Some(reason) = &nv.reason {
                 let _ = writeln!(
                     out,
                     "  {}",
@@ -900,7 +905,7 @@ mod tests {
         assert!(full.contains("REGIME & DIVERGENCE BANNER"));
         assert!(full.contains("HISTORICAL DIFF · trailing 7d"));
         assert!(full.contains("Jun 2026   Cut 65.0% · Hold 30.0% · Hike 5.0% (3 contracts)"));
-        assert!(full.contains("+4.5 pp"));
+        assert!(full.contains("venue spread 4.5 pp"));
         assert!(full.contains("+61,257"));
         assert!(full.contains("-10,000"));
         assert!(full.contains("[██████████]  96%"));

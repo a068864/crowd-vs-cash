@@ -47,8 +47,7 @@ impl Db {
                          pre_tx_shares, is_plan_flagged, is_footnote_10b5_1, is_tax_withholding)
                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
                             ?20, ?21, ?22, ?23)
-                    ON CONFLICT(accession_no, line_idx) DO UPDATE SET
-                        symbol = excluded.symbol,
+                    ON CONFLICT(symbol, accession_no, line_idx) DO UPDATE SET
                         filing_date = excluded.filing_date,
                         trade_date = excluded.trade_date,
                         insider_name = excluded.insider_name,

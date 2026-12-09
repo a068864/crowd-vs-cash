@@ -114,6 +114,11 @@ struct ClobPriceResp {
 }
 
 #[derive(Debug, Deserialize)]
+struct ClobMidpointResp {
+    mid: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ClobSpreadResp {
     spread: Option<serde_json::Value>,
 }
@@ -232,11 +237,14 @@ pub fn is_high_signal_macro_market(item: &PredictionMarketCandidate, now_ts: i64
         return false;
     }
     // Always validate explicit `end_date` against `now_ts` first so cached `days_to_close`
-    // values cannot let expired contracts slip through.
+    // values cannot let expired contracts slip through. Support both RFC3339 and YYYY-MM-DD.
     if let Some(end_date) = item.end_date.as_deref()
-        && let Ok(dt) = DateTime::parse_from_rfc3339(end_date)
+        && !end_date.trim().is_empty()
     {
-        let diff_secs = dt.timestamp() - now_ts;
+        let Some(end_ts) = parse_end_date_ts(end_date) else {
+            return false;
+        };
+        let diff_secs = end_ts - now_ts;
         if diff_secs < 0 {
             return false;
         }
@@ -428,7 +436,7 @@ pub fn is_us_macro_market(item: &PredictionMarketCandidate) -> bool {
         "nzd",
         "chf",
         "zar",
-        "rand",
+        "south african rand",
         "brl",
         "brazilian real",
         "ars",
@@ -436,8 +444,16 @@ pub fn is_us_macro_market(item: &PredictionMarketCandidate) -> bool {
         "inr",
         "rupee",
         "krw",
-        "won",
+        "korean won",
         "lira",
+        "iran",
+        "iranian",
+        "hicp",
+        "hm treasury",
+        "ons",
+        "middle east",
+        "uae",
+        "qatar",
     ];
 
     if NON_US_PHRASES
@@ -575,9 +591,23 @@ pub fn macro_category_matches(item: &PredictionMarketCandidate, category: &str) 
             "fed funds",
             "federal funds",
             "the fed",
+            "rate cut",
+            "rate hike",
+            "terminal rate",
             "kxfed",
+            "kxratecut",
+            "kxratehike",
+            "kxemercuts",
+            "kxterminalrate",
         ],
-        "Recession" => &["recession", "nber", "kxrecession"],
+        "Recession" => &[
+            "recession",
+            "nber",
+            "kxrecession",
+            "kxrecssnber",
+            "recssnber",
+            "kxtechrecess",
+        ],
         "Inflation" => &[
             "inflation",
             "cpi",
@@ -585,6 +615,8 @@ pub fn macro_category_matches(item: &PredictionMarketCandidate, category: &str) 
             "consumer price",
             "personal consumption",
             "kxinflation",
+            "kxcpi",
+            "kxpce",
         ],
         "Labor & Growth" => &[
             "unemployment",
@@ -595,6 +627,10 @@ pub fn macro_category_matches(item: &PredictionMarketCandidate, category: &str) 
             "gdp",
             "gross domestic product",
             "economic growth",
+            "kxu3",
+            "kxpayroll",
+            "kxjobless",
+            "kxgdp",
         ],
         _ => return false,
     };
@@ -636,42 +672,10 @@ pub async fn fetch_market_quote(
         (token_id, prob, vol, spread, url, title)
     };
 
-    // Fetch live CLOB buy/midpoint price if we have a token_id
+    // Fetch live CLOB spread first, then use CLOB midpoint only on tight books (<= 10pp)
+    // and last-trade-price / Gamma outcomePrices otherwise (never one-sided best ask).
     let mut yes_prob = meta_prob;
     if !token_id.is_empty() {
-        let price_url = format!(
-            "{CLOB_BASE}/price?token_id={}&side=buy",
-            urlencoding::encode(&token_id)
-        );
-        let cache_key = format!("poly:clob_price:{token_id}");
-        if let Ok((p, _)) = clients
-            .cached_get(
-                db,
-                &clients.default_http,
-                Some(&clients.poly_limiter),
-                FetchSpec::new(
-                    "polymarket",
-                    &cache_key,
-                    &price_url,
-                    TTL_QUOTE_SECS,
-                    force_refresh,
-                ),
-                |body| {
-                    let resp: ClobPriceResp =
-                        parse_source_json("polymarket", "CLOB price JSON", body)?;
-                    resp.price
-                        .and_then(|price| price.parse::<f64>().ok())
-                        .filter(|price| price.is_finite())
-                        .ok_or_else(|| {
-                            CvcError::source("polymarket", "CLOB price is missing or invalid")
-                        })
-                },
-            )
-            .await
-        {
-            yes_prob = Some(p.clamp(0.0, 1.0));
-        }
-
         if spread.is_none() {
             let spread_url = format!(
                 "{CLOB_BASE}/spread?token_id={}",
@@ -699,6 +703,78 @@ pub async fn fetch_market_quote(
                 .await
             {
                 spread = Some(parsed_spread);
+            }
+        }
+
+        let tight_book = spread.is_some_and(|s| s.is_finite() && (0.0..=0.10).contains(&s));
+        if tight_book {
+            let mid_url = format!(
+                "{CLOB_BASE}/midpoint?token_id={}",
+                urlencoding::encode(&token_id)
+            );
+            let mid_key = format!("poly:clob_mid:{token_id}");
+            if let Ok((p, _)) = clients
+                .cached_get(
+                    db,
+                    &clients.default_http,
+                    Some(&clients.poly_limiter),
+                    FetchSpec::new(
+                        "polymarket",
+                        &mid_key,
+                        &mid_url,
+                        TTL_QUOTE_SECS,
+                        force_refresh,
+                    ),
+                    |body| {
+                        let resp: ClobMidpointResp =
+                            parse_source_json("polymarket", "CLOB midpoint JSON", body)?;
+                        resp.mid
+                            .and_then(|price| price.parse::<f64>().ok())
+                            .filter(|price| price.is_finite() && (0.0..=1.0).contains(price))
+                            .ok_or_else(|| {
+                                CvcError::source("polymarket", "CLOB midpoint is missing or invalid")
+                            })
+                    },
+                )
+                .await
+            {
+                yes_prob = Some(p);
+            }
+        } else {
+            let last_url = format!(
+                "{CLOB_BASE}/last-trade-price?token_id={}",
+                urlencoding::encode(&token_id)
+            );
+            let last_key = format!("poly:clob_last:{token_id}");
+            if let Ok((p, _)) = clients
+                .cached_get(
+                    db,
+                    &clients.default_http,
+                    Some(&clients.poly_limiter),
+                    FetchSpec::new(
+                        "polymarket",
+                        &last_key,
+                        &last_url,
+                        TTL_QUOTE_SECS,
+                        force_refresh,
+                    ),
+                    |body| {
+                        let resp: ClobPriceResp =
+                            parse_source_json("polymarket", "CLOB last-trade JSON", body)?;
+                        resp.price
+                            .and_then(|price| price.parse::<f64>().ok())
+                            .filter(|price| price.is_finite() && (0.0..=1.0).contains(price))
+                            .ok_or_else(|| {
+                                CvcError::source(
+                                    "polymarket",
+                                    "CLOB last-trade price is missing or invalid",
+                                )
+                            })
+                    },
+                )
+                .await
+            {
+                yes_prob = Some(p);
             }
         }
     }
@@ -959,11 +1035,20 @@ pub fn parse_gamma_events_filtered(
     query: &str,
 ) -> Result<Vec<PredictionMarketCandidate>> {
     let events: Vec<GammaEvent> = parse_source_json("polymarket", "Gamma events JSON", body)?;
-    let terms: Vec<String> = query
-        .to_lowercase()
-        .split_whitespace()
-        .map(std::string::ToString::to_string)
-        .collect();
+    let terms: Vec<String> = {
+        let raw: Vec<String> = query
+            .to_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(std::string::ToString::to_string)
+            .collect();
+        let substantive: Vec<String> = raw
+            .iter()
+            .filter(|t| t.len() >= 3 || matches!(t.as_str(), "uk" | "eu"))
+            .cloned()
+            .collect();
+        if substantive.is_empty() { raw } else { substantive }
+    };
 
     let mut out = Vec::new();
     for ev in events {
@@ -974,10 +1059,19 @@ pub fn parse_gamma_events_filtered(
                 continue;
             }
             let q = m.question.clone().unwrap_or_default().to_lowercase();
+            let hay_tokens: std::collections::HashSet<&str> = q
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .chain(ev_title.split(|c: char| !c.is_ascii_alphanumeric()))
+                .filter(|t| !t.is_empty())
+                .collect();
             let matches = terms.is_empty()
-                || terms
-                    .iter()
-                    .any(|t| q.contains(t.as_str()) || ev_title.contains(t.as_str()));
+                || terms.iter().any(|t| {
+                    if t.len() <= 3 {
+                        hay_tokens.contains(t.as_str())
+                    } else {
+                        q.contains(t.as_str()) || ev_title.contains(t.as_str())
+                    }
+                });
             if matches && let Some(c) = market_to_candidate(m, ev_slug.as_deref()) {
                 out.push(c);
             }
@@ -1008,6 +1102,9 @@ fn market_to_candidate(
     m: GammaMarket,
     event_slug: Option<&str>,
 ) -> Option<PredictionMarketCandidate> {
+    if m.closed == Some(true) || m.active == Some(false) {
+        return None;
+    }
     let raw_title = m.question.clone()?;
     let title = crate::sources::clean_snippet(&raw_title, 220);
     if title.is_empty() {
@@ -1068,45 +1165,54 @@ fn polymarket_event_url(event_slug: Option<&str>, market_slug: Option<&str>) -> 
 }
 
 /// Resolves the "Yes" outcome index from the `outcomes` label array.
-/// - No labels at all: historical first-position convention (Gamma orders
-///   [Yes, No] today; the caller warns when the field is absent).
-/// - Binary labels without a "Yes" side: `None` — the first price is not a
-///   YES probability.
-/// - Multi-outcome labels without "Yes": first position kept (legacy).
+/// - `outcomes == None`: legacy first-position fallback (caller warns).
+/// - `outcomes == Some(...)`: requires an explicit `"yes"` label; non-Yes/No binary or
+///   multi-outcome markets and malformed outcome strings return `None`.
 fn yes_index(outcomes: &Option<serde_json::Value>) -> Option<usize> {
-    let labels: Vec<String> = match outcomes {
-        Some(serde_json::Value::Array(arr)) => arr
+    let Some(raw) = outcomes else {
+        return Some(0);
+    };
+    let labels: Vec<String> = match raw {
+        serde_json::Value::Array(arr) => arr
             .iter()
             .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
             .collect(),
-        Some(serde_json::Value::String(s)) => serde_json::from_str::<Vec<String>>(s)
-            .unwrap_or_default()
+        serde_json::Value::String(s) => serde_json::from_str::<Vec<String>>(s)
+            .ok()?
             .into_iter()
             .map(|s| s.trim().to_ascii_lowercase())
             .collect(),
-        _ => Vec::new(),
+        _ => return None,
     };
-    if labels.is_empty() {
-        return Some(0);
-    }
-    match labels.iter().position(|l| l == "yes") {
-        Some(idx) => Some(idx),
-        None if labels.len() == 2 => None,
-        None => Some(0),
-    }
+    labels.iter().position(|l| l == "yes")
 }
 
 fn extract_yes_prob(val: &Option<serde_json::Value>, idx: usize) -> Option<f64> {
-    match val {
+    let probs: Vec<f64> = match val {
         Some(serde_json::Value::Array(arr)) => arr
-            .get(idx)
-            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok())),
+            .iter()
+            .map(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+            .collect::<Option<Vec<f64>>>()?,
         Some(serde_json::Value::String(s)) => {
             let parsed: Vec<String> = serde_json::from_str(s).ok()?;
-            parsed.get(idx)?.parse::<f64>().ok()
+            parsed
+                .iter()
+                .map(|s| s.parse::<f64>().ok())
+                .collect::<Option<Vec<f64>>>()?
         }
-        _ => None,
+        _ => return None,
+    };
+    if probs
+        .iter()
+        .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
+    {
+        return None;
     }
+    // Reject degenerate all-zero outcome price vectors (e.g., ["0.0", "0.0"]).
+    if probs.len() >= 2 && probs.iter().sum::<f64>() <= 0.0 {
+        return None;
+    }
+    probs.get(idx).copied()
 }
 
 fn extract_indexed_string(val: &Option<serde_json::Value>, idx: usize) -> Option<String> {
@@ -1123,18 +1229,29 @@ fn extract_indexed_string(val: &Option<serde_json::Value>, idx: usize) -> Option
 }
 
 fn extract_volume(m: &GammaMarket) -> Option<f64> {
-    m.volume_num.or_else(|| parse_json_f64(m.volume.as_ref()))
+    m.volume_num
+        .or_else(|| parse_json_f64(m.volume.as_ref()))
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+pub(crate) fn parse_end_date_ts(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp());
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return d.and_hms_opt(23, 59, 59).map(|dt| dt.and_utc().timestamp());
+    }
+    None
 }
 
 pub(crate) fn days_to_close(end_date: Option<&str>) -> Option<u32> {
-    let end = DateTime::parse_from_rfc3339(end_date?)
-        .ok()?
-        .with_timezone(&Utc);
-    let now = Utc::now();
-    if end <= now {
+    let end_ts = parse_end_date_ts(end_date?)?;
+    let now_ts = Utc::now().timestamp();
+    if end_ts <= now_ts {
         return None;
     }
-    let days = (end - now).num_days();
+    let days = (end_ts - now_ts) / 86_400;
     Some(u32::try_from(days).unwrap_or(u32::MAX))
 }
 

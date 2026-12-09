@@ -283,27 +283,10 @@ pub struct CftcCotStats {
 }
 
 pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
-    let series: Vec<&DailyMetricRow> = rows
+    let has_any_raw = rows
         .iter()
-        .filter(|r| r.finra_short_ratio.is_some())
-        .collect();
-    if series.is_empty() {
-        return FinraShortStats {
-            status: MetricStatus::Missing,
-            reason: Some("no FINRA Reg SHO short-volume rows cached".to_string()),
-            as_of: None,
-            avg_10d_short_pct: None,
-            median_90d_short_pct: None,
-            latest_short_pct: None,
-            latest_vs_10d_avg_pp: None,
-            latest_short_vol_shares: None,
-            latest_total_vol_shares: None,
-            percentile_90d: None,
-            sample_days: 0,
-        };
-    }
-
-    let dated_ratios: Vec<(&str, f64)> = series
+        .any(|r| r.finra_short_ratio.is_some() || (r.finra_short_vol.is_some() && r.finra_total_vol.is_some()));
+    let valid_rows: Vec<(&DailyMetricRow, f64)> = rows
         .iter()
         .filter_map(|r| {
             let ratio = match (r.finra_short_vol, r.finra_total_vol) {
@@ -317,10 +300,38 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
                     .filter(|v| v.is_finite())
                     .map(|v| v.clamp(0.0, 1.0)),
             }?;
-            Some((r.trade_date.as_str(), ratio))
+            Some((r, ratio))
         })
         .collect();
-    let ratios: Vec<f64> = dated_ratios.iter().map(|(_, ratio)| *ratio).collect();
+    let Some(&(last, latest_ratio)) = valid_rows.last() else {
+        return FinraShortStats {
+            status: if has_any_raw {
+                MetricStatus::Thin
+            } else {
+                MetricStatus::Missing
+            },
+            reason: Some(if has_any_raw {
+                "FINRA Reg SHO rows present but contain no finite short-volume ratios".to_string()
+            } else {
+                "no FINRA Reg SHO short-volume rows cached".to_string()
+            }),
+            as_of: None,
+            avg_10d_short_pct: None,
+            median_90d_short_pct: None,
+            latest_short_pct: None,
+            latest_vs_10d_avg_pp: None,
+            latest_short_vol_shares: None,
+            latest_total_vol_shares: None,
+            percentile_90d: None,
+            sample_days: 0,
+        };
+    };
+
+    let dated_ratios: Vec<(&str, f64)> = valid_rows
+        .iter()
+        .map(|(r, ratio)| (r.trade_date.as_str(), *ratio))
+        .collect();
+    let ratios: Vec<f64> = valid_rows.iter().map(|(_, ratio)| *ratio).collect();
     let rolling_10d = rolling_dated_means(&dated_ratios, 10, 7);
     let avg_10d = if ratios.len() < 10 {
         mean(&ratios)
@@ -330,31 +341,10 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
             .copied()
     };
     let med_90d = median(&ratios);
-    let Some(last) = series.last() else {
-        return FinraShortStats {
-            status: MetricStatus::Missing,
-            reason: Some("no FINRA Reg SHO daily volume rows cached".to_string()),
-            as_of: None,
-            latest_short_pct: None,
-            avg_10d_short_pct: None,
-            median_90d_short_pct: None,
-            latest_vs_10d_avg_pp: None,
-            latest_short_vol_shares: None,
-            latest_total_vol_shares: None,
-            percentile_90d: None,
-            sample_days: 0,
-        };
-    };
 
     let avg_10d_pct = avg_10d.map(|avg| round2(avg * 100.0));
     let med_90d_pct = med_90d.map(|med| round2(med * 100.0));
-    let latest_short_pct = match (last.finra_short_vol, last.finra_total_vol) {
-        (Some(sv), Some(tv)) if tv > 0.0 => Some(round2((sv / tv).clamp(0.0, 1.0) * 100.0)),
-        _ => last
-            .finra_short_ratio
-            .filter(|r| r.is_finite())
-            .map(|r| round2(r * 100.0)),
-    };
+    let latest_short_pct = Some(round2(latest_ratio * 100.0));
     let latest_vs_10d_avg_pp = latest_short_pct
         .zip(avg_10d_pct)
         .map(|(lp, avg)| round2(lp - avg));
@@ -533,12 +523,12 @@ pub fn compute_insider_stats(
     let plan_sells: Vec<&InsiderTxRecord> = corp_txs
         .iter()
         .copied()
-        .filter(|t| t.tx_code == "S" && t.is_10b5_1)
+        .filter(|t| t.tx_code == "S" && t.is_10b5_1 && !t.is_tax_withholding)
         .collect();
     let other_sells: Vec<&InsiderTxRecord> = corp_txs
         .iter()
         .copied()
-        .filter(|t| t.tx_code == "S" && !t.is_10b5_1)
+        .filter(|t| t.tx_code == "S" && !t.is_10b5_1 && !t.is_tax_withholding)
         .collect();
 
     let discretionary_buys = build_insider_bucket(&disc_buys);
@@ -624,10 +614,23 @@ pub fn compute_insider_stats(
         ))
     };
 
-    let as_of = txs
+    // Anchor `as_of`, `net_30d_window_end`, and `net_30d_usd` strictly on corporate open-market
+    // P/S trades so noise codes (A/M/F/G/C/I) and outside 10% owners never shift the window or
+    // contaminate corporate dollar flow.
+    let corp_open_market: Vec<&InsiderTxRecord> = corp_txs
+        .iter()
+        .copied()
+        .filter(|t| {
+            matches!(t.tx_code.as_str(), "P" | "S")
+                && !t.is_tax_withholding
+                && t.usd_value.is_finite()
+        })
+        .collect();
+    let as_of = corp_open_market
         .iter()
         .map(|t| t.trade_date.as_str())
         .max()
+        .or_else(|| txs.iter().map(|t| t.trade_date.as_str()).max())
         .map(String::from);
     let latest_accession_no = txs
         .iter()
@@ -639,7 +642,8 @@ pub fn compute_insider_stats(
         })
         .map(|tx| tx.accession_no.clone());
     let latest_trade_date = if has_cik {
-        txs.iter()
+        corp_open_market
+            .iter()
             .filter_map(|tx| NaiveDate::parse_from_str(&tx.trade_date, "%Y-%m-%d").ok())
             .max()
     } else {
@@ -648,11 +652,11 @@ pub fn compute_insider_stats(
     let net_30d_window_end = latest_trade_date.map(|d| d.format("%Y-%m-%d").to_string());
     let net_30d_usd = if has_cik {
         let net = latest_trade_date
-            // zero-fill: reachable only when no P/S trade parses a date; the
-            // window filter above then sums an empty set
+            // zero-fill: reachable only when no corporate open-market P/S trade exists in 90d
             .map_or(0.0, |latest| {
                 let start = latest - chrono::Duration::days(29);
-                txs.iter()
+                corp_open_market
+                    .iter()
                     .filter(|tx| {
                         NaiveDate::parse_from_str(&tx.trade_date, "%Y-%m-%d")
                             .is_ok_and(|date| date >= start && date <= latest)
@@ -669,7 +673,7 @@ pub fn compute_insider_stats(
         None
     };
 
-    let (status, reason, confidence_flag) = if corp_txs.is_empty()
+    let (status, reason, confidence_flag) = if corp_open_market.is_empty()
         && ten_pct_only_txs.is_empty()
         && other_filer_txs.is_empty()
     {
@@ -678,7 +682,7 @@ pub fn compute_insider_stats(
             Some("no open-market Form 4 P/S trades in 90d".to_string()),
             Some("issuer_cik_verified".to_string()),
         )
-    } else if corp_txs.is_empty() {
+    } else if corp_open_market.is_empty() {
         (
             MetricStatus::Ok,
             Some("no corporate officer/director open-market Form 4 trades in 90d (outside 10%-owner trades separated)".to_string()),
@@ -1067,8 +1071,11 @@ pub fn compute_cftc_cot_stats(
         contract_code: last.contract_code.clone(),
         market_name: last.market_name.clone(),
         open_interest_contracts: Some(round2(last.open_interest)),
-        noncomm_long_contracts: Some(round2(last.noncomm_long)),
-        noncomm_short_contracts: Some(round2(last.noncomm_short)),
+        noncomm_long_contracts: last.noncomm_long.is_finite().then(|| round2(last.noncomm_long)),
+        noncomm_short_contracts: last
+            .noncomm_short
+            .is_finite()
+            .then(|| round2(last.noncomm_short)),
         noncomm_net_contracts: Some(round2(last.noncomm_net)),
         noncomm_net_pct_oi: Some(round2(latest_pct)),
         noncomm_net_4w_change_contracts,
@@ -1077,10 +1084,10 @@ pub fn compute_cftc_cot_stats(
         report_type,
         fast_money_label,
         slow_money_label,
-        fast_money_net_contracts: last.fast_money_net.map(round2),
+        fast_money_net_contracts: last.fast_money_net.filter(|v| v.is_finite()).map(round2),
         fast_money_net_pct_oi: fast_money_net_pct_oi.map(round2),
         fast_money_percentile_52w,
-        slow_money_net_contracts: last.slow_money_net.map(round2),
+        slow_money_net_contracts: last.slow_money_net.filter(|v| v.is_finite()).map(round2),
         slow_money_net_pct_oi: slow_money_net_pct_oi.map(round2),
         slow_money_percentile_52w,
         fast_vs_slow_divergence_pp,

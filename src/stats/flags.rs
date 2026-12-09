@@ -29,6 +29,22 @@ pub struct EmpiricalFlagInputs<'a> {
 
 /// Unified entry point for emitting purely factual, sample-guarded empirical flags across
 /// all attention, positioning, prediction-market, consensus, and valuation dimensions.
+pub const ANALYST_CROWDED_BUY_PCT: f64 = 85.0;
+pub const ANALYST_CROWDED_SELL_HOLD_PCT: f64 = 25.0;
+pub const COT_SPLIT_MIN_DIV_PP: f64 = 15.0;
+
+#[must_use]
+pub fn is_wiki_spiking(wiki: &WikiStats) -> bool {
+    // zero-fill: missing percentile/ratio fails both branches -> not spiking
+    wiki.percentile_90d.unwrap_or(0.0) >= 90.0
+        || wiki.ratio_7d_to_90d_median.unwrap_or(0.0) >= 1.75
+}
+
+#[must_use]
+pub fn is_piotroski_weak(v: &super::PiotroskiProfile) -> bool {
+    v.score <= 3 && (v.available_components == 9 || v.score + (9 - v.available_components) <= 3)
+}
+
 #[must_use]
 pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String> {
     let mut flags = Vec::new();
@@ -43,11 +59,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
                     | WikiSpikeContext::UnconfirmedCulturalOrBrand
             )
         );
-        if !suppressed
-            // zero-fill: missing percentile/ratio fails both branches -> no flag
-            && (wiki.percentile_90d.unwrap_or(0.0) >= 90.0
-                || wiki.ratio_7d_to_90d_median.unwrap_or(0.0) >= 1.75)
-        {
+        if !suppressed && is_wiki_spiking(wiki) {
             flags.push("wiki_attention_spike".to_string());
         }
     }
@@ -69,8 +81,20 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         if insiders.discretionary_buys.distinct_insiders >= 2 {
             flags.push("insider_cluster_buying".to_string());
         }
+        // Discretionary sales that mostly re-finance option exercises are noise, not conviction.
+        let exercise_financed = insiders
+            .exercise_financed_sells_90d_usd
+            .is_some_and(|financed| {
+                financed > 0.0
+                    && insiders.other_sells.total_usd > 0.0
+                    && insiders.other_sells.tx_count >= 2
+                    && financed / insiders.other_sells.total_usd >= 0.5
+            });
+        if exercise_financed {
+            flags.push("insider_exercise_financed_selling".to_string());
+        }
         // Suppress heavy selling when the 30-day window closed long before
-        // the reference date: the "latest" trades may be months stale.
+        // the reference date or when sales are majority exercise-financed noise.
         let stale_window = insiders
             .net_30d_window_end
             .as_deref()
@@ -84,17 +108,9 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         if insiders.other_sells.tx_count >= 3
             && insiders.discretionary_buys.tx_count == 0
             && !stale_window
+            && !exercise_financed
         {
             flags.push("insider_heavy_selling".to_string());
-        }
-        // Discretionary sales that mostly re-finance option exercises are noise, not conviction.
-        if let Some(financed) = insiders.exercise_financed_sells_90d_usd
-            && financed > 0.0
-            && insiders.other_sells.total_usd > 0.0
-            && insiders.other_sells.tx_count >= 2
-            && financed / insiders.other_sells.total_usd >= 0.5
-        {
-            flags.push("insider_exercise_financed_selling".to_string());
         }
     }
 
@@ -110,9 +126,9 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         && r.status == MetricStatus::Ok
         && let Some(buy_pct) = r.buy_pct
     {
-        if buy_pct >= 85.0 {
+        if buy_pct >= ANALYST_CROWDED_BUY_PCT {
             flags.push("analyst_crowded_buy".to_string());
-        } else if buy_pct <= 25.0 {
+        } else if buy_pct <= ANALYST_CROWDED_SELL_HOLD_PCT {
             flags.push("analyst_crowded_sell_or_hold".to_string());
         }
     }
@@ -149,8 +165,11 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         }
     }
 
+    // Each 5y percentile is individually sample-guarded (>=4 points), so allow `Thin`
+    // (which occurs when GAAP P/E is absent on an unprofitable company) so valid P/B
+    // and EV/EBITDA 5y percentiles still evaluate cleanly.
     if let Some(val) = inputs.valuation
-        && val.status == MetricStatus::Ok
+        && matches!(val.status, MetricStatus::Ok | MetricStatus::Thin)
     {
         let mut cheap_multiple = false;
         let mut rich_multiple = false;
@@ -220,8 +239,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
             }
         }
         if let MetricValue::Computed { value: ref v, .. } = f.piotroski
-            && v.score <= 3
-            && (v.available_components == 9 || v.score + (9 - v.available_components) <= 3)
+            && is_piotroski_weak(v)
         {
             flags.push("piotroski_weak".to_string());
         }
@@ -443,12 +461,14 @@ pub fn evaluate_macro_regime_synthesis(
             }
         }
 
-        // Fast money vs. Slow money internal CFTC divergence.
-        if let (Some(fast_pct), Some(slow_pct), Some(div_pp)) = (
-            c.fast_money_net_pct_oi,
-            c.slow_money_net_pct_oi,
-            c.fast_vs_slow_divergence_pp,
-        ) {
+        // Fast money vs. Slow money internal CFTC divergence (require Ok sample depth).
+        if c.status == MetricStatus::Ok
+            && let (Some(fast_pct), Some(slow_pct), Some(div_pp)) = (
+                c.fast_money_net_pct_oi,
+                c.slow_money_net_pct_oi,
+                c.fast_vs_slow_divergence_pp,
+            )
+        {
             let opposite_sign =
                 (fast_pct > 5.0 && slow_pct < -5.0) || (fast_pct < -5.0 && slow_pct > 5.0);
             let opposite_extreme = match (c.fast_money_percentile_52w, c.slow_money_percentile_52w)
@@ -456,7 +476,7 @@ pub fn evaluate_macro_regime_synthesis(
                 (Some(fp), Some(sp)) => (fp >= 80.0 && sp <= 20.0) || (fp <= 20.0 && sp >= 80.0),
                 _ => false,
             };
-            if (opposite_sign && div_pp.abs() >= 15.0) || opposite_extreme {
+            if (opposite_sign && div_pp.abs() >= COT_SPLIT_MIN_DIV_PP) || opposite_extreme {
                 let fast_lbl = c.fast_money_label.as_deref().unwrap_or("Fast money");
                 let slow_lbl = c.slow_money_label.as_deref().unwrap_or("Slow money");
                 divergence_flags.push(format!(
@@ -483,9 +503,11 @@ pub fn evaluate_macro_regime_synthesis(
         })
         .count();
     let recession_surge = news_velocity.is_some_and(|nv| {
-        nv.theme_surges
-            .iter()
-            .any(|s| matches!(s.theme.as_str(), "Recession" | "Rate Hike"))
+        nv.status == MetricStatus::Ok
+            && nv
+                .theme_surges
+                .iter()
+                .any(|s| matches!(s.theme.as_str(), "Recession" | "Rate Hike"))
     });
     let recession_odds_high = markets
         .iter()
@@ -642,6 +664,7 @@ pub fn evaluate_macro_regime_synthesis(
     }
 
     if let Some(nv) = news_velocity
+        && nv.status == MetricStatus::Ok
         && !nv.theme_surges.is_empty()
         && banner_lines.len() < 5
     {

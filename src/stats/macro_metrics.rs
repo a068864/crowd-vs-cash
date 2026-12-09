@@ -228,16 +228,15 @@ pub struct YieldCurveState {
 /// (net yields falling) vs. bear (net yields rising) via the midpoint shift `(Δlong + Δshort) / 2`.
 pub fn compute_yield_curve_states(fred: &[FredSeriesSummary]) -> Vec<YieldCurveState> {
     let find = |id: &str| fred.iter().find(|s| s.series_id == id);
-
-    let long_delta_4w = match (
-        find("DFII10").and_then(|s| s.change_4w.filter(|v| v.is_finite())),
-        find("T5YIFR").and_then(|s| s.change_4w.filter(|v| v.is_finite())),
-    ) {
-        (Some(real_d), Some(infl_d)) => Some(real_d + infl_d),
-        (Some(real_d), None) => Some(real_d),
-        _ => None,
+    let aligned = |leg: &FredSeriesSummary, spread: &FredSeriesSummary| -> bool {
+        match (
+            NaiveDate::parse_from_str(&leg.observation_date, "%Y-%m-%d"),
+            NaiveDate::parse_from_str(&spread.observation_date, "%Y-%m-%d"),
+        ) {
+            (Ok(ld), Ok(sd)) => (ld - sd).num_days().abs() <= 5,
+            _ => true,
+        }
     };
-    let sofr_delta_4w = find("SOFR").and_then(|s| s.change_4w.filter(|v| v.is_finite()));
 
     let mut out = Vec::new();
     for (curve, id, allow_sofr_short) in [("2s10s", "T10Y2Y", false), ("3m10s", "T10Y3M", true)] {
@@ -245,6 +244,23 @@ pub fn compute_yield_curve_states(fred: &[FredSeriesSummary]) -> Vec<YieldCurveS
             continue;
         };
         let change = series.change_4w.filter(|v| v.is_finite());
+
+        // Prefer exact nominal DGS10, else DFII10 + T10YIE, else DFII10 + T5YIFR, else DFII10,
+        // requiring leg dates within 5 days of the spread date.
+        let leg_delta = |leg_id: &str| {
+            find(leg_id)
+                .filter(|leg| aligned(leg, series))
+                .and_then(|s| s.change_4w.filter(|v| v.is_finite()))
+        };
+        let long_delta_4w = leg_delta("DGS10").or_else(|| match (
+            leg_delta("DFII10"),
+            leg_delta("T10YIE").or_else(|| leg_delta("T5YIFR")),
+        ) {
+            (Some(real_d), Some(infl_d)) => Some(real_d + infl_d),
+            (Some(real_d), None) => Some(real_d),
+            _ => None,
+        });
+        let sofr_delta_4w = leg_delta("SOFR");
 
         // Recover midpoint shift `(Δlong + Δshort) / 2` via `Δspread = Δlong - Δshort`.
         // Negative => bull (rates falling), positive => bear (rates rising).
@@ -466,21 +482,30 @@ pub fn compute_macro_historical_diff(
 
     let mut fred_changes = Vec::new();
     for (spec, rows) in series_histories {
-        let pts = parse_sorted_observations(rows);
+        let pts: Vec<(NaiveDate, f64)> = parse_sorted_observations(rows)
+            .into_iter()
+            .filter(|(d, _)| *d <= as_of_date)
+            .collect();
         let Some((latest_d, latest_v)) = pts.last().copied() else {
             continue;
         };
         let series_target = latest_d - Duration::days(window.days());
+        // Allow up to 2 days shorter on 30d window so monthly series (e.g., Feb 1 -> Mar 1 = 28d)
+        // do not drop out every March.
+        let ceiling = match window {
+            MacroDiffWindow::Days30 => series_target + Duration::days(2),
+            MacroDiffWindow::Days7 => series_target,
+        };
         let floor = series_target - Duration::days(tolerance_days);
         let prior = pts
             .iter()
             .rev()
             .skip(1)
-            .find(|(d, _)| *d <= series_target && *d >= floor)
+            .find(|(d, _)| *d < latest_d && *d <= ceiling && *d >= floor)
             .copied();
         if let Some((prior_d, prior_v)) = prior {
             let delta = round2(latest_v - prior_v);
-            if delta.abs() >= 1e-4 {
+            if delta.is_finite() && delta.abs() >= 1e-4 {
                 fred_changes.push(MacroSeriesDiff {
                     series_id: spec.id.to_string(),
                     label: spec.label.to_string(),
@@ -497,22 +522,32 @@ pub fn compute_macro_historical_diff(
 
     let mut cot_changes = Vec::new();
     for (code, name, rows) in cot_histories {
-        let Some(latest) = rows.last() else {
-            continue;
-        };
-        if latest.open_interest <= 0.0 {
-            continue;
+        let mut by_date: BTreeMap<NaiveDate, &CftcCotRecord> = BTreeMap::new();
+        for r in rows {
+            if !r.open_interest.is_finite()
+                || r.open_interest <= 0.0
+                || !r.noncomm_net.is_finite()
+            {
+                continue;
+            }
+            if let Ok(d) = NaiveDate::parse_from_str(&r.report_date, "%Y-%m-%d")
+                && d <= as_of_date
+            {
+                by_date.insert(d, r);
+            }
         }
-        let Ok(latest_d) = NaiveDate::parse_from_str(&latest.report_date, "%Y-%m-%d") else {
+        let sorted: Vec<(NaiveDate, &CftcCotRecord)> = by_date.into_iter().collect();
+        let Some(&(latest_d, latest)) = sorted.last() else {
             continue;
         };
         let series_target = latest_d - Duration::days(window.days());
-        let prior = rows
+        let prior = sorted
             .iter()
-            .take(rows.len().saturating_sub(1))
-            .filter(|r| r.open_interest > 0.0)
-            .filter_map(|r| {
-                let d = NaiveDate::parse_from_str(&r.report_date, "%Y-%m-%d").ok()?;
+            .take(sorted.len().saturating_sub(1))
+            .filter_map(|&(d, r)| {
+                if d >= latest_d {
+                    return None;
+                }
                 let diff = (d - series_target).num_days().abs();
                 (diff <= tolerance_days).then_some((diff, r))
             })
@@ -524,7 +559,10 @@ pub fn compute_macro_historical_diff(
             let prev_pct = (prev.noncomm_net / prev.open_interest) * 100.0;
             let net_delta = round2(latest.noncomm_net - prev.noncomm_net);
             let pct_delta = round2(latest_pct - prev_pct);
-            if net_delta.abs() >= 1.0 || pct_delta.abs() >= 0.05 {
+            if net_delta.is_finite()
+                && pct_delta.is_finite()
+                && (net_delta.abs() >= 1.0 || pct_delta.abs() >= 0.05)
+            {
                 cot_changes.push(MacroCotDiff {
                     contract_code: (*code).to_string(),
                     market_name: (*name).to_string(),

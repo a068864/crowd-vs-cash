@@ -109,7 +109,28 @@ fn is_corporate_wiki_description(desc: &str) -> bool {
         "mining",
         "casino",
     ];
-    CORP_HINTS.iter().any(|h| low.contains(h))
+    CORP_HINTS.iter().any(|h| contains_phrase_word_bounded(&low, h))
+}
+
+fn contains_phrase_word_bounded(haystack: &str, needle: &str) -> bool {
+    let trimmed = needle.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    haystack.match_indices(trimmed).any(|(start, _)| {
+        let end = start + trimmed.len();
+        let before_ok = start == 0
+            || !haystack[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let after_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        before_ok && after_ok
+    })
 }
 
 fn corporate_title_candidates(query: &str, extra_slug: Option<&str>) -> Vec<String> {
@@ -371,12 +392,9 @@ pub async fn fetch_wiki_pageviews(
     wiki_slug: &str,
     force_refresh: bool,
 ) -> Result<Vec<(String, i64)>> {
-    let end = (Utc::now() - Duration::days(1))
-        .format("%Y%m%d")
-        .to_string();
-    let start = (Utc::now() - Duration::days(96))
-        .format("%Y%m%d")
-        .to_string();
+    let now = Utc::now();
+    let end = (now - Duration::days(1)).format("%Y%m%d").to_string();
+    let start = (now - Duration::days(96)).format("%Y%m%d").to_string();
 
     let canonical_slug = urlencoding::decode(wiki_slug.trim()).map_or_else(
         |_| wiki_slug.trim().to_string(),
@@ -417,7 +435,7 @@ pub async fn fetch_wiki_spike_audit(
     );
     let encoded = urlencoding::encode(&canonical_slug);
     let url = format!(
-        "https://en.wikipedia.org/w/api.php?action=query&titles={encoded}&prop=categories|revisions&cllimit=max&rvprop=timestamp|user|comment|tags&rvlimit=15&format=json&formatversion=2"
+        "https://en.wikipedia.org/w/api.php?action=query&titles={encoded}&redirects=1&prop=categories|revisions&cllimit=max&rvprop=timestamp|user|comment|tags&rvlimit=50&format=json&formatversion=2"
     );
     let cache_key = format!("wiki:audit:{canonical_slug}");
 
@@ -489,7 +507,7 @@ pub fn parse_wiki_spike_audit_json(
                 || low.contains("retailers")
                 || low.contains("manufacturers")
                 || low.contains("brands")
-                || low.contains("index")
+                || (low.contains("market ind") && !low.contains("set index"))
             {
                 has_corporate_cat = true;
             }
@@ -606,23 +624,25 @@ pub fn parse_wiki_spike_audit_json(
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| haystack.contains(n))
+    needles
+        .iter()
+        .any(|n| contains_phrase_word_bounded(haystack, n))
 }
 
 /// Pure parser for Wikimedia REST v1 daily pageviews response.
 pub fn parse_wiki_pageviews_json(body: &str) -> Result<Vec<(String, i64)>> {
     let parsed: WikiPageviewsResp = parse_source_json("wikipedia", "pageviews JSON", body)?;
 
-    let mut out = Vec::with_capacity(parsed.items.len());
+    let mut by_date: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
     for item in parsed.items {
-        if item.timestamp.is_ascii() && item.timestamp.len() >= 8 {
-            let y = &item.timestamp[0..4];
-            let m = &item.timestamp[4..6];
-            let d = &item.timestamp[6..8];
-            out.push((format!("{y}-{m}-{d}"), item.views));
+        if item.views < 0 || !item.timestamp.is_ascii() || item.timestamp.len() < 8 {
+            continue;
+        }
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(&item.timestamp[0..8], "%Y%m%d") {
+            by_date.insert(d.format("%Y-%m-%d").to_string(), item.views);
         }
     }
-    Ok(out)
+    Ok(by_date.into_iter().collect())
 }
 
 #[cfg(test)]

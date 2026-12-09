@@ -2406,3 +2406,546 @@ fn headline_relevance_filter_drops_off_topic_rss_and_handles_brands_and_short_ti
     assert_eq!(kept.len(), 1);
     assert!(kept[0].title_or_text.contains("Alphabet"));
 }
+
+#[test]
+fn audit_xbrl_prevents_quarter_splitting_cross_concept_clobber_and_subconcept_shadowing() {
+    let json = r#"{
+      "facts": {
+        "us-gaap": {
+          "Revenues": {
+            "units": {
+              "USD": [
+                {"start": "2024-01-01", "end": "2024-03-31", "val": 1000000000, "form": "10-Q", "fp": "Q1", "filed": "2024-05-01", "accn": "0001-24-0001", "frame": "CY2024Q1"},
+                {"start": "2024-01-01", "end": "2024-03-31", "val": 1050000000, "form": "10-K", "fp": "FY", "filed": "2025-02-20", "accn": "0001-25-0001"},
+                {"start": "2024-01-01", "end": "2024-03-31", "val": 1060000000, "form": "10-K/A", "fp": "FY", "filed": "2025-02-20", "accn": "0001-25-0002"}
+              ]
+            }
+          },
+          "RevenueFromContractWithCustomerExcludingAssessedTax": {
+            "units": {
+              "USD": [
+                {"start": "2024-01-01", "end": "2024-03-31", "val": 400000000, "form": "10-Q", "fp": "Q1", "filed": "2024-05-01", "accn": "0001-24-0001"}
+              ]
+            }
+          },
+          "NetCashProvidedByUsedInOperatingActivities": {
+            "units": {
+              "USD": [
+                {"start": "2024-01-01", "end": "2024-03-31", "val": 250000000, "form": "10-Q", "fp": "Q1", "filed": "2024-05-01", "accn": "0001-24-0001", "frame": "CY2024Q1"}
+              ]
+            }
+          },
+          "LongTermDebtNoncurrent": {
+            "units": {
+              "USD": [
+                {"end": "2024-03-31", "val": 15000000000, "form": "10-K", "filed": "2025-02-15", "accn": "0001-25-0001"}
+              ]
+            }
+          },
+          "SeniorNotes": {
+            "units": {
+              "USD": [
+                {"end": "2024-03-31", "val": 4000000000, "form": "10-Q", "filed": "2025-05-01", "accn": "0001-25-0003"}
+              ]
+            }
+          },
+          "IntangibleAssetsNetExcludingGoodwill": {
+            "units": {
+              "USD": [
+                {"end": "2024-03-31", "val": 50000000000, "form": "10-Q", "filed": "2024-05-01", "accn": "0001-24-0001"}
+              ]
+            }
+          },
+          "FiniteLivedIntangibleAssetsNet": {
+            "units": {
+              "USD": [
+                {"end": "2024-03-31", "val": 5000000000, "form": "10-Q", "filed": "2024-05-01", "accn": "0001-24-0001"}
+              ]
+            }
+          },
+          "PaymentsToAcquireBusinessesNetOfCashAcquired": {
+            "units": {
+              "USD": [
+                {"start": "2024-01-01", "end": "2024-03-31", "val": -100000000, "form": "10-Q", "fp": "Q1", "filed": "2024-05-01", "accn": "0001-24-0001"}
+              ]
+            }
+          },
+          "PaymentsToAcquireBusinessesGross": {
+            "units": {
+              "USD": [
+                {"start": "2024-01-01", "end": "2024-03-31", "val": 200000000, "form": "10-Q", "fp": "Q1", "filed": "2024-05-01", "accn": "0001-24-0001"}
+              ]
+            }
+          },
+          "OperatingLeaseLiabilityNoncurrent": {
+            "units": {
+              "USD": [
+                {"end": "2024-03-31", "val": 1200000000, "form": "10-Q", "filed": "2024-05-01", "accn": "0001-24-0001"}
+              ]
+            }
+          },
+          "OperatingLeaseLiabilityCurrent": {
+            "units": {
+              "USD": [
+                {"end": "2024-03-31", "val": 300000000, "form": "10-Q", "filed": "2024-05-01", "accn": "0001-24-0001"}
+              ]
+            }
+          }
+        }
+      }
+    }"#;
+
+    let rows = edgar::parse_xbrl_company_facts_json(json, "TEST").unwrap();
+    let q_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r.period_end == "2024-03-31" && r.fiscal_period != "FY")
+        .collect();
+    assert_eq!(
+        q_rows.len(),
+        1,
+        "10-K footnote 3M fact must not split 2024-03-31 into duplicate Q1/Q4 rows: {q_rows:#?}"
+    );
+    let q = q_rows[0];
+    assert_eq!(
+        q.revenue_usd,
+        Some(1_060_000_000.0),
+        "same-day 10-K/A on primary Revenues must win"
+    );
+    assert_eq!(q.ocf_usd, Some(250_000_000.0));
+    assert_eq!(q.form, "10-K/A", "same-day 10-K/A form must not be clobbered");
+    assert_eq!(
+        q.total_debt_usd,
+        Some(15_000_000_000.0),
+        "later 10-Q SeniorNotes footnote must not clobber primary LongTermDebtNoncurrent"
+    );
+    assert_eq!(
+        q.goodwill_intangibles_usd,
+        Some(50_000_000_000.0),
+        "total intangibles must take precedence over finite-lived subset"
+    );
+    assert_eq!(
+        q.acquisitions_usd,
+        Some(-100_000_000.0),
+        "net-of-cash acquisitions must preserve signed cash inflow and beat Gross"
+    );
+    assert_eq!(
+        q.operating_lease_liability_usd,
+        Some(1_500_000_000.0),
+        "current + noncurrent operating lease liability must sum when combined tag absent"
+    );
+}
+
+#[test]
+fn audit_xbrl_debt_inclusive_and_53w_q4_and_20fa() {
+    let json = r#"{
+      "facts": {
+        "us-gaap": {
+          "Revenues": {
+            "units": {
+              "USD": [
+                {"start": "2024-01-01", "end": "2024-09-01", "val": 700000000, "form": "10-Q", "fp": "Q3", "filed": "2024-10-01", "accn": "0001-24-0003"},
+                {"start": "2024-01-01", "end": "2024-12-29", "val": 1000000000, "form": "10-K", "fp": "FY", "filed": "2025-02-15", "accn": "0001-25-0001"}
+              ]
+            }
+          },
+          "LongTermDebtAndCapitalLeaseObligations": {
+            "units": {
+              "USD": [
+                {"end": "2024-12-29", "val": 10000000000, "form": "10-K", "filed": "2025-02-15", "accn": "0001-25-0001"}
+              ]
+            }
+          },
+          "LongTermDebtAndCapitalLeaseObligationsCurrent": {
+            "units": {
+              "USD": [
+                {"end": "2024-12-29", "val": 2500000000, "form": "10-K", "filed": "2025-02-15", "accn": "0001-25-0001"}
+              ]
+            }
+          }
+        },
+        "ifrs-full": {
+          "Revenue": {
+            "units": {
+              "USD": [
+                {"start": "2023-01-01", "end": "2023-12-31", "val": 900000000, "form": "20-F/A", "fp": "FY", "filed": "2024-06-01", "accn": "0001-24-0009"}
+              ]
+            }
+          },
+          "NoncontrollingInterests": {
+            "units": {
+              "USD": [
+                {"end": "2023-12-31", "val": 400000000, "form": "20-F/A", "filed": "2024-06-01", "accn": "0001-24-0009"}
+              ]
+            }
+          }
+        }
+      }
+    }"#;
+
+    let rows = edgar::parse_xbrl_company_facts_json(json, "TEST").unwrap();
+    let q4 = rows
+        .iter()
+        .find(|r| r.period_end == "2024-12-29" && r.fiscal_period == "Q4");
+    assert!(
+        q4.is_some(),
+        "17-week (119d) Q4 on 53-week calendar must be derived: {rows:#?}"
+    );
+    assert_eq!(q4.unwrap().revenue_usd, Some(300_000_000.0));
+    let fy24 = rows
+        .iter()
+        .find(|r| r.period_end == "2024-12-29" && r.fiscal_period == "FY")
+        .unwrap();
+    assert_eq!(
+        fy24.total_debt_usd,
+        Some(12_500_000_000.0),
+        "LongTermDebtAndCapitalLeaseObligations is noncurrent and must add current maturities"
+    );
+    let fy23 = rows
+        .iter()
+        .find(|r| r.period_end == "2023-12-31" && r.fiscal_period == "FY");
+    assert!(fy23.is_some(), "20-F/A annual filing must be parsed");
+    assert_eq!(fy23.unwrap().minority_interest_usd, Some(400_000_000.0));
+}
+
+#[test]
+fn audit_form4_affirmative_10b5_1_no_discretion_and_ad_code_and_multi_amendment_dedup() {
+    let xml = r#"<?xml version="1.0"?>
+<ownershipDocument>
+  <issuer><issuerCik>0001045810</issuerCik></issuer>
+  <aff10b5One>1</aff10b5One>
+  <reportingOwner>
+    <reportingOwnerId>
+      <rptOwnerCik>0001197649</rptOwnerCik>
+      <rptOwnerName>JENSEN HUANG</rptOwnerName>
+    </reportingOwnerId>
+    <reportingOwnerRelationship>
+      <isDirector>1</isDirector>
+      <isOfficer>1</isOfficer>
+      <officerTitle>CEO</officerTitle>
+    </reportingOwnerRelationship>
+  </reportingOwner>
+  <nonDerivativeTable>
+    <nonDerivativeTransaction>
+      <transactionDate><value>2026-11-01</value></transactionDate>
+      <transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>1000</value></transactionShares>
+        <transactionPricePerShare><value>130.00</value></transactionPricePerShare>
+        <transactionAcquiredDisposedCode><value>D</value></transactionAcquiredDisposedCode>
+      </transactionAmounts>
+      <postTransactionAmounts>
+        <sharesOwnedFollowingTransaction><value>9000</value></sharesOwnedFollowingTransaction>
+      </postTransactionAmounts>
+      <ownershipNature>
+        <directOrIndirectOwnership><value>D</value></directOrIndirectOwnership>
+      </ownershipNature>
+      <footnoteId id="F1"/>
+    </nonDerivativeTransaction>
+    <nonDerivativeTransaction>
+      <transactionDate><value>2026-11-02</value></transactionDate>
+      <transactionCoding><transactionCode>G</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>500</value></transactionShares>
+        <transactionPricePerShare><value>0</value></transactionPricePerShare>
+        <transactionAcquiredDisposedCode><value>A</value></transactionAcquiredDisposedCode>
+      </transactionAmounts>
+      <postTransactionAmounts>
+        <sharesOwnedFollowingTransaction><value>9500</value></sharesOwnedFollowingTransaction>
+      </postTransactionAmounts>
+      <ownershipNature>
+        <directOrIndirectOwnership><value>D</value></directOrIndirectOwnership>
+      </ownershipNature>
+    </nonDerivativeTransaction>
+  </nonDerivativeTable>
+  <footnotes>
+    <footnote id="F1">The reporting person had no discretion over the timing of sales under the Rule 10b5-1 trading plan and cannot modify this Rule 10b5-1 plan.</footnote>
+  </footnotes>
+</ownershipDocument>"#;
+
+    let res = edgar::parse_form4_xml_strict(
+        xml,
+        "0001-26-0001",
+        "NVDA",
+        Some("0001045810"),
+        "2026-11-03",
+        false,
+    );
+    assert_eq!(res.transactions.len(), 2);
+    assert!(
+        res.transactions[0].is_10b5_1,
+        "affirmative 10b5-1 footnote saying 'no discretion' / 'cannot modify' must not be negated"
+    );
+    assert_eq!(
+        res.transactions[1].pre_tx_shares,
+        Some(9000.0),
+        "received gift (G + A) must compute pre_tx_shares = post - shares"
+    );
+
+    // Multiple 4/A amendments for the same trade must deduplicate to the latest 4/A.
+    let mut a1 = res.transactions[0].clone();
+    a1.accession_no = "0001-26-0002".into();
+    a1.filing_date = "2026-11-04".into();
+    a1.is_amendment = true;
+    let mut a2 = a1.clone();
+    a2.accession_no = "0001-26-0003".into();
+    a2.filing_date = "2026-11-05".into();
+    a2.price = 131.0;
+    a2.usd_value = 131_000.0;
+    let deduped = edgar::dedup_form4_transactions(vec![res.transactions[0].clone(), a1, a2]);
+    assert_eq!(deduped.len(), 1, "multiple 4/A amendments must deduplicate");
+    assert_eq!(deduped[0].accession_no, "0001-26-0003");
+}
+
+#[test]
+fn audit_finnhub_zero_market_cap_in_metrics_is_ignored() {
+    let body = r#"{"metric": {"marketCapitalization": 0, "52WeekHigh": 0, "52WeekLow": -5}}"#;
+    let rec = finnhub::parse_basic_financials_json(body, "TEST").unwrap();
+    if let Some(rec) = rec {
+        assert_eq!(
+            rec.market_cap_usd, None,
+            "zero marketCapitalization must not overwrite profile2 market cap"
+        );
+        assert_eq!(rec.week_52_high, None);
+        assert_eq!(rec.week_52_low, None);
+    }
+}
+
+#[test]
+fn audit_kalshi_zero_sentinel_and_onesided_book_and_closed_market_and_nan_candles() {
+    // Untraded market with last_price=0, previous_price=0, and one-sided yes_bid=0 / yes_ask=8
+    let body = r#"{
+      "events": [{
+        "event_ticker": "KXTEST",
+        "title": "Test events",
+        "markets": [
+          {
+            "ticker": "KXTEST-UNTRADED",
+            "title": "Test untraded",
+            "status": "active",
+            "yes_bid": 0,
+            "yes_ask": 8,
+            "last_price": 0,
+            "previous_price": 0,
+            "volume": 0
+          },
+          {
+            "ticker": "KXTEST-NEW",
+            "title": "Test newly listed",
+            "status": "active",
+            "yes_bid": 48,
+            "yes_ask": 52,
+            "last_price": 50,
+            "previous_price": 0,
+            "volume": 100
+          },
+          {
+            "ticker": "KXTEST-CLOSED",
+            "title": "Test settled",
+            "status": "settled",
+            "yes_bid": 98,
+            "yes_ask": 99,
+            "last_price": 99,
+            "volume": 50000
+          }
+        ]
+      }]
+    }"#;
+    let parsed = kalshi::parse_kalshi_events_filtered(body, "test").unwrap();
+    assert!(
+        !parsed.iter().any(|c| c.external_id == "KXTEST-CLOSED"),
+        "settled Kalshi markets must be filtered out"
+    );
+    let untraded = parsed
+        .iter()
+        .find(|c| c.external_id == "KXTEST-UNTRADED")
+        .unwrap();
+    assert_eq!(
+        untraded.yes_prob, None,
+        "one-sided yes_bid=0 book with last_price=0 must not fabricate a probability"
+    );
+    let newly_listed = parsed
+        .iter()
+        .find(|c| c.external_id == "KXTEST-NEW")
+        .unwrap();
+    assert_eq!(
+        newly_listed.signals.price_change_24h, None,
+        "previous_price=0 sentinel must not fabricate a +50pp 24h surge"
+    );
+
+    let nan_candles = r#"{"candlesticks": [{"end_period_ts": 1000, "price": {"close_dollars": "NaN"}}]}"#;
+    let (d24, d7, d14) = kalshi::parse_kalshi_candle_deltas(nan_candles, 0.50, 200_000);
+    assert_eq!((d24, d7, d14), (None, None, None));
+}
+
+#[test]
+fn audit_polymarket_multi_outcome_closed_and_us_macro_filter() {
+    // 4-outcome market without "Yes" must NOT label outcome[0] as yes_prob.
+    let multi = r#"[{
+      "id": "m1",
+      "question": "What will the Fed do in June?",
+      "outcomes": "[\"Cut 50bps\",\"Cut 25bps\",\"Hold\",\"Hike\"]",
+      "outcomePrices": "[\"0.05\",\"0.65\",\"0.28\",\"0.02\"]",
+      "active": true,
+      "closed": false,
+      "volumeNum": 50000
+    }]"#;
+    let meta = polymarket::parse_gamma_market_quote_json(multi, "test");
+    assert!(
+        meta.is_err() || meta.as_ref().unwrap().1.is_none(),
+        "4-outcome non-Yes/No market must not treat outcome[0] as yes_prob: {meta:?}"
+    );
+
+    // Standalone closed market in /public-search `markets` fallback must be rejected.
+    let closed_search = r#"{
+      "events": [],
+      "markets": [{
+        "id": "m-closed",
+        "question": "US recession in 2024?",
+        "outcomes": "[\"Yes\",\"No\"]",
+        "outcomePrices": "[\"0.0\",\"1.0\"]",
+        "active": false,
+        "closed": true,
+        "volumeNum": 900000
+      }]
+    }"#;
+    let found = polymarket::parse_gamma_search_json(closed_search).unwrap();
+    assert!(found.is_empty(), "closed fallback market must be excluded");
+
+    let mk_cand = |title: &str, id: &str| polymarket::PredictionMarketCandidate {
+        venue: "polymarket".into(),
+        external_id: id.into(),
+        title: title.into(),
+        yes_prob: Some(0.5),
+        volume_usd: Some(50_000.0),
+        end_date: Some("2027-01-01T00:00:00Z".into()),
+        url: None,
+        matched_query: None,
+        signals: Default::default(),
+        sibling_count: 0,
+    };
+
+    // US macro filter: don't reject "won" / "rand", DO reject Iran CPI & HM Treasury.
+    assert!(polymarket::is_us_macro_market(&mk_cand(
+        "Has the Fed won the inflation fight in 2026?",
+        "fed-won-inflation"
+    )));
+    assert!(!polymarket::is_us_macro_market(&mk_cand(
+        "Will Iran CPI inflation exceed 40% in 2026?",
+        "iran-cpi-2026"
+    )));
+    assert!(!polymarket::is_us_macro_market(&mk_cand(
+        "Will HM Treasury cut taxes in 2026?",
+        "hm-treasury-2026"
+    )));
+}
+
+#[test]
+fn audit_finra_share_class_collision_and_nan_inf_guards() {
+    let txt = "\
+Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market
+20261110|MET A|1000|0|2500|B
+20261110|META|8000000|0|15000000|Q
+20261110|INFX|inf|0|inf|Q
+20261110|BADX|1000|0|500|Q
+";
+    let wanted: HashSet<String> = ["MET-A", "INFX", "BADX"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let rows = finra::parse_finra_short_vol_txt(txt, Some(&wanted));
+    let meta_pref: Vec<_> = rows.iter().filter(|r| r.symbol == "MET-A").collect();
+    assert_eq!(
+        meta_pref.len(),
+        1,
+        "MET A must not be duplicated or overwritten by META: {meta_pref:?}"
+    );
+    assert_eq!(meta_pref[0].total_vol, 2500.0);
+    assert!(!rows.iter().any(|r| r.symbol == "INFX"));
+    assert!(!rows.iter().any(|r| r.symbol == "BADX"));
+}
+
+#[test]
+fn audit_wikipedia_word_boundaries_and_missing_page_and_apewisdom_string_rank() {
+    let audit_json = r#"{
+      "query": {
+        "pages": [{
+          "title": "Nvidia",
+          "categories": [{"title": "Category:Technology companies of the United States"}],
+          "revisions": [{
+            "timestamp": "2026-12-08T12:00:00Z",
+            "user": "Editor",
+            "comment": "Updated market cap surpassing $3T and studied AI chip demand",
+            "tags": []
+          }]
+        }]
+      }
+    }"#;
+    let now_ts = chrono::DateTime::parse_from_rfc3339("2026-12-09T00:00:00Z")
+        .unwrap()
+        .timestamp();
+    let audit = wikipedia::parse_wiki_spike_audit_json(audit_json, "NVDA", "Nvidia", now_ts).unwrap();
+    assert!(
+        !audit.is_obituary_or_bio,
+        "'surpassing' and 'studied' must not trigger obituary flag"
+    );
+
+    let set_index_json = r#"{
+      "query": {
+        "pages": [{
+          "title": "Apex",
+          "categories": [
+            {"title": "Category:Set index articles"},
+            {"title": "Category:Disambiguation pages"}
+          ],
+          "revisions": []
+        }]
+      }
+    }"#;
+    let set_audit =
+        wikipedia::parse_wiki_spike_audit_json(set_index_json, "APX", "Apex", now_ts).unwrap();
+    assert!(
+        set_audit.is_non_company_page,
+        "Category:Set index articles must not clear is_non_company_page"
+    );
+
+    let aw = r#"{"results": [{"rank": "1", "ticker": "NVDA", "mentions": "120"}]}"#;
+    let rows = apewisdom::parse_apewisdom_json(aw, "2026-12-09", now_ts).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].rank, Some(1));
+}
+
+#[test]
+fn audit_rss_pre_dedup_limit_utc_date_and_cftc_and_fred_guards() {
+    let rss = r#"<?xml version="1.0"?><rss><channel>
+      <item><title>Fed holds rates steady - Reuters</title><link>https://news.google.com/a?utm_source=1</link><pubDate>Thu, 03 Dec 2026 16:00:00 UTC</pubDate></item>
+      <item><title>Fed holds rates steady - Yahoo</title><link>https://news.google.com/b?utm_source=2</link><pubDate>Thu, 03 Dec 2026 16:05:00 UTC</pubDate></item>
+      <item><title>Treasury yields surge on payrolls surprise</title><link>https://example.com/c</link><pubDate>Thu, 03 Dec 2026 17:00:00 UTC</pubDate></item>
+    </channel></rss>"#;
+    let items = social::parse_rss_feed_filtered(rss, "MACRO", "google_news", "gnews", None, 2);
+    assert_eq!(
+        items.len(),
+        2,
+        "UTC timestamps must parse and syndicated duplicates must not starve distinct items: {items:?}"
+    );
+    assert!(items
+        .iter()
+        .any(|i| i.title_or_text.contains("Treasury yields")));
+
+    // CFTC: malformed date and negative positions must be rejected.
+    let cftc_json = r#"[
+      {"report_date_as_yyyy_mm_dd": "12/01/2026", "open_interest_all": "1000", "noncomm_positions_long_all": "500", "noncomm_positions_short_all": "200"},
+      {"report_date_as_yyyy_mm_dd": "2026-12-01", "open_interest_all": "1000", "noncomm_positions_long_all": "-50", "noncomm_positions_short_all": "200"}
+    ]"#;
+    let cot = cftc::parse_cftc_cot_json(cftc_json).unwrap();
+    assert!(
+        cot.is_empty(),
+        "malformed CFTC date and negative positions must be dropped: {cot:?}"
+    );
+
+    // FRED release dates error JSON must return Err, not Ok(vec![]).
+    let fred_err = r#"{"error_code": 400, "error_message": "Bad Request"}"#;
+    assert!(
+        fred::parse_fred_release_dates_json(fred_err).is_err(),
+        "FRED error JSON missing release_dates must fail"
+    );
+}
