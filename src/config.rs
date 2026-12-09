@@ -42,6 +42,14 @@ pub struct AppConfig {
     pub has_custom_wiki_ua: bool,
     pub finnhub_api_key: Option<String>,
     pub fred_api_key: Option<String>,
+    #[doc(hidden)]
+    pub url_rewrites: Vec<(String, String)>,
+    #[doc(hidden)]
+    pub crowd_timeout_ms: Option<u64>,
+    #[doc(hidden)]
+    pub core_timeout_ms: Option<u64>,
+    #[doc(hidden)]
+    pub retry_max_attempts: Option<u32>,
 }
 
 impl Default for AppConfig {
@@ -55,6 +63,10 @@ impl Default for AppConfig {
             has_custom_wiki_ua: false,
             finnhub_api_key: None,
             fred_api_key: None,
+            url_rewrites: Vec::new(),
+            crowd_timeout_ms: None,
+            core_timeout_ms: None,
+            retry_max_attempts: None,
         }
     }
 }
@@ -94,6 +106,10 @@ impl AppConfig {
             has_custom_wiki_ua,
             finnhub_api_key: non_empty_env("FINNHUB_API_KEY"),
             fred_api_key: non_empty_env("FRED_API_KEY"),
+            url_rewrites: Vec::new(),
+            crowd_timeout_ms: None,
+            core_timeout_ms: None,
+            retry_max_attempts: None,
         }
     }
 

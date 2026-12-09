@@ -181,6 +181,7 @@ fn run_hot_path_benchmarks() {
             rows: &xbrl_rows,
             issuer: IssuerClass::GeneralCorporate,
             cik: Some("0000123456"),
+            ..Default::default()
         });
         std::hint::black_box(res);
     });

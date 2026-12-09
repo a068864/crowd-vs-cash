@@ -24,17 +24,20 @@ use crate::sources::{
     canonicalize_news_url, clean_snippet, is_duplicate_headline, normalize_headline_tokens,
 };
 use crate::stats::{
-    CompactTable, DiffSeverity, EarningsStats, FinraShortStats, InsiderStats, IssuerClass,
-    LinkedMarketStats, MarketQuoteStats, MetricMove, MetricMoveKind, MetricStatus, MetricValue,
-    PeriodBasis, PredictionMarketsStats, RecentFilingsStats, RetailChatterStats,
-    SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus, ValuationStats,
-    WikiStats,
+    AccrualBand, AnalystCrowding, BeneishZone, CompactTable, DataReadiness, DiffSeverity,
+    DilutionBand, EarningsStats, ExpectationsStance, FedDominantOutcome, FinraShortStats,
+    InsiderRegime, InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats, MetricMove,
+    MetricMoveKind, MetricStatus, MetricUnit, MetricValue, PercentileBand, PeriodBasis,
+    PredictionMarketsStats, RecentFilingsStats, RetailChatterStats, SecFundamentalsStats,
+    SignalTone, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus, ValuationStats, WikiStats,
+    describe_flag,
 };
 const MISSING: &str = "—";
 const UNKNOWN_DATE: &str = "unknown-date";
 
 mod diff;
 mod dossier;
+mod headlines;
 mod link;
 mod macro_regime;
 mod markets;
@@ -56,7 +59,10 @@ pub(crate) use link::{
 };
 pub(crate) use macro_regime::render_macro_with_options;
 pub(crate) use markets::render_markets;
-pub use publisher::{FormattedHeadline, HeadlineInput, format_headlines, format_headlines_from};
+pub use publisher::{
+    FormattedHeadline, HeadlineInput, format_headlines, format_headlines_from,
+    render_watchlist_briefing_html, render_watchlist_briefing_markdown,
+};
 pub(crate) use scan::render_scan;
 pub(crate) use sync::{render_status, render_sync};
 
@@ -188,26 +194,24 @@ fn append_table_row(
 
 fn append_data_status(
     out: &mut String,
-    statuses: &[MetricStatus],
+    readiness: DataReadiness,
+    counts: (usize, usize, usize),
     errors: &[SourceErrorRecord],
     identity_unresolved: bool,
     theme: &Theme,
 ) {
-    let count = |want: MetricStatus| statuses.iter().filter(|s| **s == want).count();
+    let (missing_count, thin_count, suspect_count) = counts;
     let mut parts: Vec<String> = Vec::new();
-    let unavailable = count(MetricStatus::Missing);
-    let limited = count(MetricStatus::Thin);
-    let suspect = count(MetricStatus::Suspect);
-    if unavailable > 0 {
-        parts.push(format!("{unavailable} unavailable"));
+    if missing_count > 0 {
+        parts.push(format!("{missing_count} unavailable"));
     }
-    if limited > 0 {
-        parts.push(format!("{limited} limited"));
+    if thin_count > 0 {
+        parts.push(format!("{thin_count} limited"));
     }
-    if suspect > 0 {
-        parts.push(format!("{suspect} check source"));
+    if suspect_count > 0 {
+        parts.push(format!("{suspect_count} check source"));
     }
-    if parts.is_empty() && errors.is_empty() {
+    if readiness == DataReadiness::Ready && parts.is_empty() && errors.is_empty() {
         let _ = writeln!(
             out,
             "{}",
@@ -392,64 +396,65 @@ fn append_wrapped_text(
     }
 }
 
-fn tone_missing_or_zero(value: Option<f64>) -> Tone {
-    match value {
-        None => Tone::Muted,
-        Some(0.0) => Tone::Muted,
-        Some(v) if v < 0.0 => Tone::Warning,
-        Some(_) => Tone::Plain,
+fn tone_from_signal(signal: SignalTone) -> Tone {
+    match signal {
+        SignalTone::Positive => Tone::Positive,
+        SignalTone::Warning => Tone::Warning,
+        SignalTone::Danger => Tone::Danger,
+        SignalTone::Muted => Tone::Muted,
+        SignalTone::Plain => Tone::Plain,
+        SignalTone::Symbol => Tone::Symbol,
     }
 }
 
-fn tone_signed_change(value: Option<f64>) -> Tone {
-    match value {
+fn tone_from_valuation_band(band: Option<PercentileBand>) -> Tone {
+    match band {
         None => Tone::Muted,
-        Some(v) if v > 0.0 => Tone::Positive,
-        Some(v) if v < 0.0 => Tone::Danger,
-        Some(_) => Tone::Muted,
+        Some(PercentileBand::BottomDecile | PercentileBand::BottomQuintile) => Tone::Positive,
+        Some(PercentileBand::TopQuintile | PercentileBand::TopDecile) => Tone::Danger,
+        Some(PercentileBand::Neutral) => Tone::Muted,
     }
 }
 
-fn tone_valuation_pctl(pctl: Option<f64>) -> Tone {
-    match pctl {
+fn tone_from_attention_band(band: Option<PercentileBand>) -> Tone {
+    match band {
         None => Tone::Muted,
-        Some(p) if p <= 20.0 => Tone::Positive,
-        Some(p) if p >= 80.0 => Tone::Danger,
-        Some(_) => Tone::Muted,
+        Some(PercentileBand::TopDecile) => Tone::Warning,
+        Some(PercentileBand::Neutral) => Tone::Muted,
+        Some(
+            PercentileBand::BottomDecile
+            | PercentileBand::BottomQuintile
+            | PercentileBand::TopQuintile,
+        ) => Tone::Plain,
     }
 }
 
-fn tone_attention_pctl(pctl: Option<f64>) -> Tone {
-    match pctl {
+fn tone_from_short_band(band: Option<PercentileBand>) -> Tone {
+    match band {
         None => Tone::Muted,
-        Some(p) if p >= 90.0 => Tone::Warning,
-        Some(p) if (20.0..=80.0).contains(&p) => Tone::Muted,
-        Some(_) => Tone::Plain,
+        Some(PercentileBand::TopDecile) => Tone::Danger,
+        Some(PercentileBand::BottomDecile) => Tone::Positive,
+        Some(PercentileBand::Neutral) => Tone::Muted,
+        Some(PercentileBand::BottomQuintile | PercentileBand::TopQuintile) => Tone::Plain,
     }
 }
 
-fn tone_short_pctl(pctl: Option<f64>) -> Tone {
-    match pctl {
+fn tone_from_macro_band(band: Option<PercentileBand>) -> Tone {
+    match band {
         None => Tone::Muted,
-        Some(p) if p >= 90.0 => Tone::Danger,
-        Some(p) if p <= 10.0 => Tone::Positive,
-        Some(p) if (20.0..=80.0).contains(&p) => Tone::Muted,
-        Some(_) => Tone::Plain,
+        Some(PercentileBand::TopDecile) => Tone::Danger,
+        Some(PercentileBand::BottomDecile) => Tone::Warning,
+        Some(PercentileBand::Neutral) => Tone::Muted,
+        Some(PercentileBand::BottomQuintile | PercentileBand::TopQuintile) => Tone::Plain,
     }
 }
 
-fn tone_macro_pctl(pctl: Option<f64>) -> Tone {
-    match pctl {
-        None => Tone::Muted,
-        Some(p) if p >= 90.0 => Tone::Danger,
-        Some(p) if p <= 10.0 => Tone::Warning,
-        Some(p) if (20.0..=80.0).contains(&p) => Tone::Muted,
-        Some(_) => Tone::Plain,
-    }
-}
-
-fn tone_fed_prob(prob_pct: f64) -> Tone {
-    if prob_pct >= 50.0 {
+fn tone_from_fed_col(
+    dominant: FedDominantOutcome,
+    column: FedDominantOutcome,
+    prob_pct: f64,
+) -> Tone {
+    if dominant == column {
         Tone::Symbol
     } else if prob_pct == 0.0 {
         Tone::Muted
@@ -459,58 +464,23 @@ fn tone_fed_prob(prob_pct: f64) -> Tone {
 }
 
 fn tone_flag(flag: &str) -> Tone {
-    match flag {
-        "insider_cluster_buying"
-        | "finra_short_bottom_decile"
-        | "valuation_pe_bottom_quintile_5y"
-        | "valuation_pb_bottom_quintile_5y"
-        | "valuation_ev_ebitda_bottom_quintile_5y"
-        | "valuation_bottom_quintile_5y"
-        | "valuation_dislocation_positive_revisions"
-        | "analyst_crowded_sell_or_hold"
-        | "compounding_moat" => Tone::Positive,
-        "insider_heavy_selling"
-        | "finra_short_top_decile"
-        | "valuation_pe_top_quintile_5y"
-        | "valuation_pb_top_quintile_5y"
-        | "valuation_ev_ebitda_top_quintile_5y"
-        | "valuation_top_quintile_5y"
-        | "valuation_rich_falling_estimates"
-        | "sloan_accruals_high"
-        | "beneish_m_manipulation_window"
-        | "high_sbc_burn"
-        | "shrine_dilution" => Tone::Danger,
-        "insider_exercise_financed_selling"
-        | "wiki_attention_spike"
-        | "analyst_crowded_buy"
-        | "news_volume_spike"
-        | "news_narrative_spike_no_catalyst"
-        | "retail_chatter_spike"
-        | "odds_sharp_move"
-        | "valuation_cheap_falling_estimates"
-        | "sloan_accruals_elevated"
-        | "beneish_m_grey_zone"
-        | "piotroski_weak"
-        | "ar_outpacing_revenue"
-        | "inventory_outpacing_revenue" => Tone::Warning,
-        _ => Tone::Plain,
-    }
+    tone_from_signal(describe_flag(flag).tone)
 }
 
-fn style_signed_change(value: Option<f64>, text: &str, theme: &Theme) -> String {
-    theme.paint(tone_signed_change(value), text)
+fn style_signal(signal: Option<SignalTone>, text: &str, theme: &Theme) -> String {
+    theme.paint(signal.map_or(Tone::Muted, tone_from_signal), text)
 }
 
-fn style_valuation_pctl(pctl: Option<f64>, text: &str, theme: &Theme) -> String {
-    theme.paint(tone_valuation_pctl(pctl), text)
+fn style_valuation_band(band: Option<PercentileBand>, text: &str, theme: &Theme) -> String {
+    theme.paint(tone_from_valuation_band(band), text)
 }
 
-fn style_attention_pctl(pctl: Option<f64>, text: &str, theme: &Theme) -> String {
-    theme.paint(tone_attention_pctl(pctl), text)
+fn style_attention_band(band: Option<PercentileBand>, text: &str, theme: &Theme) -> String {
+    theme.paint(tone_from_attention_band(band), text)
 }
 
-fn style_short_pctl(pctl: Option<f64>, text: &str, theme: &Theme) -> String {
-    theme.paint(tone_short_pctl(pctl), text)
+fn style_short_band(band: Option<PercentileBand>, text: &str, theme: &Theme) -> String {
+    theme.paint(tone_from_short_band(band), text)
 }
 
 fn style_flag(flag: &str, label: &str, theme: &Theme) -> String {
@@ -533,56 +503,11 @@ fn human_reason(reason: &str) -> String {
 }
 
 pub(crate) fn human_flag(flag: &str) -> String {
-    match flag {
-        "wiki_attention_spike" => "Wikipedia attention spike".to_string(),
-        "finra_short_top_decile" => "Short-volume share in top 10% of 90-day history".to_string(),
-        "finra_short_bottom_decile" => {
-            "Short-volume share in bottom 10% of 90-day history".to_string()
-        }
-        "insider_cluster_buying" => "Multiple insiders made discretionary buys".to_string(),
-        "insider_heavy_selling" => "Heavy discretionary insider selling".to_string(),
-        "odds_sharp_move" => "Sharp prediction-market odds move".to_string(),
-        "analyst_crowded_buy" => "Crowded analyst buy consensus".to_string(),
-        "analyst_crowded_sell_or_hold" => "Crowded analyst sell/hold consensus".to_string(),
-        "news_volume_spike" => "News volume spike".to_string(),
-        "news_narrative_spike_no_catalyst" => "News spike without a clear catalyst".to_string(),
-        "retail_chatter_spike" => "Retail chatter spike".to_string(),
-        "valuation_pe_bottom_quintile_5y" => "P/E in bottom 20% of 5-year history".to_string(),
-        "valuation_pb_bottom_quintile_5y" => {
-            "Price/book in bottom 20% of 5-year history".to_string()
-        }
-        "valuation_ev_ebitda_bottom_quintile_5y" => {
-            "EV/EBITDA in bottom 20% of 5-year history".to_string()
-        }
-        "valuation_pe_top_quintile_5y" => "P/E in top 20% of 5-year history".to_string(),
-        "valuation_pb_top_quintile_5y" => "Price/book in top 20% of 5-year history".to_string(),
-        "valuation_ev_ebitda_top_quintile_5y" => {
-            "EV/EBITDA in top 20% of 5-year history".to_string()
-        }
-        "valuation_bottom_quintile_5y" => "Valuation in bottom 20% of 5-year history".to_string(),
-        "valuation_top_quintile_5y" => "Valuation in top 20% of 5-year history".to_string(),
-        "valuation_dislocation_positive_revisions" => {
-            "Low valuation with positive revisions".to_string()
-        }
-        "valuation_cheap_falling_estimates" => "Low valuation with falling estimates".to_string(),
-        "valuation_rich_falling_estimates" => "High valuation with falling estimates".to_string(),
-        "sloan_accruals_high" => {
-            "Sloan accruals high (earnings run ahead of cash flow)".to_string()
-        }
-        "sloan_accruals_elevated" => "Sloan accruals elevated".to_string(),
-        "beneish_m_manipulation_window" => "Beneish M-score in manipulation window".to_string(),
-        "beneish_m_grey_zone" => "Beneish M-score in grey zone".to_string(),
-        "piotroski_weak" => "Weak Piotroski F-score".to_string(),
-        "high_sbc_burn" => "High stock-based compensation burn".to_string(),
-        "shrine_dilution" => "Chronic share dilution (5y CAGR at least 5%)".to_string(),
-        "ar_outpacing_revenue" => "Receivables outpacing revenue".to_string(),
-        "inventory_outpacing_revenue" => "Inventory outpacing revenue".to_string(),
-        "compounding_moat" => "Compounding moat (5y ROIC at least 15%)".to_string(),
-        "insider_exercise_financed_selling" => "Sells financed by option exercises".to_string(),
-        "bullish" => "Bullish".to_string(),
-        "bearish" => "Bearish".to_string(),
-        "macro" => "Macro".to_string(),
-        other => other.replace('_', " "),
+    let desc = describe_flag(flag);
+    if desc.code == "unknown" {
+        flag.replace('_', " ")
+    } else {
+        desc.label.to_string()
     }
 }
 
@@ -964,16 +889,18 @@ mod tests {
         dossier.attention.wikipedia.reason = Some("wrong wikipedia slug".into());
         dossier.insiders.status = MetricStatus::Suspect;
         dossier.insiders.reason = Some("post-IPO lockup window".into());
+        dossier.data_completeness.suspect_count = 2;
+        dossier.data_completeness.readiness = DataReadiness::Partial;
 
         let rendered = render_dossier(&dossier, false, &Theme::plain());
         assert!(rendered.contains("Crowd attention     Suspect — Wrong wikipedia slug"));
         assert!(rendered.contains("Cash / insiders     Suspect — Post-IPO lockup window"));
         assert!(!rendered.contains("Wikipedia 7d / 90d median: 4.20x"));
         assert!(!rendered.contains("discretionary buyers"));
-        // Top-line status derives from section badges; KEY SIGNALS matches the badge.
         assert!(rendered.contains("Data status: PARTIAL — "));
         assert!(rendered.contains("2 check source"));
         dossier.market_context.valuation.status = MetricStatus::Thin;
+        dossier.data_completeness.thin_count = 1;
         let rendered = render_dossier(&dossier, false, &Theme::plain());
         assert!(rendered.contains("Valuation           Limited — P/E missing"));
         assert!(rendered.contains("VALUATION [LIMITED HISTORY]"));
@@ -995,6 +922,7 @@ mod tests {
         let svc = crate::service::CvcService::from_parts(cfg, db, clients);
         let mut dossier = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
         dossier.attention.wikipedia.status = MetricStatus::Suspect;
+        dossier.attention.wikipedia.is_possible_redirect = true;
         dossier.attention.wikipedia.reason = Some(
             "possible redirect or wrong article for slug 'Nebius Group N.V.'; re-link the article with `cvc watch add <SYMBOL> --wiki-slug <SLUG>`".into(),
         );

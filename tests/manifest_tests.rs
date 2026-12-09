@@ -62,14 +62,26 @@ fn manifest_identity_parity() {
 
 #[test]
 fn mcp_server_config_parity() {
+    let dot_mcp = read_json(".mcp.json");
     let mcp = read_json("mcp.json");
     let gemini = read_json("gemini-extension.json");
-    let a = &mcp["mcpServers"]["crowd-vs-cash"];
-    let b = &gemini["mcpServers"]["crowd-vs-cash"];
-    assert_eq!(a["type"].as_str(), Some("stdio"));
-    for field in ["command", "args", "env"] {
-        assert_eq!(a[field], b[field], "mcp server {field}");
+    let ref_cfg = &dot_mcp["mcpServers"]["crowd-vs-cash"];
+    assert_eq!(ref_cfg["command"].as_str(), Some("cvc"));
+    assert_eq!(ref_cfg["args"][0].as_str(), Some("mcp"));
+    assert_eq!(
+        mcp["mcpServers"]["crowd-vs-cash"]["type"].as_str(),
+        Some("stdio")
+    );
+
+    for (label, cfg) in [
+        ("mcp.json", &mcp["mcpServers"]["crowd-vs-cash"]),
+        (
+            "gemini-extension.json",
+            &gemini["mcpServers"]["crowd-vs-cash"],
+        ),
+    ] {
+        for field in ["command", "args", "env"] {
+            assert_eq!(cfg[field], ref_cfg[field], "{label} mcp server {field}");
+        }
     }
-    assert_eq!(a["command"].as_str(), Some("cvc"));
-    assert_eq!(a["args"][0].as_str(), Some("mcp"));
 }

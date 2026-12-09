@@ -7,7 +7,10 @@ use crate::db::repo::{
     AnalystRecommendationRecord, EarningsRecord, MarketQuoteRecord, SecXbrlQuarterRecord,
 };
 
-use super::{ANALYST_MIN_COUNT, CompactTable, MetricStatus, round2, round4};
+use super::{
+    ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, ANALYST_MIN_COUNT, AnalystCrowding,
+    CompactTable, MetricStatus, round2, round4,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(description = "Latest cached market price quote.")]
@@ -91,6 +94,9 @@ pub struct AnalystRatingStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Number of monthly consensus snapshots stored.")]
     pub history_months: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Sell-side analyst consensus crowding classification.")]
+    pub crowding: AnalystCrowding,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -177,6 +183,11 @@ pub struct SecFundamentalsStats {
         description = "Compact table of up to 4 recent quarterly periods plus latest annual 10-K/20-F period."
     )]
     pub recent_periods: Option<CompactTable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Human-readable reporting period basis of the latest SEC fundamentals row."
+    )]
+    pub latest_period_basis_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -280,6 +291,7 @@ pub fn compute_analyst_rating_stats(rows: &[AnalystRecommendationRecord]) -> Ana
             sell_pct: None,
             buy_pct_delta_1m_pp: None,
             history_months: None,
+            crowding: AnalystCrowding::Unrated,
         };
     };
 
@@ -299,6 +311,7 @@ pub fn compute_analyst_rating_stats(rows: &[AnalystRecommendationRecord]) -> Ana
             sell_pct: None,
             buy_pct_delta_1m_pp: None,
             history_months: Some(rows.len()),
+            crowding: AnalystCrowding::Unrated,
         };
     }
 
@@ -332,6 +345,16 @@ pub fn compute_analyst_rating_stats(rows: &[AnalystRecommendationRecord]) -> Ana
         (MetricStatus::Ok, None)
     };
 
+    let buy_pct_rounded = round2(buy_pct);
+    let crowding = if status != MetricStatus::Ok {
+        AnalystCrowding::Unrated
+    } else if buy_pct_rounded >= ANALYST_CROWDED_BUY_PCT {
+        AnalystCrowding::CrowdedBuy
+    } else if buy_pct_rounded <= ANALYST_CROWDED_SELL_HOLD_PCT {
+        AnalystCrowding::CrowdedSellHold
+    } else {
+        AnalystCrowding::Neutral
+    };
     AnalystRatingStats {
         status,
         reason,
@@ -342,10 +365,11 @@ pub fn compute_analyst_rating_stats(rows: &[AnalystRecommendationRecord]) -> Ana
         sell: Some(latest.sell),
         strong_sell: Some(latest.strong_sell),
         total_analysts: Some(total),
-        buy_pct: Some(round2(buy_pct)),
+        buy_pct: Some(buy_pct_rounded),
         sell_pct: Some(round2(sell_pct)),
         buy_pct_delta_1m_pp,
         history_months: Some(rows.len()),
+        crowding,
     }
 }
 
@@ -505,6 +529,7 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
             latest_quarterly_eps_diluted_usd: None,
             yoy_revenue_growth_pct: None,
             recent_periods: None,
+            latest_period_basis_label: None,
         };
     }
 
@@ -576,6 +601,10 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
         ))
     };
 
+    let latest_period_basis_label = latest_q
+        .map(|q| format!("{} (single quarter)", q.fiscal_period))
+        .or_else(|| annual.first().map(|_| "FY (annual)".to_string()));
+
     SecFundamentalsStats {
         status: MetricStatus::Ok,
         reason: None,
@@ -584,5 +613,6 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
         latest_quarterly_eps_diluted_usd,
         yoy_revenue_growth_pct,
         recent_periods,
+        latest_period_basis_label,
     }
 }

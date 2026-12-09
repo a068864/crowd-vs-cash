@@ -51,7 +51,7 @@ Positioning (6):
 * `insider_exercise_financed_selling` — exercise-financed sells are >=50% of discretionary sell dollars across >=2 transactions.
 * `odds_sharp_move` — absolute 7d probability delta >=10pp on a linked prediction market.
 
-Forensic fundamentals (10):
+Forensic fundamentals (13):
 * `sloan_accruals_high` — Sloan accrual ratio >=0.10.
 * `sloan_accruals_elevated` — Sloan accrual ratio >=0.05 and <0.10.
 * `beneish_m_manipulation_window` — Beneish M-Score > -1.49.
@@ -62,6 +62,9 @@ Forensic fundamentals (10):
 * `ar_outpacing_revenue` — receivables growth minus revenue growth >=10pp.
 * `inventory_outpacing_revenue` — inventory growth minus revenue growth >=10pp.
 * `compounding_moat` — ROIC 5y median >=15%.
+* `buyback_mirage` — gross TTM share repurchases >0 while diluted share count failed to shrink YoY (or SBC >=75% of gross buybacks).
+* `uncovered_payout` — common dividends paid exceed SBC-adjusted FCF (or FFO proxy for REITs; inapplicable to banks).
+* `refinancing_cliff` — trailing interest coverage >=2.5x drops below 1.75x (or incremental interest >25% of FCF) when repricing near-term debt to benchmark Treasury + OAS; inapplicable to banks.
 
 Consensus & Valuation (11):
 * `analyst_crowded_buy` — buy_pct >=85% (>=5 analysts).

@@ -527,16 +527,17 @@ fn kalshi_market_to_candidate(m: KalshiMarket, fallback_title: &str) -> Predicti
     .map(crate::stats::round4);
     let previous_prob = extract_kalshi_previous_prob(&m);
     let end_date = m.close_time.clone().or_else(|| m.expiration_time.clone());
-    let signals = MarketSignals {
-        implied_probability: prob,
-        bid_ask_spread: spread,
-        price_change_24h: last_prob
+    let volume_usd = extract_kalshi_volume(&m).map(crate::stats::round2);
+    let signals = MarketSignals::from_raw(
+        prob,
+        spread,
+        last_prob
             .zip(previous_prob)
             .map(|(last, previous)| last - previous),
-        volume_24h: extract_kalshi_volume_24h(&m),
-        days_to_close: days_to_close(end_date.as_deref()),
-    };
-    let volume_usd = extract_kalshi_volume(&m).map(crate::stats::round2);
+        extract_kalshi_volume_24h(&m),
+        days_to_close(end_date.as_deref()),
+        volume_usd,
+    );
     let url = kalshi_market_url(
         m.event_ticker
             .as_deref()

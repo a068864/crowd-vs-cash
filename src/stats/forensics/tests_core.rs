@@ -1,0 +1,450 @@
+use crate::db::repo::SecXbrlQuarterRecord;
+
+use super::super::issuers::{IssuerClass, MetricValue, PeriodBasis};
+use super::accruals::{compute_dilution, compute_sbc_fcf};
+use super::compute_forensics;
+use super::types::{
+    ForensicsInput, ForensicsStats, PiotroskiComponents, PiotroskiProfile, SbcFcfProfile,
+};
+
+fn rec(period_end: &str, fp: &str) -> SecXbrlQuarterRecord {
+    SecXbrlQuarterRecord {
+        symbol: "TEST".into(),
+        period_end: period_end.into(),
+        fiscal_period: fp.into(),
+        form: "10-K".into(),
+        updated_at: 0,
+        ..Default::default()
+    }
+}
+
+fn set(r: &mut SecXbrlQuarterRecord, f: impl FnOnce(&mut SecXbrlQuarterRecord)) {
+    f(r);
+}
+
+pub(super) fn three_year_gc_rows() -> Vec<SecXbrlQuarterRecord> {
+    let mut rows = Vec::new();
+    // Three FYs: stable SBC, mild accruals
+    for (i, (pe, ni, ocf, ta, rev)) in [
+        ("2021-12-31", 100.0, 120.0, 1000.0, 500.0),
+        ("2022-12-31", 150.0, 170.0, 1200.0, 600.0),
+        ("2023-12-31", 200.0, 230.0, 1500.0, 700.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = rec(pe, "FY");
+        set(&mut r, |r| {
+            r.net_income_usd = Some(ni);
+            r.ocf_usd = Some(ocf);
+            r.total_assets_usd = Some(ta);
+            r.revenue_usd = Some(rev);
+            r.operating_income_usd = Some(ni * 1.2);
+            r.equity_usd = Some(ta * 0.6);
+            r.total_debt_usd = Some(ta * 0.2);
+            r.cash_st_inv_usd = Some(100.0);
+            r.diluted_shares = Some(100.0 + 5.0 * i as f64);
+            r.sbc_usd = Some(30.0);
+            r.capex_usd = Some(60.0);
+            r.current_assets_usd = Some(ta * 0.4);
+            r.current_liabilities_usd = Some(ta * 0.3);
+            r.cogs_usd = Some(rev * 0.5);
+            r.sga_usd = Some(rev * 0.2);
+            r.ppe_net_usd = Some(ta * 0.4);
+            r.accounts_receivable_usd = Some(rev * 0.15);
+            r.inventory_usd = Some(rev * 0.1);
+            r.total_liabilities_usd = Some(ta * 0.45);
+            r.da_usd = Some(80.0);
+        });
+        rows.push(r);
+    }
+    // Ensure YoY improvements across the Piotroski signals (except no_dilution).
+    let last = rows.last_mut().unwrap();
+    last.total_assets_usd = Some(1300.0);
+    last.total_debt_usd = Some(234.0);
+    last.total_liabilities_usd = Some(546.0);
+    last.current_liabilities_usd = Some(364.0);
+    last.cogs_usd = Some(336.0);
+    rows
+}
+
+#[test]
+fn gc_issuer_computes_all_core_metrics() {
+    let rows = three_year_gc_rows();
+    let stats = compute_forensics(ForensicsInput {
+        rows: &rows,
+        issuer: IssuerClass::GeneralCorporate,
+        cik: Some("0000320193"),
+        ..Default::default()
+    });
+    assert!(stats.sbc_fcf.is_computed());
+    assert!(stats.dilution.is_computed());
+    assert!(stats.sloan_accruals.is_computed());
+    assert!(stats.piotroski.is_computed());
+    assert!(stats.beneish.is_computed());
+    assert!(stats.working_capital_divergence.is_computed());
+    assert!(stats.roic.is_computed());
+    let sloan = stats.sloan_accruals.as_value().unwrap();
+    // (200 - 230) / ((1300 + 1200)/2)
+    assert!((sloan.ratio - (-30.0 / 1250.0)).abs() < 1e-4);
+    let pio = stats.piotroski.as_value().unwrap();
+    assert_eq!(pio.score, 8); // all 9 improving except no_dilution (shares grew 105->110)
+    let ben = stats.beneish.as_value().unwrap();
+    assert!(ben.m_score.is_some());
+    assert!(ben.missing_components.is_empty());
+}
+
+#[test]
+fn bank_issuer_gets_not_applicable_not_zero() {
+    let rows = three_year_gc_rows();
+    let stats = compute_forensics(ForensicsInput {
+        rows: &rows,
+        issuer: IssuerClass::BankOrInsurer,
+        cik: None,
+        ..Default::default()
+    });
+    assert!(matches!(stats.sbc_fcf, MetricValue::NotApplicable { .. }));
+    assert!(matches!(
+        stats.sloan_accruals,
+        MetricValue::NotApplicable { .. }
+    ));
+    assert!(matches!(stats.piotroski, MetricValue::NotApplicable { .. }));
+    assert!(matches!(stats.beneish, MetricValue::NotApplicable { .. }));
+    assert!(matches!(stats.roic, MetricValue::NotApplicable { .. }));
+    assert!(matches!(
+        stats.refinancing_cliff,
+        MetricValue::NotApplicable { .. }
+    ));
+    assert!(stats.dilution.is_computed()); // share counts valid for banks
+}
+
+#[test]
+fn reit_issuer_gets_not_applicable_fcf() {
+    let rows = three_year_gc_rows();
+    let stats = compute_forensics(ForensicsInput {
+        rows: &rows,
+        issuer: IssuerClass::Reit,
+        cik: None,
+        ..Default::default()
+    });
+    assert!(matches!(stats.sbc_fcf, MetricValue::NotApplicable { .. }));
+}
+
+#[test]
+fn missing_tags_yield_unavailable_listing_inputs() {
+    let _rows = three_year_gc_rows();
+    let mut minimal = rec("2023-12-31", "FY");
+    minimal.net_income_usd = Some(10.0);
+    let rows = vec![minimal];
+    let stats = compute_forensics(ForensicsInput {
+        rows: &rows,
+        issuer: IssuerClass::GeneralCorporate,
+        cik: None,
+        ..Default::default()
+    });
+    match stats.sloan_accruals {
+        MetricValue::Unavailable { missing_inputs } => {
+            assert_eq!(missing_inputs, vec!["us-gaap:Assets".to_string()]);
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+}
+
+#[test]
+fn negative_fcf_is_computed_not_dropped() {
+    let mut r = rec("2023-12-31", "FY");
+    r.ocf_usd = Some(-50.0);
+    r.capex_usd = Some(20.0);
+    r.revenue_usd = Some(100.0);
+    r.sbc_usd = Some(10.0);
+    let stats = compute_sbc_fcf(&[&r], &[], IssuerClass::GeneralCorporate, None);
+    let v = stats.as_value().unwrap();
+    assert_eq!(v.fcf_ttm_usd, -70.0);
+    assert_eq!(v.sbc_adjusted_fcf_ttm_usd, -80.0);
+}
+
+#[test]
+fn split_jump_restricts_cagr_window() {
+    let mut rows: Vec<SecXbrlQuarterRecord> = Vec::new();
+    for (pe, sh) in [
+        ("2020-12-31", 1000.0),
+        ("2021-12-31", 2000.0), // 2:1 split
+        ("2022-12-31", 2020.0),
+        ("2023-12-31", 2030.0),
+        ("2024-12-31", 2040.0),
+        ("2025-12-31", 2050.0),
+    ] {
+        let mut r = rec(pe, "FY");
+        r.diluted_shares = Some(sh);
+        rows.push(r);
+    }
+    let stats = compute_dilution(&rows.iter().collect::<Vec<_>>(), None);
+    let v = stats.as_value().unwrap();
+    assert!(v.split_adjusted);
+    assert!(v.net_share_change_5y_pct.is_none());
+    assert!(v.net_cost_per_share_retired_usd.is_none());
+    let ratio: f64 = 2050.0 / 2020.0;
+    let c3 = v.diluted_share_cagr_3y_pct.unwrap();
+    assert!((c3 - (ratio.powf(1.0 / 3.0) - 1.0) * 100.0).abs() < 1e-2);
+}
+
+#[test]
+fn sbc_fcf_annual_fallback_rejects_zero_ocf_and_quarterly_keeps_edgar_url() {
+    let mut zero_ocf = rec("2025-12-31", "FY");
+    zero_ocf.ocf_usd = Some(0.0);
+    zero_ocf.capex_usd = Some(10.0);
+    zero_ocf.sbc_usd = Some(5.0);
+    zero_ocf.revenue_usd = Some(100.0);
+    assert!(matches!(
+        compute_sbc_fcf(
+            &[&zero_ocf],
+            &[],
+            IssuerClass::GeneralCorporate,
+            Some("0000320193")
+        ),
+        MetricValue::Unavailable { .. }
+    ));
+
+    let prov_json = r#"{"ocf":{"accession_no":"0000320193-25-000001","form":"10-Q","filed":"2025-11-01","concept":"us-gaap:NetCashProvidedByUsedInOperatingActivities"}}"#;
+    let q_rows: Vec<SecXbrlQuarterRecord> =
+        ["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pe)| {
+                let mut r = rec(pe, &format!("Q{}", i + 1));
+                r.ocf_usd = Some(50.0);
+                r.capex_usd = Some(10.0);
+                r.sbc_usd = Some(15.0);
+                r.revenue_usd = Some(100.0);
+                r.fact_provenance_json = Some(prov_json.into());
+                r
+            })
+            .collect();
+    let fq: Vec<&SecXbrlQuarterRecord> = q_rows.iter().collect();
+    match compute_sbc_fcf(&[], &fq, IssuerClass::GeneralCorporate, Some("0000320193")) {
+        MetricValue::Computed {
+            provenance: Some(p),
+            ..
+        } => {
+            assert!(
+                p.edgar_url.contains("320193"),
+                "missing edgar_url: {:?}",
+                p.edgar_url
+            );
+        }
+        other => panic!("expected Computed with provenance, got {other:?}"),
+    }
+}
+
+#[test]
+fn sbc_pct_ocf_never_reports_negative_burn_on_cash_burning_ocf() {
+    let mut r = rec("2023-12-31", "FY");
+    set(&mut r, |r| {
+        r.ocf_usd = Some(-50.0);
+        r.capex_usd = Some(10.0);
+        r.sbc_usd = Some(30.0);
+        r.revenue_usd = Some(300.0);
+    });
+    let stats = compute_sbc_fcf(&[&r], &[], IssuerClass::GeneralCorporate, None);
+    let v = stats.as_value().unwrap();
+    assert_eq!(v.sbc_pct_ocf, None);
+    assert!(v.confidence_flags.contains(&"negative_ocf".to_string()));
+    assert!((v.sbc_pct_revenue - 10.0).abs() < 1e-9);
+    assert_eq!(v.fcf_ttm_usd, -60.0);
+    assert_eq!(v.sbc_adjusted_fcf_ttm_usd, -90.0);
+}
+
+#[test]
+fn high_sbc_burn_fires_when_sbc_materially_drives_a_cash_burn() {
+    use crate::stats::{EmpiricalFlagInputs, evaluate_empirical_flags};
+    let forensics = ForensicsStats {
+        issuer_class: IssuerClass::GeneralCorporate,
+        sbc_fcf: MetricValue::Computed {
+            value: SbcFcfProfile {
+                ocf_ttm_usd: -50.0,
+                capex_ttm_usd: 10.0,
+                sbc_ttm_usd: 30.0,
+                revenue_ttm_usd: 300.0,
+                fcf_ttm_usd: -60.0,
+                sbc_adjusted_fcf_ttm_usd: -90.0,
+                sbc_pct_ocf: None,
+                sbc_pct_revenue: 10.0,
+                confidence_flags: vec!["negative_ocf".to_string()],
+                period_basis: PeriodBasis::Ttm4Q,
+                fcf_negative: true,
+            },
+            provenance: None,
+        },
+        dilution: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+        sloan_accruals: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+        piotroski: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+        beneish: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+        working_capital_divergence: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+        roic: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+        refinancing_cliff: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+    };
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        forensics: Some(&forensics),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(
+        flags.contains(&"high_sbc_burn".to_string()),
+        "SBC at 60% of the burn magnitude must fire high_sbc_burn: {flags:?}"
+    );
+}
+
+#[test]
+fn sbc_fcf_period_basis_distinguishes_ttm_from_fy_fallback() {
+    let mut r = rec("2025-12-31", "FY");
+    set(&mut r, |r| {
+        r.ocf_usd = Some(200.0);
+        r.capex_usd = Some(50.0);
+        r.sbc_usd = Some(30.0);
+        r.revenue_usd = Some(400.0);
+    });
+    let fy_only = compute_sbc_fcf(&[&r], &[], IssuerClass::GeneralCorporate, None);
+    match &fy_only {
+        MetricValue::Computed { value, .. } => {
+            assert_eq!(value.period_basis, PeriodBasis::LatestFy);
+        }
+        other => panic!("expected FY fallback profile, got {other:?}"),
+    }
+
+    let q_rows: Vec<SecXbrlQuarterRecord> =
+        ["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pe)| {
+                let mut q = rec(pe, &format!("Q{}", i + 1));
+                set(&mut q, |q| {
+                    q.ocf_usd = Some(50.0);
+                    q.capex_usd = Some(10.0);
+                    q.sbc_usd = Some(15.0);
+                    q.revenue_usd = Some(100.0);
+                });
+                q
+            })
+            .collect();
+    let fq: Vec<&SecXbrlQuarterRecord> = q_rows.iter().collect();
+    let ttm = compute_sbc_fcf(&[], &fq, IssuerClass::GeneralCorporate, None);
+    match &ttm {
+        MetricValue::Computed { value, .. } => {
+            assert_eq!(value.period_basis, PeriodBasis::Ttm4Q);
+        }
+        other => panic!("expected TTM profile, got {other:?}"),
+    }
+}
+
+#[test]
+fn piotroski_weak_requires_completeness_or_a_hopeless_best_case() {
+    use crate::stats::{EmpiricalFlagInputs, evaluate_empirical_flags};
+    let mk = |score: i64, available: i64, components: PiotroskiComponents| ForensicsStats {
+        issuer_class: IssuerClass::GeneralCorporate,
+        piotroski: MetricValue::Computed {
+            value: PiotroskiProfile {
+                components,
+                score,
+                available_components: available,
+                latest_period_end: "2024-12-31".into(),
+                prior_period_end: "2023-12-31".into(),
+                is_weak: score <= 3 && (available == 9 || score + (9 - available) <= 3),
+            },
+            provenance: None,
+        },
+        dilution: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+        sbc_fcf: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+        sloan_accruals: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+        beneish: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+        working_capital_divergence: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+        roic: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+        refinancing_cliff: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
+    };
+    let flags_of = |stats: &ForensicsStats| {
+        evaluate_empirical_flags(&EmpiricalFlagInputs {
+            forensics: Some(stats),
+            ..EmpiricalFlagInputs::default()
+        })
+    };
+
+    let excusable = mk(
+        2,
+        2,
+        PiotroskiComponents {
+            roa_positive: Some(true),
+            cfo_positive: Some(true),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !flags_of(&excusable).contains(&"piotroski_weak".to_string()),
+        "2 of 9 computable components cannot prove weakness"
+    );
+
+    let complete_weak = mk(
+        1,
+        9,
+        PiotroskiComponents {
+            roa_positive: Some(true),
+            cfo_positive: Some(false),
+            roa_improving: Some(false),
+            accruals_quality: Some(false),
+            leverage_decreasing: Some(false),
+            liquidity_improving: Some(false),
+            margin_improving: Some(false),
+            turnover_improving: Some(false),
+            no_dilution: Some(false),
+        },
+    );
+    assert!(
+        flags_of(&complete_weak).contains(&"piotroski_weak".to_string()),
+        "1/9 complete must fire"
+    );
+
+    let hopeless = mk(
+        1,
+        7,
+        PiotroskiComponents {
+            roa_positive: Some(true),
+            cfo_positive: Some(false),
+            roa_improving: Some(false),
+            accruals_quality: Some(false),
+            leverage_decreasing: Some(false),
+            liquidity_improving: Some(false),
+            margin_improving: Some(false),
+            turnover_improving: None,
+            no_dilution: None,
+        },
+    );
+    assert!(
+        flags_of(&hopeless).contains(&"piotroski_weak".to_string()),
+        "best case 3/9 is still weak and must fire"
+    );
+}

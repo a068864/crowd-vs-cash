@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::service::TickerSnapshot;
 
+use super::MetricUnit;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DiffThresholds {
     pub valuation_relative_pct: f64,
@@ -55,6 +57,27 @@ pub struct MetricMove {
     pub delta: Option<f64>,
     /// Percentage movement relative to the absolute baseline for valuation metrics.
     pub relative_change_pct: Option<f64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Display unit for snapshot diff formatting (usd, pct, ratio, z_score, probability_pct, or raw)."
+    )]
+    pub unit: MetricUnit,
+}
+
+fn metric_unit_for(metric: &str) -> MetricUnit {
+    if metric.ends_with("_usd") {
+        MetricUnit::Usd
+    } else if metric.starts_with("prediction_probability:") {
+        MetricUnit::ProbabilityPct
+    } else if metric.ends_with("_pct") || metric == "net_cash_pct_mcap" {
+        MetricUnit::Pct
+    } else if metric.ends_with("_z_score") {
+        MetricUnit::ZScore
+    } else if matches!(metric, "pe_ttm" | "ev_ebitda") {
+        MetricUnit::Ratio
+    } else {
+        MetricUnit::Raw
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -312,6 +335,7 @@ fn push_relative_move(
             current_value: Some(current),
             delta: Some(delta),
             relative_change_pct: Some(relative_change_pct),
+            unit: metric_unit_for(metric),
         });
     }
 }
@@ -336,6 +360,7 @@ fn push_absolute_move(
             current_value: Some(current),
             delta: Some(delta),
             relative_change_pct: None,
+            unit: metric_unit_for(metric),
         });
     }
 }
@@ -358,6 +383,7 @@ fn availability_move(
                 current_value: Some(current),
                 delta: None,
                 relative_change_pct: None,
+                unit: metric_unit_for(metric),
             });
             None
         }
@@ -369,6 +395,7 @@ fn availability_move(
                 current_value: None,
                 delta: None,
                 relative_change_pct: None,
+                unit: metric_unit_for(metric),
             });
             None
         }

@@ -105,6 +105,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
             rows: &records,
             issuer: issuer_class,
             cik: Some("0000123456"),
+            ..Default::default()
         });
         let for_hash = hash_json(&serde_json::to_value(&forensics).unwrap());
         xbrl_hashes.push((name, rec_hash, for_hash));
@@ -114,27 +115,27 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "bank",
             "33bf33905592fd28d48d1bf19df7dc32ca73a5976384dce1b87ea971086f6a92",
-            "58269742e45f821494549fbe5d7c3d16d6e6b980f97daa27da9055a5d86144d5",
+            "48effe9a355e61f2bd1054011aa7e89963be9c44f7a2e43a46a39083005ab31b",
         ),
         (
             "industrial",
             "7dd56c5a000b41c5f35e583d7d9605cb672e9b0d67f4282c64151ece0141daa7",
-            "25fb8370b93b31f0931f4be74ddebcae307746c0d29de3be556691abadb8b119",
+            "755492d845edd4062c94c137cca4ae417e91c4da18777eced3b20b15bfedc1d4",
         ),
         (
             "reit",
             "2c4699e062ffed3a41d378efa5a5d59d30bae7f3aad391f6410196f07b7ad613",
-            "36f98b0b08cfe6b620cfc76eef4ad514292e5790042f9a32eb029ddbc9766405",
+            "9c42833a6a87f7a02ba806c20a0394c1bacfb18fd728b99d686a7709047b2eff",
         ),
         (
             "retailer_leases",
             "4efd575afa298ba9e5c01973346c5aeb15ed1af384e0e85d2e2b72f8e6a308c3",
-            "8d5974cde86c8d9784d1b0430f04bafa0915164bada7db7aeb50316b563158db",
+            "882b5e059172e65b191e238e0c128b71996aaa744c4c39a6f1be4de297a9fee0",
         ),
         (
             "saas_high_sbc",
             "9ced071b3a919db61abf80e8f0ae4f62a2109dc8c82d7f74528d103d0d0de7ef",
-            "b1e4944ba7ef60f2f05bd4d58355534953d60d5f423c22a1139519822c4c2c29",
+            "d9a64917766cb5668410a97f3f338f3a7c2b5254b128d4123e746a519f689316",
         ),
     ];
     for ((name, rec_h, for_h), (_, exp_rec, exp_for)) in
@@ -148,32 +149,32 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_TickerDossier",
             hash_json(&serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap()),
-            "346e97e4b50439f29f81c0801e532e3584b0142dcc6fbd351c0a27a81f4ca989",
+            "478c09aa00cbc88c0947aa360bf54853cb2803691d93a669fdabce910f7f5e76",
         ),
         (
             "schema_FundamentalContext",
             hash_json(&serde_json::to_value(schemars::schema_for!(FundamentalContext)).unwrap()),
-            "d3c9a888169fc88eb3d85da38db2dc0e3aa270dcedd263d8e7a71f594894bdf9",
+            "3869e3c91d7f72684deaef558d2382900b5280b2d72033fcb2e008051219d67c",
         ),
         (
             "schema_WatchlistScanRow",
             hash_json(&serde_json::to_value(schemars::schema_for!(WatchlistScanRow)).unwrap()),
-            "e168fe0c8c554c3423ebc3dcf0497871a931c6157dc651de88d8f585d4cbf953",
+            "d9b07383ba48f489518da332b177c9b03a42bc82e0e2af73fa145f9e162aa8ff",
         ),
         (
             "schema_SnapshotDiffReport",
             hash_json(&serde_json::to_value(schemars::schema_for!(SnapshotDiffReport)).unwrap()),
-            "d57f46612e721a8525873cfef313e16d5e2609d4fddac12ee8757d841ce450eb",
+            "19c263fb74a393a521b0637e7c903536a6436e2c869fd31c1eed602da9ca3089",
         ),
         (
             "schema_DossierCompleteness",
             hash_json(&serde_json::to_value(schemars::schema_for!(DossierCompleteness)).unwrap()),
-            "0a878cba7d49b889f4730472bc578a4fe10ad1aeb10ed52d288b5d6bba4d59ca",
+            "4b17e738723182306ffa4cad89eb57a341598c4770a7ec6435aff7fcc0b304e9",
         ),
         (
             "schema_MacroDataCompleteness",
             hash_json(&serde_json::to_value(schemars::schema_for!(MacroDataCompleteness)).unwrap()),
-            "32bd3fe09baf77dd477d151c815aca4872155c4b640d874cb5eb7b3b5e0c10b4",
+            "fa0673302f87685b0a539604533c65900c00e745a9ea47b3e3ca059947f351ce",
         ),
         (
             "schema_MacroDiagnostics",
@@ -183,7 +184,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_ForensicsStats",
             hash_json(&serde_json::to_value(schemars::schema_for!(ForensicsStats)).unwrap()),
-            "9f347510f41dc82c29a88e2424df48ab182bc32e1b87b11aa0186bc9deabc42b",
+            "c40b9ce411cbf97c8b6a20477c326068e833bc085bdfca0b3611cf4252d186aa",
         ),
     ];
     for (name, actual, exp) in schemas {
@@ -355,6 +356,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
         ppe_net_usd: Some(500_000_000.0),
         goodwill_intangibles_usd: Some(200_000_000.0),
         operating_lease_liability_usd: None,
+        short_term_debt_usd: None,
         sbc_usd: Some(40_000_000.0),
         interest_expense_usd: Some(20_000_000.0),
         cogs_usd: Some(500_000_000.0),
@@ -517,7 +519,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_build_ticker_dossier",
         &hash_json(&d1_val),
-        "b902f8e26a0e7ebbb48fc85e3d160c4976f694616db32a3bd7e9c55fc27a52d8",
+        "91fb59cb58968900c0fec65396f179140c6be162d4332cc4dfb81cef5d5a287f",
     );
 
     let forensics_ctx = svc.get_fundamental_forensics("ACME").await.unwrap();
@@ -526,7 +528,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_get_fundamental_forensics",
         &hash_json(&f_val),
-        "d994825dcb002b7e2d540da424487a9b128b75739488e079591f80f7fbf6a094",
+        "1018343a8f6d2dc9b1b8f818106a5305f4b6b4c14353b44fa1ee5c219c63d800",
     );
 
     let scan = svc.scan_watchlist("flag_count", 25).await.unwrap();
@@ -535,7 +537,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_scan_watchlist",
         &hash_json(&s_val),
-        "5e783c7de19238a11df0cd97964349e611043635d0fb8e8cfa07d7bd1dd3f689",
+        "c4b310594d53ee83f07da4fb5d43093c6c0d182010d420dbfb9455e763e2743e",
     );
 
     // Insert a prior-week snapshot and test diff endpoints.
@@ -576,6 +578,239 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_sync_and_status_dry_run",
         &hash_json(&st_val),
-        "8f609e62a6603bdce4d7c880c1a2680b3f2af5c34a4579332d472b07ce5bca04",
+        "9f8b02650b22a1b322011ac52dbd96fd929cef3fe72788f16a183ddb8343b96e",
     );
+}
+
+#[tokio::test]
+async fn presentation_parity_cli_publisher_and_mcp_emit_identical_flags() {
+    use std::collections::BTreeSet;
+
+    use crowd_vs_cash::cli_output::{
+        render_watchlist_briefing_html, render_watchlist_briefing_markdown,
+    };
+
+    let db = common::db().await;
+    let anchor = crowd_vs_cash::sources::finra::latest_expected_finra_trade_date(Utc::now());
+    for offset in 0..95_i64 {
+        let day = anchor - Duration::days(offset);
+        let cache_key = format!("finra:cnms:{}", day.format("%Y%m%d"));
+        db.cache_put(&cache_key, "__HOLIDAY__", 3600).await.unwrap();
+    }
+    let now_ts = Utc::now().timestamp();
+    let ticker = TickerRecord {
+        symbol: "PRTY".into(),
+        name: "Parity Corp".into(),
+        cik: Some("0000999999".into()),
+        wiki_slug: Some("Parity_Corp".into()),
+        added_at: now_ts,
+    };
+    db.upsert_ticker(&ticker).await.unwrap();
+
+    // Seed XBRL quarters that trigger sloan_accruals_high, buyback_mirage, and refinancing_cliff.
+    let mut quarters: Vec<SecXbrlQuarterRecord> = [
+        ("2024-12-31", 100.0e6),
+        ("2025-03-31", 100.0e6),
+        ("2025-06-30", 100.0e6),
+        ("2025-09-30", 100.0e6),
+        ("2025-12-31", 105.0e6),
+    ]
+    .into_iter()
+    .map(|(end, shares)| SecXbrlQuarterRecord {
+        symbol: "PRTY".into(),
+        period_end: end.into(),
+        fiscal_period: "Q".into(),
+        form: "10-Q".into(),
+        revenue_usd: Some(500_000_000.0),
+        eps_diluted: Some(0.5),
+        operating_income_usd: Some(13_000_000.0),
+        da_usd: Some(5_000_000.0),
+        net_income_usd: Some(80_000_000.0),
+        ocf_usd: Some(10_000_000.0),
+        capex_usd: Some(2_000_000.0),
+        buybacks_usd: Some(25_000_000.0),
+        cash_st_inv_usd: Some(50_000_000.0),
+        total_debt_usd: Some(1_000_000_000.0),
+        equity_usd: Some(300_000_000.0),
+        diluted_shares: Some(shares),
+        total_assets_usd: Some(1_500_000_000.0),
+        current_assets_usd: Some(400_000_000.0),
+        current_liabilities_usd: Some(200_000_000.0),
+        accounts_receivable_usd: None,
+        inventory_usd: None,
+        ppe_net_usd: None,
+        goodwill_intangibles_usd: None,
+        operating_lease_liability_usd: None,
+        short_term_debt_usd: Some(600_000_000.0),
+        sbc_usd: Some(25_000_000.0),
+        interest_expense_usd: Some(5_000_000.0),
+        cogs_usd: None,
+        sga_usd: None,
+        total_liabilities_usd: Some(1_200_000_000.0),
+        dividends_paid_usd: None,
+        acquisitions_usd: None,
+        debt_repayment_usd: None,
+        debt_issuance_usd: None,
+        cash_change_usd: None,
+        preferred_stock_usd: None,
+        minority_interest_usd: None,
+        accession_no: Some("0000999999-26-000001".into()),
+        fact_provenance_json: None,
+        currency: Some("USD".into()),
+        filed_date: Some("2026-02-15".into()),
+        updated_at: now_ts,
+    })
+    .collect();
+    // Add FY rows without mutating quarterly Vec
+    let q_template = quarters.pop().unwrap();
+    quarters.push(q_template.clone());
+    db.upsert_sec_xbrl_quarters(&quarters).await.unwrap();
+    db.upsert_sec_xbrl_quarters(&[
+        SecXbrlQuarterRecord {
+            symbol: "PRTY".into(),
+            period_end: "2024-12-31".into(),
+            fiscal_period: "FY".into(),
+            form: "10-K".into(),
+            revenue_usd: Some(1_800_000_000.0),
+            net_income_usd: Some(100_000_000.0),
+            ocf_usd: Some(50_000_000.0),
+            total_assets_usd: Some(1_200_000_000.0),
+            diluted_shares: Some(100_000_000.0),
+            ..q_template.clone()
+        },
+        SecXbrlQuarterRecord {
+            symbol: "PRTY".into(),
+            period_end: "2025-12-31".into(),
+            fiscal_period: "FY".into(),
+            form: "10-K".into(),
+            revenue_usd: Some(2_000_000_000.0),
+            net_income_usd: Some(320_000_000.0),
+            ocf_usd: Some(40_000_000.0),
+            capex_usd: Some(8_000_000.0),
+            buybacks_usd: Some(100_000_000.0),
+            sbc_usd: Some(100_000_000.0),
+            total_assets_usd: Some(1_500_000_000.0),
+            diluted_shares: Some(105_000_000.0),
+            ..q_template
+        },
+    ])
+    .await
+    .unwrap();
+    db.upsert_filing_text_diffs(&[FilingTextDiffRecord {
+        symbol: "PRTY".into(),
+        form: "10-K".into(),
+        period_key: "FY2025".into(),
+        item_code: "risk_factors".into(),
+        accession_no: "0000999999-26-000001".into(),
+        prev_accession: Some("0000999999-25-000001".into()),
+        filing_date: "2026-02-15".into(),
+        added_paragraphs: 1,
+        removed_paragraphs: 1,
+        jaccard_churn: Some(0.25),
+        risk_keywords: Some("refinancing".into()),
+        excerpt: Some("Debt maturities require near-term refinancing.".into()),
+        extraction_confidence: "full".into(),
+        provenance_json: serde_json::json!({
+            "redline_tokens": [
+                {"kind": "unchanged", "text": "Liquidity remains"},
+                {"kind": "removed", "text": "ample under low-coupon notes."},
+                {"kind": "added", "text": "tight ahead of near-term debt refinancing."}
+            ]
+        })
+        .to_string(),
+        updated_at: now_ts,
+    }])
+    .await
+    .unwrap();
+    db.upsert_macro_series_observations(&[
+        MacroSeriesObservationRecord {
+            series_id: "DGS5".into(),
+            observation_date: Utc::now().date_naive().format("%Y-%m-%d").to_string(),
+            value: 4.5,
+            fetched_at: now_ts,
+        },
+        MacroSeriesObservationRecord {
+            series_id: "BAMLH0A0HYM2".into(),
+            observation_date: Utc::now().date_naive().format("%Y-%m-%d").to_string(),
+            value: 4.5,
+            fetched_at: now_ts,
+        },
+    ])
+    .await
+    .unwrap();
+
+    let cfg = AppConfig {
+        url_rewrites: vec![
+            ("https://www.sec.gov".into(), "http://127.0.0.1:1".into()),
+            ("https://data.sec.gov".into(), "http://127.0.0.1:1".into()),
+            ("https://apewisdom.io".into(), "http://127.0.0.1:1".into()),
+            (
+                "https://news.google.com".into(),
+                "http://127.0.0.1:1".into(),
+            ),
+            (
+                "https://feeds.finance.yahoo.com".into(),
+                "http://127.0.0.1:1".into(),
+            ),
+            (
+                "https://seekingalpha.com".into(),
+                "http://127.0.0.1:1".into(),
+            ),
+            ("https://wikimedia.org".into(), "http://127.0.0.1:1".into()),
+            (
+                "https://en.wikipedia.org".into(),
+                "http://127.0.0.1:1".into(),
+            ),
+            ("https://cdn.finra.org".into(), "http://127.0.0.1:1".into()),
+        ],
+        retry_max_attempts: Some(0),
+        crowd_timeout_ms: Some(150),
+        ..AppConfig::default()
+    };
+    let svc = common::svc_with_config(cfg, db);
+    let dossier = svc
+        .build_ticker_dossier(&ticker, false, vec![])
+        .await
+        .unwrap();
+    let expected: BTreeSet<String> = dossier.empirical_flags.iter().cloned().collect();
+    assert!(expected.contains("buyback_mirage"), "{expected:?}");
+    assert!(expected.contains("refinancing_cliff"), "{expected:?}");
+    assert!(expected.contains("sloan_accruals_high"), "{expected:?}");
+
+    // 1. CLI JSON
+    let cli_val = serde_json::to_value(&dossier).unwrap();
+    let cli_flags: BTreeSet<String> = cli_val["empirical_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(cli_flags, expected);
+
+    // 2. publisher.rs HTML & Markdown
+    let html = render_watchlist_briefing_html(std::slice::from_ref(&dossier));
+    let mut html_flags = BTreeSet::new();
+    for part in html.split("data-flag=\"").skip(1) {
+        if let Some((code, _)) = part.split_once('"') {
+            html_flags.insert(code.to_string());
+        }
+    }
+    assert_eq!(html_flags, expected);
+    let md = render_watchlist_briefing_markdown(std::slice::from_ref(&dossier));
+    for flag in &expected {
+        assert!(md.contains(&format!("`{flag}`")), "markdown missing {flag}");
+    }
+
+    // 3. mcp.rs tool output
+    let mcp_json = crowd_vs_cash::mcp::invoke_analyze_ticker_json(svc, "PRTY", false)
+        .await
+        .unwrap();
+    let mcp_val: Value = serde_json::from_str(&mcp_json).unwrap();
+    let mcp_flags: BTreeSet<String> = mcp_val["empirical_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(mcp_flags, expected);
 }

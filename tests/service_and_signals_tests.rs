@@ -642,6 +642,7 @@ fn append_empirical_flags_covers_news_chatter_valuation_and_eps_matrix() {
         dominant_event_type: Some("earnings_guidance".into()),
         catalyst_share_pct: Some(60.0),
         event_breakdown_3d: None,
+        percentile_band: None,
     };
 
     let chatter_rank_surge = RetailChatterStats {
@@ -657,6 +658,8 @@ fn append_empirical_flags_covers_news_chatter_valuation_and_eps_matrix() {
         upvotes_24h: Some(200),
         percentile_90d: Some(70.0),
         mentions_log_mad_z: Some(1.5),
+        percentile_band: None,
+        mentions_24h_ratio: None,
     };
 
     let rich_val = ValuationStats {
@@ -687,6 +690,11 @@ fn append_empirical_flags_covers_news_chatter_valuation_and_eps_matrix() {
         ev_components: None,
         fcf_yield_basis: None,
         suppressed_multiples: vec![],
+        pe_5y_band: None,
+        pb_5y_band: None,
+        ev_ebitda_5y_band: None,
+        fcf_yield_tone: None,
+        buyback_yield_tone: None,
     };
 
     let falling_eps = EpsRevisionStats {
@@ -991,6 +999,11 @@ fn fred_52w_percentile_enforces_calendar_span_and_flags_prevent_contradictions()
         ev_components: None,
         fcf_yield_basis: None,
         suppressed_multiples: vec![],
+        pe_5y_band: None,
+        pb_5y_band: None,
+        ev_ebitda_5y_band: None,
+        fcf_yield_tone: None,
+        buyback_yield_tone: None,
     };
     let rebounding_eps = EpsRevisionStats {
         status: MetricStatus::Ok,
@@ -1016,6 +1029,8 @@ fn fred_52w_percentile_enforces_calendar_span_and_flags_prevent_contradictions()
         upvotes_24h: Some(2),
         percentile_90d: Some(98.33),
         mentions_log_mad_z: None,
+        percentile_band: None,
+        mentions_24h_ratio: None,
     };
     let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
         valuation: Some(&val),
@@ -1092,6 +1107,7 @@ async fn fundamental_forensics_reader_computes_from_cached_rows_and_errors_on_un
         ppe_net_usd: Some(500_000_000.0),
         goodwill_intangibles_usd: Some(200_000_000.0),
         operating_lease_liability_usd: None,
+        short_term_debt_usd: None,
         sbc_usd: Some(40_000_000.0),
         interest_expense_usd: Some(20_000_000.0),
         cogs_usd: Some(500_000_000.0),
@@ -1256,6 +1272,7 @@ async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_
         ppe_net_usd: None,
         goodwill_intangibles_usd: None,
         operating_lease_liability_usd: None,
+        short_term_debt_usd: None,
         sbc_usd: None,
         interest_expense_usd: Some(600_000_000.0),
         cogs_usd: None,
@@ -1349,6 +1366,7 @@ async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_
         ppe_net_usd: None,
         goodwill_intangibles_usd: None,
         operating_lease_liability_usd: None,
+        short_term_debt_usd: None,
         sbc_usd: None,
         interest_expense_usd: None,
         cogs_usd: None,
@@ -1572,4 +1590,229 @@ async fn dossier_payload_exposes_completeness_value_trap_gate_ev_components_and_
             .forensic_trap_flags
             .contains(&"high_sbc_burn".to_string())
     );
+}
+
+#[tokio::test]
+async fn fault_isolation_degrades_non_core_crowd_without_aborting_edgar_persistence() {
+    use crowd_vs_cash::service::SourceFailureKind;
+    use crowd_vs_cash::stats::MetricValue;
+    use std::time::Duration as StdDuration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let industrial_xbrl = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/xbrl/industrial/companyfacts.json"),
+    )
+    .unwrap();
+    let submissions_json = serde_json::json!({
+        "cik": "0000123456",
+        "entityType": "operating",
+        "sic": "3559",
+        "sicDescription": "Special Industry Machinery",
+        "name": "ACME INDUSTRIAL CORP",
+        "tickers": ["ACME"],
+        "filings": {
+            "recent": {
+                "accessionNumber": [],
+                "filingDate": [],
+                "reportDate": [],
+                "form": [],
+                "primaryDocument": [],
+                "items": []
+            },
+            "files": []
+        }
+    })
+    .to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let xbrl_body = std::sync::Arc::new(industrial_xbrl);
+    let sub_body = std::sync::Arc::new(submissions_json);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let xbrl = std::sync::Arc::clone(&xbrl_body);
+            let sub = std::sync::Arc::clone(&sub_body);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let (status, ctype, body): (&str, &str, String) =
+                    if path.contains("/api/xbrl/companyfacts/") {
+                        ("200 OK", "application/json", (*xbrl).clone())
+                    } else if path.contains("/submissions/") {
+                        ("200 OK", "application/json", (*sub).clone())
+                    } else if path.contains("/api/v1.0/filter/all-stocks/page") {
+                        (
+                            "500 Internal Server Error",
+                            "text/plain",
+                            "apewisdom down".into(),
+                        )
+                    } else if path.contains("/rss/search")
+                        || path.contains("/rss/2.0/headline")
+                        || path.contains("/api/sa/combined")
+                    {
+                        (
+                            "500 Internal Server Error",
+                            "text/plain",
+                            "social down".into(),
+                        )
+                    } else if path.contains("/markets")
+                        || path.contains("/events")
+                        || path.contains("/prices-history")
+                        || path.contains("/book")
+                        || path.contains("/midpoint")
+                    {
+                        tokio::time::sleep(StdDuration::from_millis(2_500)).await;
+                        ("200 OK", "application/json", "{}".into())
+                    } else {
+                        ("404 Not Found", "text/plain", "not found".into())
+                    };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let cfg = AppConfig {
+        url_rewrites: vec![
+            ("https://www.sec.gov".into(), base_url.clone()),
+            ("https://data.sec.gov".into(), base_url.clone()),
+            ("https://apewisdom.io".into(), base_url.clone()),
+            ("https://news.google.com".into(), base_url.clone()),
+            ("https://feeds.finance.yahoo.com".into(), base_url.clone()),
+            ("https://seekingalpha.com".into(), base_url.clone()),
+            ("https://gamma-api.polymarket.com".into(), base_url.clone()),
+            ("https://clob.polymarket.com".into(), base_url.clone()),
+            ("https://wikimedia.org".into(), base_url.clone()),
+            ("https://en.wikipedia.org".into(), base_url.clone()),
+            ("https://cdn.finra.org".into(), base_url),
+        ],
+        crowd_timeout_ms: Some(1_000),
+        core_timeout_ms: Some(10_000),
+        retry_max_attempts: Some(0),
+        ..AppConfig::default()
+    };
+
+    let db = common::db().await;
+    let anchor = crowd_vs_cash::sources::finra::latest_expected_finra_trade_date(Utc::now());
+    for offset in 0..95_i64 {
+        let day = anchor - Duration::days(offset);
+        let cache_key = format!("finra:cnms:{}", day.format("%Y%m%d"));
+        db.cache_put(&cache_key, "__HOLIDAY__", 3600).await.unwrap();
+    }
+    db.upsert_ticker(&TickerRecord {
+        symbol: "ACME".into(),
+        name: "Acme Industrial Corp".into(),
+        cik: Some("0000123456".into()),
+        wiki_slug: None,
+        added_at: Utc::now().timestamp(),
+    })
+    .await
+    .unwrap();
+    db.upsert_event_link(
+        "ACME",
+        "polymarket",
+        "poly-contract-1",
+        "Will ACME grow revenue?",
+        "bullish",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let svc = common::svc_with_config(cfg, db);
+    let report = svc
+        .sync_and_status(Some(vec!["ACME".into()]), false)
+        .await
+        .expect("crowd failures must never abort sync");
+    assert_eq!(report.synced_symbols, vec!["ACME".to_string()]);
+    assert!(
+        report
+            .source_errors
+            .iter()
+            .any(|e| e.source.contains("polymarket") && e.message.contains("timed out")),
+        "expected polymarket timeout in source_errors: {:?}",
+        report.source_errors
+    );
+
+    let dossier = svc.analyze_ticker("ACME", false).await.unwrap();
+    assert_eq!(
+        dossier.market_context.sec_fundamentals.status,
+        MetricStatus::Ok
+    );
+    assert!(matches!(
+        dossier.fundamental_context.forensics.sbc_fcf,
+        MetricValue::Computed { .. }
+    ));
+
+    let find_degraded = |name: &str| {
+        dossier
+            .degraded_sources
+            .iter()
+            .find(|d| d.source_name == name)
+            .cloned()
+    };
+    assert_eq!(
+        find_degraded("apewisdom").map(|d| d.failure_kind),
+        Some(SourceFailureKind::UpstreamHttpError),
+        "degraded: {:?}",
+        dossier.degraded_sources
+    );
+    assert!(
+        ["google_news", "yahoo", "seeking_alpha"]
+            .into_iter()
+            .any(|s| find_degraded(s)
+                .is_some_and(|d| d.failure_kind == SourceFailureKind::UpstreamHttpError)),
+        "expected degraded social feed in {:?}",
+        dossier.degraded_sources
+    );
+    assert!(
+        matches!(
+            find_degraded("polymarket").map(|d| d.failure_kind),
+            Some(SourceFailureKind::Timeout | SourceFailureKind::CircuitOpen)
+        ),
+        "degraded: {:?}",
+        dossier.degraded_sources
+    );
+
+    let scan = svc.scan_watchlist("flag_count", 25).await.unwrap();
+    assert_eq!(scan.len(), 1);
+    assert!(
+        scan[0]
+            .degraded_sources
+            .iter()
+            .any(|d| d.source_name == "apewisdom"),
+        "scan must surface apewisdom: {:?}",
+        scan[0].degraded_sources
+    );
+    assert!(
+        scan[0]
+            .degraded_sources
+            .iter()
+            .any(|d| d.source_name == "polymarket"),
+        "scan must surface polymarket: {:?}",
+        scan[0].degraded_sources
+    );
+
+    server.abort();
 }

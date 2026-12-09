@@ -126,6 +126,7 @@ CREATE TABLE IF NOT EXISTS sec_xbrl_quarters (
     buybacks_usd                  REAL,
     cash_st_inv_usd               REAL,
     total_debt_usd                REAL,
+    short_term_debt_usd           REAL,
     equity_usd                    REAL,
     diluted_shares                REAL,
     currency                      TEXT,
@@ -315,5 +316,15 @@ CREATE TABLE IF NOT EXISTS edgar_filing_text_diffs (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_filing_diffs_symbol_date
     ON edgar_filing_text_diffs(symbol, filing_date DESC, form ASC, item_code ASC);
+
+CREATE TABLE IF NOT EXISTS source_sync_health (
+    scope               TEXT NOT NULL,
+    source_name         TEXT NOT NULL,
+    last_good_sync_utc  TEXT,
+    last_failure_utc    TEXT,
+    failure_kind        TEXT,
+    failure_detail      TEXT,
+    PRIMARY KEY (scope, source_name)
+) STRICT;
 
 PRAGMA user_version = 1;

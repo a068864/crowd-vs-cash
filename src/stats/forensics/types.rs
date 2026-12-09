@@ -1,0 +1,266 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::db::repo::SecXbrlQuarterRecord;
+
+use super::super::classifications::{AccrualBand, BeneishZone, DilutionBand};
+use super::super::issuers::{IssuerClass, MetricValue, PeriodBasis};
+use super::refinancing::RefinancingCliffProfile;
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Forensic fundamental engine output for one issuer; each metric is a typed MetricValue."
+)]
+pub struct ForensicsStats {
+    #[schemars(description = "Issuer class derived from SEC SIC codes.")]
+    pub issuer_class: IssuerClass,
+    #[schemars(description = "TTM SBC-adjusted free-cash-flow profile.")]
+    pub sbc_fcf: MetricValue<SbcFcfProfile>,
+    #[schemars(description = "Dilution profile: share CAGR and net share change.")]
+    pub dilution: MetricValue<DilutionProfile>,
+    #[schemars(description = "Sloan accrual ratio profile.")]
+    pub sloan_accruals: MetricValue<SloanProfile>,
+    #[schemars(description = "Piotroski F-Score profile.")]
+    pub piotroski: MetricValue<PiotroskiProfile>,
+    #[schemars(description = "Beneish M-Score profile.")]
+    pub beneish: MetricValue<BeneishProfile>,
+    #[schemars(description = "AR/inventory growth divergence versus revenue.")]
+    pub working_capital_divergence: MetricValue<WorkingCapitalDivergenceProfile>,
+    #[schemars(description = "ROIC series and incremental returns profile.")]
+    pub roic: MetricValue<RoicProfile>,
+    #[schemars(
+        description = "Near-term debt rollover stress test and RefinancingCliff classification."
+    )]
+    pub refinancing_cliff: MetricValue<RefinancingCliffProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "TTM cash flow quality: FCF = OCF - CapEx; SBC-adjusted FCF = OCF - CapEx - SBC."
+)]
+pub struct SbcFcfProfile {
+    #[schemars(description = "TTM operating cash flow (USD).")]
+    pub ocf_ttm_usd: f64,
+    #[schemars(description = "TTM capital expenditure, positive magnitude (USD).")]
+    pub capex_ttm_usd: f64,
+    #[schemars(description = "TTM share-based compensation expense (USD).")]
+    pub sbc_ttm_usd: f64,
+    #[schemars(description = "TTM revenue (USD).")]
+    pub revenue_ttm_usd: f64,
+    #[schemars(description = "TTM free cash flow: OCF minus capex (USD).")]
+    pub fcf_ttm_usd: f64,
+    #[schemars(description = "TTM FCF minus SBC (USD).")]
+    pub sbc_adjusted_fcf_ttm_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "SBC as a percent of OCF (0-100); null when OCF <= 0 (see confidence_flags)."
+    )]
+    pub sbc_pct_ocf: Option<f64>,
+    #[schemars(description = "SBC as a percent of revenue (0-100).")]
+    pub sbc_pct_revenue: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "Basis notes; 'negative_ocf' marks sbc_pct_ocf null because OCF <= 0."
+    )]
+    pub confidence_flags: Vec<String>,
+    #[serde(default = "default_ttm_basis")]
+    #[schemars(
+        description = "Period basis: 'ttm_4q' (summed trailing four quarters) or 'latest_fy' (annual fallback when the quarterly window is incomplete)."
+    )]
+    pub period_basis: PeriodBasis,
+    #[serde(default)]
+    #[schemars(description = "True when TTM FCF is strictly negative.")]
+    pub fcf_negative: bool,
+}
+
+fn default_ttm_basis() -> PeriodBasis {
+    PeriodBasis::Ttm4Q
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "True dilution: diluted share CAGR over 3y/5y (split-consistent), net share change vs. gross buyback spend."
+)]
+pub struct DilutionProfile {
+    #[schemars(description = "3-year diluted-share CAGR (percent, 0-100), split-adjusted.")]
+    pub diluted_share_cagr_3y_pct: Option<f64>,
+    #[schemars(description = "5-year diluted-share CAGR (percent, 0-100), split-adjusted.")]
+    pub diluted_share_cagr_5y_pct: Option<f64>,
+    #[schemars(description = "Net share count change over 5 years (percent, 0-100).")]
+    pub net_share_change_5y_pct: Option<f64>,
+    #[schemars(description = "Total buyback dollars spent over 5 years (USD).")]
+    pub gross_buybacks_5y_usd: Option<f64>,
+    #[schemars(description = "Average dollars spent per share actually retired (USD).")]
+    pub net_cost_per_share_retired_usd: Option<f64>,
+    #[schemars(description = "Whether the share series required split adjustment.")]
+    pub split_adjusted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Headline share CAGR (prefers 5y, falls back to 3y).")]
+    pub headline_cagr_pct: Option<f64>,
+    #[serde(default)]
+    #[schemars(description = "Pre-classified dilution trajectory band.")]
+    pub dilution_band: DilutionBand,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Sloan accrual ratio = (Net Income - OCF) / Average Total Assets; high persistent values flag low earnings quality."
+)]
+pub struct SloanProfile {
+    #[schemars(description = "Sloan accrual ratio (fraction).")]
+    pub ratio: f64,
+    #[schemars(description = "Latest annual net income (USD).")]
+    pub net_income_usd: f64,
+    #[schemars(description = "Latest annual operating cash flow (USD).")]
+    pub ocf_usd: f64,
+    #[schemars(description = "Average total assets across the two annual periods (USD).")]
+    pub avg_total_assets_usd: f64,
+    #[serde(default)]
+    #[schemars(description = "Sloan accrual ratio expressed as a percentage (ratio * 100).")]
+    pub ratio_pct: f64,
+    #[serde(default)]
+    #[schemars(description = "Pre-classified Sloan accrual band.")]
+    pub band: AccrualBand,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[schemars(
+    description = "Piotroski F-Score boolean components (each None when its input is missing)."
+)]
+pub struct PiotroskiComponents {
+    #[schemars(description = "ROA positive in the latest year.")]
+    pub roa_positive: Option<bool>,
+    #[schemars(description = "Operating cash flow positive in the latest year.")]
+    pub cfo_positive: Option<bool>,
+    #[schemars(description = "ROA improved versus the prior year.")]
+    pub roa_improving: Option<bool>,
+    #[schemars(description = "OCF exceeds net income (earnings quality).")]
+    pub accruals_quality: Option<bool>,
+    #[schemars(description = "Long-term debt leverage decreased.")]
+    pub leverage_decreasing: Option<bool>,
+    #[schemars(description = "Current ratio improved.")]
+    pub liquidity_improving: Option<bool>,
+    #[schemars(description = "Gross margin improved.")]
+    pub margin_improving: Option<bool>,
+    #[schemars(description = "Asset turnover improved.")]
+    pub turnover_improving: Option<bool>,
+    #[schemars(description = "Diluted share count did not increase.")]
+    pub no_dilution: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Piotroski F-Score 0-9 with the full boolean breakdown preserved.")]
+pub struct PiotroskiProfile {
+    #[schemars(description = "Boolean component breakdown.")]
+    pub components: PiotroskiComponents,
+    #[schemars(description = "Piotroski F-Score, 0-9.")]
+    pub score: i64,
+    #[serde(default = "default_available_components")]
+    #[schemars(
+        description = "How many of the 9 components were actually computable; the score covers only these. piotroski_weak fires on incomplete profiles only when even the best case stays weak."
+    )]
+    pub available_components: i64,
+    #[schemars(description = "Period end of the latest annual row.")]
+    pub latest_period_end: String,
+    #[schemars(description = "Period end of the prior-year annual row.")]
+    pub prior_period_end: String,
+    #[serde(default)]
+    #[schemars(description = "Pre-classified weak Piotroski flag (best-case score <= 3).")]
+    pub is_weak: bool,
+}
+
+fn default_available_components() -> i64 {
+    // Profiles cached before this field existed are treated as complete so
+    // piotroski_weak keeps its score-only behavior until the next resync.
+    9
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[schemars(
+    description = "Beneish M-Score 8-variable components; each None when its input is missing."
+)]
+pub struct BeneishComponents {
+    #[schemars(description = "Days sales in receivables index.")]
+    pub dsri: Option<f64>,
+    #[schemars(description = "Gross margin index.")]
+    pub gmi: Option<f64>,
+    #[schemars(description = "Asset quality index.")]
+    pub aqi: Option<f64>,
+    #[schemars(description = "Sales growth index.")]
+    pub sgi: Option<f64>,
+    #[schemars(description = "Depreciation index.")]
+    pub depi: Option<f64>,
+    #[schemars(description = "SGA expense index.")]
+    pub sgai: Option<f64>,
+    #[schemars(description = "Leverage index.")]
+    pub lvgi: Option<f64>,
+    #[schemars(description = "Total accruals to total assets.")]
+    pub tata: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Beneish M-Score with component breakdown; m_score is None until all 8 components are available. M > -1.49 historically flags manipulation window."
+)]
+pub struct BeneishProfile {
+    #[schemars(description = "8-variable component breakdown.")]
+    pub components: BeneishComponents,
+    #[schemars(description = "Beneish M-Score; None until all 8 components are available.")]
+    pub m_score: Option<f64>,
+    #[schemars(description = "Names of components that could not be computed.")]
+    pub missing_components: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "True when an input period's newest filing is an amendment (10-K/A, 10-Q/A): the M-Score may reflect restated figures rather than as-originally-reported."
+    )]
+    pub restated_inputs: bool,
+    #[serde(default)]
+    #[schemars(description = "Pre-classified Beneish M-Score manipulation zone.")]
+    pub zone: BeneishZone,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Working-capital divergence: YoY growth spread of AR vs revenue and inventory vs revenue/COGS (pp)."
+)]
+pub struct WorkingCapitalDivergenceProfile {
+    #[schemars(description = "YoY AR growth minus revenue growth (pp).")]
+    pub ar_growth_minus_revenue_pp: f64,
+    #[schemars(description = "YoY inventory growth minus revenue growth (pp).")]
+    pub inventory_growth_minus_revenue_pp: Option<f64>,
+    #[schemars(description = "YoY inventory growth minus COGS growth (pp).")]
+    pub inventory_growth_minus_cogs_pp: Option<f64>,
+    #[serde(default)]
+    #[schemars(description = "True when AR or inventory growth outpaces revenue by >= 10 pp.")]
+    pub is_divergent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Capital efficiency: annual ROIC series (NOPAT proxy / invested capital), 5y median, and incremental ROIC over rolling 3y/5y windows."
+)]
+pub struct RoicProfile {
+    #[schemars(description = "Annual (fiscal year, ROIC pct) series.")]
+    pub annual: Vec<(String, f64)>,
+    #[schemars(description = "Median annual ROIC over 5 years (pct).")]
+    pub roic_5y_median_pct: Option<f64>,
+    #[schemars(description = "Incremental ROIC over the trailing 3-year window (pct).")]
+    pub roiic_3y_pct: Option<f64>,
+    #[schemars(description = "Incremental ROIC over the trailing 5-year window (pct).")]
+    pub roiic_5y_pct: Option<f64>,
+    #[schemars(description = "Methodology note for the ROIC approximation.")]
+    pub note: String,
+    #[serde(default)]
+    #[schemars(description = "True when 5-year median ROIC >= 15.0%.")]
+    pub is_compounding_moat: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ForensicsInput<'a> {
+    pub rows: &'a [SecXbrlQuarterRecord],
+    pub issuer: IssuerClass,
+    pub cik: Option<&'a str>,
+    pub benchmark_5y_treasury_pct: Option<f64>,
+    pub ig_oas_pct: Option<f64>,
+    pub hy_oas_pct: Option<f64>,
+}

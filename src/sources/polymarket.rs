@@ -38,6 +38,57 @@ pub struct MarketSignals {
     pub volume_24h: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub days_to_close: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_change_24h_pp: Option<f64>,
+    #[serde(default)]
+    pub is_sharp_move_24h: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bid_ask_spread_pp: Option<f64>,
+    #[serde(default)]
+    pub is_wide_spread: bool,
+    #[serde(default)]
+    pub is_extreme_prob: bool,
+    #[serde(default)]
+    pub is_high_volume: bool,
+    #[serde(default)]
+    pub closing_soon: bool,
+}
+
+impl MarketSignals {
+    #[must_use]
+    pub fn from_raw(
+        implied_probability: Option<f64>,
+        bid_ask_spread: Option<f64>,
+        price_change_24h: Option<f64>,
+        volume_24h: Option<f64>,
+        days_to_close: Option<u32>,
+        volume_usd: Option<f64>,
+    ) -> Self {
+        let price_change_24h_pp = price_change_24h
+            .filter(|v| v.is_finite())
+            .map(|c| c * 100.0);
+        let is_sharp_move_24h = price_change_24h_pp.is_some_and(|pp| pp.abs() >= 5.0);
+        let bid_ask_spread_pp = bid_ask_spread.filter(|v| v.is_finite()).map(|s| s * 100.0);
+        let is_wide_spread = bid_ask_spread.is_some_and(|s| s.is_finite() && s > 0.10);
+        let is_extreme_prob =
+            implied_probability.is_some_and(|p| p.is_finite() && (p >= 0.90 || p <= 0.10));
+        let is_high_volume = volume_usd.is_some_and(|v| v.is_finite() && v >= 1_000_000.0);
+        let closing_soon = days_to_close.is_some_and(|d| d <= 3);
+        Self {
+            implied_probability,
+            bid_ask_spread,
+            price_change_24h,
+            volume_24h,
+            days_to_close,
+            price_change_24h_pp,
+            is_sharp_move_24h,
+            bid_ask_spread_pp,
+            is_wide_spread,
+            is_extreme_prob,
+            is_high_volume,
+            closing_soon,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1264,21 +1315,22 @@ fn market_to_candidate(
         .and_then(|idx| extract_yes_prob(&m.outcome_prices, idx))
         .map(crate::stats::round4);
     let spread = extract_gamma_spread(&m);
-    let signals = MarketSignals {
-        implied_probability: yes_prob,
-        bid_ask_spread: spread,
-        price_change_24h: m
-            .one_day_price_change
+    let volume_usd = extract_volume(&m).map(crate::stats::round2);
+    let signals = MarketSignals::from_raw(
+        yes_prob,
+        spread,
+        m.one_day_price_change
             .filter(|v| v.is_finite() && (-1.0..=1.0).contains(v)),
-        volume_24h: m.volume24hr,
-        days_to_close: days_to_close(m.end_date.as_deref()),
-    };
+        m.volume24hr,
+        days_to_close(m.end_date.as_deref()),
+        volume_usd,
+    );
     Some(PredictionMarketCandidate {
         venue: "polymarket".to_string(),
         external_id,
         title,
         yes_prob,
-        volume_usd: extract_volume(&m).map(crate::stats::round2),
+        volume_usd,
         end_date: m.end_date,
         url,
         matched_query: None,

@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::db::repo::TextEvidenceRecord;
 
 use super::{
-    MetricStatus, NEWS_VELOCITY_MIN_SAMPLE_DAYS, empirical_percentile, median, round2, round4,
+    MetricStatus, NEWS_VELOCITY_MIN_SAMPLE_DAYS, PercentileBand, classify_percentile_band,
+    empirical_percentile, median, round2, round4,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -124,6 +125,9 @@ pub struct NewsVelocityStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Per-category cluster counts over the trailing 3-day window.")]
     pub event_breakdown_3d: Option<EventBreakdown3d>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "90-day empirical percentile band of trailing 3-day news clusters.")]
+    pub percentile_band: Option<PercentileBand>,
 }
 
 pub(crate) const STORY_CLUSTER_WINDOW_SECS: i64 = 48 * 3_600;
@@ -175,6 +179,7 @@ pub fn compute_news_velocity_stats(
             dominant_event_type: None,
             catalyst_share_pct: None,
             event_breakdown_3d: None,
+            percentile_band: None,
         };
     }
 
@@ -203,6 +208,7 @@ pub fn compute_news_velocity_stats(
             dominant_event_type: None,
             catalyst_share_pct: None,
             event_breakdown_3d: None,
+            percentile_band: None,
         };
     }
     filtered.sort_by(|a, b| {
@@ -324,6 +330,7 @@ pub fn compute_news_velocity_stats(
             dominant_event_type: None,
             catalyst_share_pct: None,
             event_breakdown_3d: None,
+            percentile_band: None,
         };
     }
 
@@ -542,6 +549,7 @@ pub fn compute_news_velocity_stats(
         dominant_event_type,
         catalyst_share_pct,
         event_breakdown_3d: Some(breakdown),
+        percentile_band: classify_percentile_band(percentile_90d),
     }
 }
 

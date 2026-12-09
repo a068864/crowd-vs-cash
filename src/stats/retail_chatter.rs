@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::db::repo::RetailChatterRecord;
 
 use super::{
-    MetricStatus, RETAIL_CHATTER_MIN_SAMPLE_DAYS, empirical_percentile, log_mad_z, round2,
+    MetricStatus, PercentileBand, RETAIL_CHATTER_MIN_SAMPLE_DAYS, classify_percentile_band,
+    empirical_percentile, log_mad_z, round2,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -61,6 +62,12 @@ pub struct RetailChatterStats {
         description = "Robust log1p median-absolute-deviation z-score of the latest 24h mentions against the trailing 90-day window."
     )]
     pub mentions_log_mad_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "90-day empirical percentile band of ApeWisdom 24h mentions.")]
+    pub percentile_band: Option<PercentileBand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Ratio of 24h mentions to prior-24h mentions when prior > 0.")]
+    pub mentions_24h_ratio: Option<f64>,
 }
 
 /// Computes `ApeWisdom` retail chatter statistics with guarded 90-day empirical percentile.
@@ -101,6 +108,8 @@ pub fn compute_retail_chatter_stats(
                 upvotes_24h: None,
                 percentile_90d: None,
                 mentions_log_mad_z: None,
+                percentile_band: None,
+                mentions_24h_ratio: None,
             }
         } else {
             RetailChatterStats {
@@ -116,6 +125,8 @@ pub fn compute_retail_chatter_stats(
                 upvotes_24h: None,
                 percentile_90d: None,
                 mentions_log_mad_z: None,
+                percentile_band: None,
+                mentions_24h_ratio: None,
             }
         };
     };
@@ -183,6 +194,10 @@ pub fn compute_retail_chatter_stats(
             None
         };
 
+        let mentions_24h_ratio = match (latest.mentions_24h, latest.mentions_24h_ago) {
+            (Some(cur), Some(n)) if n > 0 => Some(round2(cur as f64 / n as f64)),
+            _ => None,
+        };
         RetailChatterStats {
             status: MetricStatus::Ok,
             reason,
@@ -196,6 +211,8 @@ pub fn compute_retail_chatter_stats(
             upvotes_24h: latest.upvotes_24h,
             percentile_90d,
             mentions_log_mad_z,
+            percentile_band: classify_percentile_band(percentile_90d),
+            mentions_24h_ratio,
         }
     } else {
         let percentile_90d = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_any_mentions {
@@ -229,6 +246,8 @@ pub fn compute_retail_chatter_stats(
             upvotes_24h: None,
             percentile_90d,
             mentions_log_mad_z,
+            percentile_band: classify_percentile_band(percentile_90d),
+            mentions_24h_ratio: None,
         }
     }
 }

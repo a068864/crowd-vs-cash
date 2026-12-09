@@ -7,7 +7,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{IssuerClass, MetricValue, Provenance, bisect_monotone, round2, round4};
+use super::{
+    ExpectationsStance, IssuerClass, MetricValue, Provenance, bisect_monotone, round2, round4,
+};
 
 /// Terminal-value assumption for the DCF tail.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -178,6 +180,11 @@ pub struct ExpectationsStats {
         description = "Expectations gap (base implied CAGR minus realized 5y CAGR) in percentage points (positive = priced for acceleration beyond history)."
     )]
     pub expectations_gap_pp: Option<f64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Pre-classified reverse-DCF expectations stance vs historical growth."
+    )]
+    pub stance: ExpectationsStance,
 }
 
 const HURDLE_RATES: [f64; 2] = [0.10, 0.12];
@@ -283,6 +290,11 @@ pub fn compute_expectations(
             base_implied_fcf_cagr_pct,
             historical_fcf_cagr_5y_pct,
             expectations_gap_pp,
+            stance: match expectations_gap_pp {
+                Some(v) if v > 0.0 => ExpectationsStance::AccelerationPriced,
+                Some(v) if v < 0.0 => ExpectationsStance::DecelerationPriced,
+                _ => ExpectationsStance::Neutral,
+            },
         },
         provenance,
     }

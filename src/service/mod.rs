@@ -3,13 +3,15 @@ mod markets;
 mod models;
 mod sync;
 
+use std::sync::Arc;
+
 use chrono::Utc;
 
 use crate::config::AppConfig;
 use crate::db::Db;
 use crate::db::repo::{TickerRecord, clear_wiki_history_tx, upsert_ticker_conn};
 use crate::error::{CvcError, Result};
-use crate::sources::{SourceClients, edgar, wikipedia};
+use sync::SourceCircuitBreaker;
 
 pub use dossier::{build_untrusted_text_table, validate_snapshot_since};
 pub use markets::{
@@ -17,19 +19,22 @@ pub use markets::{
     rank_and_dedupe_candidates_by,
 };
 pub use models::{
-    AttentionDimension, DimensionCaveat, DimensionDegradation, DossierCompleteness,
+    AttentionDimension, DegradedSource, DimensionCaveat, DimensionDegradation, DossierCompleteness,
     EquityDivergenceContext, EvidenceItem, FilingTextDiffSummary, ForensicSummary,
     FredSeriesSummary, FundamentalContext, MacroDataCompleteness, MacroRegimeOptions,
     MacroRegimeReport, MacroSection, MarketContext, NarrativeDimension, SnapshotMetrics,
-    SyncStatusReport, TICKER_DOSSIER_SCHEMA, TickerDossier, TickerSnapshot,
+    SourceFailureKind, SyncStatusReport, TICKER_DOSSIER_SCHEMA, TickerDossier, TickerSnapshot,
     UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistScanRow, summarize_fred_series,
 };
+
+use crate::sources::{SourceClients, edgar, wikipedia};
 
 #[derive(Clone)]
 pub struct CvcService {
     pub config: AppConfig,
     pub db: Db,
     pub clients: SourceClients,
+    pub circuit_breaker: Arc<SourceCircuitBreaker>,
 }
 
 impl CvcService {
@@ -40,6 +45,7 @@ impl CvcService {
             config,
             db,
             clients,
+            circuit_breaker: Arc::new(SourceCircuitBreaker::default()),
         })
     }
 
@@ -49,6 +55,7 @@ impl CvcService {
             config,
             db,
             clients,
+            circuit_breaker: Arc::new(SourceCircuitBreaker::default()),
         }
     }
 

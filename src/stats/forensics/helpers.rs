@@ -1,0 +1,276 @@
+use std::collections::HashMap;
+
+use chrono::NaiveDate;
+use serde::Deserialize;
+
+use crate::db::repo::SecXbrlQuarterRecord;
+
+use super::super::issuers::{MetricValue, Provenance};
+use super::super::round4;
+
+#[derive(Debug, Clone, Deserialize)]
+struct FactMetaLite {
+    accession_no: String,
+    form: String,
+    filed: String,
+    concept: String,
+}
+
+/// Primary XBRL tags per bucket field, used in `Unavailable.missing_inputs`.
+const FIELD_TAGS: &[(&str, &str)] = &[
+    ("revenue", "us-gaap:Revenues"),
+    ("ocf", "us-gaap:NetCashProvidedByUsedInOperatingActivities"),
+    (
+        "capex",
+        "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment",
+    ),
+    ("sbc", "us-gaap:ShareBasedCompensation"),
+    ("net_income", "us-gaap:NetIncomeLoss"),
+    ("da", "us-gaap:DepreciationDepletionAndAmortization"),
+    ("operating_income", "us-gaap:OperatingIncomeLoss"),
+    (
+        "diluted_shares",
+        "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding",
+    ),
+    ("total_assets", "us-gaap:Assets"),
+    ("current_assets", "us-gaap:AssetsCurrent"),
+    ("current_liabilities", "us-gaap:LiabilitiesCurrent"),
+    (
+        "accounts_receivable",
+        "us-gaap:AccountsReceivableNetCurrent",
+    ),
+    ("inventory", "us-gaap:InventoryNet"),
+    ("ppe_net", "us-gaap:PropertyPlantAndEquipmentNet"),
+    ("goodwill_intangibles", "us-gaap:Goodwill"),
+    (
+        "operating_lease_liability",
+        "us-gaap:OperatingLeaseLiability",
+    ),
+    ("total_liabilities", "us-gaap:Liabilities"),
+    ("total_debt", "us-gaap:LongTermDebtNoncurrent"),
+    ("short_term_debt", "us-gaap:DebtCurrent"),
+    (
+        "cash_st_inv",
+        "us-gaap:CashCashEquivalentsAndShortTermInvestments",
+    ),
+    ("cogs", "us-gaap:CostOfGoodsAndServicesSold"),
+    ("sga", "us-gaap:SellingGeneralAndAdministrationExpense"),
+    ("buybacks", "us-gaap:PaymentsForRepurchaseOfCommonStock"),
+    ("equity", "us-gaap:StockholdersEquity"),
+    ("interest_expense", "us-gaap:InterestExpense"),
+    ("dividends_paid", "us-gaap:PaymentsOfDividendsCommonStock"),
+    ("acquisitions", "us-gaap:PaymentsToAcquireBusinessesGross"),
+    ("debt_repayment", "us-gaap:RepaymentsOfLongTermDebt"),
+    (
+        "debt_issuance",
+        "us-gaap:ProceedsFromIssuanceOfLongTermDebt",
+    ),
+    (
+        "cash_change",
+        "us-gaap:NetIncreaseDecreaseInCashCashEquivalentsAndRestrictedCash",
+    ),
+];
+
+fn missing_tags(fields: &[&str]) -> Vec<String> {
+    fields
+        .iter()
+        .filter_map(|f| {
+            FIELD_TAGS
+                .iter()
+                .find(|(k, _)| k == f)
+                .map(|(_, t)| (*t).to_string())
+        })
+        .collect()
+}
+
+/// `Unavailable` with the canonical XBRL tags for each missing bucket field.
+pub(crate) fn unavailable_fields<T>(fields: &[&str]) -> MetricValue<T> {
+    MetricValue::Unavailable {
+        missing_inputs: missing_tags(fields),
+    }
+}
+
+/// TTM free cash flow (OCF minus |capex|) from the best available window:
+/// summed TTM quarterly rows (when complete and not shadowed by a newer FY), else the latest FY row.
+pub fn ttm_fcf_usd(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
+    let fq = quarterly_rows(rows);
+    let q_fcf = if fq.len() == 4 {
+        let ocf = fq
+            .iter()
+            .map(|r| r.ocf_usd.filter(|v| v.is_finite()))
+            .sum::<Option<f64>>();
+        let capex = fq
+            .iter()
+            .map(|r| r.capex_usd.filter(|v| v.is_finite()).map(f64::abs))
+            .sum::<Option<f64>>();
+        ocf.zip(capex).map(|(o, c)| o - c).filter(|v| v.is_finite())
+    } else {
+        None
+    };
+    if let Some(fcf) = q_fcf {
+        return Some(fcf);
+    }
+    let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
+        rows.iter().filter(|r| r.fiscal_period == "FY").collect();
+    fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    let f = fy(&fy_rows, 0)?;
+    let fcf = f.ocf_usd.filter(|v| v.is_finite())? - f.capex_usd.filter(|v| v.is_finite())?.abs();
+    fcf.is_finite().then_some(fcf)
+}
+
+/// Realized free-cash-flow CAGR (fraction) from annual rows spanning 3..=5 trailing
+/// fiscal years (up to 6 annual rows), rounded to 4 decimals; `None` when either endpoint
+/// is missing or not strictly positive (CAGR is undefined for negative bases).
+pub fn fcf_cagr_5y(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
+    let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
+        rows.iter().filter(|r| r.fiscal_period == "FY").collect();
+    fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    if fy_rows.len() > 6 {
+        fy_rows.drain(..fy_rows.len() - 6);
+    }
+    let fcf = |r: &SecXbrlQuarterRecord| {
+        let v = r.ocf_usd.filter(|v| v.is_finite())? - r.capex_usd.filter(|v| v.is_finite())?.abs();
+        v.is_finite().then_some(v).filter(|v| *v > 0.0)
+    };
+    let latest = fcf(fy_rows.last()?)?;
+    let earliest = fcf(fy_rows.first()?)?;
+    let years = (NaiveDate::parse_from_str(&fy_rows.last()?.period_end, "%Y-%m-%d").ok()?
+        - NaiveDate::parse_from_str(&fy_rows.first()?.period_end, "%Y-%m-%d").ok()?)
+    .num_days() as f64
+        / 365.25;
+    if years < 3.0 {
+        return None;
+    }
+    Some(round4((latest / earliest).powf(1.0 / years) - 1.0))
+}
+
+/// Audit-trail provenance for the FCF base: OCF + capex provenance of the latest row.
+pub fn fcf_provenance(rows: &[SecXbrlQuarterRecord], cik: Option<&str>) -> Option<Provenance> {
+    let fq = quarterly_rows(rows);
+    let rec = match fq.last() {
+        Some(l) => *l,
+        None => {
+            let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
+                rows.iter().filter(|r| r.fiscal_period == "FY").collect();
+            fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+            fy(&fy_rows, 0)?
+        }
+    };
+    provenance(rec, &["ocf", "capex"], cik)
+}
+
+/// Quarterly rows sorted ascending, filtered to the most recent complete 4-quarter
+/// trailing window: adjacent quarter-ends must be 60..=125 days apart, total span
+/// 240..=305 days, and not shadowed by a strictly newer annual FY row.
+pub(crate) fn quarterly_rows(rows: &[SecXbrlQuarterRecord]) -> Vec<&SecXbrlQuarterRecord> {
+    let mut fq: Vec<&SecXbrlQuarterRecord> =
+        rows.iter().filter(|r| r.fiscal_period != "FY").collect();
+    fq.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    let latest_fy_end = rows
+        .iter()
+        .filter(|r| r.fiscal_period == "FY")
+        .map(|r| r.period_end.as_str())
+        .max();
+    let n = fq.len();
+    if n < 4 {
+        return Vec::new();
+    }
+    let tail = &fq[n - 4..];
+    if latest_fy_end.is_some_and(|fy_end| fy_end > tail[3].period_end.as_str()) {
+        return Vec::new();
+    }
+    let dates: Option<Vec<NaiveDate>> = tail
+        .iter()
+        .map(|r| NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d").ok())
+        .collect();
+    let Some(dates) = dates else {
+        return Vec::new();
+    };
+    let pairwise_ok = dates
+        .windows(2)
+        .all(|w| (60..=125).contains(&(w[1] - w[0]).num_days()));
+    let span_ok = (240..=305).contains(&(dates[3] - dates[0]).num_days());
+    if !(pairwise_ok && span_ok) {
+        return Vec::new();
+    }
+    tail.to_vec()
+}
+
+pub(crate) fn consecutive_fy_pair<'a>(
+    fy_rows: &[&'a SecXbrlQuarterRecord],
+) -> Option<(&'a SecXbrlQuarterRecord, &'a SecXbrlQuarterRecord)> {
+    let t = fy(fy_rows, 0)?;
+    let p = fy(fy_rows, 1)?;
+    let dt = NaiveDate::parse_from_str(&t.period_end, "%Y-%m-%d").ok()?;
+    let dp = NaiveDate::parse_from_str(&p.period_end, "%Y-%m-%d").ok()?;
+    (330..=400)
+        .contains(&(dt - dp).num_days())
+        .then_some((t, p))
+}
+
+pub(crate) fn fy<'a>(
+    fy_rows: &[&'a SecXbrlQuarterRecord],
+    back: usize,
+) -> Option<&'a SecXbrlQuarterRecord> {
+    let n = fy_rows.len();
+    if n > back {
+        Some(fy_rows[n - 1 - back])
+    } else {
+        None
+    }
+}
+
+pub(crate) fn opt(v: Option<f64>) -> bool {
+    v.is_some_and(|x| x.is_finite())
+}
+
+fn edgar_url(cik: Option<&str>, accn: &str) -> String {
+    match cik {
+        Some(cik) if !cik.is_empty() && !accn.is_empty() => format!(
+            "https://www.sec.gov/Archives/edgar/data/{}/{}/",
+            cik.trim_start_matches('0'),
+            accn.replace('-', "")
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Builds a `Provenance` for a set of bucket-field provenance keys of one record.
+pub(crate) fn provenance(
+    rec: &SecXbrlQuarterRecord,
+    fields: &[&str],
+    cik: Option<&str>,
+) -> Option<Provenance> {
+    let map: HashMap<String, FactMetaLite> =
+        serde_json::from_str(rec.fact_provenance_json.as_deref()?).ok()?;
+    let built: Vec<Option<Provenance>> = fields
+        .iter()
+        .filter_map(|f| map.get(*f))
+        .map(|m| {
+            Some(Provenance {
+                accession_no: m.accession_no.clone(),
+                form: m.form.clone(),
+                filed_date: m.filed.clone(),
+                period_end: rec.period_end.clone(),
+                xbrl_tags: vec![m.concept.clone()],
+                edgar_url: edgar_url(cik, &m.accession_no),
+            })
+        })
+        .collect();
+    let parts: Vec<Option<&Provenance>> = built.iter().map(|o| o.as_ref()).collect();
+    Provenance::merge(&parts)
+}
+
+pub(crate) fn sum_4q_field(
+    fq: &[&SecXbrlQuarterRecord],
+    get: impl Fn(&SecXbrlQuarterRecord) -> Option<f64>,
+) -> Option<f64> {
+    if fq.len() < 4 {
+        return None;
+    }
+    fq[..4]
+        .iter()
+        .map(|r| get(r).filter(|v| v.is_finite()))
+        .sum::<Option<f64>>()
+        .filter(|v| v.is_finite())
+}

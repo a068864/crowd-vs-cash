@@ -12,25 +12,16 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         "{}",
         theme.muted(&format!("As of {}", fmt_timestamp(&d.as_of_utc)))
     );
-    // Must mirror the status badges rendered in the section headers below.
-    let identity_unresolved = d.attention.wikipedia.status == MetricStatus::Suspect
-        && d.market_context.sec_fundamentals.status == MetricStatus::Missing;
     append_data_status(
         &mut out,
-        &[
-            d.market_context.quote.status,
-            d.market_context.valuation.status,
-            d.market_context.analyst_ratings.status,
-            d.market_context.eps_revisions.status,
-            d.market_context.sec_fundamentals.status,
-            d.attention.wikipedia.status,
-            d.attention.news_velocity.status,
-            d.attention.retail_chatter.status,
-            d.short_volume.status,
-            d.insiders.status,
-        ],
+        d.data_completeness.readiness,
+        (
+            d.data_completeness.missing_count,
+            d.data_completeness.thin_count,
+            d.data_completeness.suspect_count,
+        ),
         &d.source_errors,
-        identity_unresolved,
+        d.data_completeness.identity_unresolved,
         theme,
     );
     let _ = writeln!(out, "{}", theme.divider(78));
@@ -102,11 +93,14 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
     } else {
         // Populated rows render normally; absent fields collapse onto one
         // muted "Missing:" line instead of rows of dashes.
-        let mult_row = |cur: Option<f64>, med: Option<f64>, pctl: Option<f64>| {
+        let mult_row = |cur: Option<f64>,
+                        med: Option<f64>,
+                        band: Option<PercentileBand>,
+                        pctl: Option<f64>| {
             join_present(&[
                 cur.map(|x| fmt_f64(x, 1)),
                 med.map(|x| format!("5y median {}", fmt_f64(x, 1))),
-                pctl.map(|p| style_valuation_pctl(Some(p), &fmt_pctl(p), theme)),
+                pctl.map(|p| style_valuation_band(band, &fmt_pctl(p), theme)),
             ])
         };
         let rows: Vec<(&str, String)> = vec![
@@ -120,21 +114,29 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             ),
             (
                 "P/E",
-                mult_row(v.pe_ttm, v.pe_ttm_5y_median, v.pe_ttm_5y_pctl),
+                mult_row(v.pe_ttm, v.pe_ttm_5y_median, v.pe_5y_band, v.pe_ttm_5y_pctl),
             ),
             (
                 "Forward P/E",
                 v.forward_pe.map_or_default(|x| fmt_f64(x, 1)),
             ),
-            ("Price / book", mult_row(v.pb, v.pb_5y_median, v.pb_5y_pctl)),
+            (
+                "Price / book",
+                mult_row(v.pb, v.pb_5y_median, v.pb_5y_band, v.pb_5y_pctl),
+            ),
             (
                 "EV / EBITDA",
-                mult_row(v.ev_ebitda, v.ev_ebitda_5y_median, v.ev_ebitda_5y_pctl),
+                mult_row(
+                    v.ev_ebitda,
+                    v.ev_ebitda_5y_median,
+                    v.ev_ebitda_5y_band,
+                    v.ev_ebitda_5y_pctl,
+                ),
             ),
             (
                 "FCF yield",
                 v.fcf_yield_pct
-                    .map_or_default(|x| theme.paint(tone_missing_or_zero(Some(x)), &fmt_pct(x))),
+                    .map_or_default(|x| style_signal(v.fcf_yield_tone, &fmt_pct(x), theme)),
             ),
             (
                 "Operating margin",
@@ -147,7 +149,7 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             (
                 "Gross buyback",
                 v.gross_buyback_yield_pct
-                    .map_or_default(|x| theme.paint(tone_missing_or_zero(Some(x)), &fmt_pct(x))),
+                    .map_or_default(|x| style_signal(v.buyback_yield_tone, &fmt_pct(x), theme)),
             ),
             (
                 "Share change YoY",
@@ -205,16 +207,16 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         // One paired buy/sell reading, sample size, and the explicit MoM buy
         // delta: `81.7% / 2.8% (71 analysts) · buy -14.0 pp MoM`.
         let pair = match (&r.buy_pct, &r.sell_pct) {
-            (Some(b), Some(s)) => match *b {
-                b if r.status == MetricStatus::Ok && b >= crate::stats::ANALYST_CROWDED_BUY_PCT => {
-                    format!("{} / {}", theme.warning(&fmt_pct(b)), fmt_pct(*s))
+            (Some(b), Some(s)) => match r.crowding {
+                AnalystCrowding::CrowdedBuy => {
+                    format!("{} / {}", theme.warning(&fmt_pct(*b)), fmt_pct(*s))
                 }
-                b if r.status == MetricStatus::Ok
-                    && b <= crate::stats::ANALYST_CROWDED_SELL_HOLD_PCT =>
-                {
-                    format!("{} / {}", theme.positive(&fmt_pct(b)), fmt_pct(*s))
+                AnalystCrowding::CrowdedSellHold => {
+                    format!("{} / {}", theme.positive(&fmt_pct(*b)), fmt_pct(*s))
                 }
-                _ => format!("{} / {}", fmt_pct(*b), fmt_pct(*s)),
+                AnalystCrowding::Neutral | AnalystCrowding::Unrated => {
+                    format!("{} / {}", fmt_pct(*b), fmt_pct(*s))
+                }
             },
             (Some(b), None) => fmt_pct(*b),
             (None, Some(s)) => fmt_pct(*s),
@@ -282,7 +284,7 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         join_present(&[
             w.ratio_7d_to_90d_median.map(|r| fmt_opt_ratio(Some(r))),
             w.percentile_90d
-                .map(|p| style_attention_pctl(Some(p), &fmt_pctl(p), theme)),
+                .map(|p| style_attention_band(w.percentile_band, &fmt_pctl(p), theme)),
         ]),
         theme,
     );
@@ -316,7 +318,7 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         join_present(&[
             nv.ratio_3d_to_90d_median.map(|r| fmt_opt_ratio(Some(r))),
             nv.percentile_90d
-                .map(|p| style_attention_pctl(Some(p), &fmt_pctl(p), theme)),
+                .map(|p| style_attention_band(nv.percentile_band, &fmt_pctl(p), theme)),
             nv.catalyst_share_pct
                 .map(|c| format!("catalyst share {}", fmt_pct(c))),
         ]),
@@ -361,7 +363,7 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
             f.latest_vs_10d_avg_pp
                 .map(|d| format!("{} vs 10d average", fmt_opt_pp(Some(d)))),
             f.percentile_90d
-                .map(|p| style_short_pctl(Some(p), &fmt_pctl(p), theme)),
+                .map(|p| style_short_band(f.percentile_band, &fmt_pctl(p), theme)),
         ]),
         theme,
     );
@@ -378,6 +380,19 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         theme,
     );
     render_fundamental_context(&mut out, &d.fundamental_context, theme);
+    if !d.degraded_sources.is_empty() {
+        let _ = writeln!(out, "\n{}", theme.warning("DEGRADED SOURCES"));
+        for ds in &d.degraded_sources {
+            let last_good = ds.last_good_sync_utc.as_deref().unwrap_or("never");
+            let _ = writeln!(
+                out,
+                "  - {} ({}, last clean sync: {})",
+                ds.source_name,
+                ds.failure_kind.as_str(),
+                last_good
+            );
+        }
+    }
     append_source_errors(&mut out, &d.source_errors, theme);
     out
 }
@@ -470,17 +485,8 @@ pub(super) fn append_sec_fundamentals_section(
         append_reason(out, f.reason.as_deref(), theme);
         return;
     }
-    // Reporting basis for the Revenue / EPS row below (e.g. Q3 single
-    // quarter, or the latest annual FY filing).
-    if let Some(tbl) = &f.recent_periods
-        && let Some(row) = tbl.rows.first()
-    {
-        let basis = match json_str(tbl.cell(row, "fiscal_period")) {
-            "FY" => "FY (annual)".to_string(),
-            "" => String::new(),
-            fp => format!("{fp} (single quarter)"),
-        };
-        kv_present(out, "  ", "Basis", basis, theme);
+    if let Some(basis) = f.latest_period_basis_label.as_deref() {
+        kv_present(out, "  ", "Basis", basis.to_string(), theme);
     }
     let rev = f.latest_quarterly_revenue_usd.map(fmt_compact_usd);
     let eps = f
@@ -497,7 +503,7 @@ pub(super) fn append_sec_fundamentals_section(
         "  ",
         "Revenue growth YoY",
         &fmt_opt_signed_pct(f.yoy_revenue_growth_pct),
-        tone_signed_change(f.yoy_revenue_growth_pct),
+        tone_from_signal(crate::stats::classify_signed_tone(f.yoy_revenue_growth_pct)),
         theme,
     );
     append_reason(out, f.reason.as_deref(), theme);
@@ -532,16 +538,12 @@ pub(super) fn append_retail_chatter_section(
         "Mentions",
         join_present(&[
             rc.mentions_24h.map(|n| fmt_opt_i64(Some(n))),
-            rc.mentions_24h_ago.map(|n| match (rc.mentions_24h, n > 0) {
-                (Some(cur), true) => format!(
-                    "previous {} ({})",
-                    fmt_opt_i64(Some(n)),
-                    fmt_ratio(cur as f64 / n as f64)
-                ),
-                _ => format!("previous {}", fmt_opt_i64(Some(n))),
+            rc.mentions_24h_ago.map(|n| match rc.mentions_24h_ratio {
+                Some(ratio) => format!("previous {} ({})", fmt_opt_i64(Some(n)), fmt_ratio(ratio)),
+                None => format!("previous {}", fmt_opt_i64(Some(n))),
             }),
             rc.percentile_90d
-                .map(|p| style_attention_pctl(Some(p), &fmt_pctl(p), theme)),
+                .map(|p| style_attention_band(rc.percentile_band, &fmt_pctl(p), theme)),
         ]),
         theme,
     );
@@ -558,7 +560,7 @@ pub(super) fn render_fundamental_context(out: &mut String, fc: &FundamentalConte
     kv_tone(out, "  ", "Issuer class", issuer_label, Tone::Muted, theme);
     let f = &fc.forensics;
     if let MetricValue::Computed { value: v, .. } = &f.sbc_fcf {
-        let fcf = if v.fcf_ttm_usd.is_finite() && v.fcf_ttm_usd < 0.0 {
+        let fcf = if v.fcf_negative {
             theme.danger(&fmt_compact_usd(v.fcf_ttm_usd))
         } else {
             fmt_compact_usd(v.fcf_ttm_usd)
@@ -587,18 +589,16 @@ pub(super) fn render_fundamental_context(out: &mut String, fc: &FundamentalConte
         );
     }
     if let MetricValue::Computed { value: v, .. } = &f.dilution {
-        let (text, tone) = match v.diluted_share_cagr_5y_pct.or(v.diluted_share_cagr_3y_pct) {
+        let (text, tone) = match v.headline_cagr_pct {
             Some(c) => (
                 format!(
                     "{c:.1}%{}",
                     if v.split_adjusted { " (split-adj)" } else { "" }
                 ),
-                if c <= -1.0 {
-                    Tone::Positive
-                } else if c >= 5.0 {
-                    Tone::Danger
-                } else {
-                    Tone::Plain
+                match v.dilution_band {
+                    DilutionBand::Shrinking => Tone::Positive,
+                    DilutionBand::ChronicDilution => Tone::Danger,
+                    DilutionBand::Neutral => Tone::Plain,
                 },
             ),
             None => (MISSING.to_string(), Tone::Plain),
@@ -606,13 +606,11 @@ pub(super) fn render_fundamental_context(out: &mut String, fc: &FundamentalConte
         kv_tone(out, "  ", "Share CAGR", &text, tone, theme);
     }
     if let MetricValue::Computed { value: v, .. } = &f.sloan_accruals {
-        let text = format!("{:.1}%", v.ratio * 100.0);
-        let tone = if v.ratio >= 0.10 {
-            Tone::Danger
-        } else if v.ratio >= 0.05 {
-            Tone::Warning
-        } else {
-            Tone::Plain
+        let text = format!("{:.1}%", v.ratio_pct);
+        let tone = match v.band {
+            AccrualBand::High => Tone::Danger,
+            AccrualBand::Elevated => Tone::Warning,
+            AccrualBand::Normal => Tone::Plain,
         };
         kv_tone(out, "  ", "Sloan accruals", &text, tone, theme);
     }
@@ -622,7 +620,7 @@ pub(super) fn render_fundamental_context(out: &mut String, fc: &FundamentalConte
         } else {
             format!("{}/{}", v.score, v.available_components)
         };
-        let tone = if crate::stats::is_piotroski_weak(v) {
+        let tone = if v.is_weak {
             Tone::Warning
         } else {
             Tone::Plain
@@ -630,11 +628,11 @@ pub(super) fn render_fundamental_context(out: &mut String, fc: &FundamentalConte
         kv_tone(out, "  ", "Piotroski F", &text, tone, theme);
     }
     if let MetricValue::Computed { value: v, .. } = &f.beneish {
-        let styled = match v.m_score {
-            Some(m) if m > -1.49 => theme.danger(&format!("{m:.2}")),
-            Some(m) if m > -1.78 => theme.warning(&format!("{m:.2}")),
-            Some(m) => format!("{m:.2}"),
-            None => MISSING.to_string(),
+        let styled = match (v.m_score, v.zone) {
+            (Some(m), BeneishZone::ManipulationWindow) => theme.danger(&format!("{m:.2}")),
+            (Some(m), BeneishZone::GreyZone) => theme.warning(&format!("{m:.2}")),
+            (Some(m), _) => format!("{m:.2}"),
+            (None, _) => MISSING.to_string(),
         };
         let label = if v.restated_inputs {
             format!("{styled} {}", theme.muted("[amended inputs]"))
@@ -644,17 +642,12 @@ pub(super) fn render_fundamental_context(out: &mut String, fc: &FundamentalConte
         kv(out, "  ", "Beneish M", &label, theme);
     }
     if let MetricValue::Computed { value: v, .. } = &f.working_capital_divergence {
-        // Backs the Receivables/Inventory outpacing-revenue flags with the
-        // growth-vs-revenue deltas behind them.
         let legs = join_present(&[
             Some(format!("AR {:+.1} pp", v.ar_growth_minus_revenue_pp)),
             v.inventory_growth_minus_revenue_pp
                 .map(|g| format!("inv {g:+.1} pp")),
         ]);
-        let tone = if v.ar_growth_minus_revenue_pp >= 10.0
-            || v.inventory_growth_minus_revenue_pp
-                .is_some_and(|g| g >= 10.0)
-        {
+        let tone = if v.is_divergent {
             Tone::Warning
         } else {
             Tone::Plain
@@ -663,7 +656,7 @@ pub(super) fn render_fundamental_context(out: &mut String, fc: &FundamentalConte
     }
     if let MetricValue::Computed { value: v, .. } = &f.roic {
         let text = fmt_opt_pct(v.roic_5y_median_pct);
-        let tone = if v.roic_5y_median_pct.is_some_and(|r| r >= 15.0) {
+        let tone = if v.is_compounding_moat {
             Tone::Positive
         } else {
             Tone::Plain
@@ -671,33 +664,32 @@ pub(super) fn render_fundamental_context(out: &mut String, fc: &FundamentalConte
         kv_tone(out, "  ", "ROIC med 5y", &text, tone, theme);
     }
     if let MetricValue::Computed { value: v, .. } = &fc.expectations {
-        let (text, tone) = match &v.expectations_gap {
-            MetricValue::Computed { value, .. } => (
-                format!("{:+.1}pp", value * 100.0),
-                if *value > 0.0 {
-                    Tone::Warning
-                } else {
-                    Tone::Positive
+        let (text, tone) = match (&v.expectations_gap, v.expectations_gap_pp) {
+            (MetricValue::Computed { .. }, Some(gap_pp)) => (
+                format!("{gap_pp:+.1}pp"),
+                match v.stance {
+                    ExpectationsStance::AccelerationPriced => Tone::Warning,
+                    ExpectationsStance::DecelerationPriced | ExpectationsStance::Neutral => {
+                        Tone::Positive
+                    }
                 },
             ),
-            MetricValue::NotApplicable { .. } => ("n/a".to_string(), Tone::Plain),
-            MetricValue::Unavailable { .. } => (MISSING.to_string(), Tone::Muted),
+            (MetricValue::NotApplicable { .. }, _) => ("n/a".to_string(), Tone::Plain),
+            _ => (MISSING.to_string(), Tone::Muted),
         };
         kv_tone(out, "  ", "Implied-realized", &text, tone, theme);
     }
     if let MetricValue::Computed { value: v, .. } = &fc.capital.refinancing {
-        let tier = capitalize_first(&v.tier);
-        let tone = match v.tier.as_str() {
-            "comfortable" => Tone::Positive,
-            "elevated" => Tone::Warning,
-            "stressed" => Tone::Danger,
-            _ => Tone::Plain,
+        let tier = capitalize_first(v.tier.as_str());
+        let tone = match v.tier {
+            crate::stats::RefinancingTier::Comfortable => Tone::Positive,
+            crate::stats::RefinancingTier::Elevated => Tone::Warning,
+            crate::stats::RefinancingTier::Stressed => Tone::Danger,
         };
         kv_tone(out, "  ", "Refinancing", &tier, tone, theme);
     }
     for diff in fc.filing_text_diffs.iter().take(3) {
         let label = format!("{} {}", diff.form, diff_item_short_label(&diff.item_code));
-        // Explicit paragraph counter — bare +/- is ambiguous (items? words?).
         let mut summary = format!(
             "+{}/-{} paragraphs",
             diff.added_paragraphs, diff.removed_paragraphs
@@ -705,7 +697,7 @@ pub(super) fn render_fundamental_context(out: &mut String, fc: &FundamentalConte
         if let Some(kw) = diff.risk_keywords.as_deref() {
             summary.push_str(&format!(" [{}]", capitalize_first(kw)));
         }
-        let tone = if diff.risk_keywords.is_some() {
+        let tone = if diff.has_risk_keywords || diff.is_high_churn {
             Tone::Warning
         } else {
             Tone::Plain
@@ -782,7 +774,7 @@ pub(super) fn append_market_quote(out: &mut String, q: &MarketQuoteStats, theme:
         "  ",
         "Change",
         &change_plain,
-        tone_signed_change(q.change_usd),
+        tone_from_signal(crate::stats::classify_signed_tone(q.change_usd)),
         theme,
     );
     kv_tone(
@@ -857,13 +849,7 @@ pub(super) fn append_insider_stats(out: &mut String, ins: &InsiderStats, theme: 
         ins.other_sells.distinct_insiders,
         Some(ins.other_sells.cluster_count_14d),
     );
-    let other_tone = if ins.other_sells.tx_count == 0 {
-        Tone::Muted
-    } else if ins.other_sells.total_usd >= 1_000_000.0 || ins.other_sells.cluster_count_14d > 0 {
-        Tone::Danger
-    } else {
-        Tone::Warning
-    };
+    let other_tone = tone_from_signal(ins.other_sells_tone.unwrap_or(SignalTone::Muted));
     kv_tone(out, "  ", "Other sells", &other_plain, other_tone, theme);
 
     if let Some(t) = &ins.ten_pct_owner_summary {
@@ -969,13 +955,14 @@ pub(super) fn attention_signal(w: &WikiStats, theme: &Theme) -> String {
     if w.status == MetricStatus::Suspect {
         // Near-zero-views case: the pageview evidence alone in KEY SIGNALS;
         // the slug hypothesis and override advice stay in the section note.
-        let summary = match w.reason.as_deref() {
-            Some(r) if r.starts_with("possible redirect") => format!(
+        let summary = if w.is_possible_redirect {
+            format!(
                 "near-zero pageviews (median {}/day, 7d avg {}/day)",
                 crate::stats::round2(w.median_90d_views_per_day.unwrap_or(0.0)),
                 crate::stats::round2(w.avg_7d_views_per_day.unwrap_or(0.0)),
-            ),
-            other => other.unwrap_or("not available").to_string(),
+            )
+        } else {
+            w.reason.as_deref().unwrap_or("not available").to_string()
         };
         return theme.warning(&format!("Suspect — {}", human_reason(&summary)));
     }
@@ -989,7 +976,7 @@ pub(super) fn attention_signal(w: &WikiStats, theme: &Theme) -> String {
                     pctl.map(|p| format!("{} (90d)", fmt_pctl(p))),
                 ])
             );
-            style_attention_pctl(w.percentile_90d, &text, theme)
+            style_attention_band(w.percentile_band, &text, theme)
         }
     }
 }
@@ -1008,7 +995,7 @@ pub(super) fn positioning_signal(f: &FinraShortStats, theme: &Theme) -> String {
                     pctl.map(|p| format!("{} (90d)", fmt_pctl(p))),
                 ])
             );
-            style_short_pctl(f.percentile_90d, &text, theme)
+            style_short_band(f.percentile_band, &text, theme)
         }
     }
 }
@@ -1033,18 +1020,11 @@ pub(super) fn insider_signal(d: &TickerDossier, theme: &Theme) -> String {
                 "other sellers"
             )
         );
-        if i.discretionary_buys.distinct_insiders > 0 && i.other_sells.distinct_insiders == 0 {
-            theme.positive(&text)
-        } else if i.discretionary_buys.distinct_insiders == 0
-            && i.other_sells.distinct_insiders >= 2
-        {
-            theme.danger(&text)
-        } else if i.discretionary_buys.distinct_insiders == 0
-            && i.other_sells.distinct_insiders == 0
-        {
-            theme.muted(&text)
-        } else {
-            text
+        match i.signal_regime {
+            InsiderRegime::NetBuying => theme.positive(&text),
+            InsiderRegime::ClusteredSelling => theme.danger(&text),
+            InsiderRegime::Quiet => theme.muted(&text),
+            InsiderRegime::Mixed => text,
         }
     }
 }
@@ -1063,7 +1043,7 @@ pub(super) fn valuation_signal(v: &ValuationStats, theme: &Theme) -> String {
                 pe.map(|x| format!("P/E {}", fmt_f64(x, 1))),
                 pctl.map(|p| format!("{} (5y)", fmt_pctl(p))),
             ]);
-            style_valuation_pctl(v.pe_ttm_5y_pctl, &text, theme)
+            style_valuation_band(v.pe_5y_band, &text, theme)
         }
     }
 }
@@ -1120,6 +1100,8 @@ mod tests {
             percentile_90d: pctl,
             log_mad_z: None,
             sample_days: 90,
+            percentile_band: crate::stats::classify_percentile_band(pctl),
+            is_possible_redirect: false,
         }
     }
 
@@ -1151,6 +1133,7 @@ mod tests {
             latest_total_vol_shares: None,
             percentile_90d: Some(92.0),
             sample_days: 90,
+            percentile_band: Some(PercentileBand::TopDecile),
         };
         assert!(
             positioning_signal(&finra, &Theme::plain())
@@ -1185,6 +1168,11 @@ mod tests {
             ev_components: None,
             fcf_yield_basis: None,
             suppressed_multiples: vec![],
+            pe_5y_band: Some(PercentileBand::BottomDecile),
+            pb_5y_band: None,
+            ev_ebitda_5y_band: None,
+            fcf_yield_tone: None,
+            buyback_yield_tone: None,
         };
         assert!(
             valuation_signal(&valuation, &Theme::plain())
@@ -1251,6 +1239,7 @@ mod tests {
                 &["fiscal_period"],
                 vec![vec![serde_json::json!("Q3")]],
             )),
+            latest_period_basis_label: Some("Q3 (single quarter)".to_string()),
         };
         let mut out = String::new();
         append_sec_fundamentals_section(&mut out, &f, &Theme::plain());
@@ -1275,6 +1264,8 @@ mod tests {
             upvotes_24h: None,
             percentile_90d: None,
             mentions_log_mad_z: None,
+            percentile_band: None,
+            mentions_24h_ratio: Some(1244.0 / 320.0),
         };
         let mut out = String::new();
         append_retail_chatter_section(&mut out, &rc, &Theme::plain());
@@ -1301,10 +1292,12 @@ mod tests {
                         ar_growth_minus_revenue_pp: 12.4,
                         inventory_growth_minus_revenue_pp: Some(15.2),
                         inventory_growth_minus_cogs_pp: None,
+                        is_divergent: true,
                     },
                     None,
                 ),
                 roic: MetricValue::unavailable(&["operating_income"]),
+                refinancing_cliff: MetricValue::unavailable(&["short_term_debt"]),
             },
             expectations: MetricValue::not_applicable(
                 IssuerClass::GeneralCorporate,
@@ -1315,6 +1308,7 @@ mod tests {
                 waterfall_ttm: MetricValue::unavailable(&["ocf"]),
                 waterfall_period_basis: None,
                 buyback_efficiency: MetricValue::unavailable(&["buybacks"]),
+                shareholder_yield: MetricValue::unavailable(&["ocf"]),
                 refinancing: MetricValue::unavailable(&["total_debt"]),
             },
             filing_text_diffs: vec![],
@@ -1412,13 +1406,8 @@ mod tests {
         let mut out = String::new();
         append_data_status(
             &mut out,
-            &[
-                MetricStatus::Ok,
-                MetricStatus::Missing,
-                MetricStatus::Missing,
-                MetricStatus::Thin,
-                MetricStatus::Suspect,
-            ],
+            DataReadiness::Partial,
+            (2, 1, 1),
             &[],
             false,
             &Theme::plain(),
@@ -1426,13 +1415,21 @@ mod tests {
         assert!(out.contains("Data status: PARTIAL — 2 unavailable, 1 limited, 1 check source"));
 
         out.clear();
-        append_data_status(&mut out, &[MetricStatus::Ok], &[], false, &Theme::plain());
+        append_data_status(
+            &mut out,
+            DataReadiness::Ready,
+            (0, 0, 0),
+            &[],
+            false,
+            &Theme::plain(),
+        );
         assert!(out.contains("Data status: READY — no source warnings"));
 
         out.clear();
         append_data_status(
             &mut out,
-            &[],
+            DataReadiness::Partial,
+            (0, 0, 0),
             &[SourceErrorRecord {
                 source: "wikipedia".into(),
                 message: "boom".into(),
@@ -1450,11 +1447,8 @@ mod tests {
         let mut out = String::new();
         append_data_status(
             &mut out,
-            &[
-                MetricStatus::Missing,
-                MetricStatus::Missing,
-                MetricStatus::Suspect,
-            ],
+            DataReadiness::Partial,
+            (2, 0, 1),
             &[],
             true,
             &Theme::plain(),

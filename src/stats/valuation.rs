@@ -6,8 +6,8 @@ use crate::db::repo::{CompanyValuationRecord, MarketQuoteRecord, SecXbrlQuarterR
 use crate::sources::finnhub::FinnhubMetricSeries;
 
 use super::{
-    MetricStatus, VALUATION_MIN_HISTORY_POINTS, empirical_percentile, find_prior_year_period,
-    median, round2,
+    MetricStatus, PercentileBand, SignalTone, VALUATION_MIN_HISTORY_POINTS,
+    classify_percentile_band, empirical_percentile, find_prior_year_period, median, round2,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -172,6 +172,29 @@ pub struct ValuationStats {
         description = "Multiples explicitly suppressed by issuer archetype (bank/insurer/REIT), negative book equity, or non-positive earnings/EBITDA."
     )]
     pub suppressed_multiples: Vec<SuppressedMetric>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Historical 5-year P/E percentile band.")]
+    pub pe_5y_band: Option<PercentileBand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Historical 5-year P/B percentile band.")]
+    pub pb_5y_band: Option<PercentileBand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Historical 5-year EV/EBITDA percentile band.")]
+    pub ev_ebitda_5y_band: Option<PercentileBand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Pre-classified semantic tone for FCF yield display.")]
+    pub fcf_yield_tone: Option<SignalTone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Pre-classified semantic tone for gross buyback yield display.")]
+    pub buyback_yield_tone: Option<SignalTone>,
+}
+
+fn tone_missing_or_zero_val(value: Option<f64>) -> SignalTone {
+    match value {
+        None | Some(0.0) => SignalTone::Muted,
+        Some(v) if v < 0.0 => SignalTone::Warning,
+        Some(_) => SignalTone::Plain,
+    }
 }
 
 /// Computes valuation multiples, 5-year historical percentiles/medians, and capital-return metrics
@@ -239,6 +262,11 @@ pub fn compute_valuation_stats_for_issuer(
             ev_components: None,
             fcf_yield_basis: None,
             suppressed_multiples: Vec::new(),
+            pe_5y_band: None,
+            pb_5y_band: None,
+            ev_ebitda_5y_band: None,
+            fcf_yield_tone: Some(SignalTone::Muted),
+            buyback_yield_tone: Some(SignalTone::Muted),
         };
     }
 
@@ -804,6 +832,11 @@ pub fn compute_valuation_stats_for_issuer(
         ev_components,
         fcf_yield_basis,
         suppressed_multiples,
+        pe_5y_band: classify_percentile_band(pe_ttm_5y_pctl),
+        pb_5y_band: classify_percentile_band(pb_5y_pctl),
+        ev_ebitda_5y_band: classify_percentile_band(ev_ebitda_5y_pctl),
+        fcf_yield_tone: Some(tone_missing_or_zero_val(fcf_yield_pct)),
+        buyback_yield_tone: Some(tone_missing_or_zero_val(gross_buyback_yield_pct)),
     }
 }
 

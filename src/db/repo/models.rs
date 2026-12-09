@@ -11,6 +11,13 @@ pub struct TickerRecord {
     pub added_at: i64,
 }
 
+impl TickerRecord {
+    #[must_use]
+    pub fn is_incomplete(&self) -> bool {
+        self.cik.is_none() || self.wiki_slug.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventLinkRecord {
     pub id: i64,
@@ -51,6 +58,8 @@ pub struct SecXbrlQuarterRecord {
     pub buybacks_usd: Option<f64>,
     pub cash_st_inv_usd: Option<f64>,
     pub total_debt_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_term_debt_usd: Option<f64>,
     pub equity_usd: Option<f64>,
     pub diluted_shares: Option<f64>,
     pub total_assets_usd: Option<f64>,

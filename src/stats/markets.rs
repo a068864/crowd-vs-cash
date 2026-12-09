@@ -8,8 +8,8 @@ use serde_json::json;
 use crate::sources::polymarket::PredictionMarketCandidate;
 
 use super::{
-    CompactTable, MetricStatus, PREDICTION_MAX_SPREAD_PP, PREDICTION_MIN_LIQUIDITY_USD,
-    fomc_decision_date_for_month, round2,
+    CompactTable, FedDominantOutcome, MetricStatus, PREDICTION_MAX_SPREAD_PP,
+    PREDICTION_MIN_LIQUIDITY_USD, fomc_decision_date_for_month, round2,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -198,6 +198,8 @@ pub struct ImpliedFedMeetingPath {
     pub contract_count: usize,
     #[schemars(description = "Venues contributing quotes to this meeting summary.")]
     pub venues: Vec<String>,
+    #[serde(default)]
+    pub dominant_outcome: FedDominantOutcome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,6 +351,15 @@ pub fn compute_implied_fed_path_as_of(
             norm_hike / weight_sum,
         ];
         let [cut_pct, hold_pct, hike_pct] = round_shares_to_100_pct(shares);
+        let dominant_outcome = if cut_pct >= 50.0 {
+            FedDominantOutcome::Cut
+        } else if hold_pct >= 50.0 {
+            FedDominantOutcome::Hold
+        } else if hike_pct >= 50.0 {
+            FedDominantOutcome::Hike
+        } else {
+            FedDominantOutcome::Split
+        };
         out.push(ImpliedFedMeetingPath {
             meeting: format!("{} {year}", month_short_name(month)),
             cut_prob_pct: cut_pct,
@@ -359,6 +370,7 @@ pub fn compute_implied_fed_path_as_of(
                 .into_iter()
                 .map(|(k, _, _)| k.clone())
                 .collect(),
+            dominant_outcome,
         });
     }
     out
@@ -611,6 +623,8 @@ pub struct CrossVenueMacroMarket {
     pub venues: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub urls: Vec<String>,
+    #[serde(default)]
+    pub is_wide_spread: bool,
 }
 
 /// Merges equivalent Kalshi and Polymarket macro contracts into single rows displaying the
@@ -701,6 +715,7 @@ pub fn merge_cross_venue_macro_markets(
                 end_date: pm.end_date.clone().or_else(|| km.end_date.clone()),
                 venues: vec!["polymarket".to_string(), "kalshi".to_string()],
                 urls,
+                is_wide_spread: spread_pp >= 5.0,
             });
         } else {
             out.push(CrossVenueMacroMarket {
@@ -717,6 +732,7 @@ pub fn merge_cross_venue_macro_markets(
                 end_date: pm.end_date.clone(),
                 venues: vec!["polymarket".to_string()],
                 urls: pm.url.clone().into_iter().collect(),
+                is_wide_spread: false,
             });
         }
     }
@@ -746,6 +762,7 @@ pub fn merge_cross_venue_macro_markets(
             end_date: km.end_date.clone(),
             venues: vec!["kalshi".to_string()],
             urls: km.url.clone().into_iter().collect(),
+            is_wide_spread: false,
         });
     }
 

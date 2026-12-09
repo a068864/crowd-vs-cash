@@ -71,7 +71,7 @@ pub(crate) fn render_link(
 
 pub(crate) fn render_watch_added(record: &TickerRecord, theme: &Theme) -> String {
     let mut out = String::new();
-    let incomplete = record.cik.is_none() || record.wiki_slug.is_none();
+    let incomplete = record.is_incomplete();
     if incomplete {
         let _ = writeln!(
             out,

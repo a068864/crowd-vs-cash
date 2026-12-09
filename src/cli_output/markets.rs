@@ -60,19 +60,24 @@ pub(crate) fn render_markets(
             (human_venue(&m.venue), Tone::Plain),
             (
                 yes_str.as_str(),
-                match m.yes_prob {
-                    None => Tone::Muted,
-                    Some(p) if p >= 0.90 || p <= 0.10 => Tone::Warning,
-                    _ => Tone::Symbol,
+                if m.yes_prob.is_none() {
+                    Tone::Muted
+                } else if m.signals.is_extreme_prob {
+                    Tone::Warning
+                } else {
+                    Tone::Symbol
                 },
             ),
             (
                 vol_str.as_str(),
-                match m.volume_usd {
-                    None => Tone::Muted,
-                    Some(v) if v >= 1_000_000.0 => Tone::Positive,
-                    Some(0.0) => Tone::Muted,
-                    _ => Tone::Plain,
+                if m.volume_usd.is_none() {
+                    Tone::Muted
+                } else if m.signals.is_high_volume {
+                    Tone::Positive
+                } else if m.volume_usd == Some(0.0) {
+                    Tone::Muted
+                } else {
+                    Tone::Plain
                 },
             ),
             (end_str.as_str(), Tone::Muted),
@@ -84,27 +89,25 @@ pub(crate) fn render_markets(
         if let Some(volume) = m.signals.volume_24h {
             signals.push(format!("24h volume: {}", fmt_opt_compact_usd(Some(volume))));
         }
-        if let Some(change) = m.signals.price_change_24h {
-            let pp = change * 100.0;
+        if let Some(pp) = m.signals.price_change_24h_pp {
             let text = format!("24h move: {pp:+.1} pp");
-            if pp.abs() >= 5.0 {
-                signals.push(if pp > 0.0 {
-                    theme.positive(&text)
-                } else {
-                    theme.danger(&text)
-                });
+            if m.signals.is_sharp_move_24h {
+                signals.push(theme.paint(
+                    tone_from_signal(crate::stats::classify_signed_tone(Some(pp))),
+                    &text,
+                ));
             } else {
                 signals.push(text);
             }
         }
-        if let Some(spread) = m.signals.bid_ask_spread
-            && spread > 0.10
+        if m.signals.is_wide_spread
+            && let Some(spread_pp) = m.signals.bid_ask_spread_pp
         {
-            signals.push(theme.warning(&format!("Wide spread {:.1} pp", spread * 100.0)));
+            signals.push(theme.warning(&format!("Wide spread {spread_pp:.1} pp")));
         }
         if let Some(days) = m.signals.days_to_close {
             let close_txt = format!("closes in {days}d");
-            signals.push(if days <= 3 {
+            signals.push(if m.signals.closing_soon {
                 theme.warning(&close_txt)
             } else {
                 close_txt
@@ -175,7 +178,11 @@ pub(super) fn render_prediction_markets(
                 theme.muted(human_venue(json_str(tbl.cell(row, "venue")))),
                 human_flag(json_str(tbl.cell(row, "relation"))),
                 theme.symbol(&fmt_opt_pct(json_f64(tbl.cell(row, "yes_prob_pct")))),
-                style_signed_change(delta, &delta_str, theme)
+                style_signal(
+                    Some(crate::stats::classify_signed_tone(delta)),
+                    &delta_str,
+                    theme,
+                )
             );
             let _ = writeln!(
                 out,
@@ -231,13 +238,14 @@ mod tests {
             end_date: None,
             url: Some("https://polymarket.com/event/fed-cut".to_string()),
             matched_query: None,
-            signals: crate::sources::polymarket::MarketSignals {
-                implied_probability: Some(0.5),
-                bid_ask_spread: Some(0.20),
-                price_change_24h: Some(-0.003),
-                volume_24h: Some(24_000.0),
-                days_to_close: Some(25),
-            },
+            signals: crate::sources::polymarket::MarketSignals::from_raw(
+                Some(0.5),
+                Some(0.20),
+                Some(-0.003),
+                Some(24_000.0),
+                Some(25),
+                Some(100_000.0),
+            ),
             sibling_count: 2,
         }];
         let hidden = render_markets("Fed", &markets, &[], false, &Theme::plain());

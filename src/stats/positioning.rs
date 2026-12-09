@@ -8,8 +8,9 @@ use serde_json::json;
 use crate::db::repo::{CftcCotRecord, DailyMetricRow, InsiderSyncMetaRecord, InsiderTxRecord};
 
 use super::{
-    CFTC_MIN_SAMPLE_WEEKS, CompactTable, FINRA_MIN_SAMPLE_DAYS, MetricStatus, empirical_percentile,
-    mean, median, rolling_dated_means, round1, round2,
+    CFTC_MIN_SAMPLE_WEEKS, COT_SPLIT_MIN_DIV_PP, CompactTable, FINRA_MIN_SAMPLE_DAYS,
+    InsiderRegime, MetricStatus, PercentileBand, SignalTone, classify_percentile_band,
+    empirical_percentile, mean, median, rolling_dated_means, round1, round2,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -64,6 +65,11 @@ pub struct FinraShortStats {
     pub percentile_90d: Option<f64>,
     #[schemars(description = "Number of FINRA Reg SHO trading days in the 90-day window.")]
     pub sample_days: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "90-day empirical percentile band of trailing 10-day short volume share."
+    )]
+    pub percentile_band: Option<PercentileBand>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -192,6 +198,12 @@ pub struct InsiderStats {
         description = "Compact table of up to 5 notable corporate Form 4 rows prioritizing discretionary buys, then distinct-insider non-10b5-1 sales, then largest 10b5-1 sales."
     )]
     pub notable_rows: Option<CompactTable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Pre-classified semantic display tone for non-10b5-1 insider sales.")]
+    pub other_sells_tone: Option<SignalTone>,
+    #[serde(default)]
+    #[schemars(description = "Discretionary insider activity regime classification.")]
+    pub signal_regime: InsiderRegime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -280,6 +292,14 @@ pub struct CftcCotStats {
         description = "Spread in percentage points of open interest between fast-money net % OI and slow-money net % OI."
     )]
     pub fast_vs_slow_divergence_pp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "90-day empirical percentile band of trailing 10-day short volume share."
+    )]
+    pub percentile_band: Option<PercentileBand>,
+    #[serde(default)]
+    #[schemars(description = "True when |fast_vs_slow_divergence_pp| >= 25 percentage points.")]
+    pub fast_slow_divergence_elevated: bool,
 }
 
 pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
@@ -325,6 +345,7 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
             latest_total_vol_shares: None,
             percentile_90d: None,
             sample_days: 0,
+            percentile_band: None,
         };
     };
 
@@ -392,6 +413,7 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
         latest_total_vol_shares: last.finra_total_vol.map(round2),
         percentile_90d,
         sample_days,
+        percentile_band: classify_percentile_band(percentile_90d),
     }
 }
 
@@ -474,6 +496,8 @@ pub fn compute_insider_stats(
             exercise_financed_sells_90d_usd: None,
             ten_pct_owner_summary: None,
             notable_rows: None,
+            other_sells_tone: Some(SignalTone::Muted),
+            signal_regime: InsiderRegime::Quiet,
         };
     }
 
@@ -694,6 +718,25 @@ pub fn compute_insider_stats(
         )
     };
 
+    let other_sells_tone = if other_sells_bucket.tx_count == 0 {
+        SignalTone::Muted
+    } else if other_sells_bucket.total_usd >= 1_000_000.0
+        || other_sells_bucket.cluster_count_14d > 0
+    {
+        SignalTone::Danger
+    } else {
+        SignalTone::Warning
+    };
+    let signal_regime = match (
+        discretionary_buys.distinct_insiders,
+        other_sells_bucket.distinct_insiders,
+    ) {
+        (b, 0) if b > 0 => InsiderRegime::NetBuying,
+        (0, s) if s >= 2 => InsiderRegime::ClusteredSelling,
+        (0, 0) => InsiderRegime::Quiet,
+        _ => InsiderRegime::Mixed,
+    };
+
     InsiderStats {
         status,
         reason,
@@ -714,6 +757,8 @@ pub fn compute_insider_stats(
         exercise_financed_sells_90d_usd,
         ten_pct_owner_summary,
         notable_rows,
+        other_sells_tone: Some(other_sells_tone),
+        signal_regime,
     }
 }
 
@@ -895,6 +940,8 @@ pub fn compute_cftc_cot_stats(
             slow_money_net_pct_oi: None,
             slow_money_percentile_52w: None,
             fast_vs_slow_divergence_pp: None,
+            percentile_band: None,
+            fast_slow_divergence_elevated: false,
         };
     };
 
@@ -936,6 +983,8 @@ pub fn compute_cftc_cot_stats(
             slow_money_net_pct_oi: None,
             slow_money_percentile_52w: None,
             fast_vs_slow_divergence_pp: None,
+            percentile_band: None,
+            fast_slow_divergence_elevated: false,
         };
     }
 
@@ -1080,5 +1129,8 @@ pub fn compute_cftc_cot_stats(
         slow_money_net_pct_oi: slow_money_net_pct_oi.map(round2),
         slow_money_percentile_52w,
         fast_vs_slow_divergence_pp,
+        percentile_band: classify_percentile_band(percentile_52w),
+        fast_slow_divergence_elevated: fast_vs_slow_divergence_pp
+            .is_some_and(|d| d.abs() >= COT_SPLIT_MIN_DIV_PP),
     }
 }

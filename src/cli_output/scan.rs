@@ -57,15 +57,6 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
         let buy_ratings_raw = fmt_opt_pct(r.analyst_buy_pct);
         let pe_raw = fmt_opt_f64(r.pe_ttm, 1);
 
-        let pe_is_cheap = r
-            .empirical_flags
-            .iter()
-            .any(|f| f == "valuation_pe_bottom_quintile_5y");
-        let pe_is_rich = r
-            .empirical_flags
-            .iter()
-            .any(|f| f == "valuation_pe_top_quintile_5y");
-
         let cells = [
             (r.symbol.as_str(), Tone::Symbol),
             (
@@ -81,37 +72,47 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
                 if r.wiki_status == MetricStatus::Suspect {
                     Tone::Warning
                 } else {
-                    tone_attention_pctl(r.wiki_90d_pctl)
+                    tone_from_attention_band(r.wiki_percentile_band)
                 },
             ),
-            (news_raw.as_str(), tone_attention_pctl(r.news_vel_90d_pctl)),
-            (short_raw.as_str(), tone_short_pctl(r.finra_short_90d_pctl)),
+            (
+                news_raw.as_str(),
+                tone_from_attention_band(r.news_vel_percentile_band),
+            ),
+            (
+                short_raw.as_str(),
+                tone_from_short_band(r.finra_short_percentile_band),
+            ),
             (
                 buys_raw.as_str(),
-                match r.insider_discretionary_buys_usd_90d {
-                    Some(v) if v > 0.0 => Tone::Positive,
-                    _ => Tone::Muted,
+                match r.insider_regime {
+                    InsiderRegime::NetBuying | InsiderRegime::Mixed => Tone::Positive,
+                    InsiderRegime::ClusteredSelling | InsiderRegime::Quiet => Tone::Muted,
                 },
             ),
             (
                 buy_ratings_raw.as_str(),
-                match r.analyst_buy_pct {
-                    None => Tone::Muted,
-                    Some(b) if b >= crate::stats::ANALYST_CROWDED_BUY_PCT => Tone::Warning,
-                    Some(b) if b <= crate::stats::ANALYST_CROWDED_SELL_HOLD_PCT => Tone::Positive,
-                    _ => Tone::Plain,
+                match r.analyst_crowding {
+                    AnalystCrowding::CrowdedBuy => Tone::Warning,
+                    AnalystCrowding::CrowdedSellHold => Tone::Positive,
+                    AnalystCrowding::Neutral => Tone::Plain,
+                    AnalystCrowding::Unrated => Tone::Muted,
                 },
             ),
             (
                 pe_raw.as_str(),
                 if r.pe_ttm.is_none() {
                     Tone::Muted
-                } else if pe_is_cheap {
-                    Tone::Positive
-                } else if pe_is_rich {
-                    Tone::Danger
                 } else {
-                    Tone::Plain
+                    match r.pe_valuation_band {
+                        Some(PercentileBand::BottomDecile | PercentileBand::BottomQuintile) => {
+                            Tone::Positive
+                        }
+                        Some(PercentileBand::TopQuintile | PercentileBand::TopDecile) => {
+                            Tone::Danger
+                        }
+                        _ => Tone::Plain,
+                    }
                 },
             ),
         ];
@@ -128,6 +129,29 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
                 wrap_styled_items(&styled_flags, "; ", &prefix, "     ", theme.max_width())
             {
                 let _ = writeln!(out, "{flag_line}");
+            }
+        }
+        if !r.degraded_sources.is_empty() {
+            let list = r
+                .degraded_sources
+                .iter()
+                .map(|ds| format!("{} ({})", ds.source_name, ds.failure_kind.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let prefix = theme.detail_line(2, "degraded: ");
+            for line in wrap_plain_text(
+                &list,
+                theme.max_width().saturating_sub(12),
+                theme.max_width().saturating_sub(5),
+            )
+            .into_iter()
+            .enumerate()
+            {
+                if line.0 == 0 {
+                    let _ = writeln!(out, "{prefix}{}", theme.warning(&line.1));
+                } else {
+                    let _ = writeln!(out, "     {}", theme.warning(&line.1));
+                }
             }
         }
     }
@@ -182,6 +206,13 @@ mod tests {
                 pe_ttm: Some(16.0),
                 fcf_yield_pct: Some(-9.5),
                 max_odds_delta_7d_pp: None,
+                pe_valuation_band: Some(PercentileBand::BottomQuintile),
+                analyst_crowding: AnalystCrowding::CrowdedBuy,
+                wiki_percentile_band: Some(PercentileBand::BottomQuintile),
+                news_vel_percentile_band: Some(PercentileBand::Neutral),
+                finra_short_percentile_band: Some(PercentileBand::TopDecile),
+                insider_regime: InsiderRegime::Mixed,
+                ..Default::default()
             },
             WatchlistScanRow {
                 symbol: "EU".into(),
@@ -206,6 +237,9 @@ mod tests {
                 pe_ttm: None,
                 fcf_yield_pct: None,
                 max_odds_delta_7d_pp: None,
+                analyst_crowding: AnalystCrowding::CrowdedBuy,
+                finra_short_percentile_band: Some(PercentileBand::TopDecile),
+                ..Default::default()
             },
         ];
 
@@ -262,6 +296,7 @@ mod tests {
                 pe_ttm: None,
                 fcf_yield_pct: None,
                 max_odds_delta_7d_pp: None,
+                ..Default::default()
             }],
             "flag_count",
             &Theme::plain(),

@@ -15,6 +15,7 @@ use crate::sources::{
 };
 use crate::stats::{LinkedMarketStats, round2};
 
+use super::sync::SourceClass;
 use super::{CvcService, clean_company_name, normalize_symbol};
 
 pub(super) struct MarketDiscoveryOpts<'a> {
@@ -670,11 +671,16 @@ impl CvcService {
         if links.is_empty() {
             return Vec::new();
         }
-        let fetched = join_all(
-            links
-                .iter()
-                .map(|link| self.fetch_venue_quote(&link.venue, &link.external_id, force_refresh)),
-        )
+        let fetched = join_all(links.iter().map(|link| async move {
+            let venue_source = link.venue.to_ascii_lowercase();
+            self.run_source_task(
+                &venue_source,
+                &link.symbol,
+                SourceClass::NonCoreCrowd,
+                self.fetch_venue_quote(&link.venue, &link.external_id, force_refresh),
+            )
+            .await
+        }))
         .await;
 
         let now = Utc::now().timestamp();
@@ -1135,13 +1141,14 @@ mod tests {
         let mut complete = candidate("complete", "complete");
         complete.yes_prob = Some(0.05);
         complete.volume_usd = Some(1_000.0);
-        complete.signals = MarketSignals {
-            implied_probability: Some(0.05),
-            bid_ask_spread: Some(0.04),
-            price_change_24h: Some(-0.08),
-            volume_24h: Some(500.0),
-            days_to_close: Some(5),
-        };
+        complete.signals = MarketSignals::from_raw(
+            Some(0.05),
+            Some(0.04),
+            Some(-0.08),
+            Some(500.0),
+            Some(5),
+            Some(1_000.0),
+        );
         let missing = candidate("missing", "missing");
         let filters = [
             MarketSearchOptions {

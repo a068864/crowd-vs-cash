@@ -18,12 +18,18 @@ pub(crate) fn render_macro_with_options(
         "{}",
         theme.muted(&format!("As of {}", fmt_timestamp(&r.as_of_utc)))
     );
-    let mut section_statuses: Vec<MetricStatus> =
-        r.cftc_macro_cot.iter().map(|c| c.status).collect();
-    if let Some(nv) = &r.macro_news_velocity {
-        section_statuses.push(nv.status);
-    }
-    append_data_status(&mut out, &section_statuses, &r.source_errors, false, theme);
+    append_data_status(
+        &mut out,
+        r.data_completeness.readiness,
+        (
+            r.data_completeness.missing_count,
+            r.data_completeness.thin_count,
+            r.data_completeness.suspect_count,
+        ),
+        &r.source_errors,
+        false,
+        theme,
+    );
     let _ = writeln!(out, "{}", theme.divider(108));
 
     // Regime & Divergence Synthesis Banner (always shown right below Data status)
@@ -92,7 +98,8 @@ pub(crate) fn render_macro_with_options(
                     "bps" => format!("{} bps", fmt_signed_f64_commas(fc.delta, 1)),
                     _ => fmt_signed_f64_commas(fc.delta, 2),
                 };
-                let delta_tone = tone_signed_change(Some(fc.delta));
+                let delta_tone =
+                    tone_from_signal(crate::stats::classify_signed_tone(Some(fc.delta)));
                 let dates = format!("({} -> {})", fc.prior_date, fc.latest_date);
                 if visible_width(&fc.label) <= label_w {
                     out.push_str("  ");
@@ -122,7 +129,9 @@ pub(crate) fn render_macro_with_options(
             }
             for cc in &diff.cot_changes {
                 let contracts = fmt_opt_signed_contracts(Some(cc.net_contracts_delta));
-                let delta_tone = tone_signed_change(Some(cc.net_contracts_delta));
+                let delta_tone = tone_from_signal(crate::stats::classify_signed_tone(Some(
+                    cc.net_contracts_delta,
+                )));
                 let oi_note = format!(
                     "({:+.1} pp OI; {} -> {})",
                     cc.net_pct_oi_delta_pp, cc.prior_date, cc.latest_date
@@ -180,9 +189,30 @@ pub(crate) fn render_macro_with_options(
                     out,
                     "    {}   Cut {} · Hold {} · Hike {} ({})",
                     theme.symbol(&m.meeting),
-                    theme.paint(tone_fed_prob(m.cut_prob_pct), &cut_s),
-                    theme.paint(tone_fed_prob(m.hold_prob_pct), &hold_s),
-                    theme.paint(tone_fed_prob(m.hike_prob_pct), &hike_s),
+                    theme.paint(
+                        tone_from_fed_col(
+                            m.dominant_outcome,
+                            FedDominantOutcome::Cut,
+                            m.cut_prob_pct,
+                        ),
+                        &cut_s
+                    ),
+                    theme.paint(
+                        tone_from_fed_col(
+                            m.dominant_outcome,
+                            FedDominantOutcome::Hold,
+                            m.hold_prob_pct,
+                        ),
+                        &hold_s
+                    ),
+                    theme.paint(
+                        tone_from_fed_col(
+                            m.dominant_outcome,
+                            FedDominantOutcome::Hike,
+                            m.hike_prob_pct,
+                        ),
+                        &hike_s
+                    ),
                     theme.muted(&plural(m.contract_count, "contract", "contracts"))
                 );
             }
@@ -209,7 +239,7 @@ pub(crate) fn render_macro_with_options(
                     );
                     let detail = if let Some(spread) = m.spread_pp {
                         let spread_s = format!("{spread:.1} pp");
-                        let spread_styled = if spread >= 5.0 {
+                        let spread_styled = if m.is_wide_spread {
                             theme.warning(&spread_s)
                         } else {
                             theme.muted(&spread_s)
@@ -249,17 +279,12 @@ pub(crate) fn render_macro_with_options(
             );
         } else {
             for (category, _) in MACRO_MARKET_CATEGORIES {
-                let mut markets: Vec<_> = r
+                let markets: Vec<_> = r
                     .polymarket_macro
                     .iter()
                     .chain(&r.kalshi_macro)
                     .filter(|m| m.matched_query.as_deref() == Some(*category))
                     .collect();
-                markets.sort_by(|a, b| {
-                    b.volume_usd
-                        .unwrap_or(0.0)
-                        .total_cmp(&a.volume_usd.unwrap_or(0.0))
-                });
                 if markets.is_empty() {
                     continue;
                 }
@@ -368,12 +393,17 @@ pub(crate) fn render_macro_with_options(
                             Tone::Plain
                         },
                     ),
-                    (oi_str.as_str(), tone_signed_change(c.noncomm_net_pct_oi)),
+                    (
+                        oi_str.as_str(),
+                        tone_from_signal(crate::stats::classify_signed_tone(c.noncomm_net_pct_oi)),
+                    ),
                     (
                         chg_str.as_str(),
-                        tone_signed_change(c.noncomm_net_4w_change_contracts),
+                        tone_from_signal(crate::stats::classify_signed_tone(
+                            c.noncomm_net_4w_change_contracts,
+                        )),
                     ),
-                    (pctl_str.as_str(), tone_macro_pctl(c.percentile_52w)),
+                    (pctl_str.as_str(), tone_from_macro_band(c.percentile_band)),
                     (c.contract_code.as_str(), Tone::Muted),
                 ];
                 append_table_row(&mut out, "  ", &cot_cols, &cells, 2, theme);
@@ -389,7 +419,7 @@ pub(crate) fn render_macro_with_options(
                 ) {
                     let div_note = c.fast_vs_slow_divergence_pp.map_or_default(|d| {
                         let note = format!("{d:+.1} pp");
-                        if d.abs() >= 25.0 {
+                        if c.fast_slow_divergence_elevated {
                             format!(" · {}", theme.warning(&note))
                         } else {
                             format!(" · {note}")
@@ -446,7 +476,7 @@ pub(crate) fn render_macro_with_options(
                     let _ = writeln!(out, "\n  {}", theme.symbol(category));
                 }
                 append_fred_series_row(&mut out, series, ind_w, theme);
-                if series.series_id == "DERIVED_NET_LIQUIDITY"
+                if series.show_13w_change
                     && let Some(c13) = series.change_13w
                 {
                     let c13_str = format!("{} USD bn", fmt_signed_f64_commas(c13, 1));
@@ -458,7 +488,7 @@ pub(crate) fn render_macro_with_options(
                             &format!(
                                 "{} {}",
                                 theme.muted("13w Net Liquidity change:"),
-                                style_signed_change(Some(c13), &c13_str, theme)
+                                style_signal(series.change_13w_tone, &c13_str, theme)
                             )
                         )
                     );
@@ -589,8 +619,11 @@ pub(super) fn append_fred_series_row(
             (label.as_str(), Tone::Plain),
             (latest.as_str(), Tone::Plain),
             (series.observation_date.as_str(), Tone::Muted),
-            (change.as_str(), tone_signed_change(series.change_4w)),
-            (pctl.as_str(), tone_macro_pctl(series.percentile_52w)),
+            (
+                change.as_str(),
+                series.change_4w_tone.map_or(Tone::Muted, tone_from_signal),
+            ),
+            (pctl.as_str(), tone_from_macro_band(series.percentile_band)),
         ];
         append_table_row(out, "  ", &fred_cols(ind_w), &cells, 2, theme);
     } else {
@@ -599,8 +632,8 @@ pub(super) fn append_fred_series_row(
             "Latest {} · {} · 4w {} · {}",
             latest,
             theme.muted(&series.observation_date),
-            style_signed_change(series.change_4w, &change, theme),
-            theme.paint(tone_macro_pctl(series.percentile_52w), &pctl)
+            style_signal(series.change_4w_tone, &change, theme),
+            theme.paint(tone_from_macro_band(series.percentile_band), &pctl)
         );
         let _ = writeln!(out, "{}", theme.detail_line(2, &line));
     }
@@ -625,13 +658,9 @@ pub(super) fn append_catalysts_footer(
         .max(4)
         + 3;
     for c in catalysts {
-        let est = if c.source == "estimated_schedule" {
-            " (estimated)"
-        } else {
-            ""
-        };
+        let est = if c.is_estimated { " (estimated)" } else { "" };
         let day = if c.days_away == 1 { "day" } else { "days" };
-        let tone = if c.days_away <= 7 {
+        let tone = if c.is_imminent {
             Tone::Warning
         } else {
             Tone::Plain
@@ -767,6 +796,7 @@ mod tests {
                 hike_prob_pct: 5.0,
                 contract_count: 3,
                 venues: vec!["polymarket".into()],
+                dominant_outcome: FedDominantOutcome::Cut,
             }],
             cross_venue_markets: vec![CrossVenueMacroMarket {
                 category: "Recession".into(),
@@ -779,6 +809,7 @@ mod tests {
                 end_date: None,
                 venues: vec!["polymarket".into(), "kalshi".into()],
                 urls: vec![],
+                is_wide_spread: false,
             }],
             polymarket_macro: vec![],
             kalshi_macro: vec![],
@@ -806,6 +837,8 @@ mod tests {
                 slow_money_net_pct_oi: Some(-5.0),
                 slow_money_percentile_52w: Some(15.0),
                 fast_vs_slow_divergence_pp: Some(15.0),
+                percentile_band: Some(PercentileBand::TopDecile),
+                fast_slow_divergence_elevated: false,
             }],
             fred_macro: vec![FredSeriesSummary {
                 series_id: "ICSA".into(),
@@ -818,6 +851,8 @@ mod tests {
                 change_13w: None,
                 percentile_52w: Some(12.0),
                 level_band: None,
+                change_4w_tone: Some(SignalTone::Danger),
+                ..Default::default()
             }],
             treasury_daily: vec![],
             yield_curve_states: vec![],
@@ -853,6 +888,8 @@ mod tests {
                 date: "2026-12-09".into(),
                 days_away: 3,
                 source: "estimated_schedule".into(),
+                is_imminent: true,
+                is_estimated: true,
             }],
             trust_boundary: String::new(),
             macro_headlines: vec![],
@@ -923,6 +960,8 @@ mod tests {
             slow_money_net_pct_oi: None,
             slow_money_percentile_52w: None,
             fast_vs_slow_divergence_pp: None,
+            percentile_band: None,
+            fast_slow_divergence_elevated: false,
         };
 
         // Uniform report date + OK status: metadata is hoisted to the header.
@@ -951,6 +990,7 @@ mod tests {
                 change_13w: None,
                 percentile_52w: Some(70.0),
                 level_band: None,
+                ..Default::default()
             }],
             yield_curve_states: vec![],
             copper_gold: None,
@@ -1046,6 +1086,8 @@ mod tests {
                     slow_money_net_pct_oi: None,
                     slow_money_percentile_52w: None,
                     fast_vs_slow_divergence_pp: None,
+                    percentile_band: Some(PercentileBand::TopQuintile),
+                    fast_slow_divergence_elevated: false,
                 },
                 CftcCotStats {
                     status: MetricStatus::Ok,
@@ -1071,6 +1113,8 @@ mod tests {
                     slow_money_net_pct_oi: None,
                     slow_money_percentile_52w: None,
                     fast_vs_slow_divergence_pp: None,
+                    percentile_band: Some(PercentileBand::Neutral),
+                    fast_slow_divergence_elevated: false,
                 },
             ],
             fred_macro: vec![],
@@ -1161,6 +1205,7 @@ mod tests {
                 change_13w: None,
                 percentile_52w: Some(85.0),
                 level_band: None,
+                ..Default::default()
             },
             FredSeriesSummary {
                 series_id: "OVERSIZED".into(),
@@ -1174,6 +1219,7 @@ mod tests {
                 change_13w: None,
                 percentile_52w: Some(50.0),
                 level_band: None,
+                ..Default::default()
             },
         ];
         let mut fred_out = String::new();

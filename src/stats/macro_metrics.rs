@@ -604,6 +604,10 @@ pub struct MacroCatalystDate {
         description = "Origin of schedule date: 'fred', 'fomc_schedule', or 'estimated_schedule'."
     )]
     pub source: String,
+    #[serde(default)]
+    pub is_imminent: bool,
+    #[serde(default)]
+    pub is_estimated: bool,
 }
 
 /// Builds the upcoming FOMC, CPI, NFP, and PCE catalyst calendar, using the official Federal
@@ -616,12 +620,15 @@ pub fn build_upcoming_macro_catalysts(
 ) -> Vec<MacroCatalystDate> {
     let (fomc_date, fomc_source) = next_fomc_decision_date(today);
     let mut out = Vec::with_capacity(4);
+    let days_away = (fomc_date - today).num_days();
     out.push(MacroCatalystDate {
         event: "FOMC".to_string(),
         description: "FOMC Rate Decision".to_string(),
         date: fomc_date.format("%Y-%m-%d").to_string(),
-        days_away: (fomc_date - today).num_days(),
+        days_away,
         source: fomc_source.to_string(),
+        is_imminent: days_away <= 7,
+        is_estimated: fomc_source == "estimated_schedule",
     });
 
     type EventSpec = (&'static str, &'static str, fn(NaiveDate) -> NaiveDate);
@@ -640,12 +647,15 @@ pub fn build_upcoming_macro_catalysts(
             Some(d) => (d, "fred"),
             None => (fallback_fn(today), "estimated_schedule"),
         };
+        let days_away = (date - today).num_days();
         out.push(MacroCatalystDate {
             event: (*event).to_string(),
             description: (*desc).to_string(),
             date: date.format("%Y-%m-%d").to_string(),
-            days_away: (date - today).num_days(),
+            days_away,
             source: source.to_string(),
+            is_imminent: days_away <= 7,
+            is_estimated: source == "estimated_schedule",
         });
     }
     out.sort_by_key(|c| (c.days_away, c.event.clone()));
@@ -1382,6 +1392,7 @@ mod tests {
                 change_13w: None,
                 percentile_52w: pctl,
                 level_band: classify_fred_level_band(id, val).map(str::to_string),
+                ..Default::default()
             };
         let fred = vec![
             mk_fred("SAHMREALTIME", 0.53, Some(0.10), Some(96.0)),
@@ -1425,6 +1436,8 @@ mod tests {
             slow_money_net_pct_oi: Some(18.0),
             slow_money_percentile_52w: Some(85.0),
             fast_vs_slow_divergence_pp: Some(-42.0),
+            percentile_band: Some(crate::stats::PercentileBand::Neutral),
+            fast_slow_divergence_elevated: true,
         }];
         let fed_path = vec![ImpliedFedMeetingPath {
             meeting: "2026-10".into(),
@@ -1433,6 +1446,7 @@ mod tests {
             hike_prob_pct: 0.0,
             contract_count: 2,
             venues: vec!["polymarket".into()],
+            dominant_outcome: crate::stats::FedDominantOutcome::Cut,
         }];
         let markets = vec![CrossVenueMacroMarket {
             category: "Recession".into(),
@@ -1445,6 +1459,7 @@ mod tests {
             end_date: Some("2026-12-31T23:59:59Z".into()),
             venues: vec!["polymarket".into(), "kalshi".into()],
             urls: vec![],
+            is_wide_spread: false,
         }];
 
         let diag = compute_macro_diagnostics(

@@ -58,6 +58,27 @@ impl IssuerClass {
     }
 }
 
+/// Returns `true` when operating lease liabilities represent a material financing
+/// obligation (`>= 25%` of financial debt or `>= 10%` of total assets).
+#[must_use]
+pub fn is_retailer_leases(row: &crate::db::repo::SecXbrlQuarterRecord) -> bool {
+    let Some(lease) = row
+        .operating_lease_liability_usd
+        .filter(|v| v.is_finite() && *v > 0.0)
+    else {
+        return false;
+    };
+    let debt_ratio = row
+        .total_debt_usd
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .is_some_and(|debt| (lease / debt) >= 0.25);
+    let asset_ratio = row
+        .total_assets_usd
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .is_some_and(|assets| (lease / assets) >= 0.10);
+    debt_ratio || asset_ratio
+}
+
 /// Compact audit-trail record attached to every derived fundamental/forensic/valuation
 /// metric so each output number is verifiable against a specific SEC filing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

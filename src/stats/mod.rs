@@ -1,14 +1,11 @@
 mod attention;
 mod capital;
+mod classifications;
 mod diff;
 mod eps_revisions;
 mod expectations;
 mod filing_diff;
 mod flags;
-#[expect(
-    clippy::unwrap_used,
-    reason = "T-2: frozen forensic parser, unwraps pinned by stats tests"
-)]
 mod forensics;
 mod fundamentals;
 pub mod issuers;
@@ -29,8 +26,13 @@ pub use attention::{
     detect_financial_co_movement, verify_wiki_slug,
 };
 pub use capital::{
-    BuybackEfficiency, CapitalInput, CapitalStats, RefinancingStress, WaterfallStep,
-    compute_capital,
+    BuybackEfficiency, CapitalInput, CapitalStats, NetShareholderYield, RefinancingStress,
+    RefinancingTier, WaterfallStep, compute_capital,
+};
+pub use classifications::{
+    AccrualBand, AnalystCrowding, BeneishZone, DataReadiness, DilutionBand, ExpectationsStance,
+    FedDominantOutcome, InsiderRegime, MetricUnit, PercentileBand, SignalTone, TriageBucket,
+    classify_percentile_band, classify_signed_tone,
 };
 pub use diff::{
     DiffSeverity, DiffThresholds, MetricMove, MetricMoveKind, PrimaryEventChange, SnapshotDiff,
@@ -42,26 +44,29 @@ pub use expectations::{
     implied_fcf_cagr,
 };
 pub use filing_diff::{
-    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, RISK_KEYWORDS, SectionDiff, SectionSpec,
-    compute_filing_text_diffs, diff_section, extract_section, new_priority_8k_items,
+    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, RISK_KEYWORDS, RedlineKind, RedlineToken,
+    SectionDiff, SectionSpec, compute_filing_text_diffs, compute_redline_tokens, diff_section,
+    extract_section, new_priority_8k_items, parse_redline_tokens_from_provenance,
 };
 pub use flags::{
     ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, COT_MAX_AGE_DAYS, COT_SPLIT_MIN_DIV_PP,
-    EmpiricalFlagInputs, MacroRegimeSynthesis, evaluate_empirical_flags,
-    evaluate_macro_regime_synthesis, evaluate_macro_regime_synthesis_as_of,
-    fred_series_max_age_days, is_piotroski_weak, is_wiki_spiking,
+    EmpiricalFlagInputs, FlagDescriptor, MacroRegimeSynthesis, describe_flag,
+    evaluate_empirical_flags, evaluate_macro_regime_synthesis,
+    evaluate_macro_regime_synthesis_as_of, fred_series_max_age_days, is_piotroski_weak,
+    is_wiki_spiking,
 };
 pub use forensics::{
     BeneishComponents, BeneishProfile, DilutionProfile, ForensicsInput, ForensicsStats,
-    PiotroskiComponents, PiotroskiProfile, RoicProfile, SbcFcfProfile, SloanProfile,
-    WorkingCapitalDivergenceProfile, compute_forensics, fcf_cagr_5y, fcf_provenance, ttm_fcf_usd,
+    PiotroskiComponents, PiotroskiProfile, RefinancingCliffProfile, RefinancingRateBasis,
+    RoicProfile, SbcFcfProfile, SloanProfile, WorkingCapitalDivergenceProfile, compute_forensics,
+    compute_refinancing_cliff, fcf_cagr_5y, fcf_provenance, ttm_fcf_usd,
 };
 pub use fundamentals::{
     AnalystRatingStats, EarningsStats, MarketQuoteStats, RecentFilingsStats, SecFundamentalsStats,
     UpcomingEarningsSummary, compute_analyst_rating_stats, compute_earnings_stats,
     compute_quote_stats, compute_sec_fundamentals_stats, find_prior_year_period,
 };
-pub use issuers::{IssuerClass, MetricValue, PeriodBasis, Provenance};
+pub use issuers::{IssuerClass, MetricValue, PeriodBasis, Provenance, is_retailer_leases};
 pub use macro_metrics::{
     CopperGoldMetric, DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC,
     DERIVED_SOFR_IORB_SPEC, DERIVED_VIX_VIX3M_SPEC, MacroCatalystDate, MacroCotDiff,

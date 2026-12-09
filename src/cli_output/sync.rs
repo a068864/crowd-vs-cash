@@ -103,8 +103,7 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
         "Cache",
         &format!(
             "{} active entries, {} expired",
-            r.cache_entries_active,
-            r.cache_entries_total - r.cache_entries_active
+            r.cache_entries_active, r.cache_entries_expired
         ),
         theme,
     );
@@ -238,6 +237,7 @@ mod tests {
             active_optional_sources: vec![],
             quota_ledger: vec![],
             source_errors: vec![],
+            ..Default::default()
         }
     }
 

@@ -2327,11 +2327,7 @@ fn finnhub_company_news_filters_off_topic_headlines() {
 async fn scan_watchlist_and_dossier_share_flags_prune_cache_and_reject_manifold() {
     let db = common::db().await;
     let cfg = AppConfig::default();
-    let svc = CvcService {
-        clients: SourceClients::new(&cfg).unwrap(),
-        config: cfg,
-        db: db.clone(),
-    };
+    let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
 
     assert!(
         svc.link_prediction_market("AAPL", "bad id!", "bullish")
@@ -2452,11 +2448,7 @@ async fn scan_watchlist_omits_insider_totals_when_metrics_are_missing() {
         db_path: "/home/audit-username/private/data.db".into(),
         ..AppConfig::default()
     };
-    let svc = CvcService {
-        clients: SourceClients::new(&cfg).unwrap(),
-        config: cfg,
-        db: db.clone(),
-    };
+    let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
     db.upsert_ticker(&TickerRecord {
         symbol: "MISSING".into(),
         name: "Missing CIK".into(),
@@ -3709,7 +3701,7 @@ fn empirical_flags_doc_parity_is_exact() {
     }
     assert_eq!(
         emitted.len(),
-        31,
+        34,
         "emitted flag count changed ({}); update the field-guide Section 3 and this expectation",
         emitted.len()
     );
@@ -4327,6 +4319,7 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
             change_13w: None,
             percentile_52w: Some(92.0),
             level_band: None,
+            ..Default::default()
         },
         FredSeriesSummary {
             series_id: "DFII10".into(),
@@ -4339,6 +4332,7 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
             change_13w: None,
             percentile_52w: Some(40.0),
             level_band: None,
+            ..Default::default()
         },
         FredSeriesSummary {
             series_id: "ICSA".into(),
@@ -4351,6 +4345,7 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
             change_13w: None,
             percentile_52w: Some(15.0),
             level_band: None,
+            ..Default::default()
         },
         FredSeriesSummary {
             series_id: "SAHMREALTIME".into(),
@@ -4363,6 +4358,7 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
             change_13w: None,
             percentile_52w: Some(25.0),
             level_band: None,
+            ..Default::default()
         },
         FredSeriesSummary {
             series_id: "VIXCLS".into(),
@@ -4375,6 +4371,7 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
             change_13w: None,
             percentile_52w: Some(88.0),
             level_band: None,
+            ..Default::default()
         },
     ];
 
@@ -4406,6 +4403,8 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
         slow_money_net_pct_oi: None,
         slow_money_percentile_52w: None,
         fast_vs_slow_divergence_pp: None,
+        percentile_band: None,
+        fast_slow_divergence_elevated: false,
     };
 
     let cot = vec![
@@ -4446,6 +4445,7 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
         end_date: None,
         venues: vec!["polymarket".into(), "kalshi".into()],
         urls: vec![],
+        is_wide_spread: false,
     }];
     let headlines = vec![
         EvidenceItem {
@@ -5035,6 +5035,7 @@ fn yield_curve_pivot_regimes_net_liquidity_lag_cftc_52w_and_implied_fed_path_edg
         change_13w: None,
         percentile_52w: None,
         level_band: None,
+        ..Default::default()
     };
     let bull_steep_pivot = compute_yield_curve_states(&[
         mk_fred("T10Y2Y", 0.50, Some(0.45)),
@@ -5258,6 +5259,8 @@ fn yield_curve_pivot_regimes_net_liquidity_lag_cftc_52w_and_implied_fed_path_edg
             slow_money_net_pct_oi: None,
             slow_money_percentile_52w: None,
             fast_vs_slow_divergence_pp: None,
+            percentile_band: None,
+            fast_slow_divergence_elevated: false,
         };
     let cot_rty = vec![
         mk_cot_stat("239742", "E-MINI RUSSELL 2000", 18.0, 91.0),
@@ -5397,6 +5400,7 @@ fn review_regressions_fed_path_venues_utc_expiry_2s10s_sofr_stale_shares_and_cft
         change_13w: None,
         percentile_52w: None,
         level_band: None,
+        ..Default::default()
     };
     let curves = compute_yield_curve_states(&[
         mk_fred("T10Y2Y", 0.50, 0.30),
@@ -5540,6 +5544,7 @@ fn vix_vix3m_ratio_and_labor_freeze_synthesis_flags_trigger_cleanly() {
             change_13w: None,
             percentile_52w: Some(88.0),
             level_band: None,
+            ..Default::default()
         },
         FredSeriesSummary {
             series_id: "ICSA".into(),
@@ -5552,6 +5557,7 @@ fn vix_vix3m_ratio_and_labor_freeze_synthesis_flags_trigger_cleanly() {
             change_13w: None,
             percentile_52w: Some(15.0),
             level_band: None,
+            ..Default::default()
         },
         FredSeriesSummary {
             series_id: "CCSA".into(),
@@ -5564,6 +5570,7 @@ fn vix_vix3m_ratio_and_labor_freeze_synthesis_flags_trigger_cleanly() {
             change_13w: None,
             percentile_52w: Some(85.0),
             level_band: None,
+            ..Default::default()
         },
     ];
     let synth = evaluate_macro_regime_synthesis(&fred, &[], &[], None, &[], &[], None);
@@ -5983,6 +5990,7 @@ fn compute_forensics_input(
         rows,
         issuer,
         cik: Some("0000000000"),
+        ..Default::default()
     }
 }
 
@@ -5998,6 +6006,7 @@ fn capital_input<'a>(
         cik: Some("0000000000"),
         hy_oas_pct: Some(3.5),
         ig_oas_pct: Some(1.0),
+        ..Default::default()
     }
 }
 
@@ -6060,6 +6069,7 @@ fn audit_xbrl_row(
         ppe_net_usd: None,
         goodwill_intangibles_usd: None,
         operating_lease_liability_usd: None,
+        short_term_debt_usd: None,
         sbc_usd: None,
         interest_expense_usd: None,
         cogs_usd: None,
@@ -6415,6 +6425,8 @@ fn audit_catalyst_share_excludes_obituaries_and_wiki_non_company_nulls_log_mad_z
         percentile_90d: Some(99.0),
         log_mad_z: Some(5.42),
         spike_context: None,
+        percentile_band: None,
+        is_possible_redirect: false,
     };
     let audit = crowd_vs_cash::db::repo::WikiSpikeAuditRecord {
         symbol: "APX".into(),
@@ -6497,6 +6509,7 @@ fn audit_catalyst_share_excludes_obituaries_and_wiki_non_company_nulls_log_mad_z
         change_13w: None,
         percentile_52w: Some(25.0),
         level_band: None,
+        ..Default::default()
     };
     let synth = crowd_vs_cash::stats::evaluate_macro_regime_synthesis(
         &[icsa],
@@ -6592,6 +6605,8 @@ fn audit_flags_negative_equity_pb_leak_and_exercise_financed_no_contradictory_he
         exercise_award_noise_90d_usd: None,
         tax_withholding_noise_90d_usd: None,
         notable_rows: None,
+        other_sells_tone: None,
+        signal_regime: crowd_vs_cash::stats::InsiderRegime::default(),
     };
     let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
         insiders: Some(&insiders),
@@ -6628,6 +6643,7 @@ fn audit_macro_regime_synthesis_staleness_cutoffs() {
             change_13w: None,
             percentile_52w: pctl,
             level_band: None,
+            ..Default::default()
         }
     };
     let cot_row =
@@ -6655,6 +6671,8 @@ fn audit_macro_regime_synthesis_staleness_cutoffs() {
             slow_money_net_pct_oi: Some(slow),
             slow_money_percentile_52w: Some(10.0),
             fast_vs_slow_divergence_pp: Some(fast - slow),
+            percentile_band: None,
+            fast_slow_divergence_elevated: false,
         };
 
     // Case 1: Stale daily VIX/HY OAS/2s10s, stale weekly ICSA, stale monthly Sahm (90d), stale COT (35d),
@@ -6817,4 +6835,180 @@ fn audit_macro_regime_synthesis_staleness_cutoffs() {
         "normal 10d weekly COT lag must still fire extremes: {:?}",
         synth_fresh.extreme_flags
     );
+}
+
+#[test]
+fn capital_preservation_buyback_mirage_and_refinancing_cliff_archetype_invariants() {
+    use crowd_vs_cash::stats::{ForensicsInput, RefinancingRateBasis, compute_refinancing_cliff};
+
+    // 1. saas_high_sbc fixture: gross buybacks fail to shrink diluted shares due to SBC -> buyback_mirage.
+    let saas_rows = fixture_rows("saas_high_sbc");
+    let saas_forensics = compute_forensics(compute_forensics_input(
+        &saas_rows,
+        IssuerClass::GeneralCorporate,
+    ));
+    let saas_capital = compute_capital(CapitalInput {
+        quote: None,
+        rows: &saas_rows,
+        issuer: IssuerClass::GeneralCorporate,
+        cik: None,
+        hy_oas_pct: None,
+        ig_oas_pct: None,
+        market_cap_usd: Some(50_000_000_000.0),
+    });
+    let saas_sy = match &saas_capital.shareholder_yield {
+        MetricValue::Computed { value, .. } => value,
+        other => panic!("expected computed shareholder_yield for saas_high_sbc: {other:?}"),
+    };
+    assert!(
+        saas_sy.buyback_mirage,
+        "expected buyback_mirage on saas_high_sbc: {saas_sy:?}"
+    );
+    let saas_flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        forensics: Some(&saas_forensics),
+        capital: Some(&saas_capital),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(
+        saas_flags.contains(&"buyback_mirage".to_string()),
+        "flags: {saas_flags:?}"
+    );
+
+    // 2. reit fixture: REIT routes payout coverage through FFO proxy and NEVER triggers industrial-FCF uncovered_payout.
+    let mut reit_rows = fixture_rows("reit");
+    // Even with modest positive OCF and large CapEx so industrial FCF (OCF - CapEx) would look negative,
+    // high D&A keeps FFO (Net Income + D&A) above dividends.
+    if let Some(latest_fy) = reit_rows.iter_mut().find(|r| r.fiscal_period == "FY") {
+        latest_fy.ocf_usd = Some(100_000_000.0);
+        latest_fy.capex_usd = Some(250_000_000.0);
+        latest_fy.net_income_usd = Some(150_000_000.0);
+        latest_fy.da_usd = Some(300_000_000.0);
+        latest_fy.dividends_paid_usd = Some(300_000_000.0);
+    }
+    let reit_forensics = compute_forensics(compute_forensics_input(&reit_rows, IssuerClass::Reit));
+    let reit_capital = compute_capital(CapitalInput {
+        quote: None,
+        rows: &reit_rows,
+        issuer: IssuerClass::Reit,
+        cik: None,
+        hy_oas_pct: None,
+        ig_oas_pct: None,
+        market_cap_usd: Some(20_000_000_000.0),
+    });
+    let reit_sy = match &reit_capital.shareholder_yield {
+        MetricValue::Computed { value, .. } => value,
+        other => panic!("expected computed shareholder_yield for REIT: {other:?}"),
+    };
+    assert!(
+        !reit_sy.uncovered_payout,
+        "REIT FFO covers dividend: {reit_sy:?}"
+    );
+    let reit_flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        forensics: Some(&reit_forensics),
+        capital: Some(&reit_capital),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(
+        !reit_flags.contains(&"uncovered_payout".to_string()),
+        "REIT must not trigger industrial-FCF uncovered_payout: {reit_flags:?}"
+    );
+
+    // 3. bank fixture: RefinancingCliff & FCF shareholder_yield are explicitly NotApplicable for banks.
+    let bank_rows = fixture_rows("bank");
+    let bank_forensics = compute_forensics(compute_forensics_input(
+        &bank_rows,
+        IssuerClass::BankOrInsurer,
+    ));
+    let bank_capital = compute_capital(CapitalInput {
+        quote: None,
+        rows: &bank_rows,
+        issuer: IssuerClass::BankOrInsurer,
+        cik: None,
+        hy_oas_pct: Some(4.5),
+        ig_oas_pct: Some(1.5),
+        market_cap_usd: Some(100_000_000_000.0),
+    });
+    assert!(matches!(
+        bank_forensics.refinancing_cliff,
+        MetricValue::NotApplicable { .. }
+    ));
+    assert!(matches!(
+        bank_capital.shareholder_yield,
+        MetricValue::NotApplicable { .. }
+    ));
+    let bank_flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        forensics: Some(&bank_forensics),
+        capital: Some(&bank_capital),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(!bank_flags.contains(&"refinancing_cliff".to_string()));
+
+    // 4. Synthetic low-coupon / high-short-term-debt industrial triggers RefinancingCliff under higher rates.
+    let synth_refi_rows: Vec<SecXbrlQuarterRecord> =
+        ["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31"]
+            .into_iter()
+            .map(|end| {
+                let mut r = audit_xbrl_row(
+                    end,
+                    "Q",
+                    500_000_000.0,
+                    40_000_000.0,
+                    20_000_000.0,
+                    5_000_000.0,
+                    0.0,
+                    100_000_000.0,
+                );
+                r.operating_income_usd = Some(13_000_000.0); // 52M TTM EBIT -> 2.6x trailing coverage
+                r.interest_expense_usd = Some(5_000_000.0); // 20M TTM interest -> 2.0% effective cost on 1B debt
+                r.total_debt_usd = Some(1_000_000_000.0);
+                r.short_term_debt_usd = Some(600_000_000.0);
+                r.cash_st_inv_usd = Some(100_000_000.0); // net debt > 0
+                r
+            })
+            .collect();
+    let synth_forensics = compute_forensics(ForensicsInput {
+        rows: &synth_refi_rows,
+        issuer: IssuerClass::GeneralCorporate,
+        cik: None,
+        benchmark_5y_treasury_pct: Some(4.5),
+        ig_oas_pct: Some(1.5),
+        hy_oas_pct: Some(4.5),
+    });
+    let cliff = match &synth_forensics.refinancing_cliff {
+        MetricValue::Computed { value, .. } => value,
+        other => panic!("expected computed refinancing_cliff: {other:?}"),
+    };
+    assert_eq!(
+        cliff.benchmark_rate_basis,
+        RefinancingRateBasis::LiveTreasuryAndCreditSpread
+    );
+    assert!(!cliff.used_fallback_rate);
+    assert!(cliff.trailing_interest_coverage_x >= 2.5);
+    assert!(cliff.pro_forma_interest_coverage_x < 1.75);
+    assert!(cliff.refinancing_cliff);
+    let synth_flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        forensics: Some(&synth_forensics),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(synth_flags.contains(&"refinancing_cliff".to_string()));
+
+    // 5. retailer_leases excludes ASC 842 operating lease liabilities from financial debt.
+    let mut lease_rows = fixture_rows("retailer_leases");
+    if let Some(last) = lease_rows.iter_mut().find(|r| r.fiscal_period == "FY")
+        && last.short_term_debt_usd.is_none()
+    {
+        last.short_term_debt_usd = Some(100_000_000.0);
+    }
+    let lease_cliff = compute_refinancing_cliff(ForensicsInput {
+        rows: &lease_rows,
+        issuer: IssuerClass::GeneralCorporate,
+        cik: None,
+        benchmark_5y_treasury_pct: Some(4.25),
+        ig_oas_pct: Some(1.5),
+        hy_oas_pct: Some(4.25),
+    });
+    if let MetricValue::Computed { value, .. } = lease_cliff {
+        assert!(value.retailer_leases_adjusted);
+        assert!(value.operating_leases_excluded_usd.is_some());
+    }
 }

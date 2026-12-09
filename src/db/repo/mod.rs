@@ -5,6 +5,7 @@ mod insiders;
 mod markets;
 mod models;
 mod snapshots;
+mod sync_health;
 mod tickers;
 
 pub use fundamentals::EPS_SNAPSHOT_RETENTION_DAYS;
@@ -32,6 +33,10 @@ pub(crate) use markets::{
 pub(crate) use snapshots::{
     get_all_latest_two_snapshots_conn, get_latest_snapshot_conn, get_previous_snapshot_conn,
     get_snapshot_on_or_before_conn, upsert_snapshot_conn,
+};
+pub(crate) use sync_health::{
+    list_degraded_sources_conn, list_degraded_sources_for_all_symbols_conn,
+    record_source_failure_conn, record_source_success_conn,
 };
 pub(crate) use tickers::{
     clear_wiki_history_tx, get_daily_metrics_conn, get_issuer_class_conn,

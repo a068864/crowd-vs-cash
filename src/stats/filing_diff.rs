@@ -7,10 +7,115 @@
 
 use std::collections::BTreeSet;
 
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use crate::db::repo::FilingTextDiffRecord;
 use crate::sources::{clean_snippet, edgar};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(description = "Semantic token role in a contract-style redline diff.")]
+pub enum RedlineKind {
+    Unchanged,
+    Removed,
+    Added,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Word/phrase token annotated as unchanged, removed, or added.")]
+pub struct RedlineToken {
+    #[schemars(description = "Token diff classification (unchanged, removed, or added).")]
+    pub kind: RedlineKind,
+    #[schemars(description = "Token text content.")]
+    pub text: String,
+}
+
+/// Computes merged word-level LCS redline tokens between `removed` and `added` text.
+#[must_use]
+pub fn compute_redline_tokens(removed: &str, added: &str) -> Vec<RedlineToken> {
+    const MAX_WORDS: usize = 80;
+    let a: Vec<&str> = removed.split_whitespace().take(MAX_WORDS).collect();
+    let b: Vec<&str> = added.split_whitespace().take(MAX_WORDS).collect();
+    if a.is_empty() && b.is_empty() {
+        return Vec::new();
+    }
+    if a.is_empty() {
+        return vec![RedlineToken {
+            kind: RedlineKind::Added,
+            text: b.join(" "),
+        }];
+    }
+    if b.is_empty() {
+        return vec![RedlineToken {
+            kind: RedlineKind::Removed,
+            text: a.join(" "),
+        }];
+    }
+
+    let n = a.len();
+    let m = b.len();
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let mut raw: Vec<(RedlineKind, &str)> = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            raw.push((RedlineKind::Unchanged, b[j]));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            raw.push((RedlineKind::Removed, a[i]));
+            i += 1;
+        } else {
+            raw.push((RedlineKind::Added, b[j]));
+            j += 1;
+        }
+    }
+    while i < n {
+        raw.push((RedlineKind::Removed, a[i]));
+        i += 1;
+    }
+    while j < m {
+        raw.push((RedlineKind::Added, b[j]));
+        j += 1;
+    }
+
+    let mut merged: Vec<RedlineToken> = Vec::new();
+    for (kind, word) in raw {
+        if let Some(last) = merged.last_mut()
+            && last.kind == kind
+        {
+            last.text.push(' ');
+            last.text.push_str(word);
+        } else {
+            merged.push(RedlineToken {
+                kind,
+                text: word.to_string(),
+            });
+        }
+    }
+    merged
+}
+
+#[must_use]
+pub fn parse_redline_tokens_from_provenance(provenance_json: &str) -> Vec<RedlineToken> {
+    serde_json::from_str::<serde_json::Value>(provenance_json)
+        .ok()
+        .and_then(|v| v.get("redline_tokens").cloned())
+        .and_then(|arr| serde_json::from_value(arr).ok())
+        // zero-fill: absent or invalid redline_tokens in stored provenance JSON defaults to empty
+        .unwrap_or_default()
+}
 
 /// One named section of a filing, identified by case-insensitive heading prefixes.
 #[derive(Debug, Clone, Copy)]
@@ -188,6 +293,8 @@ pub struct SectionDiff {
     pub risk_keywords: Vec<&'static str>,
     /// First substantive added paragraph, truncated.
     pub excerpt: Option<String>,
+    /// Word-level redline tokens pairing the closest removed & added paragraphs.
+    pub redline_tokens: Vec<RedlineToken>,
 }
 
 fn normalize_paragraph(p: &str) -> String {
@@ -222,7 +329,8 @@ pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -
     let prev_set: BTreeSet<String> = prev.iter().map(|p| normalize_paragraph(p)).collect();
     let curr_set: BTreeSet<String> = curr.iter().map(|p| normalize_paragraph(p)).collect();
     let added: Vec<&String> = curr_set.difference(&prev_set).collect();
-    let removed_count = prev_set.difference(&curr_set).count();
+    let removed: Vec<&String> = prev_set.difference(&curr_set).collect();
+    let removed_count = removed.len();
     let union = curr_set.union(&prev_set).count();
     let churn = if union == 0 {
         0.0
@@ -238,6 +346,7 @@ pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -
         let snippet = clean_snippet(p, 240);
         (!snippet.is_empty()).then(|| truncate_utf8(&snippet, 240))
     });
+    let redline_tokens = pick_best_redline(&removed, &added);
     SectionDiff {
         item_code,
         added_paragraphs: added.len(),
@@ -245,6 +354,41 @@ pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -
         jaccard_churn: (churn * 1000.0).round() / 1000.0,
         risk_keywords,
         excerpt,
+        redline_tokens,
+    }
+}
+
+fn pick_best_redline(removed: &[&String], added: &[&String]) -> Vec<RedlineToken> {
+    let clean_r: Vec<String> = removed
+        .iter()
+        .map(|p| clean_snippet(p, 320))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let clean_a: Vec<String> = added
+        .iter()
+        .map(|p| clean_snippet(p, 320))
+        .filter(|s| !s.is_empty())
+        .collect();
+    match (clean_r.first(), clean_a.first()) {
+        (None, None) => Vec::new(),
+        (None, Some(a)) => compute_redline_tokens("", a),
+        (Some(r), None) => compute_redline_tokens(r, ""),
+        (Some(_), Some(_)) => {
+            let mut best: Option<(usize, &str, &str)> = None;
+            for r in clean_r.iter().take(8) {
+                let r_words: BTreeSet<&str> = r.split_whitespace().collect();
+                for a in clean_a.iter().take(8) {
+                    let overlap = a.split_whitespace().filter(|w| r_words.contains(w)).count();
+                    if best.is_none_or(|(score, _, _)| overlap > score) {
+                        best = Some((overlap, r.as_str(), a.as_str()));
+                    }
+                }
+            }
+            match best {
+                Some((_, r, a)) => compute_redline_tokens(r, a),
+                None => Vec::new(),
+            }
+        }
     }
 }
 
@@ -297,6 +441,7 @@ pub fn compute_filing_text_diffs(
             "lines_examined_prev": prev_body.len(),
             "truncated_head": truncated_head,
             "prior_missing": prior_missing,
+            "redline_tokens": diff.redline_tokens,
         })
         .to_string();
         rows.push(FilingTextDiffRecord {

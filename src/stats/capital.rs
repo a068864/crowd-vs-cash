@@ -2,20 +2,44 @@
 //!
 //! Deterministic, offline arithmetic over persisted SEC XBRL facts:
 //! (1) a TTM capital-deployment waterfall, (2) buyback efficiency (average
-//! repurchase price vs. the current market price), and (3) refinancing stress
-//! combining leverage/coverage with the prevailing FRED credit spreads
-//! (`BAMLH0A0HYM2` HY OAS, `BAMLC0A0CM` IG OAS) passed in by the caller.
+//! repurchase price vs. the current market price), (3) SBC-adjusted shareholder
+//! yield & dilution-trap / payout-coverage checks (`BuybackMirage`, `UncoveredPayout`),
+//! and (4) refinancing stress combining leverage/coverage with the prevailing FRED
+//! credit spreads (`BAMLH0A0HYM2` HY OAS, `BAMLC0A0CM` IG OAS) passed in by the caller.
 //!
 //! Missing facts never coerce to `0.0`; sector-sensitive metrics are typed as
 //! `MetricValue<T>` and return `NotApplicable` for `BankOrInsurer` / `Reit`.
+use chrono::NaiveDate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::db::repo::{MarketQuoteRecord, SecXbrlQuarterRecord};
 
-use super::forensics::{fy, opt, provenance, quarterly_rows, unavailable_fields};
+use super::forensics::{
+    consecutive_fy_pair, fy, opt, provenance, quarterly_rows, unavailable_fields,
+};
 use super::issuers::{IssuerClass, MetricValue, PeriodBasis};
 use super::round2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(description = "Refinancing stress tier: comfortable | elevated | stressed.")]
+pub enum RefinancingTier {
+    Comfortable,
+    Elevated,
+    Stressed,
+}
+
+impl RefinancingTier {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Comfortable => "comfortable",
+            Self::Elevated => "elevated",
+            Self::Stressed => "stressed",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
@@ -33,6 +57,10 @@ pub struct CapitalStats {
     pub waterfall_period_basis: Option<PeriodBasis>,
     #[schemars(description = "Buyback efficiency versus the current market price.")]
     pub buyback_efficiency: MetricValue<BuybackEfficiency>,
+    #[schemars(
+        description = "SBC-adjusted shareholder yield, dilution trap, and payout coverage profile."
+    )]
+    pub shareholder_yield: MetricValue<NetShareholderYield>,
     #[schemars(
         description = "Refinancing stress combining leverage, coverage, and credit spreads."
     )]
@@ -71,6 +99,55 @@ pub struct BuybackEfficiency {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(
+    description = "SBC-adjusted shareholder yield and capital-preservation payout coverage."
+)]
+pub struct NetShareholderYield {
+    #[schemars(description = "Reporting window basis: ttm_4q or latest_fy.")]
+    pub period_basis: PeriodBasis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Year-over-year percentage change in diluted share count.")]
+    pub diluted_shares_yoy_delta_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "TTM SBC-adjusted free cash flow: OCF minus CapEx minus SBC (USD).")]
+    pub sbc_adjusted_fcf_ttm_usd: Option<f64>,
+    #[schemars(description = "TTM gross share repurchases paid (USD).")]
+    pub gross_buybacks_ttm_usd: f64,
+    #[schemars(description = "TTM common cash dividends paid (USD).")]
+    pub cash_dividends_ttm_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "TTM share-based compensation expense (USD).")]
+    pub sbc_ttm_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Gross buybacks plus dividends divided by market cap (%).")]
+    pub gross_shareholder_yield_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Actual diluted share shrinkage yield plus dividend yield (%).")]
+    pub net_shareholder_yield_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "SBC-adjusted FCF yield minus any uncovered dividend shortfall (%).")]
+    pub effective_shareholder_yield_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "TTM SBC expense as a percentage of gross buybacks (%).")]
+    pub sbc_to_buybacks_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "FFO proxy (Net Income + D&A) used for REIT dividend coverage (USD)."
+    )]
+    pub reit_ffo_proxy_usd: Option<f64>,
+    #[schemars(description = "Cash coverage basis applied: sbc_adjusted_fcf or reit_ffo_proxy.")]
+    pub payout_coverage_basis: String,
+    #[schemars(
+        description = "True when gross buybacks > 0 fail to reduce diluted shares or SBC >= 75% of buybacks."
+    )]
+    pub buyback_mirage: bool,
+    #[schemars(
+        description = "True when cash dividends exceed available cash flow (SBC-adj FCF or REIT FFO)."
+    )]
+    pub uncovered_payout: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
     description = "Refinancing stress: debt/EBITDA and interest coverage from XBRL, combined with the latest FRED credit spreads (percent). tier: comfortable | elevated | stressed."
 )]
 pub struct RefinancingStress {
@@ -83,10 +160,10 @@ pub struct RefinancingStress {
     #[schemars(description = "Latest US IG corporate OAS (pct, FRED BAMLC0A0CM).")]
     pub ig_oas_pct: Option<f64>,
     #[schemars(description = "comfortable | elevated | stressed.")]
-    pub tier: String,
+    pub tier: RefinancingTier,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct CapitalInput<'a> {
     pub quote: Option<&'a MarketQuoteRecord>,
     pub rows: &'a [SecXbrlQuarterRecord],
@@ -94,6 +171,7 @@ pub struct CapitalInput<'a> {
     pub cik: Option<&'a str>,
     pub hy_oas_pct: Option<f64>,
     pub ig_oas_pct: Option<f64>,
+    pub market_cap_usd: Option<f64>,
 }
 
 #[must_use]
@@ -119,6 +197,14 @@ pub fn compute_capital(input: CapitalInput) -> CapitalStats {
             &fy_rows,
             input.issuer,
             input.cik,
+        ),
+        shareholder_yield: compute_shareholder_yield(
+            input.rows,
+            &fq,
+            &fy_rows,
+            input.issuer,
+            input.cik,
+            input.market_cap_usd,
         ),
         refinancing: compute_refinancing(&fy_rows, &fq, input.issuer, input),
     }
@@ -268,7 +354,7 @@ fn compute_buyback_efficiency(
     let (buybacks, shares_retired, recs): (Option<f64>, Option<f64>, Vec<&SecXbrlQuarterRecord>) =
         if let Some((b, r, recs)) = q_attempt {
             (Some(b), Some(r), recs)
-        } else if let Some((curr, prev)) = super::forensics::consecutive_fy_pair(fy_rows) {
+        } else if let Some((curr, prev)) = consecutive_fy_pair(fy_rows) {
             // Latest consecutive 1-year FY pair: 1 year of buyback spend over 1 year of share delta.
             let sh = match (prev.diluted_shares, curr.diluted_shares) {
                 (Some(s0), Some(s1))
@@ -317,6 +403,194 @@ fn compute_buyback_efficiency(
             avg_repurchase_price_usd: round2(avg_price),
             current_price_usd: round2(quote.price),
             efficiency_pct: round2(quote.price / avg_price * 100.0),
+        },
+        provenance: prov,
+    }
+}
+
+fn split_free_yoy_share_delta_pct(
+    all_rows: &[SecXbrlQuarterRecord],
+    fq: &[&SecXbrlQuarterRecord],
+    fy_rows: &[&SecXbrlQuarterRecord],
+) -> Option<f64> {
+    let pct_delta = |curr: f64, prev: f64| -> Option<f64> {
+        if !(curr.is_finite() && prev.is_finite() && curr > 0.0 && prev > 0.0) {
+            return None;
+        }
+        let ratio = curr / prev;
+        if !(0.5..=2.0).contains(&ratio) {
+            return None;
+        }
+        Some(round2(((curr - prev) / prev) * 100.0))
+    };
+
+    if let Some(latest_q) = fq.last().copied()
+        && let Ok(latest_dt) = NaiveDate::parse_from_str(&latest_q.period_end, "%Y-%m-%d")
+        && let Some(curr_sh) = latest_q.diluted_shares
+    {
+        let mut q_all: Vec<&SecXbrlQuarterRecord> = all_rows
+            .iter()
+            .filter(|r| r.fiscal_period != "FY")
+            .collect();
+        q_all.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+        if let Some(prior_q) = q_all.iter().rev().find(|r| {
+            NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d")
+                .ok()
+                .is_some_and(|dt| (330..=400).contains(&(latest_dt - dt).num_days()))
+        }) && let Some(prev_sh) = prior_q.diluted_shares
+            && let Some(delta) = pct_delta(curr_sh, prev_sh)
+        {
+            return Some(delta);
+        }
+    }
+
+    if let Some((curr_fy, prev_fy)) = consecutive_fy_pair(fy_rows)
+        && let (Some(c), Some(p)) = (curr_fy.diluted_shares, prev_fy.diluted_shares)
+        && let Some(delta) = pct_delta(c, p)
+    {
+        return Some(delta);
+    }
+
+    if fq.len() == 4
+        && let (Some(q0), Some(q3)) = (fq[0].diluted_shares, fq[3].diluted_shares)
+    {
+        return pct_delta(q3, q0);
+    }
+    None
+}
+
+fn compute_shareholder_yield(
+    all_rows: &[SecXbrlQuarterRecord],
+    fq: &[&SecXbrlQuarterRecord],
+    fy_rows: &[&SecXbrlQuarterRecord],
+    issuer: IssuerClass,
+    cik: Option<&str>,
+    market_cap_usd: Option<f64>,
+) -> MetricValue<NetShareholderYield> {
+    if issuer == IssuerClass::BankOrInsurer {
+        return MetricValue::not_applicable(issuer, "shareholder_yield");
+    }
+
+    let (recs, basis) = if issuer == IssuerClass::Reit {
+        let q_reit_ok = fq.len() == 4 && fq.iter().all(|r| opt(r.net_income_usd) && opt(r.da_usd));
+        if q_reit_ok {
+            (fq.to_vec(), PeriodBasis::Ttm4Q)
+        } else {
+            let Some(latest) = fy(fy_rows, 0) else {
+                return unavailable_fields(&["net_income", "da"]);
+            };
+            if !(opt(latest.net_income_usd) && opt(latest.da_usd)) {
+                return unavailable_fields(&["net_income", "da"]);
+            }
+            (vec![latest], PeriodBasis::LatestFy)
+        }
+    } else {
+        let q_ok = fq.len() == 4 && fq.iter().all(|r| opt(r.ocf_usd) && opt(r.capex_usd));
+        if q_ok {
+            (fq.to_vec(), PeriodBasis::Ttm4Q)
+        } else {
+            let Some(latest) = fy(fy_rows, 0) else {
+                return unavailable_fields(&["ocf", "capex"]);
+            };
+            if !(opt(latest.ocf_usd) && opt(latest.capex_usd)) {
+                return unavailable_fields(&["ocf", "capex"]);
+            }
+            (vec![latest], PeriodBasis::LatestFy)
+        }
+    };
+
+    let sum_abs = |get: fn(&SecXbrlQuarterRecord) -> Option<f64>| -> f64 {
+        recs.iter()
+            .filter_map(|r| get(r).filter(|v| v.is_finite()).map(f64::abs))
+            .sum::<f64>()
+    };
+    let sum_opt = |get: fn(&SecXbrlQuarterRecord) -> Option<f64>| -> Option<f64> {
+        recs.iter()
+            .map(|r| get(r).filter(|v| v.is_finite()))
+            .sum::<Option<f64>>()
+            .filter(|v| v.is_finite())
+    };
+
+    let gross_buybacks = round2(sum_abs(|r| r.buybacks_usd));
+    let cash_dividends = round2(sum_abs(|r| r.dividends_paid_usd));
+    let sbc_ttm = sum_opt(|r| r.sbc_usd).map(round2);
+    let diluted_shares_yoy_delta_pct = split_free_yoy_share_delta_pct(all_rows, fq, fy_rows);
+
+    let (sbc_adjusted_fcf_ttm_usd, reit_ffo_proxy_usd, payout_coverage_basis, uncovered_payout) =
+        if issuer == IssuerClass::Reit {
+            let ffo = sum_opt(|r| r.net_income_usd)
+                .zip(sum_opt(|r| r.da_usd))
+                .map(|(ni, da)| round2(ni + da));
+            let uncovered =
+                cash_dividends > 0.0 && ffo.is_some_and(|v| v <= 0.0 || cash_dividends > v);
+            (None, ffo, "reit_ffo_proxy".to_string(), uncovered)
+        } else {
+            let ocf = sum_opt(|r| r.ocf_usd);
+            let capex = recs
+                .iter()
+                .map(|r| r.capex_usd.filter(|v| v.is_finite()).map(f64::abs))
+                .sum::<Option<f64>>()
+                .filter(|v| v.is_finite());
+            let adj_fcf = ocf
+                .zip(capex)
+                .zip(sbc_ttm)
+                .map(|((o, c), sbc)| round2(o - c - sbc));
+            let uncovered =
+                cash_dividends > 0.0 && adj_fcf.is_some_and(|v| v <= 0.0 || cash_dividends > v);
+            (adj_fcf, None, "sbc_adjusted_fcf".to_string(), uncovered)
+        };
+
+    let buyback_mirage = gross_buybacks > 0.0
+        && (diluted_shares_yoy_delta_pct.is_some_and(|d| d >= 0.0)
+            || sbc_ttm.is_some_and(|sbc| sbc >= 0.75 * gross_buybacks));
+
+    let sbc_to_buybacks_pct = if gross_buybacks > 0.0 {
+        sbc_ttm.map(|sbc| round2((sbc / gross_buybacks) * 100.0))
+    } else {
+        None
+    };
+
+    let mcap = market_cap_usd.filter(|v| v.is_finite() && *v > 0.0);
+    let gross_shareholder_yield_pct =
+        mcap.map(|m| round2(((gross_buybacks + cash_dividends) / m) * 100.0));
+    let net_shareholder_yield_pct = mcap
+        .zip(sbc_ttm)
+        .map(|(m, sbc)| round2(((gross_buybacks + cash_dividends - sbc) / m) * 100.0));
+    let effective_shareholder_yield_pct = mcap
+        .zip(diluted_shares_yoy_delta_pct)
+        .map(|(m, delta_pct)| round2(-delta_pct + (cash_dividends / m) * 100.0));
+
+    let prov = recs.last().copied().and_then(|r| {
+        provenance(
+            r,
+            &[
+                "ocf",
+                "capex",
+                "sbc",
+                "buybacks",
+                "dividends_paid",
+                "diluted_shares",
+            ],
+            cik,
+        )
+    });
+
+    MetricValue::Computed {
+        value: NetShareholderYield {
+            period_basis: basis,
+            diluted_shares_yoy_delta_pct,
+            sbc_adjusted_fcf_ttm_usd,
+            gross_buybacks_ttm_usd: gross_buybacks,
+            cash_dividends_ttm_usd: cash_dividends,
+            sbc_ttm_usd: sbc_ttm,
+            gross_shareholder_yield_pct,
+            net_shareholder_yield_pct,
+            effective_shareholder_yield_pct,
+            sbc_to_buybacks_pct,
+            reit_ffo_proxy_usd,
+            payout_coverage_basis,
+            buyback_mirage,
+            uncovered_payout,
         },
         provenance: prov,
     }
@@ -396,11 +670,11 @@ fn compute_refinancing(
     let elevated_debt = debt_ebitda > 3.0 || interest_coverage.is_some_and(|c| c < 4.0);
     let spreads_wide = input.hy_oas_pct.is_some_and(|h| h.is_finite() && h > 5.0);
     let tier = if stress_debt || (elevated_debt && spreads_wide) {
-        "stressed"
+        RefinancingTier::Stressed
     } else if elevated_debt || spreads_wide {
-        "elevated"
+        RefinancingTier::Elevated
     } else {
-        "comfortable"
+        RefinancingTier::Comfortable
     };
 
     let prov = prov_rec.and_then(|r| {
@@ -416,7 +690,7 @@ fn compute_refinancing(
             interest_coverage,
             hy_oas_pct: input.hy_oas_pct.map(round2),
             ig_oas_pct: input.ig_oas_pct.map(round2),
-            tier: tier.to_string(),
+            tier,
         },
         provenance: prov,
     }
@@ -460,20 +734,15 @@ mod tests {
         set(&mut r4, 430.0, 130.0);
         r4.debt_issuance_usd = Some(300.0);
         let bank = compute_capital(CapitalInput {
-            quote: None,
             rows: std::slice::from_ref(&r1),
             issuer: IssuerClass::BankOrInsurer,
-            cik: None,
-            hy_oas_pct: None,
-            ig_oas_pct: None,
+            ..Default::default()
         });
         let stats = compute_capital(CapitalInput {
-            quote: None,
             rows: &[r1, r2, r3, r4],
             issuer: IssuerClass::GeneralCorporate,
             cik: Some("0000000000"),
-            hy_oas_pct: None,
-            ig_oas_pct: None,
+            ..Default::default()
         });
         let wf = match &stats.waterfall_ttm {
             MetricValue::Computed { value, .. } => value,
@@ -491,16 +760,18 @@ mod tests {
         assert_eq!(usd("dividends_paid"), 50.0);
         assert_eq!(usd("buybacks"), 200.0);
         assert_eq!(usd("debt_issuance"), 300.0);
-        // Absent tags stay None (never coerced to 0).
         assert_eq!(
             wf.iter()
                 .find(|s| s.label == "acquisitions")
                 .and_then(|s| s.usd),
             None
         );
-        // Bank issuer is NotApplicable for the whole waterfall.
         assert!(matches!(
             bank.waterfall_ttm,
+            MetricValue::NotApplicable { .. }
+        ));
+        assert!(matches!(
+            bank.shareholder_yield,
             MetricValue::NotApplicable { .. }
         ));
     }
@@ -527,7 +798,7 @@ mod tests {
             let fp = ["Q1", "Q2", "Q3", "Q4"][i];
             let mut r = row(period, fp);
             set(&mut r, 100.0, -10.0);
-            r.buybacks_usd = Some(11_000.0); // $44,000 total across window
+            r.buybacks_usd = Some(11_000.0);
             r.diluted_shares = Some(*s);
             rows.push(r);
         }
@@ -535,9 +806,7 @@ mod tests {
             quote: Some(&quote),
             rows: &rows,
             issuer: IssuerClass::GeneralCorporate,
-            cik: None,
-            hy_oas_pct: None,
-            ig_oas_pct: None,
+            ..Default::default()
         });
         let eff = match &stats.buyback_efficiency {
             MetricValue::Computed { value, .. } => value,
@@ -549,16 +818,13 @@ mod tests {
         assert_eq!(eff.current_price_usd, 110.0);
         assert_eq!(eff.efficiency_pct, 66.67);
 
-        // Net dilution -> Unavailable, no fabricated efficiency.
         let mut diluting = rows.clone();
         diluting[3].diluted_shares = Some(1500.0);
         let d = compute_capital(CapitalInput {
             quote: Some(&quote),
             rows: &diluting,
             issuer: IssuerClass::GeneralCorporate,
-            cik: None,
-            hy_oas_pct: None,
-            ig_oas_pct: None,
+            ..Default::default()
         });
         match d.buyback_efficiency {
             MetricValue::Unavailable { ref missing_inputs } => {
@@ -566,29 +832,24 @@ mod tests {
             }
             other => panic!("expected unavailable, got {other:?}"),
         }
+        let sy = d.shareholder_yield.as_value().unwrap();
+        assert!(sy.buyback_mirage);
 
-        // Missing quote -> Unavailable before any computation.
         let nq = compute_capital(CapitalInput {
-            quote: None,
             rows: &rows,
             issuer: IssuerClass::GeneralCorporate,
-            cik: None,
-            hy_oas_pct: None,
-            ig_oas_pct: None,
+            ..Default::default()
         });
         assert!(matches!(
             nq.buyback_efficiency,
             MetricValue::Unavailable { .. }
         ));
 
-        // Bank issuer -> NotApplicable.
         let b = compute_capital(CapitalInput {
             quote: Some(&quote),
             rows: &rows,
             issuer: IssuerClass::BankOrInsurer,
-            cik: None,
-            hy_oas_pct: None,
-            ig_oas_pct: None,
+            ..Default::default()
         });
         assert!(matches!(
             b.buyback_efficiency,
@@ -600,38 +861,30 @@ mod tests {
     fn refinancing_stress_tiers_combine_leverage_coverage_and_credit_spreads() {
         let mut r = row("2025-12-31", "FY");
         r.operating_income_usd = Some(120.0);
-        r.da_usd = Some(30.0); // EBITDA 150
-        r.interest_expense_usd = Some(-50.0); // coverage 3.0
-        r.total_debt_usd = Some(600.0); // debt/EBITDA 4.0
+        r.da_usd = Some(30.0);
+        r.interest_expense_usd = Some(-50.0);
+        r.total_debt_usd = Some(600.0);
         fn mk(r: &SecXbrlQuarterRecord, hy: Option<f64>) -> CapitalStats {
             compute_capital(CapitalInput {
-                quote: None,
                 rows: std::slice::from_ref(r),
                 issuer: IssuerClass::GeneralCorporate,
-                cik: None,
                 hy_oas_pct: hy,
-                ig_oas_pct: None,
+                ..Default::default()
             })
         }
         let tier = |r: &SecXbrlQuarterRecord, hy| match mk(r, hy).refinancing {
             MetricValue::Computed { value, .. } => value.tier,
             other => panic!("expected computed refinancing, got {other:?}"),
         };
-        // 4.0x leverage alone -> elevated.
-        assert_eq!(tier(&r, None), "elevated");
-        // Wide HY spreads (>5%) + elevated leverage -> stressed.
-        assert_eq!(tier(&r, Some(5.5)), "stressed");
-        // Tight spreads keep it elevated.
-        assert_eq!(tier(&r, Some(3.2)), "elevated");
+        assert_eq!(tier(&r, None), RefinancingTier::Elevated);
+        assert_eq!(tier(&r, Some(5.5)), RefinancingTier::Stressed);
+        assert_eq!(tier(&r, Some(3.2)), RefinancingTier::Elevated);
 
-        // Comfortable: low leverage, strong coverage.
-        r.total_debt_usd = Some(150.0); // 1.0x
-        r.interest_expense_usd = Some(-20.0); // coverage 7.5
-        assert_eq!(tier(&r, Some(3.2)), "comfortable");
-        // But wide spreads alone still elevate it.
-        assert_eq!(tier(&r, Some(6.0)), "elevated");
+        r.total_debt_usd = Some(150.0);
+        r.interest_expense_usd = Some(-20.0);
+        assert_eq!(tier(&r, Some(3.2)), RefinancingTier::Comfortable);
+        assert_eq!(tier(&r, Some(6.0)), RefinancingTier::Elevated);
 
-        // Negative EBITDA -> Unavailable, never fabricated.
         r.operating_income_usd = Some(-120.0);
         match mk(&r, None).refinancing {
             MetricValue::Unavailable { missing_inputs } => {
@@ -640,14 +893,10 @@ mod tests {
             other => panic!("expected unavailable, got {other:?}"),
         }
 
-        // REIT -> NotApplicable.
         let reit = compute_capital(CapitalInput {
-            quote: None,
             rows: std::slice::from_ref(&r),
             issuer: IssuerClass::Reit,
-            cik: None,
-            hy_oas_pct: None,
-            ig_oas_pct: None,
+            ..Default::default()
         });
         assert!(matches!(
             reit.refinancing,
@@ -657,8 +906,6 @@ mod tests {
 
     #[test]
     fn waterfall_period_basis_distinguishes_ttm_from_fy_fallback() {
-        // Incomplete quarterly window (Q1-Q3 lack OCF/CapEx) + complete FY row:
-        // the waterfall falls back to FY and must say so.
         let mut rows = vec![
             row("2025-03-31", "Q1"),
             row("2025-06-30", "Q2"),
@@ -670,17 +917,13 @@ mod tests {
         set(&mut fy_row, 500.0, 100.0);
         rows.push(fy_row);
         let with_fy = compute_capital(CapitalInput {
-            quote: None,
             rows: &rows,
             issuer: IssuerClass::GeneralCorporate,
-            cik: None,
-            hy_oas_pct: None,
-            ig_oas_pct: None,
+            ..Default::default()
         });
         assert!(with_fy.waterfall_ttm.is_computed());
         assert_eq!(with_fy.waterfall_period_basis, Some(PeriodBasis::LatestFy));
 
-        // Four complete quarters: true TTM basis.
         let mut complete = vec![
             row("2025-03-31", "Q1"),
             row("2025-06-30", "Q2"),
@@ -691,12 +934,9 @@ mod tests {
             set(r, 100.0, 20.0);
         }
         let ttm = compute_capital(CapitalInput {
-            quote: None,
             rows: &complete,
             issuer: IssuerClass::GeneralCorporate,
-            cik: None,
-            hy_oas_pct: None,
-            ig_oas_pct: None,
+            ..Default::default()
         });
         assert!(ttm.waterfall_ttm.is_computed());
         assert_eq!(ttm.waterfall_period_basis, Some(PeriodBasis::Ttm4Q));
@@ -704,8 +944,6 @@ mod tests {
 
     #[test]
     fn waterfall_rejects_missing_quarters_and_refinancing_falls_back_to_fy() {
-        // 4 quarterly rows where Q1-Q3 lack OCF/CapEx and all quarters lack D&A,
-        // alongside a complete FY 10-K row -> waterfall and refinancing both fall back to FY.
         let mut rows = vec![
             row("2025-03-31", "Q1"),
             row("2025-06-30", "Q2"),
@@ -714,12 +952,9 @@ mod tests {
         ];
         set(&mut rows[3], 100.0, 20.0);
         let no_fy = compute_capital(CapitalInput {
-            quote: None,
             rows: &rows,
             issuer: IssuerClass::GeneralCorporate,
-            cik: None,
-            hy_oas_pct: None,
-            ig_oas_pct: None,
+            ..Default::default()
         });
         assert!(matches!(
             no_fy.waterfall_ttm,
@@ -734,12 +969,9 @@ mod tests {
         fy_row.total_debt_usd = Some(250.0);
         rows.push(fy_row);
         let with_fy = compute_capital(CapitalInput {
-            quote: None,
             rows: &rows,
             issuer: IssuerClass::GeneralCorporate,
-            cik: None,
-            hy_oas_pct: None,
-            ig_oas_pct: None,
+            ..Default::default()
         });
         let wf = with_fy
             .waterfall_ttm

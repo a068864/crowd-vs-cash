@@ -16,36 +16,53 @@ use crate::db::repo::{
     get_market_quote_conn, get_prediction_snapshots_for_links_conn, get_previous_snapshot_conn,
     get_retail_chatter_daily_conn, get_retail_chatter_sync_dates_conn, get_sec_xbrl_quarters_conn,
     get_snapshot_on_or_before_conn, get_ticker_conn, get_wiki_spike_audit_conn,
-    list_all_active_market_titles_conn, list_event_links_conn, list_filing_text_diffs_conn,
+    list_all_active_market_titles_conn, list_degraded_sources_conn,
+    list_degraded_sources_for_all_symbols_conn, list_event_links_conn, list_filing_text_diffs_conn,
     list_tickers_conn, query_text_evidence_conn, upsert_snapshot_conn,
 };
 use crate::error::{CvcError, Result, SourceErrorRecord};
 use crate::sources::{clean_snippet, headline_matches_ticker};
 use crate::stats::{
-    AnalystRatingStats, CapitalInput, CapitalStats, CompactTable, EarningsStats,
+    AnalystRatingStats, CapitalInput, CapitalStats, CompactTable, DataReadiness, EarningsStats,
     EmpiricalFlagInputs, EpsRevisionStats, ExpectationsStats, FinraShortStats, ForensicsInput,
     ForensicsStats, InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats, MetricStatus,
-    MetricValue, NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats, RetailChatterStats,
-    STORY_CLUSTER_CONTAINMENT_THRESHOLD, STORY_CLUSTER_JACCARD_THRESHOLD, STORY_CLUSTER_MIN_TOKENS,
-    STORY_CLUSTER_WINDOW_SECS, SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport,
-    SnapshotDiffStatus, SuppressedMetric, ValuationStats, WikiStats, apply_insider_sync_meta,
-    apply_wiki_spike_filter, compute_analyst_rating_stats, compute_capital, compute_earnings_stats,
-    compute_eps_revision_stats, compute_expectations, compute_finra_short_stats, compute_forensics,
-    compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
-    compute_quote_stats, compute_retail_chatter_stats, compute_sec_fundamentals_stats,
+    MetricValue, NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats, RefinancingTier,
+    RetailChatterStats, STORY_CLUSTER_CONTAINMENT_THRESHOLD, STORY_CLUSTER_JACCARD_THRESHOLD,
+    STORY_CLUSTER_MIN_TOKENS, STORY_CLUSTER_WINDOW_SECS, SecFundamentalsStats, SnapshotDiff,
+    SnapshotDiffReport, SnapshotDiffStatus, SuppressedMetric, TriageBucket, ValuationStats,
+    WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter, compute_analyst_rating_stats,
+    compute_capital, compute_earnings_stats, compute_eps_revision_stats, compute_expectations,
+    compute_finra_short_stats, compute_forensics, compute_insider_stats,
+    compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
+    compute_retail_chatter_stats, compute_sec_fundamentals_stats,
     compute_valuation_stats_for_issuer, compute_wiki_stats, detect_financial_co_movement,
     diff_snapshots, evaluate_empirical_flags, extract_publisher_name, fcf_cagr_5y, fcf_provenance,
-    round2, ttm_fcf_usd,
+    is_retailer_leases, round2, ttm_fcf_usd,
 };
 
 use super::markets::build_cached_link_stats_from_snaps;
 use super::{
-    AttentionDimension, CvcService, DimensionCaveat, DimensionDegradation, DossierCompleteness,
-    EquityDivergenceContext, FilingTextDiffSummary, ForensicSummary, FundamentalContext,
-    MarketContext, NarrativeDimension, SnapshotMetrics, TICKER_DOSSIER_SCHEMA, TickerDossier,
-    TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistScanRow,
+    AttentionDimension, CvcService, DegradedSource, DimensionCaveat, DimensionDegradation,
+    DossierCompleteness, EquityDivergenceContext, FilingTextDiffSummary, ForensicSummary,
+    FundamentalContext, MarketContext, NarrativeDimension, SnapshotMetrics, TICKER_DOSSIER_SCHEMA,
+    TickerDossier, TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistScanRow,
     normalize_symbol,
 };
+
+fn edgar_index_url(cik: Option<&str>, accession_no: &str) -> Option<String> {
+    let cik_digits = cik
+        .map(str::trim)
+        .filter(|c| !c.is_empty())?
+        .trim_start_matches('0');
+    let acc = accession_no.trim();
+    if cik_digits.is_empty() || acc.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "https://www.sec.gov/Archives/edgar/data/{cik_digits}/{}/{acc}-index.htm",
+        acc.replace('-', "")
+    ))
+}
 
 /// Computes the three fundamental stat blocks shared by the dossier and the
 /// standalone `get_fundamental_forensics` reader.
@@ -55,13 +72,16 @@ fn compute_fundamental_stats(
     q_rows: &[SecXbrlQuarterRecord],
     issuer_class: IssuerClass,
     cik: Option<&str>,
-    hy_oas_pct: Option<f64>,
-    ig_oas_pct: Option<f64>,
+    rates: (Option<f64>, Option<f64>, Option<f64>),
 ) -> (ForensicsStats, MetricValue<ExpectationsStats>, CapitalStats) {
+    let (hy_oas_pct, ig_oas_pct, benchmark_5y_treasury_pct) = rates;
     let forensics = compute_forensics(ForensicsInput {
         rows: q_rows,
         issuer: issuer_class,
         cik,
+        benchmark_5y_treasury_pct,
+        ig_oas_pct,
+        hy_oas_pct,
     });
     // Match equity valuation (market cap) to levered equity FCF (OCF - |CapEx|)
     // and equity hurdle rates (10%/12%).
@@ -79,6 +99,7 @@ fn compute_fundamental_stats(
         cik,
         hy_oas_pct,
         ig_oas_pct,
+        market_cap_usd,
     });
     (forensics, expectations, capital)
 }
@@ -130,19 +151,12 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
     let total_debt_usd = latest_bs
         .and_then(|r| r.total_debt_usd)
         .filter(|v| v.is_finite() && *v > 0.0);
-    let total_assets_usd = latest_bs
-        .and_then(|r| r.total_assets_usd)
-        .filter(|v| v.is_finite() && *v > 0.0);
 
     let operating_lease_pct_debt = match (operating_lease_usd, total_debt_usd) {
         (Some(lease), Some(debt)) => Some(round2((lease / debt) * 100.0)),
         _ => None,
     };
-    let material_leases = operating_lease_pct_debt.is_some_and(|pct| pct >= 25.0)
-        || match (operating_lease_usd, total_assets_usd) {
-            (Some(lease), Some(assets)) => (lease / assets) >= 0.10,
-            _ => false,
-        };
+    let material_leases = latest_bs.is_some_and(is_retailer_leases);
     if material_leases {
         archetype_tags.push("retailer_leases".to_string());
     }
@@ -187,6 +201,11 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
         &forensics.working_capital_divergence,
     );
     push_if_not_applicable(&mut suppressed_metrics, "forensics.roic", &forensics.roic);
+    push_if_not_applicable(
+        &mut suppressed_metrics,
+        "forensics.refinancing_cliff",
+        &forensics.refinancing_cliff,
+    );
     push_if_not_applicable(&mut suppressed_metrics, "expectations", expectations);
     push_if_not_applicable(
         &mut suppressed_metrics,
@@ -197,6 +216,11 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
         &mut suppressed_metrics,
         "capital.buyback_efficiency",
         &capital.buyback_efficiency,
+    );
+    push_if_not_applicable(
+        &mut suppressed_metrics,
+        "capital.shareholder_yield",
+        &capital.shareholder_yield,
     );
     push_if_not_applicable(
         &mut suppressed_metrics,
@@ -215,7 +239,10 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
             | "shrine_dilution"
             | "ar_outpacing_revenue"
             | "inventory_outpacing_revenue"
-            | "valuation_cheap_falling_estimates" => {
+            | "valuation_cheap_falling_estimates"
+            | "buyback_mirage"
+            | "uncovered_payout"
+            | "refinancing_cliff" => {
                 hard_trap_gate = true;
                 trap_signals.push(flag.clone());
             }
@@ -235,7 +262,7 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
     }
 
     if let Some(refi) = capital.refinancing.as_value()
-        && refi.tier == "stressed"
+        && refi.tier == RefinancingTier::Stressed
     {
         hard_trap_gate = true;
         trap_signals.push("refinancing_stressed".to_string());
@@ -545,6 +572,26 @@ fn compute_dossier_completeness(
     }
     .to_string();
 
+    let mut missing_count = 0usize;
+    let mut thin_count = 0usize;
+    let mut suspect_count = 0usize;
+    for (_, status, _, _, _) in entries {
+        match status {
+            MetricStatus::Missing => missing_count += 1,
+            MetricStatus::Thin => thin_count += 1,
+            MetricStatus::Suspect => suspect_count += 1,
+            MetricStatus::Ok => {}
+        }
+    }
+    let identity_unresolved = st.wiki.status == MetricStatus::Suspect
+        && st.sec_fundamentals.status == MetricStatus::Missing;
+    let readiness =
+        if missing_count == 0 && thin_count == 0 && suspect_count == 0 && errors.is_empty() {
+            DataReadiness::Ready
+        } else {
+            DataReadiness::Partial
+        };
+
     DossierCompleteness {
         confidence_cap,
         cap_reasons,
@@ -553,6 +600,11 @@ fn compute_dossier_completeness(
         ok_with_caveats,
         optional_enhancers_inactive,
         source_error_count: errors.len(),
+        identity_unresolved,
+        readiness,
+        missing_count,
+        thin_count,
+        suspect_count,
     }
 }
 
@@ -615,7 +667,8 @@ impl CvcService {
                 let issuer_class = get_issuer_class_conn(conn, &ticker.symbol)?
                     .and_then(|label| IssuerClass::from_label(&label))
                     .unwrap_or_default();
-                let (hy_oas_pct, ig_oas_pct) = latest_credit_spreads_conn(conn, &spread_since)?;
+                let (hy_oas_pct, ig_oas_pct, benchmark_5y_treasury_pct) =
+                    latest_refinancing_rates_conn(conn, &spread_since)?;
                 let diff_rows = list_filing_text_diffs_conn(conn, &ticker.symbol, 6)?;
                 Ok(Some((
                     ticker,
@@ -625,17 +678,27 @@ impl CvcService {
                     issuer_class,
                     hy_oas_pct,
                     ig_oas_pct,
+                    benchmark_5y_treasury_pct,
                     diff_rows,
                 )))
             })
             .await?;
 
-        let (ticker, q_rows, quote_rec, val_cache, issuer_class, hy_oas_pct, ig_oas_pct, diff_rows) =
-            loaded.ok_or_else(|| {
-                CvcError::InvalidArg(format!(
-                    "unknown ticker '{symbol}'; add it to the watchlist first"
-                ))
-            })?;
+        let (
+            ticker,
+            q_rows,
+            quote_rec,
+            val_cache,
+            issuer_class,
+            hy_oas_pct,
+            ig_oas_pct,
+            benchmark_5y_treasury_pct,
+            diff_rows,
+        ) = loaded.ok_or_else(|| {
+            CvcError::InvalidArg(format!(
+                "unknown ticker '{symbol}'; add it to the watchlist first"
+            ))
+        })?;
 
         let valuation = compute_valuation_stats_for_issuer(
             quote_rec.as_ref(),
@@ -649,8 +712,7 @@ impl CvcService {
             &q_rows,
             issuer_class,
             ticker.cik.as_deref(),
-            hy_oas_pct,
-            ig_oas_pct,
+            (hy_oas_pct, ig_oas_pct, benchmark_5y_treasury_pct),
         );
         let filing_text_diffs: Vec<FilingTextDiffSummary> = diff_rows
             .into_iter()
@@ -659,6 +721,7 @@ impl CvcService {
         let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
             valuation: Some(&valuation),
             forensics: Some(&forensics),
+            capital: Some(&capital),
             ..Default::default()
         });
         let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
@@ -775,6 +838,7 @@ impl CvcService {
                     .filter(|t| !t.symbol.starts_with("__"))
                     .collect();
                 let shared = load_shared_ticker_state_conn(conn, &since_date, &spread_since)?;
+                let degraded_all = list_degraded_sources_for_all_symbols_conn(conn)?;
                 let mut per_ticker = Vec::with_capacity(tickers.len());
                 for t in tickers {
                     let inputs = load_ticker_inputs_conn(
@@ -790,11 +854,20 @@ impl CvcService {
                     )?;
                     per_ticker.push((t, inputs));
                 }
-                Ok((shared, per_ticker))
+                Ok((shared, degraded_all, per_ticker))
             })
             .await?;
 
-        let (shared, per_ticker) = loaded;
+        let (shared, degraded_all, per_ticker) = loaded;
+        let mut market_degraded: Vec<DegradedSource> = Vec::new();
+        let mut by_symbol_degraded: BTreeMap<String, Vec<DegradedSource>> = BTreeMap::new();
+        for (scope, item) in degraded_all {
+            if scope == "__MARKET__" {
+                market_degraded.push(item);
+            } else {
+                by_symbol_degraded.entry(scope).or_default().push(item);
+            }
+        }
         let mut rows = Vec::with_capacity(per_ticker.len());
         for (t, inputs) in per_ticker {
             let linked_market_rows = inputs
@@ -809,6 +882,28 @@ impl CvcService {
                 assemble_ticker_state(&t, inputs, &shared, linked_market_rows, now_ts, &today_str);
             let insider_data_available = st.insiders.status != MetricStatus::Missing;
 
+            let pe_valuation_band = st.valuation.pe_5y_band;
+            let analyst_crowding = st.analyst_ratings.crowding;
+            let wiki_percentile_band = st.wiki.percentile_band;
+            let news_vel_percentile_band = st.news_velocity.percentile_band;
+            let finra_short_percentile_band = st.short_volume.percentile_band;
+            let insider_regime = st.insiders.signal_regime;
+            let mut degraded_sources: Vec<DegradedSource> =
+                by_symbol_degraded.remove(&t.symbol).unwrap_or_default();
+            for m in &market_degraded {
+                if !degraded_sources
+                    .iter()
+                    .any(|d| d.source_name == m.source_name)
+                {
+                    degraded_sources.push(m.clone());
+                }
+            }
+            degraded_sources.sort_by(|a, b| a.source_name.cmp(&b.source_name));
+            let triage_bucket = if !st.empirical_flags.is_empty() {
+                TriageBucket::ActionReviewRequired
+            } else {
+                TriageBucket::QuietThesisIntact
+            };
             rows.push(WatchlistScanRow {
                 symbol: t.symbol,
                 name: t.name,
@@ -832,6 +927,14 @@ impl CvcService {
                 pe_ttm: st.valuation.pe_ttm,
                 fcf_yield_pct: st.valuation.fcf_yield_pct,
                 max_odds_delta_7d_pp: st.prediction_markets.max_abs_delta_7d_pp,
+                pe_valuation_band,
+                analyst_crowding,
+                wiki_percentile_band,
+                news_vel_percentile_band,
+                finra_short_percentile_band,
+                insider_regime,
+                triage_bucket,
+                degraded_sources,
             });
         }
 
@@ -1087,7 +1190,11 @@ impl CvcService {
 
         let filing_text_diffs: Vec<FilingTextDiffSummary> = diff_rows
             .into_iter()
-            .map(FilingTextDiffSummary::from)
+            .map(|row| {
+                let mut summary = FilingTextDiffSummary::from(row);
+                summary.edgar_url = edgar_index_url(ticker.cik.as_deref(), &summary.accession_no);
+                summary
+            })
             .collect();
         let q_slice = &q_rows[..q_rows.len().min(4)];
         let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
@@ -1108,6 +1215,16 @@ impl CvcService {
             self.config.fred_api_key.is_some(),
         );
         let divergence_context = compute_equity_divergence_context(&st.empirical_flags);
+        let triage_bucket = if !st.empirical_flags.is_empty()
+            || forensic_summary.value_trap_gate_active
+            || filing_text_diffs
+                .iter()
+                .any(|d| d.has_risk_keywords || d.is_high_churn)
+        {
+            TriageBucket::ActionReviewRequired
+        } else {
+            TriageBucket::QuietThesisIntact
+        };
         let fundamental_context = FundamentalContext {
             issuer_class: st.issuer_class,
             forensics: st.forensics,
@@ -1116,6 +1233,12 @@ impl CvcService {
             filing_text_diffs,
             forensic_summary,
         };
+
+        let sym_degraded = ticker.symbol.clone();
+        let degraded_sources = self
+            .db
+            .with_conn(move |conn| list_degraded_sources_conn(conn, Some(&sym_degraded)))
+            .await?;
 
         Ok(TickerDossier {
             schema: TICKER_DOSSIER_SCHEMA.to_string(),
@@ -1147,24 +1270,37 @@ impl CvcService {
             },
             fundamental_context,
             source_errors: errors,
+            degraded_sources,
+            triage_bucket,
             untrusted_text,
         })
     }
 }
 
-fn latest_credit_spreads_conn(
+fn latest_refinancing_rates_conn(
     conn: &rusqlite::Connection,
     since: &str,
-) -> rusqlite::Result<(Option<f64>, Option<f64>)> {
-    let hy = get_macro_series_observations_conn(conn, "BAMLH0A0HYM2", since)?
-        .last()
-        .map(|r| r.value)
-        .filter(|v| v.is_finite());
-    let ig = get_macro_series_observations_conn(conn, "BAMLC0A0CM", since)?
-        .last()
-        .map(|r| r.value)
-        .filter(|v| v.is_finite());
-    Ok((hy, ig))
+) -> rusqlite::Result<(Option<f64>, Option<f64>, Option<f64>)> {
+    let latest = |series_id: &str| -> rusqlite::Result<Option<f64>> {
+        Ok(get_macro_series_observations_conn(conn, series_id, since)?
+            .last()
+            .map(|r| r.value)
+            .filter(|v| v.is_finite()))
+    };
+    let hy = latest("BAMLH0A0HYM2")?;
+    let ig = latest("BAMLC0A0CM")?;
+    let dgs5 = latest("DGS5")?;
+    let treasury_5y = if dgs5.is_some() {
+        dgs5
+    } else if let Some(dgs10) = latest("DGS10")? {
+        Some(dgs10)
+    } else {
+        match (latest("DFII10")?, latest("T5YIFR")?) {
+            (Some(real), Some(infl)) => Some(real + infl),
+            _ => None,
+        }
+    };
+    Ok((hy, ig, treasury_5y))
 }
 
 fn load_shared_ticker_state_conn(
@@ -1175,12 +1311,14 @@ fn load_shared_ticker_state_conn(
     let chatter_sync_dates = get_retail_chatter_sync_dates_conn(conn, "apewisdom", since_date)?;
     let today_key = format!("apewisdom:all-stocks:{}:p1", Utc::now().format("%Y-%m-%d"));
     let ape_synced = !chatter_sync_dates.is_empty() || cache_has_key_conn(conn, &today_key)?;
-    let (hy_oas_pct, ig_oas_pct) = latest_credit_spreads_conn(conn, spread_since)?;
+    let (hy_oas_pct, ig_oas_pct, benchmark_5y_treasury_pct) =
+        latest_refinancing_rates_conn(conn, spread_since)?;
     Ok(SharedTickerState {
         chatter_sync_dates,
         ape_synced,
         hy_oas_pct,
         ig_oas_pct,
+        benchmark_5y_treasury_pct,
     })
 }
 
@@ -1408,8 +1546,11 @@ fn assemble_ticker_state(
         &inputs.q_rows,
         inputs.issuer_class,
         ticker.cik.as_deref(),
-        shared.hy_oas_pct,
-        shared.ig_oas_pct,
+        (
+            shared.hy_oas_pct,
+            shared.ig_oas_pct,
+            shared.benchmark_5y_treasury_pct,
+        ),
     );
 
     let filing_dates_items: Vec<(String, String)> = inputs
@@ -1473,6 +1614,7 @@ fn assemble_ticker_state(
         valuation: Some(&valuation),
         eps_revisions: Some(&eps_revisions),
         forensics: Some(&forensics),
+        capital: Some(&capital),
         as_of: Some(insider_flag_reference),
     });
 
@@ -1926,6 +2068,7 @@ pub(super) struct SharedTickerState {
     ape_synced: bool,
     hy_oas_pct: Option<f64>,
     ig_oas_pct: Option<f64>,
+    benchmark_5y_treasury_pct: Option<f64>,
 }
 
 struct ComputedTickerState {

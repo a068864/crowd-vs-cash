@@ -38,6 +38,7 @@ use crate::error::{CvcError, Result};
 
 pub(crate) use text::match_html_entity;
 pub use text::{
+    HEADLINE_DISPLAY_JACCARD_THRESHOLD, HEADLINE_DISPLAY_MIN_TOKENS,
     MACRO_HEADLINE_JACCARD_THRESHOLD, candidate_matches_query, canonicalize_news_url,
     clean_snippet, decode_html_entities, deduplicate_headlines, deduplicate_macro_headlines,
     extract_news_catalyst_queries, headline_matches_ticker, is_duplicate_headline,
@@ -120,6 +121,8 @@ pub struct SourceClients {
     sec_ua: HeaderValue,
     wiki_ua: HeaderValue,
     pub(crate) finnhub_token: Option<HeaderValue>,
+    url_rewrites: Vec<(String, String)>,
+    max_fetch_retries: u32,
     inflight: InflightMap,
     pub(crate) sec_limiter: Arc<DirectLimiter>,
     pub(crate) wiki_limiter: Arc<DirectLimiter>,
@@ -160,6 +163,8 @@ impl SourceClients {
             sec_ua,
             wiki_ua,
             finnhub_token,
+            url_rewrites: cfg.url_rewrites.clone(),
+            max_fetch_retries: cfg.retry_max_attempts.unwrap_or(MAX_FETCH_RETRIES),
             inflight: Arc::new(Mutex::new(HashMap::new())),
             sec_limiter: rate_limiter(SEC_RATE_LIMIT_RPS, Quota::per_second)?,
             wiki_limiter: rate_limiter(WIKI_RATE_LIMIT_RPS, Quota::per_second)?,
@@ -177,6 +182,15 @@ impl SourceClients {
 
     pub(crate) fn has_finnhub(&self) -> bool {
         self.finnhub_token.is_some()
+    }
+
+    fn rewrite_url(&self, url: &str) -> String {
+        for (from, to) in &self.url_rewrites {
+            if let Some(rest) = url.strip_prefix(from.as_str()) {
+                return format!("{to}{rest}");
+            }
+        }
+        url.to_string()
     }
 
     pub async fn cached_get<T, F>(
@@ -322,7 +336,7 @@ impl SourceClients {
                 spec.source,
                 spec.cache_key,
                 spec.url,
-                MAX_FETCH_RETRIES,
+                self.max_fetch_retries,
                 false,
                 &mut attempts,
             )
@@ -424,7 +438,7 @@ impl SourceClients {
             source,
             retry_key,
             url,
-            MAX_FETCH_RETRIES,
+            self.max_fetch_retries,
             true,
             &mut attempts,
         )
@@ -451,7 +465,8 @@ impl SourceClients {
             }
             *attempts = attempts.saturating_add(1);
 
-            let mut req = client.get(url);
+            let effective_url = self.rewrite_url(url);
+            let mut req = client.get(&effective_url);
             match profile {
                 HttpProfile::Default => {}
                 HttpProfile::Sec => {

@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::db::repo::{DailyMetricRow, MarketQuoteRecord, WikiSpikeAuditRecord};
 
 use super::{
-    MetricStatus, NewsVelocityStats, WIKI_MIN_SAMPLE_DAYS, empirical_percentile, log_mad_z, mean,
-    median, rolling_dated_means, round2,
+    MetricStatus, NewsVelocityStats, PercentileBand, WIKI_MIN_SAMPLE_DAYS,
+    classify_percentile_band, empirical_percentile, log_mad_z, mean, median, rolling_dated_means,
+    round2,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -75,6 +76,14 @@ pub struct WikiStats {
     pub log_mad_z: Option<f64>,
     #[schemars(description = "Number of daily Wikipedia observations in the 90-day window.")]
     pub sample_days: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "90-day empirical percentile band of trailing 7-day Wikipedia views."
+    )]
+    pub percentile_band: Option<PercentileBand>,
+    #[serde(default)]
+    #[schemars(description = "True when low views suggest a redirect or wrong Wikipedia article.")]
+    pub is_possible_redirect: bool,
 }
 
 /// Deterministic sanity verification for a ticker's Wikipedia article slug.
@@ -230,6 +239,8 @@ pub fn compute_wiki_stats(
             percentile_90d: None,
             log_mad_z: None,
             sample_days: 0,
+            percentile_band: None,
+            is_possible_redirect: false,
         };
     }
 
@@ -296,6 +307,11 @@ pub fn compute_wiki_stats(
         _ => (None, None, None),
     };
 
+    let is_possible_redirect = reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with("possible redirect"));
+    let percentile_band = classify_percentile_band(percentile_90d);
+
     WikiStats {
         status,
         reason,
@@ -309,6 +325,8 @@ pub fn compute_wiki_stats(
         percentile_90d,
         log_mad_z,
         sample_days,
+        percentile_band,
+        is_possible_redirect,
     }
 }
 

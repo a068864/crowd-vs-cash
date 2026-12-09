@@ -2,6 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cli_format::truncate_words;
 
+pub const HEADLINE_DISPLAY_JACCARD_THRESHOLD: f64 = 0.85;
+pub const HEADLINE_DISPLAY_MIN_TOKENS: usize = 3;
+
 #[must_use]
 pub fn decode_html_entities(raw: &str) -> String {
     if !raw.contains('&') {

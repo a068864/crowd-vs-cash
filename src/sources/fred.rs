@@ -72,6 +72,13 @@ pub const MACRO_FRED_SERIES: &[FredSeriesSpec] = &[
         scale_divisor: 1.0,
     },
     FredSeriesSpec {
+        id: "DGS5",
+        label: "5-Year Treasury Constant Maturity Rate",
+        category: "Rates & Credit",
+        unit: "%",
+        scale_divisor: 1.0,
+    },
+    FredSeriesSpec {
         id: "SOFR",
         label: "Secured Overnight Financing Rate",
         category: "Rates & Credit",

@@ -1,4 +1,5 @@
 use std::io::{self, IsTerminal, Write as _};
+use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
@@ -61,6 +62,16 @@ impl Cli {
             }
             Commands::Diff { since, .. } => {
                 validate_snapshot_since(Some(since))?;
+            }
+            Commands::Briefing { format, .. } => {
+                if !matches!(
+                    format.trim().to_ascii_lowercase().as_str(),
+                    "html" | "markdown" | "md"
+                ) {
+                    return Err(CvcError::InvalidArg(format!(
+                        "Unsupported briefing format '{format}'. Choose html or markdown."
+                    )));
+                }
             }
             Commands::SearchMarkets {
                 query,
@@ -382,6 +393,19 @@ pub enum Commands {
         /// Print the unchanged structured status report
         #[arg(long)]
         json: bool,
+    },
+
+    /// Generate a self-contained HTML or Markdown watchlist briefing with filing redlines
+    Briefing {
+        /// Output format: html (default) or markdown
+        #[arg(long, default_value = "html", value_name = "FORMAT")]
+        format: String,
+        /// Optional file path to write the rendered briefing to instead of stdout
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Refresh watchlist caches before generating the briefing
+        #[arg(long)]
+        refresh: bool,
     },
 }
 
@@ -738,6 +762,33 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                     "{}",
                     output::render_status(&r, &service.config.db_path, &theme)
                 );
+            }
+            Ok(())
+        }
+        Commands::Briefing {
+            format,
+            output,
+            refresh,
+        } => {
+            if refresh {
+                notify_fetch(
+                    &theme,
+                    "Refreshing watchlist data for briefing — slow sources can take a minute.",
+                );
+            }
+            let watchlist = service.list_watchlist().await?;
+            let mut dossiers = Vec::with_capacity(watchlist.len());
+            for ticker in watchlist {
+                dossiers.push(Box::pin(service.analyze_ticker(&ticker.symbol, refresh)).await?);
+            }
+            let rendered = match format.trim().to_ascii_lowercase().as_str() {
+                "markdown" | "md" => output::render_watchlist_briefing_markdown(&dossiers),
+                _ => output::render_watchlist_briefing_html(&dossiers),
+            };
+            if let Some(path) = output {
+                std::fs::write(&path, rendered)?;
+            } else {
+                print!("{rendered}");
             }
             Ok(())
         }

@@ -152,6 +152,8 @@ const ST_DEBT_BORROWINGS_CONCEPTS: &[&str] = &[
     "CommercialPaper",
     "ShorttermBorrowings",
 ];
+const DEBT_MATURITY_1Y_CONCEPTS: &[&str] =
+    &["LongTermDebtMaturitiesRepaymentsOfPrincipalInNextTwelveMonths"];
 const TOTAL_DEBT_FALLBACK_CONCEPTS: &[&str] = &[
     "DebtAndCapitalLeaseObligations",
     "NotesAndLoansPayable",
@@ -301,6 +303,7 @@ const KNOWN_CONCEPTS: &[&str] = &[
     "LongTermDebtAndCapitalLeaseObligationsCurrent",
     "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
     "LongTermDebtCurrent",
+    "LongTermDebtMaturitiesRepaymentsOfPrincipalInNextTwelveMonths",
     "LongTermDebtNoncurrent",
     "LongTermNotesAndLoans",
     "LongTermNotesPayable",
@@ -529,6 +532,7 @@ struct XbrlPeriodBucket {
     buybacks: Option<f64>,
     cash_st_inv: Option<f64>,
     total_debt: Option<f64>,
+    short_term_debt: Option<f64>,
     equity: Option<f64>,
     diluted_shares: Option<f64>,
     total_assets: Option<f64>,
@@ -626,6 +630,7 @@ pub fn parse_xbrl_company_facts_json(
     let st_debt_combined = collect_instant_points(facts, ST_DEBT_COMBINED_CONCEPTS, &ccy_slice);
     let st_debt_curr_lt = collect_instant_points(facts, ST_DEBT_CURR_LT_CONCEPTS, &ccy_slice);
     let st_debt_borrow = collect_instant_points(facts, ST_DEBT_BORROWINGS_CONCEPTS, &ccy_slice);
+    let debt_maturity_1y = collect_instant_points(facts, DEBT_MATURITY_1Y_CONCEPTS, &ccy_slice);
     let debt_fallback = collect_instant_points(facts, TOTAL_DEBT_FALLBACK_CONCEPTS, &ccy_slice);
     let equity_inst = collect_instant_points(facts, EQUITY_CONCEPTS, &ccy_slice);
     let total_assets_inst = collect_instant_points(facts, TOTAL_ASSETS_CONCEPTS, &ccy_slice);
@@ -722,15 +727,33 @@ pub fn parse_xbrl_company_facts_json(
         });
 
         let st_part = if let Some(d) = st_debt_combined.get(end_str) {
+            attach_instant_meta(b, "short_term_debt", d);
             Some(d.val.max(0.0))
         } else {
             match (st_debt_curr_lt.get(end_str), st_debt_borrow.get(end_str)) {
-                (Some(a), Some(b_v)) => Some(a.val.max(0.0) + b_v.val.max(0.0)),
-                (Some(a), None) => Some(a.val.max(0.0)),
-                (None, Some(b_v)) => Some(b_v.val.max(0.0)),
+                (Some(a), Some(b_v)) => {
+                    let dom = if a.filed >= b_v.filed { a } else { b_v };
+                    attach_instant_meta(b, "short_term_debt", dom);
+                    Some(a.val.max(0.0) + b_v.val.max(0.0))
+                }
+                (Some(a), None) => {
+                    attach_instant_meta(b, "short_term_debt", a);
+                    Some(a.val.max(0.0))
+                }
+                (None, Some(b_v)) => {
+                    attach_instant_meta(b, "short_term_debt", b_v);
+                    Some(b_v.val.max(0.0))
+                }
                 (None, None) => None,
             }
         };
+        let maturity_1y_pt = debt_maturity_1y.get(end_str);
+        b.short_term_debt = st_part.or_else(|| {
+            maturity_1y_pt.map(|pt| {
+                attach_instant_meta(b, "short_term_debt", pt);
+                pt.val.max(0.0)
+            })
+        });
         let lt_noncurrent_part = lt_debt_noncurrent.get(end_str).map(|d| d.val.max(0.0));
         let lt_inclusive_part = lt_debt_inclusive.get(end_str).map(|d| d.val.max(0.0));
         let lt_footnote_part = lt_debt_footnote.get(end_str).map(|d| d.val.max(0.0));
@@ -847,6 +870,7 @@ pub fn parse_xbrl_company_facts_json(
             buybacks_usd: b.buybacks,
             cash_st_inv_usd: b.cash_st_inv,
             total_debt_usd: b.total_debt,
+            short_term_debt_usd: b.short_term_debt,
             equity_usd: b.equity,
             diluted_shares: b.diluted_shares,
             total_assets_usd: b.total_assets,
@@ -1414,7 +1438,7 @@ mod tests {
     #[test]
     fn known_concepts_is_sorted_and_complete() {
         assert!(KNOWN_CONCEPTS.windows(2).all(|w| w[0] < w[1]));
-        let all_slices: [&[&str]; 43] = [
+        let all_slices: [&[&str]; 44] = [
             REVENUE_CONCEPTS,
             OPINC_CONCEPTS,
             NET_INCOME_CONCEPTS,
@@ -1433,6 +1457,7 @@ mod tests {
             ST_DEBT_COMBINED_CONCEPTS,
             ST_DEBT_CURR_LT_CONCEPTS,
             ST_DEBT_BORROWINGS_CONCEPTS,
+            DEBT_MATURITY_1Y_CONCEPTS,
             TOTAL_DEBT_FALLBACK_CONCEPTS,
             EQUITY_CONCEPTS,
             TOTAL_ASSETS_CONCEPTS,

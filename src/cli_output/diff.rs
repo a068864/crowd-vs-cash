@@ -187,52 +187,50 @@ pub(super) fn format_metric_move(
     match change.kind {
         MetricMoveKind::NewlyAvailable => format!(
             "{metric}: newly available ({})",
-            fmt_snapshot_value(&change.metric, change.current_value)
+            fmt_snapshot_value(change.unit, change.current_value)
         ),
         MetricMoveKind::Unavailable => format!(
             "{metric}: unavailable (was {})",
-            fmt_snapshot_value(&change.metric, change.previous_value)
+            fmt_snapshot_value(change.unit, change.previous_value)
         ),
         MetricMoveKind::Relative => format!(
             "{metric}: {} → {} ({:+.1}%)",
-            fmt_snapshot_value(&change.metric, change.previous_value),
-            fmt_snapshot_value(&change.metric, change.current_value),
+            fmt_snapshot_value(change.unit, change.previous_value),
+            fmt_snapshot_value(change.unit, change.current_value),
             change.relative_change_pct.unwrap_or(0.0)
         ),
         MetricMoveKind::Absolute => {
             let delta = change.delta.unwrap_or(0.0);
-            let delta_text = if change.metric.ends_with("_usd") {
-                let compact = fmt_compact_usd(delta);
-                if delta > 0.0 {
-                    format!("+{compact}")
-                } else {
-                    compact
+            let delta_text = match change.unit {
+                MetricUnit::Usd => {
+                    let compact = fmt_compact_usd(delta);
+                    if delta > 0.0 {
+                        format!("+{compact}")
+                    } else {
+                        compact
+                    }
                 }
-            } else if change.metric.starts_with("prediction_probability:") {
-                format!("{delta:+.1} pp")
-            } else {
-                format!("{delta:+.2}")
+                MetricUnit::ProbabilityPct => format!("{delta:+.1} pp"),
+                MetricUnit::Pct | MetricUnit::Ratio | MetricUnit::ZScore | MetricUnit::Raw => {
+                    format!("{delta:+.2}")
+                }
             };
             format!(
                 "{metric}: {} → {} ({delta_text})",
-                fmt_snapshot_value(&change.metric, change.previous_value),
-                fmt_snapshot_value(&change.metric, change.current_value),
+                fmt_snapshot_value(change.unit, change.previous_value),
+                fmt_snapshot_value(change.unit, change.current_value),
             )
         }
     }
 }
 
-pub(super) fn fmt_snapshot_value(metric: &str, value: Option<f64>) -> String {
+pub(super) fn fmt_snapshot_value(unit: MetricUnit, value: Option<f64>) -> String {
     match value {
-        Some(value) if metric.ends_with("_usd") => fmt_compact_usd(value),
-        Some(value)
-            if metric.ends_with("_pct")
-                || metric == "net_cash_pct_mcap"
-                || metric.starts_with("prediction_probability:") =>
-        {
-            format!("{value:.1}%")
-        }
-        Some(value) => format!("{value:.2}"),
+        Some(value) => match unit {
+            MetricUnit::Usd => fmt_compact_usd(value),
+            MetricUnit::Pct | MetricUnit::ProbabilityPct => format!("{value:.1}%"),
+            MetricUnit::Ratio | MetricUnit::ZScore | MetricUnit::Raw => format!("{value:.2}"),
+        },
         None => MISSING.to_string(),
     }
 }
@@ -286,6 +284,7 @@ mod tests {
                     current_value: Some(22.0),
                     delta: Some(2.0),
                     relative_change_pct: Some(10.0),
+                    unit: MetricUnit::Ratio,
                 },
                 MetricMove {
                     metric: "attention_z_score".into(),
@@ -294,6 +293,7 @@ mod tests {
                     current_value: Some(2.0),
                     delta: Some(1.0),
                     relative_change_pct: None,
+                    unit: MetricUnit::ZScore,
                 },
                 MetricMove {
                     metric: "net_cash_pct_mcap".into(),
@@ -302,6 +302,7 @@ mod tests {
                     current_value: Some(15.0),
                     delta: Some(2.5),
                     relative_change_pct: Some(20.0),
+                    unit: MetricUnit::Pct,
                 },
                 MetricMove {
                     metric: "insider_net_30d_usd".into(),
@@ -310,6 +311,7 @@ mod tests {
                     current_value: Some(5_000_000.0),
                     delta: Some(5_000_000.0),
                     relative_change_pct: None,
+                    unit: MetricUnit::Usd,
                 },
                 MetricMove {
                     metric: "prediction_probability:kalshi:KX1".into(),
@@ -318,6 +320,7 @@ mod tests {
                     current_value: Some(58.0),
                     delta: Some(8.0),
                     relative_change_pct: None,
+                    unit: MetricUnit::ProbabilityPct,
                 },
             ],
         };
@@ -352,6 +355,7 @@ mod tests {
                 current_value: Some(3.5),
                 delta: None,
                 relative_change_pct: None,
+                unit: MetricUnit::ProbabilityPct,
             }],
         };
         let mut titles = BTreeMap::new();

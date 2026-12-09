@@ -139,6 +139,20 @@ impl CvcMcpServer {
     }
 }
 
+#[doc(hidden)]
+pub async fn invoke_analyze_ticker_json(
+    service: CvcService,
+    symbol: &str,
+    refresh: bool,
+) -> std::result::Result<String, String> {
+    CvcMcpServer::new(service)
+        .analyze_ticker(Parameters(AnalyzeTickerArgs {
+            symbol: symbol.to_string(),
+            refresh,
+        }))
+        .await
+}
+
 #[tool_router]
 impl CvcMcpServer {
     #[tool(
@@ -302,7 +316,8 @@ impl CvcMcpServer {
                     .remove_ticker(sym)
                     .await
                     .map_err(|e| e.to_string())?;
-                let normalized_sym = sym.trim().trim_start_matches('$').to_uppercase();
+                let normalized_sym =
+                    crate::service::normalize_symbol(sym).map_err(|e| e.to_string())?;
                 serde_json::to_string(&serde_json::json!({
                     "symbol": normalized_sym,
                     "removed": deleted
@@ -456,11 +471,8 @@ mod tests {
     async fn manage_watchlist_dispatch_returns_json_and_rejects_unknown_actions() {
         let db = Db::open_in_memory().await.unwrap();
         let config = AppConfig::default();
-        let server = CvcMcpServer::new(CvcService {
-            clients: SourceClients::new(&config).unwrap(),
-            config,
-            db,
-        });
+        let clients = SourceClients::new(&config).unwrap();
+        let server = CvcMcpServer::new(CvcService::from_parts(config, db, clients));
 
         let listed = server
             .manage_watchlist(Parameters(ManageWatchlistArgs {
