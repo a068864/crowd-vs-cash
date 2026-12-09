@@ -2,18 +2,16 @@ use super::*;
 
 pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) -> String {
     let mut out = String::new();
-    writeln!(
+    let _ = writeln!(
         out,
         "{}",
         theme.header(&format!("{} ({})", d.name, d.symbol))
-    )
-    .unwrap();
-    writeln!(
+    );
+    let _ = writeln!(
         out,
         "{}",
         theme.muted(&format!("As of {}", fmt_timestamp(&d.as_of_utc)))
-    )
-    .unwrap();
+    );
     // Must mirror the status badges rendered in the section headers below.
     let identity_unresolved = d.attention.wikipedia.status == MetricStatus::Suspect
         && d.market_context.sec_fundamentals.status == MetricStatus::Missing;
@@ -35,15 +33,14 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         identity_unresolved,
         theme,
     );
-    writeln!(out, "{}", theme.divider(78)).unwrap();
+    let _ = writeln!(out, "{}", theme.divider(78));
 
-    writeln!(
+    let _ = writeln!(
         out,
         "\n{} {}",
         theme.header("KEY SIGNALS"),
         theme.muted("— factual indicators, not a recommendation")
-    )
-    .unwrap();
+    );
     kv_line(
         &mut out,
         "  ",
@@ -78,10 +75,10 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
     );
 
     if !d.empirical_flags.is_empty() {
-        writeln!(out, "\n{}", theme.header("SIGNAL DETAILS")).unwrap();
+        let _ = writeln!(out, "\n{}", theme.header("SIGNAL DETAILS"));
         for flag in &d.empirical_flags {
             let styled = style_flag(flag, &human_flag(flag), theme);
-            writeln!(out, "  - {styled}").unwrap();
+            let _ = writeln!(out, "  - {styled}");
         }
     }
 
@@ -349,12 +346,11 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         f.as_of.as_deref(),
         theme,
     );
-    writeln!(
+    let _ = writeln!(
         out,
         "  {}",
         theme.muted("Not short interest; this is off-exchange short volume / total volume.")
-    )
-    .unwrap();
+    );
     kv_present(
         &mut out,
         "  ",
@@ -926,7 +922,7 @@ pub(super) fn render_filings_and_headlines(
     theme: &Theme,
 ) {
     if let Some(tbl) = &recent_filings.items {
-        writeln!(out, "\n{}", theme.header("RECENT SEC FILINGS")).unwrap();
+        let _ = writeln!(out, "\n{}", theme.header("RECENT SEC FILINGS"));
         for row in tbl.rows.iter().take(5) {
             let date = fmt_timestamp(json_str(tbl.cell(row, "date")));
             let summary = human_filing_summary(json_str(tbl.cell(row, "summary")));
@@ -937,9 +933,9 @@ pub(super) fn render_filings_and_headlines(
                 theme.max_width().saturating_sub(4),
             );
             if let Some((first, rest)) = wrapped.split_first() {
-                writeln!(out, "  - {} {first}", theme.muted(&date)).unwrap();
+                let _ = writeln!(out, "  - {} {first}", theme.muted(&date));
                 for cont in rest {
-                    writeln!(out, "    {cont}").unwrap();
+                    let _ = writeln!(out, "    {cont}");
                 }
             }
             append_url_line(
@@ -967,7 +963,7 @@ pub(super) fn render_filings_and_headlines(
             .collect();
         let mut section = String::new();
         if append_formatted_headlines(&mut section, &inputs, Some(6), show_urls, theme) > 0 {
-            writeln!(out, "\n{}", theme.header("HEADLINES")).unwrap();
+            let _ = writeln!(out, "\n{}", theme.header("HEADLINES"));
             out.push_str(&section);
         }
     }

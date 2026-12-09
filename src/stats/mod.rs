@@ -5,6 +5,10 @@ mod eps_revisions;
 mod expectations;
 mod filing_diff;
 mod flags;
+#[expect(
+    clippy::unwrap_used,
+    reason = "T-2: frozen forensic parser, unwraps pinned by stats tests"
+)]
 mod forensics;
 mod fundamentals;
 pub mod issuers;

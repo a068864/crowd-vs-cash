@@ -589,6 +589,10 @@ pub struct CrossVenueMacroMarket {
 
 /// Merges equivalent Kalshi and Polymarket macro contracts into single rows displaying the
 /// consensus probability and cross-venue spread (`Δ X.X pp`).
+#[expect(
+    clippy::unwrap_used,
+    reason = "candidate filter guarantees yes_prob is Some and finite"
+)]
 pub fn merge_cross_venue_macro_markets(
     polymarket: &[PredictionMarketCandidate],
     kalshi: &[PredictionMarketCandidate],

@@ -154,9 +154,9 @@ pub(super) fn append_formatted_headlines(
         let cont_avail = theme.max_width().saturating_sub(4);
         let wrapped = wrap_plain_text(&h.title, first_avail, cont_avail);
         if let Some((first, rest)) = wrapped.split_first() {
-            writeln!(out, "  - {prefix_styled} {first}").unwrap();
+            let _ = writeln!(out, "  - {prefix_styled} {first}");
             for line in rest {
-                writeln!(out, "    {line}").unwrap();
+                let _ = writeln!(out, "    {line}");
             }
         }
         append_url_line(out, "    ", h.url.as_deref(), show_urls, theme);

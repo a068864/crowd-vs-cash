@@ -331,6 +331,10 @@ impl TickerSnapshot {
     }
 
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "serializing plain string/number structures cannot fail"
+    )]
     pub fn canonical_parts(&self) -> (String, String, String) {
         let metrics = self.metrics.normalized();
         let active_flags_json = serde_json::to_string(&self.active_flags)

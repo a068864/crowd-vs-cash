@@ -8,32 +8,29 @@ pub(crate) fn render_markets(
     theme: &Theme,
 ) -> String {
     let mut out = String::new();
-    writeln!(
+    let _ = writeln!(
         out,
         "{}",
         theme.header(&format!("PREDICTION MARKETS — “{query}”"))
-    )
-    .unwrap();
-    writeln!(
+    );
+    let _ = writeln!(
         out,
         "{}\n",
         theme.muted(&plural(markets.len(), "match", "matches"))
-    )
-    .unwrap();
+    );
     if markets.is_empty() {
         if errors.is_empty() {
-            writeln!(out, "No active markets matched this search.").unwrap();
-            writeln!(out, "\n{}", theme.header("How to fix:")).unwrap();
-            writeln!(out, "  Try fewer words, a company name, or --venue all.").unwrap();
+            let _ = writeln!(out, "No active markets matched this search.");
+            let _ = writeln!(out, "\n{}", theme.header("How to fix:"));
+            let _ = writeln!(out, "  Try fewer words, a company name, or --venue all.");
         } else {
-            writeln!(
+            let _ = writeln!(
                 out,
                 "{}",
                 theme.warning("No matches were returned; the search was incomplete.")
-            )
-            .unwrap();
-            writeln!(out, "\n{}", theme.header("How to fix:")).unwrap();
-            writeln!(out, "  Review the source warnings below, then retry.").unwrap();
+            );
+            let _ = writeln!(out, "\n{}", theme.header("How to fix:"));
+            let _ = writeln!(out, "  Review the source warnings below, then retry.");
         }
     } else {
         let header = format!(
@@ -44,12 +41,12 @@ pub(crate) fn render_markets(
             pad_left("Volume", 13, |s| theme.muted(s)),
             pad_right("End date", 22, |s| theme.muted(s)),
         );
-        writeln!(out, "{header}").unwrap();
-        writeln!(out, "{}", theme.divider(69)).unwrap();
+        let _ = writeln!(out, "{header}");
+        let _ = writeln!(out, "{}", theme.divider(69));
     }
     for (i, m) in markets.iter().enumerate() {
         if i > 0 {
-            writeln!(out).unwrap();
+            let _ = writeln!(out);
         }
         let idx_str = format!("{}.", i + 1);
         let yes_str = fmt_opt_probability(m.yes_prob);
@@ -76,15 +73,15 @@ pub(crate) fn render_markets(
             }),
             pad_right(&end_str, 22, |s| theme.muted(s)),
         );
-        writeln!(out, "{row1}").unwrap();
+        let _ = writeln!(out, "{row1}");
 
         let title_w = theme.max_width().saturating_sub(5);
         let title_wrapped = wrap_plain_text(&m.title, title_w, title_w);
         for (line_idx, part) in title_wrapped.iter().enumerate() {
             if line_idx == 0 {
-                writeln!(out, "{}", theme.detail_line(2, &theme.symbol(part))).unwrap();
+                let _ = writeln!(out, "{}", theme.detail_line(2, &theme.symbol(part)));
             } else {
-                writeln!(out, "     {}", theme.symbol(part)).unwrap();
+                let _ = writeln!(out, "     {}", theme.symbol(part));
             }
         }
 
@@ -124,18 +121,17 @@ pub(crate) fn render_markets(
         if !signals.is_empty() {
             for sig_line in wrap_styled_items(&signals, " · ", "     ", "     ", theme.max_width())
             {
-                writeln!(out, "{sig_line}").unwrap();
+                let _ = writeln!(out, "{sig_line}");
             }
         }
-        writeln!(
+        let _ = writeln!(
             out,
             "     {}",
             theme.muted(&format!("Contract ID: {}", m.external_id))
-        )
-        .unwrap();
+        );
         append_url_line(&mut out, "   ", m.url.as_deref(), show_urls, theme);
         if let Some(via) = &m.matched_query {
-            writeln!(out, "     {}", theme.muted(&format!("Matched via: {via}"))).unwrap();
+            let _ = writeln!(out, "     {}", theme.muted(&format!("Matched via: {via}")));
         }
     }
     append_source_errors(&mut out, errors, theme);
@@ -166,24 +162,22 @@ pub(super) fn render_prediction_markets(
             append_wrapped_text(out, "  - ", "    ", title, theme, |s| theme.symbol(s));
             let delta = json_f64(tbl.cell(row, "delta_7d_pp"));
             let delta_str = fmt_opt_pp(delta);
-            writeln!(
+            let _ = writeln!(
                 out,
                 "    {} · {} · YES {} · 7d {}",
                 theme.muted(human_venue(json_str(tbl.cell(row, "venue")))),
                 human_flag(json_str(tbl.cell(row, "relation"))),
                 theme.symbol(&fmt_opt_pct(json_f64(tbl.cell(row, "yes_prob_pct")))),
                 style_signed_change(delta, &delta_str, theme)
-            )
-            .unwrap();
-            writeln!(
+            );
+            let _ = writeln!(
                 out,
                 "    {}",
                 theme.muted(&format!(
                     "Contract ID: {}",
                     json_str(tbl.cell(row, "external_id"))
                 ))
-            )
-            .unwrap();
+            );
             append_url_line(
                 out,
                 "    ",
@@ -193,7 +187,7 @@ pub(super) fn render_prediction_markets(
             );
         }
     } else {
-        writeln!(out, "  {}", theme.muted("No linked contracts.")).unwrap();
+        let _ = writeln!(out, "  {}", theme.muted("No linked contracts."));
         if let Some(reason) = pm.reason.as_deref()
             && !reason.starts_with("no prediction markets linked")
         {

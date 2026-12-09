@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use chrono::{Duration, Utc};
 use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::db::Db;

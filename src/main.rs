@@ -24,6 +24,10 @@ async fn main() {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "clap has already validated the argument matches"
+)]
 async fn run() -> anyhow::Result<()> {
     // CRT boot plate precedes clap's help on root `cvc` and `cvc --help`.
     let cmd = Cli::command()

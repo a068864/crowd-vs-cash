@@ -9,7 +9,7 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
         );
     }
     let mut out = String::new();
-    writeln!(out, "{}", theme.header("WATCHLIST SCAN")).unwrap();
+    let _ = writeln!(out, "{}", theme.header("WATCHLIST SCAN"));
     let sort_label = match sort_by {
         "flag_count" => "Flag count",
         "wiki_pct_desc" => "Wiki attention",
@@ -22,15 +22,14 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
         "fcf_yield_desc" => "FCF yield",
         _ => sort_by,
     };
-    writeln!(
+    let _ = writeln!(
         out,
         "{}\n",
         theme.muted(&format!(
             "{} · Sorted by {sort_label} · Cached data only",
             plural(rows.len(), "company", "companies")
         ))
-    )
-    .unwrap();
+    );
     let header_line = format!(
         "{} {}  {}  {}  {}  {}  {}  {}",
         pad_right("Symbol", 8, |s| theme.muted(s)),
@@ -42,12 +41,12 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
         pad_left("Buy ratings", 12, |s| theme.muted(s)),
         pad_left("P/E", 12, |s| theme.muted(s)),
     );
-    writeln!(out, "{header_line}").unwrap();
-    writeln!(out, "{}", theme.divider(113)).unwrap();
+    let _ = writeln!(out, "{header_line}");
+    let _ = writeln!(out, "{}", theme.divider(113));
 
     for (idx, r) in rows.iter().enumerate() {
         if idx > 0 {
-            writeln!(out).unwrap();
+            let _ = writeln!(out);
         }
         let signals_raw = r.flag_count.to_string();
         let attention_raw = fmt_opt_pctl_short(r.wiki_90d_pctl);
@@ -117,7 +116,7 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
                 }
             }),
         );
-        writeln!(out, "{line1}").unwrap();
+        let _ = writeln!(out, "{line1}");
 
         if !r.empirical_flags.is_empty() {
             let styled_flags: Vec<String> = r
@@ -129,22 +128,20 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
             for flag_line in
                 wrap_styled_items(&styled_flags, "; ", &prefix, "     ", theme.max_width())
             {
-                writeln!(out, "{flag_line}").unwrap();
+                let _ = writeln!(out, "{flag_line}");
             }
         }
     }
-    writeln!(
+    let _ = writeln!(
         out,
         "\n{}",
         theme.muted("Percentiles compare each company with its own 90-day history.")
-    )
-    .unwrap();
-    writeln!(
+    );
+    let _ = writeln!(
         out,
         "{}",
         theme.muted("FINRA short-volume share is not short interest.")
-    )
-    .unwrap();
+    );
     out
 }
 

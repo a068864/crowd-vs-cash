@@ -650,6 +650,10 @@ pub fn fomc_decision_date_for_month(year: i32, month: u32) -> Option<NaiveDate> 
         .and_then(|&(y, m, d)| NaiveDate::from_ymd_opt(y, m, d))
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "calendar date built from validated constants"
+)]
 fn next_fomc_decision_date(today: NaiveDate) -> (NaiveDate, &'static str) {
     for &(y, m, d) in SCHEDULED_FOMC {
         if let Some(dt) = NaiveDate::from_ymd_opt(y, m, d)
@@ -740,6 +744,10 @@ pub fn is_us_federal_holiday(date: NaiveDate) -> bool {
         || date == observed_fixed_holiday(y, 12, 25)
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "calendar date built from validated constants"
+)]
 fn observed_fixed_holiday(year: i32, month: u32, day: u32) -> NaiveDate {
     let dt = NaiveDate::from_ymd_opt(year, month, day).unwrap();
     match dt.weekday() {
@@ -757,6 +765,10 @@ fn next_month(year: i32, month: u32) -> (i32, u32) {
     }
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "calendar date built from validated constants"
+)]
 fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, nth: u32) -> NaiveDate {
     let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
     let offset = (i64::from(weekday.num_days_from_monday())
@@ -765,6 +777,10 @@ fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, nth: u32) -> Na
     first + Duration::days(offset + i64::from(nth.saturating_sub(1)) * 7)
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "calendar date built from validated constants"
+)]
 fn last_weekday_of_month(year: i32, month: u32, weekday: Weekday) -> NaiveDate {
     let (ny, nm) = next_month(year, month);
     let last = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap() - Duration::days(1);

@@ -17,11 +17,14 @@ path = "src/main.rs"
 unsafe_code = "forbid"
 
 [lints.clippy]
-# Regression guardrails that are clean at baseline; the unwrap/expect ratchet
-# is added in the cleanup phase. Pedantic is run explicitly, not by default.
+# Regression guardrails; pedantic is run explicitly, not by default.
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
+# Non-test code must not add unwraps/expects; test code is exempted via
+# cfg_attr(test, allow(...)) in lib.rs and crate-level allows in tests/.
+unwrap_used = "deny"
+expect_used = "deny"
 
 [dependencies]
 # MCP stdio server & CLI dual-mode

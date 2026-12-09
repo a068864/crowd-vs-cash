@@ -7,13 +7,12 @@ pub(crate) fn render_link(
     theme: &Theme,
 ) -> String {
     let mut out = String::new();
-    writeln!(
+    let _ = writeln!(
         out,
         "{}",
         theme.positive(&format!("Linked prediction market to {}", link.symbol))
-    )
-    .unwrap();
-    writeln!(out).unwrap();
+    );
+    let _ = writeln!(out);
     kv_line(
         &mut out,
         "  ",
@@ -82,24 +81,22 @@ pub(crate) fn render_watch_added(record: &TickerRecord, theme: &Theme) -> String
     let mut out = String::new();
     let incomplete = record.cik.is_none() || record.wiki_slug.is_none();
     if incomplete {
-        writeln!(
+        let _ = writeln!(
             out,
             "{}",
             theme.warning(&format!(
                 "{} is on your watchlist, but some company details are incomplete.",
                 record.symbol
             ))
-        )
-        .unwrap();
+        );
     } else {
-        writeln!(
+        let _ = writeln!(
             out,
             "{}",
             theme.positive(&format!("{} is on your watchlist", record.symbol))
-        )
-        .unwrap();
+        );
     }
-    writeln!(out).unwrap();
+    let _ = writeln!(out);
     kv_line(
         &mut out,
         "  ",
@@ -139,14 +136,13 @@ pub(crate) fn render_watch_added(record: &TickerRecord, theme: &Theme) -> String
         theme,
     );
     if incomplete {
-        writeln!(out, "\n{}", theme.header("How to fix:")).unwrap();
-        writeln!(out, "  Retry with: cvc sync {}", record.symbol).unwrap();
-        writeln!(
+        let _ = writeln!(out, "\n{}", theme.header("How to fix:"));
+        let _ = writeln!(out, "  Retry with: cvc sync {}", record.symbol);
+        let _ = writeln!(
             out,
             "  Or specify a page: cvc watch add {} --wiki-slug <SLUG>",
             record.symbol
-        )
-        .unwrap();
+        );
     }
     out
 }
@@ -194,14 +190,13 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
         );
     }
     let mut out = String::new();
-    writeln!(
+    let _ = writeln!(
         out,
         "{} {}",
         theme.header("WATCHLIST"),
         theme.muted(&plural(list.len(), "company", "companies"))
-    )
-    .unwrap();
-    writeln!(out).unwrap();
+    );
+    let _ = writeln!(out);
 
     let max_company = list
         .iter()
@@ -220,8 +215,8 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
             theme.muted("Added"),
         );
         let width = (8 + 2 + max_company + 2 + 12 + 2 + 22).min(theme.max_width());
-        writeln!(out, "{header}").unwrap();
-        writeln!(out, "{}", theme.divider(width)).unwrap();
+        let _ = writeln!(out, "{header}");
+        let _ = writeln!(out, "{}", theme.divider(width));
         for t in list {
             let cik_text = t.cik.as_deref().unwrap_or("Not found");
             let added_text = fmt_unix_timestamp(t.added_at);
@@ -236,7 +231,7 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
                 }),
                 theme.muted(&added_text),
             );
-            writeln!(out, "{row1}").unwrap();
+            let _ = writeln!(out, "{row1}");
             append_wiki_detail(&mut out, true, t.wiki_slug.as_deref(), theme);
         }
     } else {
@@ -246,8 +241,8 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
             pad_right("SEC company", 12, |s| theme.muted(s)),
             theme.muted("Added"),
         );
-        writeln!(out, "{header}").unwrap();
-        writeln!(out, "{}", theme.divider(48)).unwrap();
+        let _ = writeln!(out, "{header}");
+        let _ = writeln!(out, "{}", theme.divider(48));
         for t in list {
             let cik_text = t.cik.as_deref().unwrap_or("Not found");
             let added_text = fmt_unix_timestamp(t.added_at);
@@ -261,13 +256,12 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
                 }),
                 theme.muted(&added_text),
             );
-            writeln!(out, "{row1}").unwrap();
-            writeln!(
+            let _ = writeln!(out, "{row1}");
+            let _ = writeln!(
                 out,
                 "{}",
                 format_wrapped_detail(theme, 2, &t.name, theme.max_width())
-            )
-            .unwrap();
+            );
             append_wiki_detail(&mut out, false, t.wiki_slug.as_deref(), theme);
         }
     }
@@ -289,7 +283,9 @@ pub(super) fn append_wiki_detail(
         Some(slug) => append_wrapped_text(out, &format!("{lead} "), "     ", slug, theme, |s| {
             theme.plain_text(s)
         }),
-        None => writeln!(out, "{lead} {}", theme.warning("Not linked")).unwrap(),
+        None => {
+            let _ = writeln!(out, "{lead} {}", theme.warning("Not linked"));
+        }
     }
 }
 

@@ -15,24 +15,23 @@ pub(crate) fn render_sync(r: &SyncStatusReport, theme: &Theme) -> String {
             out.push('\n');
             append_source_errors(&mut out, &r.source_errors, theme);
         }
-        writeln!(out, "\n{}", theme.header("Get started:")).unwrap();
-        writeln!(out, "  1. cvc watch add <SYMBOL>").unwrap();
-        writeln!(out, "  2. cvc sync <SYMBOL>").unwrap();
-        writeln!(out, "  3. cvc scan").unwrap();
+        let _ = writeln!(out, "\n{}", theme.header("Get started:"));
+        let _ = writeln!(out, "  1. cvc watch add <SYMBOL>");
+        let _ = writeln!(out, "  2. cvc sync <SYMBOL>");
+        let _ = writeln!(out, "  3. cvc scan");
         return out;
     }
     let mut out = String::new();
     if r.source_errors.is_empty() {
-        writeln!(out, "{}", theme.positive("WATCHLIST UPDATE — COMPLETE")).unwrap();
+        let _ = writeln!(out, "{}", theme.positive("WATCHLIST UPDATE — COMPLETE"));
     } else {
-        writeln!(
+        let _ = writeln!(
             out,
             "{}",
             theme.warning("WATCHLIST UPDATE — COMPLETED WITH WARNINGS")
-        )
-        .unwrap();
+        );
     }
-    writeln!(out, "{}\n", theme.divider(48)).unwrap();
+    let _ = writeln!(out, "{}\n", theme.divider(48));
 
     kv_line(
         &mut out,
@@ -44,12 +43,11 @@ pub(crate) fn render_sync(r: &SyncStatusReport, theme: &Theme) -> String {
     );
     if !r.synced_symbols.is_empty() {
         let joined = r.synced_symbols.join(", ");
-        writeln!(
+        let _ = writeln!(
             out,
             "{}",
             format_wrapped_detail(theme, 2, &joined, theme.max_width())
-        )
-        .unwrap();
+        );
     }
     let warn_count = r.source_errors.len();
     let warn_str = warn_count.to_string();
@@ -74,19 +72,17 @@ pub(crate) fn render_sync(r: &SyncStatusReport, theme: &Theme) -> String {
         theme,
     );
     if r.source_errors.is_empty() {
-        writeln!(
+        let _ = writeln!(
             out,
             "\n{}",
             theme.muted("No source warnings were reported.")
-        )
-        .unwrap();
+        );
     } else {
-        writeln!(
+        let _ = writeln!(
             out,
             "\n{}",
             theme.muted("Available cached values were retained.")
-        )
-        .unwrap();
+        );
         append_source_errors(&mut out, &r.source_errors, theme);
     }
     out
@@ -96,7 +92,7 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
     let mut out = String::new();
     let finnhub = r.active_optional_sources.contains(&"finnhub");
     let fred = r.active_optional_sources.contains(&"fred");
-    writeln!(out, "{}", theme.header("LOCAL DATA")).unwrap();
+    let _ = writeln!(out, "{}", theme.header("LOCAL DATA"));
     kv_line(
         &mut out,
         "  ",
@@ -125,13 +121,12 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
         ),
         theme,
     );
-    writeln!(
+    let _ = writeln!(
         out,
         "\n{} {}",
         theme.header("DATA SOURCES"),
         theme.muted("· offline status; no source checks performed")
-    )
-    .unwrap();
+    );
     kv_line(
         &mut out,
         "  ",
@@ -197,20 +192,18 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
         theme,
     );
     if !finnhub || !fred {
-        writeln!(out, "\n{}", theme.warning("LIMITED DATA")).unwrap();
+        let _ = writeln!(out, "\n{}", theme.warning("LIMITED DATA"));
         if !finnhub {
-            writeln!(
+            let _ = writeln!(
                 out,
                 "  Finnhub: Quotes, valuation, analyst, earnings, and company-news sections are limited."
-            )
-            .unwrap();
+            );
         }
         if !fred {
-            writeln!(
+            let _ = writeln!(
                 out,
                 "  FRED: Macro rates, credit, inflation, labor, and liquidity series are unavailable."
-            )
-            .unwrap();
+            );
         }
         let env_path = db_path
             .parent()
@@ -219,16 +212,15 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
                 || "~/.crowd-vs-cash/.env".to_string(),
                 |p| p.join(".env").display().to_string().replace('\\', "/"),
             );
-        writeln!(out, "\n{}", theme.header("How to fix:")).unwrap();
+        let _ = writeln!(out, "\n{}", theme.header("How to fix:"));
         if !finnhub {
-            writeln!(
+            let _ = writeln!(
                 out,
                 "  Add FINNHUB_API_KEY to {env_path}, then run cvc sync."
-            )
-            .unwrap();
+            );
         }
         if !fred {
-            writeln!(out, "  Add FRED_API_KEY to {env_path}, then run cvc macro.").unwrap();
+            let _ = writeln!(out, "  Add FRED_API_KEY to {env_path}, then run cvc macro.");
         }
     }
     append_source_errors(&mut out, &r.source_errors, theme);

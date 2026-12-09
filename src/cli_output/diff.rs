@@ -37,17 +37,16 @@ pub(crate) fn render_watchlist_diff(
             (SnapshotDiffStatus::Ready, Some(diff))
                 if diff.severity == DiffSeverity::Actionable =>
             {
-                writeln!(
+                let _ = writeln!(
                     out,
                     "{} · {} · {} → {}",
                     theme.symbol(&report.symbol),
                     theme.warning("Actionable"),
                     diff.previous_snapshot_date,
                     diff.current_snapshot_date
-                )
-                .unwrap();
+                );
                 for line in snapshot_diff_lines(diff, market_titles) {
-                    writeln!(out, "  • {line}").unwrap();
+                    let _ = writeln!(out, "  • {line}");
                 }
             }
             (SnapshotDiffStatus::Ready, Some(_)) => quiet += 1,
@@ -55,25 +54,23 @@ pub(crate) fn render_watchlist_diff(
         }
     }
     if quiet > 0 {
-        writeln!(
+        let _ = writeln!(
             out,
             "{}: no material change",
             plural(quiet, "ticker", "tickers")
-        )
-        .unwrap();
+        );
     }
     if no_baseline > 0 {
-        writeln!(
+        let _ = writeln!(
             out,
             "{}: no comparison baseline (analyze again on a later date)",
             plural(no_baseline, "ticker", "tickers")
-        )
-        .unwrap();
+        );
     }
     if reports.is_empty() {
-        writeln!(out, "{}", theme.muted("No watchlist snapshots.")).unwrap();
+        let _ = writeln!(out, "{}", theme.muted("No watchlist snapshots."));
     }
-    writeln!(out).unwrap();
+    let _ = writeln!(out);
     out
 }
 
@@ -115,20 +112,19 @@ pub(super) fn render_snapshot_diff(
         severity
     );
     if diff.severity == DiffSeverity::Unchanged {
-        writeln!(out, "  {}", theme.muted("No material change.")).unwrap();
+        let _ = writeln!(out, "  {}", theme.muted("No material change."));
         return out;
     }
     if diff.severity == DiffSeverity::Minor {
-        writeln!(
+        let _ = writeln!(
             out,
             "  {}",
             theme.muted("Only below-threshold snapshot changes.")
-        )
-        .unwrap();
+        );
         return out;
     }
     for line in snapshot_diff_lines(diff, market_titles) {
-        writeln!(out, "  • {line}").unwrap();
+        let _ = writeln!(out, "  • {line}");
     }
     out
 }

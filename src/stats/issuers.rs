@@ -85,6 +85,10 @@ impl Provenance {
     /// Merges several provenance records: keeps the latest filing as dominant and
     /// unions the tag list.
     #[must_use]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "present is checked non-empty immediately above"
+    )]
     pub fn merge(parts: &[Option<&Provenance>]) -> Option<Provenance> {
         let present: Vec<&Provenance> = parts.iter().flatten().copied().collect();
         if present.is_empty() {

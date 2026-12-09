@@ -75,7 +75,7 @@ fn append_url_line(
         (url.starts_with("https://") || url.starts_with("http://"))
             && url.chars().all(|c| !c.is_control() && !c.is_whitespace())
     }) {
-        writeln!(out, "{indent}{} {url}", theme.muted("URL:")).unwrap();
+        let _ = writeln!(out, "{indent}{} {url}", theme.muted("URL:"));
     }
 }
 
@@ -101,12 +101,11 @@ fn append_data_status(
         parts.push(format!("{suspect} check source"));
     }
     if parts.is_empty() && errors.is_empty() {
-        writeln!(
+        let _ = writeln!(
             out,
             "{}",
             theme.positive("Data status: READY — no source warnings")
-        )
-        .unwrap();
+        );
         return;
     }
     if !errors.is_empty() {
@@ -119,19 +118,17 @@ fn append_data_status(
             parts.push(format!("{} source warning(s)", errors.len()));
         }
     }
-    writeln!(
+    let _ = writeln!(
         out,
         "{}",
         theme.warning(&format!("Data status: PARTIAL — {}", parts.join(", ")))
-    )
-    .unwrap();
+    );
     if identity_unresolved {
-        writeln!(
+        let _ = writeln!(
             out,
             "  {}",
             theme.muted("No source confirmed this symbol; verify the ticker and wiki slug.")
-        )
-        .unwrap();
+        );
     }
 }
 
@@ -139,7 +136,7 @@ fn append_source_errors(out: &mut String, errors: &[SourceErrorRecord], theme: &
     if errors.is_empty() {
         return;
     }
-    writeln!(out, "\n{}", theme.warning("SOURCE WARNINGS")).unwrap();
+    let _ = writeln!(out, "\n{}", theme.warning("SOURCE WARNINGS"));
     // Collapse repeats of the same rendered warning (e.g. one warning recorded per ticker)
     let mut grouped: Vec<(String, usize)> = Vec::new();
     for error in errors {
@@ -193,7 +190,7 @@ fn append_section_header(
     if let Some(ts) = as_of {
         line.push_str(&theme.muted(&format!(" · {}", fmt_timestamp(ts))));
     }
-    writeln!(out, "{line}").unwrap();
+    let _ = writeln!(out, "{line}");
 }
 
 /// The one global KV standard: every key column is 20 visible chars and the
@@ -237,9 +234,9 @@ fn kv_line(
     let lines = wrap_plain_text(value, first_w, cont_w);
     for (idx, line) in lines.iter().enumerate() {
         if idx == 0 {
-            writeln!(out, "{prefix}{line}").unwrap();
+            let _ = writeln!(out, "{prefix}{line}");
         } else {
-            writeln!(out, "{:indent_w$}{}", "", line, indent_w = indent_w).unwrap();
+            let _ = writeln!(out, "{:indent_w$}{}", "", line, indent_w = indent_w);
         }
     }
 }
@@ -258,9 +255,9 @@ fn append_wrapped_bullet(
     let lines = wrap_plain_text(text, first_w, cont_w);
     for (idx, line) in lines.iter().enumerate() {
         if idx == 0 {
-            writeln!(out, "{}{line}", theme.muted(first_prefix)).unwrap();
+            let _ = writeln!(out, "{}{line}", theme.muted(first_prefix));
         } else {
-            writeln!(out, "{cont_prefix}{line}").unwrap();
+            let _ = writeln!(out, "{cont_prefix}{line}");
         }
     }
 }
@@ -280,9 +277,9 @@ fn append_wrapped_text(
     for (idx, line) in wrap_plain_text(plain, first_w, cont_w).iter().enumerate() {
         let styled = style_fn(line);
         if idx == 0 {
-            writeln!(out, "{first_prefix}{styled}").unwrap();
+            let _ = writeln!(out, "{first_prefix}{styled}");
         } else {
-            writeln!(out, "{cont_prefix}{styled}").unwrap();
+            let _ = writeln!(out, "{cont_prefix}{styled}");
         }
     }
 }
