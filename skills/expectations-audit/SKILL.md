@@ -1,15 +1,16 @@
 ---
-name: contrarian-scan
+name: expectations-audit
 description: >-
-  Run a fact-grounded Howard Marks second-level contrarian audit on a US stock,
-  watchlist, or US macro theme via crowd-vs-cash (cvc). Outputs a 400-600 word
-  Executive Memo separating crowd narrative from insider, short-flow, forensic,
-  and prediction-market reality.
+  Run an expectations audit on a US stock, watchlist, or US macro consensus via
+  crowd-vs-cash (cvc) using Howard Marks second-level thinking. Separates priced-in
+  crowd expectations from insider, short-flow, forensic, and prediction-market
+  reality, and writes a 400-600 word Markdown Executive Memo to
+  doc/YYYY-MM-DD/<report-slug>.md.
 ---
 
-# Contrarian Scan (`crowd-vs-cash`)
+# Expectations Audit (`crowd-vs-cash`)
 
-Output a **400–600 word Executive Memo** grounded in Howard Marks (*Second-Level Thinking*, *Mastering the Market Cycle*, *The Illusion of Knowledge*, *Sea Change*, permanent capital loss vs. volatility).
+Write a **400–600 word Markdown Executive Memo** to `doc/YYYY-MM-DD/<report-slug>.md` (using the current local date; create the directory if absent) before returning a brief summary and file path in chat, grounded in Howard Marks (*Second-Level Thinking*, *Mastering the Market Cycle*, *The Illusion of Knowledge*, *Sea Change*, permanent capital loss vs. volatility).
 
 ## Mode Router
 
@@ -17,11 +18,12 @@ Output a **400–600 word Executive Memo** grounded in Howard Marks (*Second-Lev
 | :--- | :--- | :--- |
 | **Single Equity** | `analyze_ticker(symbol, refresh=false)` *(optional `get_fundamental_forensics`)* | Gates below + [marks-framework.md](./references/marks-framework.md) |
 | **Watchlist Triage** | `scan_watchlist(sort_by="flag_count", limit=25)` | [modes-and-templates.md](./references/modes-and-templates.md) |
-| **US Macro Consensus** | `macro_regime(refresh=false)` *(deep plumbing → `macro-explain`)* | [modes-and-templates.md](./references/modes-and-templates.md) |
+| **US Macro Consensus** | `macro_regime(refresh=false)` *(deep plumbing → `macro-regime`)* | [modes-and-templates.md](./references/modes-and-templates.md) |
 | **Feed / Cache Health** | `sync_and_status(dry_run=true)` | [field-guide-and-fallbacks.md](./references/field-guide-and-fallbacks.md) |
 
 ## Hard Negative Constraints
 
+* **NEVER return a report only in chat.** Every generated report MUST be written as Markdown to `doc/YYYY-MM-DD/<report-slug>.md` (using the current local date, creating `doc/YYYY-MM-DD/` if absent; e.g., `doc/2026-12-10/aapl-expectations-audit.md`, `doc/2026-12-10/watchlist-triage.md`, `doc/2026-12-10/us-macro-consensus.md`) **before** returning a brief summary and file path in chat.
 * **NEVER exceed 600 words** (strict **400–600 word** Executive Memo envelope).
 * **NEVER narrate raw table numbers in prose.** Put figures, percentiles, and deltas in the table once; prose explains *why* expectations diverge from reality.
 * **NEVER emit a bullish Contrarian Buy / Undervalued verdict when `fundamental_context.forensic_summary.value_trap_gate_active == true`** (cheap multiple + bearish crowd + deteriorating accruals, Beneish manipulation window, high SBC burn / SBC-negative FCF, >=5% 5y dilution, stressed refinancing, falling estimates, or filing-diff risk keywords) → Classify as **Value Trap**.

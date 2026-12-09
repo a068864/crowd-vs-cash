@@ -1,15 +1,16 @@
 ---
-name: macro-explain
+name: macro-regime
 description: >-
-  Diagnose US macro regimes, cross-asset positioning divergences, financial plumbing,
-  and narrative-vs-data gaps via crowd-vs-cash (`macro_regime` or pasted `cvc macro --json`)
-  using Claudia Sahm's primary empirical framework. Outputs a 400-600 word Executive Memo—
-  strictly descriptive, zero synthetic scores or forecasts.
+  Diagnose US macro regimes, cross-asset COT positioning divergences, financial
+  plumbing, labor supply-vs-demand dynamics, and narrative-vs-data gaps via
+  crowd-vs-cash (`macro_regime` or pasted `cvc macro --json`) using Claudia Sahm's
+  empirical framework. Writes a strictly descriptive 400-600 word Markdown Executive
+  Memo to doc/YYYY-MM-DD/<report-slug>.md—zero synthetic scores or forecasts.
 ---
 
-# Macro Explain (`crowd-vs-cash`)
+# Macro Regime (`crowd-vs-cash`)
 
-Output a **400–600 word Executive Memo** grounded in Claudia Sahm's primary empirical work (*Sahm Rule* mechanics + 2023–2026 *Stay-at-Home Macro* analyses on labor-supply misfires, survey noise, and benchmark revisions).
+Write a **400–600 word Markdown Executive Memo** to `doc/YYYY-MM-DD/<report-slug>.md` (using the current local date; create the directory if absent) before returning a brief summary and file path in chat, grounded in Claudia Sahm's primary empirical work (*Sahm Rule* mechanics + 2023–2026 *Stay-at-Home Macro* analyses on labor-supply misfires, survey noise, and benchmark revisions).
 
 ## Mode Router
 
@@ -23,6 +24,7 @@ Output a **400–600 word Executive Memo** grounded in Claudia Sahm's primary em
 
 ## Hard Negative Constraints
 
+* **NEVER return a report only in chat.** Every generated report MUST be written as Markdown to `doc/YYYY-MM-DD/<report-slug>.md` (using the current local date, creating `doc/YYYY-MM-DD/` if absent; e.g., `doc/2026-12-10/us-macro-regime.md` or `doc/2026-12-10/us-macro-regime-30d-diff.md`) **before** returning a brief summary and file path in chat.
 * **NEVER exceed 600 words** (strict **400–600 word** Executive Memo envelope).
 * **NEVER narrate raw table numbers in prose.** Put levels, `level_band`, 52w percentiles, deltas, and odds in the table once; prose explains causal transmission and confounders.
 * **NEVER treat `SAHMREALTIME >= 0.50 pp` or curve inversion as a mechanical recession verdict.** Always check `macro_diagnostics.labor_decomposition` to separate labor-supply/re-entrant expansion from layoff-confirmed demand destruction (`ICSA`, `CCSA`).

@@ -3732,7 +3732,7 @@ fn empirical_flags_doc_parity_is_exact() {
 
     let doc = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/skills/contrarian-scan/references/field-guide-and-fallbacks.md"
+        "/skills/expectations-audit/references/field-guide-and-fallbacks.md"
     ))
     .expect("field guide");
     let section = doc

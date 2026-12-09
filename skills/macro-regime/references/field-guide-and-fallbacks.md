@@ -1,4 +1,4 @@
-# Macro Explain — Rust Payload Field Guide, Fallbacks & Mode Variants
+# Macro Regime — Rust Payload Field Guide, Fallbacks & Mode Variants
 
 Load this reference when `data_completeness.confidence_cap != "high"`, `optional_enhancers_inactive` or `source_errors` is non-empty, or when formatting `diff`, `section`, or `compact` outputs.
 

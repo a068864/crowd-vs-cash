@@ -85,3 +85,98 @@ fn mcp_server_config_parity() {
         }
     }
 }
+
+#[test]
+fn skill_manifests_and_report_persistence_parity() {
+    const EXPECTED_SKILLS: [&str; 2] = ["expectations-audit", "macro-regime"];
+    let stale_names = [
+        ["contrarian", "scan"].join("-"),
+        ["macro", "explain"].join("-"),
+    ];
+    const REPORT_PATTERN: &str = "doc/YYYY-MM-DD/<report-slug>.md";
+
+    let assert_no_stale = |label: &str, text: &str| {
+        for stale in &stale_names {
+            assert!(
+                !text.contains(stale.as_str()),
+                "{label} still contains stale skill name `{stale}`"
+            );
+        }
+    };
+
+    let mut actual_dirs: Vec<String> = std::fs::read_dir(root().join("skills"))
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            assert!(
+                entry.file_type().unwrap().is_dir(),
+                "unexpected non-directory in skills/: {:?}",
+                entry.path()
+            );
+            entry.file_name().to_string_lossy().into_owned()
+        })
+        .collect();
+    actual_dirs.sort();
+    assert_eq!(actual_dirs, EXPECTED_SKILLS, "skills/ directories");
+
+    for skill in EXPECTED_SKILLS {
+        let rel = format!("skills/{skill}/SKILL.md");
+        let text = std::fs::read_to_string(root().join(&rel)).unwrap();
+        let frontmatter = text
+            .strip_prefix("---\n")
+            .or_else(|| text.strip_prefix("---\r\n"))
+            .and_then(|rest| rest.split("\n---").next())
+            .unwrap_or_else(|| panic!("{rel} missing YAML frontmatter"));
+        let declared_name = frontmatter
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("name:"))
+            .map(str::trim)
+            .unwrap_or_else(|| panic!("{rel} missing frontmatter `name`"));
+        assert_eq!(declared_name, skill, "{rel} frontmatter name");
+        assert!(
+            text.contains(REPORT_PATTERN),
+            "{rel} missing `{REPORT_PATTERN}` persistence requirement"
+        );
+        assert_no_stale(&rel, &text);
+    }
+
+    for rel in [
+        "skills/expectations-audit/references/modes-and-templates.md",
+        "rules/AGENTS.md",
+    ] {
+        let text = std::fs::read_to_string(root().join(rel)).unwrap();
+        assert!(
+            text.contains(REPORT_PATTERN),
+            "{rel} missing `{REPORT_PATTERN}` persistence requirement"
+        );
+        assert_no_stale(rel, &text);
+    }
+
+    for rel in [
+        "plugin.json",
+        ".claude-plugin/plugin.json",
+        "gemini-extension.json",
+    ] {
+        let manifest = read_json(rel);
+        let desc = manifest["description"].as_str().unwrap();
+        for skill in EXPECTED_SKILLS {
+            assert!(
+                desc.contains(skill),
+                "{rel} description missing skill `{skill}`"
+            );
+        }
+        assert_no_stale(rel, desc);
+    }
+
+    for rel in ["README.md", "README.zh-CN.md", "README.zh-TW.md"] {
+        let text = std::fs::read_to_string(root().join(rel)).unwrap();
+        for skill in EXPECTED_SKILLS {
+            let expected_path = format!("skills/{skill}/SKILL.md");
+            assert!(
+                text.contains(&expected_path),
+                "{rel} missing `{expected_path}`"
+            );
+        }
+        assert_no_stale(rel, &text);
+    }
+}

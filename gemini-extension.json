@@ -1,7 +1,7 @@
 {
   "name": "crowd-vs-cash",
   "version": "0.1.0",
-  "description": "Contrarian investing MCP data engine and analysis skill: Polymarket, Kalshi, SEC EDGAR Form 4 & XBRL, FINRA Reg SHO short volume, CFTC COT, Wikipedia Pageviews, ApeWisdom, Yahoo/Google News, Seeking Alpha, and optional Finnhub.",
+  "description": "Contrarian investing MCP data engine and analysis skills (expectations-audit, macro-regime): Polymarket, Kalshi, SEC EDGAR Form 4 & XBRL, FINRA Reg SHO short volume, CFTC COT, Wikipedia Pageviews, ApeWisdom, Yahoo/Google News, Seeking Alpha, and optional Finnhub.",
   "license": "MIT",
   "contextFileName": "rules/AGENTS.md",
   "mcpServers": {

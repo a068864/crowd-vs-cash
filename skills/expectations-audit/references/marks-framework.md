@@ -1,4 +1,4 @@
-# Contrarian Scan — Howard Marks Primary Analytical Framework
+# Expectations Audit — Howard Marks Primary Analytical Framework
 
 Grounded in Oaktree Capital memos (*Second-Level Thinking*, *Mastering the Market Cycle*, *The Illusion of Knowledge*, *I Beg to Differ*, *Sea Change*, and *The Most Important Thing*).
 

@@ -309,6 +309,6 @@ cvc mcp
 * **單一確定性 Rust 執行檔（`cvc`）：** 同時作為 CLI（`clap`）與 stdio MCP 伺服器（`rmcp`，提供 9 個工具，包含 `get_ticker_diff` 與 `get_watchlist_diff`，日誌輸出至 `stderr`）。
 * **本機 SQLite WAL 資料庫：** 位於 `~/.crowd-vs-cash/data.db`，採用 `STRICT` 資料表、具 TTL 的 HTTP 快取（包含 FINRA 假日負快取）、Finnhub API 配額帳本，以及以內容雜湊為鍵的每日快照資料表 `ticker_snapshots`（支援 `changes_since_last_scan`、`cvc diff` 與 `cvc scan --diff`）。
 * **對 LLM 友善的 Schema（`cvc.ticker_dossier`）：** 每個欄位皆附有 `#[schemars(description = ...)]` 說明；統一 `0..100` 尺度且受樣本數保護的可空百分位；估值倍數與 5 年百分位；90 天去重新聞增速；ApeWisdom 散戶討論；經發行人驗證的 Form 4 分類（獨立拆出 `10%-owner` 與 `10b5-1`）；欄式 `CompactTable` 陣列（`columns` + `rows`）；以及末尾移除 HTML 與 URL、附帶 `H#` 編號的 `untrusted_text` 區塊。
-* **Agent 指引檔案：** `skills/contrarian-scan/SKILL.md`（分析工作流程）與 `rules/AGENTS.md`（資料完整性護欄）。
+* **Agent 指引檔案：** `skills/expectations-audit/SKILL.md`（個股與觀察清單預期審計工作流程）、`skills/macro-regime/SKILL.md`（美國總經狀態診斷工作流程）與 `rules/AGENTS.md`（資料完整性護欄與 `doc/YYYY-MM-DD/<report-slug>.md` Markdown 報告寫入規範）。
 
 </details>

@@ -309,6 +309,6 @@ cvc mcp
 * **单一确定性 Rust 二进制文件（`cvc`）：** 同时作为 CLI（`clap`）和 stdio MCP 服务端（`rmcp`，提供 9 个工具，包含 `get_ticker_diff` 与 `get_watchlist_diff`，日志走 `stderr`）。
 * **本地 SQLite WAL 数据库：** 位于 `~/.crowd-vs-cash/data.db`，采用 `STRICT` 表、带 TTL 的 HTTP 缓存（包含 FINRA 节假日负缓存）、Finnhub API 配额账本，以及基于内容哈希的每日快照表 `ticker_snapshots`（支撑 `changes_since_last_scan`、`cvc diff` 与 `cvc scan --diff`）。
 * **对 LLM 友好的 Schema（`cvc.ticker_dossier`）：** 每个字段均带有 `#[schemars(description = ...)]` 说明；统一 `0..100` 标度且受样本量保护的可空分位数；估值倍数与 5 年分位数；90 天去重新闻增速；ApeWisdom 散户讨论；经发行人校验的 Form 4 分类（独立拆出 `10%-owner` 与 `10b5-1`）；列式 `CompactTable` 数组（`columns` + `rows`）；以及末尾去除 HTML 和 URL、带 `H#` 编号的 `untrusted_text` 区块。
-* **Agent 指导文件：** `skills/contrarian-scan/SKILL.md`（分析工作流）与 `rules/AGENTS.md`（数据完整性护栏）。
+* **Agent 指导文件：** `skills/expectations-audit/SKILL.md`（个股与自选股预期审计工作流）、`skills/macro-regime/SKILL.md`（美国宏观状态诊断工作流）与 `rules/AGENTS.md`（数据完整性护栏与 `doc/YYYY-MM-DD/<report-slug>.md` Markdown 报告落盘规范）。
 
 </details>

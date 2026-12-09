@@ -319,6 +319,6 @@ cvc mcp
 * **Single deterministic Rust binary (`cvc`)** acting as both a CLI (`clap`) and a stdio MCP server (`rmcp`, 9 tools including `get_ticker_diff` and `get_watchlist_diff`, logs on `stderr`).
 * **Local SQLite WAL database** (`~/.crowd-vs-cash/data.db`) with `STRICT` tables, TTL HTTP cache (including FINRA holiday negative caching), Finnhub API quota ledger, and `ticker_snapshots` (content-hashed daily snapshots for `changes_since_last_scan`, `cvc diff`, and `cvc scan --diff`).
 * **LLM-friendly schema (`cvc.ticker_dossier`)** with `#[schemars(description = ...)]` on every field, sample-guarded nullable percentiles on a unified `0..100` scale, valuation multiples & 5y percentiles, 90-day deduplicated news velocity, ApeWisdom retail chatter, issuer-verified Form 4 buckets (`10%-owner` & `10b5-1` separated), columnar `CompactTable` arrays (`columns` + `rows`), and a final `untrusted_text` block with `H#` IDs stripped of HTML and URLs.
-* **Agent guidance files:** `skills/contrarian-scan/SKILL.md` (analytical workflow) and `rules/AGENTS.md` (data-integrity guardrails).
+* **Agent guidance files:** `skills/expectations-audit/SKILL.md` (equity/watchlist expectations audit workflow), `skills/macro-regime/SKILL.md` (US macro regime diagnostic workflow), and `rules/AGENTS.md` (data-integrity guardrails & Markdown report persistence to `doc/YYYY-MM-DD/<report-slug>.md`).
 
 </details>

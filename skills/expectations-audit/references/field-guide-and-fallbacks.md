@@ -1,4 +1,4 @@
-# Contrarian Scan — Rust Payload Field Guide & Source Fallbacks
+# Expectations Audit — Rust Payload Field Guide & Source Fallbacks
 
 Load this reference when `data_completeness.confidence_cap != "high"`, `degraded_dimensions`/`ok_with_caveats`/`optional_enhancers_inactive`/`source_errors` is non-empty, or when verifying exact JSON keys and empirical flag triggers.
 

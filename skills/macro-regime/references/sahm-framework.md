@@ -1,4 +1,4 @@
-# Macro Explain — Claudia Sahm Primary Empirical Framework
+# Macro Regime — Claudia Sahm Primary Empirical Framework
 
 Grounded in Claudia Sahm's original Sahm Rule work and 2023–2026 *Stay-at-Home Macro* analyses on why mechanical recession rules misfire under structural labor-supply shifts, survey divergences, and benchmark revisions.
 
