@@ -13,6 +13,16 @@ path = "src/lib.rs"
 name = "cvc"
 path = "src/main.rs"
 
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+# Regression guardrails that are clean at baseline; the unwrap/expect ratchet
+# is added in the cleanup phase. Pedantic is run explicitly, not by default.
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
 [dependencies]
 # MCP stdio server & CLI dual-mode
 rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
