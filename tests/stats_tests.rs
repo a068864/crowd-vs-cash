@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use chrono::{Duration, Months, NaiveDate, TimeZone, Utc};
 use crowd_vs_cash::config::AppConfig;
-use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
     AnalystRecommendationRecord, CftcCotRecord, CompanyValuationRecord, DailyMetricRow,
     EarningsRecord, EpsEstimateSnapshotRecord, InsiderSyncMetaRecord, InsiderTxRecord,
@@ -23,6 +22,8 @@ use crowd_vs_cash::stats::{
     empirical_percentile, evaluate_empirical_flags, median, poisson_upper_tail,
     rolling_dated_means, round2, round4, verify_wiki_slug,
 };
+
+mod common;
 
 fn synthetic_daily_rows(days: usize) -> Vec<DailyMetricRow> {
     let end = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
@@ -1160,7 +1161,7 @@ fn ticker_dossier_json_schema_has_descriptions_on_every_field() {
 
 #[tokio::test]
 async fn sqlite_migrations_snapshot_diff_and_untrusted_text_last_work() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let rec = TickerRecord {
         symbol: "NVDA".into(),
         name: "Nvidia".into(),
@@ -1178,9 +1179,7 @@ async fn sqlite_migrations_snapshot_diff_and_untrusted_text_last_work() {
 
     // End-to-end dossier build: same-day scans have no strictly-previous baseline,
     // no linked markets -> status=missing, and `untrusted_text` is the LAST JSON key.
-    let cfg = AppConfig::default();
-    let clients = SourceClients::new(&cfg).unwrap();
-    let svc = CvcService::from_parts(cfg, db, clients);
+    let svc = common::svc_with_db(db);
 
     let d1 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
     assert_eq!(d1.schema, TICKER_DOSSIER_SCHEMA);
@@ -1205,7 +1204,7 @@ async fn sqlite_migrations_snapshot_diff_and_untrusted_text_last_work() {
 
 #[tokio::test]
 async fn snapshot_diff_services_support_baselines_statuses_and_watchlists_without_writes() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     for symbol in ["NVDA", "AMD"] {
         db.upsert_ticker(&TickerRecord {
             symbol: symbol.into(),
@@ -1217,9 +1216,7 @@ async fn snapshot_diff_services_support_baselines_statuses_and_watchlists_withou
         .await
         .unwrap();
     }
-    let cfg = AppConfig::default();
-    let clients = SourceClients::new(&cfg).unwrap();
-    let svc = CvcService::from_parts(cfg, db.clone(), clients);
+    let svc = common::svc_with_db(db.clone());
 
     let empty = svc.get_ticker_diff("nvda", None).await.unwrap();
     assert_eq!(empty.status, SnapshotDiffStatus::NoSnapshots);
@@ -1277,12 +1274,8 @@ async fn snapshot_diff_services_support_baselines_statuses_and_watchlists_withou
     assert_eq!(amd_after_scan.snapshot_date, "2026-01-31");
 
     // Empty watchlist still validates invalid `since`.
-    let empty_db = Db::open_in_memory().await.unwrap();
-    let empty_svc = CvcService::from_parts(
-        AppConfig::default(),
-        empty_db,
-        SourceClients::new(&AppConfig::default()).unwrap(),
-    );
+    let empty_db = common::db().await;
+    let empty_svc = common::svc_with_db(empty_db);
     assert!(empty_svc.get_watchlist_diff(Some("bad")).await.is_err());
 
     let watchlist = svc.get_watchlist_diff(Some("7d")).await.unwrap();
@@ -1429,7 +1422,7 @@ async fn snapshot_metric_extractors_compute_insider_filings_and_log_mad_z() {
     let flat_wiki = compute_wiki_stats(&flat_rows, Some("Flat_Corp".into()), "FLAT", "Flat Corp");
     assert_eq!(flat_wiki.log_mad_z, None);
 
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let rec = TickerRecord {
         symbol: "ACME".into(),
         name: "Acme Corp".into(),
@@ -1459,8 +1452,7 @@ async fn snapshot_metric_extractors_compute_insider_filings_and_log_mad_z() {
     ])
     .await
     .unwrap();
-    let cfg = AppConfig::default();
-    let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
+    let svc = common::svc_with_db(db.clone());
     let dossier = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
     assert_eq!(
         dossier
@@ -2287,7 +2279,7 @@ fn finra_holiday_apewisdom_and_eps_revisions_work() {
 
 #[tokio::test]
 async fn hygiene_valuation_tables_and_issuer_replace_roundtrip() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     db.upsert_ticker(&TickerRecord {
         symbol: "BRK.B".into(),
         name: "Berkshire Hathaway".into(),
@@ -2369,7 +2361,7 @@ fn finnhub_company_news_filters_off_topic_headlines() {
 
 #[tokio::test]
 async fn scan_watchlist_and_dossier_share_flags_prune_cache_and_reject_manifold() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let cfg = AppConfig::default();
     let svc = CvcService {
         clients: SourceClients::new(&cfg).unwrap(),
@@ -2491,7 +2483,7 @@ async fn scan_watchlist_and_dossier_share_flags_prune_cache_and_reject_manifold(
 
 #[tokio::test]
 async fn scan_watchlist_omits_insider_totals_when_metrics_are_missing() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let cfg = AppConfig {
         db_path: "/home/audit-username/private/data.db".into(),
         ..AppConfig::default()
@@ -2610,7 +2602,7 @@ fn obituary_headlines_share_class_mismatch_and_mixed_valuation_quintiles_are_cau
 
 #[tokio::test]
 async fn dossier_same_day_reruns_upsert_one_row_and_use_a_strictly_previous_baseline() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let rec = TickerRecord {
         symbol: "ACME".into(),
         name: "Acme Corp".into(),
@@ -2619,9 +2611,7 @@ async fn dossier_same_day_reruns_upsert_one_row_and_use_a_strictly_previous_base
         added_at: 1_796_000_000,
     };
     db.upsert_ticker(&rec).await.unwrap();
-    let cfg = AppConfig::default();
-    let clients = SourceClients::new(&cfg).unwrap();
-    let svc = CvcService::from_parts(cfg, db.clone(), clients);
+    let svc = common::svc_with_db(db.clone());
 
     let d1 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
     let json1 = serde_json::to_string(&d1).unwrap();
@@ -2876,7 +2866,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
     assert!((rev_23.rev_30d_pct.unwrap() - 5.0).abs() < 0.01);
 
     // Watchlist-free global EPS snapshots & sync-date queries + pruning
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let user_ver: i64 = db
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
@@ -3608,9 +3598,7 @@ async fn gapped_history_marks_wiki_and_finra_thin_and_dossier_uses_90d_insider_w
     assert!(finra.reason.is_some());
 
     // Dossier insider query uses a 90-day cutoff (excludes trades 92 days old).
-    let db = Db::open_in_memory().await.unwrap();
-    let cfg = AppConfig::default();
-    let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
+    let (svc, db) = common::svc().await;
     let today = Utc::now().date_naive();
     db.upsert_ticker(&TickerRecord {
         symbol: "WINS".into(),

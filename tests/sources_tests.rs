@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 
 use chrono::{Months, Utc};
-use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{AnalystRecommendationRecord, CftcCotRecord};
 use crowd_vs_cash::sources::{
     apewisdom, cftc, clean_snippet, edgar, finnhub, finra, fred, kalshi, normalize_headline_tokens,
@@ -12,6 +11,8 @@ use crowd_vs_cash::stats::{
     compute_earnings_stats, compute_sec_fundamentals_stats, compute_valuation_stats,
     evaluate_empirical_flags,
 };
+
+mod common;
 
 #[test]
 fn parses_sec_form4_open_market_only_and_10b5_1() {
@@ -547,7 +548,7 @@ fn extracts_material_sec_filings_and_rss_feeds() {
 
 #[tokio::test]
 async fn extended_sources_tables_roundtrip() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     db.upsert_cftc_cot_reports(&[CftcCotRecord {
         contract_code: "088691".into(),
         report_date: "2026-11-24".into(),
@@ -982,7 +983,7 @@ fn fred_parser_skips_missing_and_invalid_values_sorts_and_deduplicates() {
 
 #[tokio::test]
 async fn fred_missing_api_key_skips_without_an_error() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let cfg = crowd_vs_cash::config::AppConfig::default();
     let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
     let result = fred::fetch_fred_series(&clients, &db, "T10Y2Y", None, true)
@@ -1016,7 +1017,7 @@ async fn fred_mocked_fetch_uses_json_api_and_serves_second_read_from_cache() {
         request
     });
 
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let cfg = crowd_vs_cash::config::AppConfig::default();
     let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
     let base = format!("http://{address}/fred");
@@ -1072,7 +1073,7 @@ async fn cached_get_retries_5xx_and_429_then_serves_cached_body() {
         }
     });
 
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let cfg = crowd_vs_cash::config::AppConfig::default();
     let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1127,7 +1128,7 @@ async fn cached_get_rejects_malformed_json_without_persisting_it() {
         .unwrap();
     });
 
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let cfg = crowd_vs_cash::config::AppConfig::default();
     let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1179,7 +1180,7 @@ async fn cached_get_does_not_persist_endpoint_invalid_json() {
         .unwrap();
     });
 
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let cfg = crowd_vs_cash::config::AppConfig::default();
     let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1238,7 +1239,7 @@ async fn cached_get_rejects_declared_response_over_size_limit() {
         .unwrap();
     });
 
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let cfg = crowd_vs_cash::config::AppConfig::default();
     let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();

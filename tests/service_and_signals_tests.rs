@@ -2,18 +2,19 @@ use std::path::PathBuf;
 
 use chrono::{Duration, NaiveDate, Utc};
 use crowd_vs_cash::config::AppConfig;
-use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
     AnalystRecommendationRecord, CompanyValuationRecord, DailyMetricRow, EpsEstimateSnapshotRecord,
     InsiderTxRecord, MacroSeriesObservationRecord, MarketQuoteRecord, SecXbrlQuarterRecord,
     TextEvidenceRecord, TickerRecord, WikiSpikeAuditRecord,
 };
-use crowd_vs_cash::service::{CvcService, normalize_symbol, summarize_fred_series};
-use crowd_vs_cash::sources::{SourceClients, fred};
+use crowd_vs_cash::service::{normalize_symbol, summarize_fred_series};
+use crowd_vs_cash::sources::fred;
 use crowd_vs_cash::stats::{
     EmpiricalFlagInputs, EpsRevisionStats, MetricStatus, NewsVelocityStats, RetailChatterStats,
     ValuationStats, WikiSpikeContext, compute_eps_revision_stats, evaluate_empirical_flags,
 };
+
+mod common;
 
 fn test_service_config() -> AppConfig {
     AppConfig {
@@ -63,14 +64,10 @@ fn fred_summary_uses_four_week_baseline_and_trailing_52_week_percentile() {
 
 #[tokio::test]
 async fn fred_service_aggregation_uses_persisted_rows_after_fetch_failure() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let mut config = test_service_config();
     config.fred_api_key = Some("test-key".into());
-    let service = CvcService::from_parts(
-        config.clone(),
-        db.clone(),
-        SourceClients::new(&config).unwrap(),
-    );
+    let service = common::svc_with_config(config.clone(), db.clone());
     let end = Utc::now().date_naive();
     let rows: Vec<_> = (0..53)
         .map(|index| MacroSeriesObservationRecord {
@@ -107,9 +104,9 @@ async fn fred_service_aggregation_uses_persisted_rows_after_fetch_failure() {
 
 #[tokio::test]
 async fn fred_service_aggregation_reports_missing_key_as_non_fatal_warning() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let config = test_service_config();
-    let service = CvcService::from_parts(config.clone(), db, SourceClients::new(&config).unwrap());
+    let service = common::svc_with_config(config.clone(), db);
     let (summaries, errors) = service.aggregate_fred_results(Vec::new()).await;
     assert!(summaries.is_empty());
     assert_eq!(errors.len(), 1);
@@ -118,13 +115,9 @@ async fn fred_service_aggregation_reports_missing_key_as_non_fatal_warning() {
 
 #[tokio::test]
 async fn scan_watchlist_sorts_all_modes_clamps_limit_and_rejects_invalid_sort() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let config = test_service_config();
-    let svc = CvcService::from_parts(
-        config.clone(),
-        db.clone(),
-        SourceClients::new(&config).unwrap(),
-    );
+    let svc = common::svc_with_config(config.clone(), db.clone());
 
     let today = Utc::now().date_naive();
     let now_ts = Utc::now().timestamp();
@@ -455,13 +448,9 @@ async fn scan_watchlist_sorts_all_modes_clamps_limit_and_rejects_invalid_sort() 
 
 #[tokio::test]
 async fn sync_and_status_dry_run_excludes_macro_and_strips_db_path() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let config = test_service_config();
-    let svc = CvcService::from_parts(
-        config.clone(),
-        db.clone(),
-        SourceClients::new(&config).unwrap(),
-    );
+    let svc = common::svc_with_config(config.clone(), db.clone());
 
     let now_ts = Utc::now().timestamp();
     db.upsert_ticker(&TickerRecord {
@@ -499,13 +488,9 @@ async fn sync_and_status_dry_run_excludes_macro_and_strips_db_path() {
 
 #[tokio::test]
 async fn cached_dossier_populates_recent_filings_and_co_movement_from_quote() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let config = test_service_config();
-    let svc = CvcService::from_parts(
-        config.clone(),
-        db.clone(),
-        SourceClients::new(&config).unwrap(),
-    );
+    let svc = common::svc_with_config(config.clone(), db.clone());
     let now_ts = Utc::now().timestamp();
 
     let rec = TickerRecord {
@@ -564,13 +549,9 @@ async fn cached_dossier_populates_recent_filings_and_co_movement_from_quote() {
 
 #[tokio::test]
 async fn financial_co_movement_rejects_quotes_stale_relative_to_the_wiki_spike() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let config = test_service_config();
-    let svc = CvcService::from_parts(
-        config.clone(),
-        db.clone(),
-        SourceClients::new(&config).unwrap(),
-    );
+    let svc = common::svc_with_config(config.clone(), db.clone());
     let anchor = Utc::now().date_naive() - Duration::days(30);
     let rec = TickerRecord {
         symbol: "ACME".into(),
@@ -807,13 +788,9 @@ fn compute_eps_revision_stats_handles_missing_thin_and_sign_crossing() {
 
 #[tokio::test]
 async fn updating_wiki_slug_clears_old_wiki_views_and_spike_audit() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let config = test_service_config();
-    let svc = CvcService::from_parts(
-        config.clone(),
-        db.clone(),
-        SourceClients::new(&config).unwrap(),
-    );
+    let svc = common::svc_with_config(config.clone(), db.clone());
     db.upsert_ticker(&TickerRecord {
         symbol: "SLUG".into(),
         name: "Slug Corp".into(),
@@ -857,13 +834,9 @@ async fn updating_wiki_slug_clears_old_wiki_views_and_spike_audit() {
 
 #[tokio::test]
 async fn scan_watchlist_sorts_extreme_negative_fcf_yield_before_missing() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let config = test_service_config();
-    let svc = CvcService::from_parts(
-        config.clone(),
-        db.clone(),
-        SourceClients::new(&config).unwrap(),
-    );
+    let svc = common::svc_with_config(config.clone(), db.clone());
     let now_ts = Utc::now().timestamp();
     for (sym, name) in [("MISS", "Missing Co"), ("NEGF", "Negative FCF Co")] {
         db.upsert_ticker(&TickerRecord {
@@ -1053,13 +1026,9 @@ async fn fundamental_forensics_reader_computes_from_cached_rows_and_errors_on_un
     use crowd_vs_cash::db::repo::FilingTextDiffRecord;
     use crowd_vs_cash::stats::{IssuerClass, MetricValue};
 
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let config = test_service_config();
-    let svc = CvcService::from_parts(
-        config.clone(),
-        db.clone(),
-        SourceClients::new(&config).unwrap(),
-    );
+    let svc = common::svc_with_config(config.clone(), db.clone());
     let now_ts = Utc::now().timestamp();
 
     db.upsert_ticker(&TickerRecord {

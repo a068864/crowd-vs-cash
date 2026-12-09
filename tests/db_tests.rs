@@ -6,12 +6,13 @@ use crowd_vs_cash::db::repo::{
     InsiderSyncMetaRecord, MacroSeriesObservationRecord, RetailChatterRecord, TextEvidenceRecord,
     TickerRecord, WikiSpikeAuditRecord,
 };
-use crowd_vs_cash::service::{CvcService, SnapshotMetrics, TickerSnapshot};
-use crowd_vs_cash::sources::SourceClients;
+use crowd_vs_cash::service::{SnapshotMetrics, TickerSnapshot};
+
+mod common;
 
 #[tokio::test]
 async fn fresh_database_matches_squashed_initial_schema() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
 
     let tables: Vec<(String, String)> = db
         .with_conn(|conn| {
@@ -158,7 +159,7 @@ async fn fresh_database_matches_squashed_initial_schema() {
 
 #[tokio::test]
 async fn ticker_snapshots_upsert_daily_rows_query_baselines_and_retain_long_history() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     for day in 1..=25 {
         let date = format!("2026-01-{day:02}");
         let snapshot = TickerSnapshot::new(
@@ -240,7 +241,7 @@ async fn ticker_snapshots_upsert_daily_rows_query_baselines_and_retain_long_hist
 
 #[tokio::test]
 async fn macro_series_observations_round_trip_update_and_filter_by_date() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let row = |date: &str, value, fetched_at| MacroSeriesObservationRecord {
         series_id: "T10Y2Y".into(),
         observation_date: date.into(),
@@ -277,7 +278,7 @@ async fn macro_series_observations_round_trip_update_and_filter_by_date() {
 
 #[tokio::test]
 async fn text_evidence_allows_the_same_article_for_multiple_tickers() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     for symbol in ["NVDA", "AMD"] {
         db.upsert_ticker(&TickerRecord {
             symbol: symbol.into(),
@@ -323,7 +324,7 @@ async fn text_evidence_allows_the_same_article_for_multiple_tickers() {
 
 #[tokio::test]
 async fn filing_text_diffs_upsert_overwrites_on_pk_and_cascade_deletes() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     db.upsert_ticker(&TickerRecord {
         symbol: "ACME".into(),
         name: "Acme Corp".into(),
@@ -593,7 +594,7 @@ async fn version_three_event_links_gain_nullable_urls_without_data_loss() {
 
 #[tokio::test]
 async fn snapshots_and_text_evidence_have_bounded_retention() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     db.upsert_ticker(&TickerRecord {
         symbol: "ACME".into(),
         name: "Acme".into(),
@@ -684,7 +685,7 @@ async fn snapshots_and_text_evidence_have_bounded_retention() {
 
 #[tokio::test]
 async fn replacing_upcoming_earnings_removes_stale_dates_only_for_that_symbol() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     for symbol in ["ACME", "OTHER"] {
         db.upsert_ticker(&TickerRecord {
             symbol: symbol.into(),
@@ -755,7 +756,7 @@ async fn replacing_upcoming_earnings_removes_stale_dates_only_for_that_symbol() 
 
 #[tokio::test]
 async fn repo_crud_roundtrips_for_tickers_metrics_links_evidence_and_metadata() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
 
     // Ticker upsert, update, list, delete
     let aapl = TickerRecord {
@@ -1067,7 +1068,7 @@ async fn version_five_database_migrates_to_six_normalizing_wtregen_and_adding_de
 
 #[tokio::test]
 async fn delete_ticker_removes_non_fk_chatter_and_eps_rows_alongside_cascaded_tables() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let now = Utc::now().timestamp();
 
     for (symbol, name) in [("NVDA", "Nvidia"), ("AAPL", "Apple")] {
@@ -1212,13 +1213,12 @@ async fn delete_ticker_removes_non_fk_chatter_and_eps_rows_alongside_cascaded_ta
 
 #[tokio::test]
 async fn sync_prunes_old_eps_estimate_snapshots_and_handles_empty_prune_safely() {
-    let db = Db::open_in_memory().await.unwrap();
+    let db = common::db().await;
     let cfg = AppConfig {
         finnhub_api_key: None,
         ..AppConfig::default()
     };
-    let clients = SourceClients::new(&cfg).unwrap();
-    let svc = CvcService::from_parts(cfg, db.clone(), clients);
+    let svc = common::svc_with_config(cfg, db.clone());
 
     let today_dt = Utc::now().date_naive();
     let today = today_dt.format("%Y-%m-%d").to_string();
