@@ -7,9 +7,10 @@ use crate::cli_output as output;
 use crate::cli_style::Theme;
 use crate::error::CvcError;
 use crate::service::{
-    CvcService, MacroRegimeOptions, MacroSection, MarketSearchOptions, validate_snapshot_since,
+    CvcService, MacroRegimeOptions, MacroRegimeReport, MacroSection, MarketSearchOptions,
+    TickerDossier, validate_snapshot_since,
 };
-use crate::stats::MacroDiffWindow;
+use crate::stats::{MacroDiffWindow, MetricStatus};
 
 const SORT_FIELDS: &[&str] = &[
     "flag_count",
@@ -509,6 +510,12 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                     &theme,
                 ))?;
             }
+            if is_total_dossier_failure(&d) {
+                return Err(CvcError::TotalSourceFailure {
+                    command: "analyze",
+                    warning_count: d.source_errors.len().max(d.degraded_sources.len()),
+                });
+            }
             Ok(())
         }
         Commands::Scan {
@@ -743,6 +750,15 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                     &theme,
                 ))?;
             }
+            if is_total_macro_failure(&r) {
+                return Err(CvcError::TotalSourceFailure {
+                    command: "macro",
+                    warning_count: r
+                        .source_errors
+                        .len()
+                        .max(r.data_completeness.degraded_feeds.len()),
+                });
+            }
             Ok(())
         }
         Commands::Sync { symbols, json } => {
@@ -831,6 +847,39 @@ fn confirm_remove(symbol: &str) -> crate::error::Result<bool> {
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+fn is_total_dossier_failure(d: &TickerDossier) -> bool {
+    let has_failed_sources = !d.source_errors.is_empty() || !d.degraded_sources.is_empty();
+    if !has_failed_sources
+        || d.data_completeness.thin_count > 0
+        || d.data_completeness.suspect_count > 0
+    {
+        return false;
+    }
+    let only_unconfirmed_insiders = d.data_completeness.ok_dimensions.as_slice() == ["insiders"]
+        && d.insiders.as_of.is_none()
+        && d.degraded_sources
+            .iter()
+            .any(|ds| ds.source_name == "edgar" && ds.last_good_sync_utc.is_none());
+    d.data_completeness.ok_dimensions.is_empty() || only_unconfirmed_insiders
+}
+
+fn is_total_macro_failure(r: &MacroRegimeReport) -> bool {
+    let has_failed_sources =
+        !r.source_errors.is_empty() || !r.data_completeness.degraded_feeds.is_empty();
+    let has_any_usable_feed = !r.fred_macro.is_empty()
+        || !r.treasury_daily.is_empty()
+        || !r.cftc_macro_cot.is_empty()
+        || !r.cross_venue_markets.is_empty()
+        || !r.implied_fed_path.is_empty()
+        || !r.polymarket_macro.is_empty()
+        || !r.kalshi_macro.is_empty()
+        || !r.macro_headlines.is_empty()
+        || r.macro_news_velocity
+            .as_ref()
+            .is_some_and(|nv| nv.status != MetricStatus::Missing);
+    has_failed_sources && !has_any_usable_feed
 }
 
 #[cfg(test)]

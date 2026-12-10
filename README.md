@@ -122,6 +122,8 @@ Every command below runs directly in your terminal. Research commands print read
 
 For scripting, `link`, `watch add`, and `watch remove` emit JSON when `stdout` is redirected, and human-readable text in an interactive terminal unless `--json` is passed. Set `NO_COLOR=1` to disable colors. CLI errors include recovery steps; set `CVC_LOG=debug` for technical diagnostics. MCP error payloads remain unchanged.
 
+**Exit codes:** `0` success (including partial degradation when at least one source or cached baseline is usable), `1` general/validation/symbol-lookup error, `2` CLI usage error or local SQLite write failure on `cvc sync`, `3` total upstream failure with no cached baseline on `cvc analyze` / `cvc macro`.
+
 CLI news sections (in `analyze` and `macro`) share one deduplicated format: `[H01] YYYY-MM-DD [Publisher] <Clean Headline>` (using `unknown-date` when undated and displaying publisher-only tags), pulling directly from Yahoo Finance, Seeking Alpha, Google News, and Finnhub (when configured).
 
 ### Command Overview

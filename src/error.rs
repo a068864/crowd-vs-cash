@@ -40,6 +40,14 @@ pub enum CvcError {
     #[error("could not verify symbol '{symbol}': {reason}")]
     SymbolResolutionUnavailable { symbol: String, reason: String },
 
+    #[error(
+        "all upstream data sources failed for {command} with no cached data ({warning_count} source warning(s))"
+    )]
+    TotalSourceFailure {
+        command: &'static str,
+        warning_count: usize,
+    },
+
     #[error("broken pipe")]
     BrokenPipe,
 }
@@ -48,6 +56,7 @@ impl CvcError {
     pub fn exit_code(&self) -> std::process::ExitCode {
         match self {
             Self::BrokenPipe => std::process::ExitCode::SUCCESS,
+            Self::TotalSourceFailure { .. } => std::process::ExitCode::from(3),
             _ => std::process::ExitCode::FAILURE,
         }
     }
@@ -146,6 +155,12 @@ impl CvcError {
             ),
             Self::SymbolResolutionUnavailable { symbol, .. } => format!(
                 "Could not verify symbol '{symbol}' because upstream symbol lookup is unreachable. Nothing was added to the watchlist.\n\nHow to fix:\n  Check your internet or proxy connection, then retry.\n  If the symbol is already on your watchlist, cvc analyze will use cached data."
+            ),
+            Self::TotalSourceFailure {
+                command,
+                warning_count,
+            } => format!(
+                "All upstream data sources failed for cvc {command} and no cached baseline exists ({warning_count} source warning(s)).\n\nHow to fix:\n  Check your internet or proxy connection, then retry.\n  Run cvc status to inspect local data and source configuration."
             ),
             Self::BrokenPipe => String::new(),
         }

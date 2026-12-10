@@ -570,3 +570,125 @@ fn unresolved_symbol_and_offline_watch_add_fail_without_polluting_watchlist() {
         assert!(String::from_utf8_lossy(&known_out.stdout).contains(sym));
     }
 }
+
+#[test]
+fn macro_total_upstream_failure_exits_three_and_keeps_json_valid() {
+    let dir = TestDir::new("macro-total-fail");
+    init_db(&dir);
+    let proxy = RejectProxy::start();
+
+    let mut human_cmd = cvc(&dir);
+    proxy.apply(&mut human_cmd);
+    let human_out = human_cmd.args(["macro"]).output().unwrap();
+    assert_eq!(
+        human_out.status.code(),
+        Some(3),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&human_out.stderr).contains("All upstream data sources failed"));
+
+    let mut json_cmd = cvc(&dir);
+    proxy.apply(&mut json_cmd);
+    let json_out = json_cmd.args(["macro", "--json"]).output().unwrap();
+    assert_eq!(
+        json_out.status.code(),
+        Some(3),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(val["fred_macro"], serde_json::json!([]));
+    assert_eq!(val["cftc_macro_cot"], serde_json::json!([]));
+    assert_eq!(val["macro_headlines"], serde_json::json!([]));
+    assert_eq!(val["data_completeness"]["readiness"], "partial");
+}
+
+#[test]
+fn analyze_total_upstream_failure_on_known_empty_ticker_exits_three() {
+    let dir = TestDir::new("analyze-total-fail");
+    init_db(&dir);
+    let proxy = RejectProxy::start();
+
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    conn.execute(
+        "INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at) VALUES ('AAPL', 'Apple', '0000320193', 'Apple_Inc.', 1)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut cmd = cvc(&dir);
+    proxy.apply(&mut cmd);
+    let out = cmd.args(["analyze", "AAPL", "--json"]).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        val["data_completeness"]["ok_dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v == "insiders"),
+        "unexpected ok_dimensions: {}",
+        val["data_completeness"]["ok_dimensions"]
+    );
+    assert!(val["insiders"]["as_of"].is_null());
+    assert_eq!(val["market_context"]["quote"]["status"], "missing");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("All upstream data sources failed"));
+}
+
+#[test]
+fn partial_degradation_with_usable_data_still_exits_zero() {
+    let dir = TestDir::new("partial-ok");
+    init_db(&dir);
+    let proxy = RejectProxy::start();
+
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    conn.execute(
+        "INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at) VALUES ('AAPL', 'Apple', '0000320193', 'Apple_Inc.', ?1)",
+        [now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO market_quotes (symbol, source, price, updated_at) VALUES ('AAPL', 'finnhub', 200.0, ?1)",
+        [now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO macro_series_observations (series_id, observation_date, value, fetched_at)
+         VALUES ('TREASURY_DAILY_TGA', ?1, 750000.0, ?2)",
+        rusqlite::params![today, now_ts],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut analyze_cmd = cvc(&dir);
+    proxy.apply(&mut analyze_cmd);
+    let analyze_out = analyze_cmd.args(["analyze", "AAPL"]).output().unwrap();
+    assert_eq!(
+        analyze_out.status.code(),
+        Some(0),
+        "partial analyze should exit 0; stderr:\n{}",
+        String::from_utf8_lossy(&analyze_out.stderr)
+    );
+
+    let mut macro_cmd = cvc(&dir);
+    proxy.apply(&mut macro_cmd);
+    let macro_out = macro_cmd.args(["macro"]).output().unwrap();
+    assert_eq!(
+        macro_out.status.code(),
+        Some(0),
+        "partial macro should exit 0; stderr:\n{}",
+        String::from_utf8_lossy(&macro_out.stderr)
+    );
+}
