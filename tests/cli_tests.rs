@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TestDir(PathBuf);
@@ -260,4 +261,71 @@ fn empty_search_query_is_rejected() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn broken_pipe_immediate_close_exits_zero_without_panic() {
+    let dir = TestDir::new("broken-pipe-immediate");
+    init_db(&dir);
+
+    let mut child = cvc(&dir)
+        .args(["status", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(!stderr.contains("panicked at"), "stderr:\n{stderr}");
+    assert!(!stderr.contains("fatal:"), "stderr:\n{stderr}");
+}
+
+#[test]
+fn broken_pipe_after_10_bytes_on_large_output_exits_zero_without_panic() {
+    let dir = TestDir::new("broken-pipe-10b");
+    init_db(&dir);
+
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    let mut insert = conn
+        .prepare("INSERT INTO tickers (symbol, name, cik, added_at) VALUES (?1, ?2, ?3, 1)")
+        .unwrap();
+    for i in 0..80 {
+        let sym = format!("T{i:03}");
+        let name = format!("Test Company Number {i:03} Incorporated");
+        let cik = format!("{i:010}");
+        insert.execute(rusqlite::params![sym, name, cik]).unwrap();
+    }
+    drop(insert);
+    drop(conn);
+
+    let mut child = cvc(&dir)
+        .args(["scan", "--limit", "80", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut prefix = [0u8; 10];
+    stdout.read_exact(&mut prefix).unwrap();
+    drop(stdout);
+
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(!stderr.contains("panicked at"), "stderr:\n{stderr}");
+    assert!(!stderr.contains("fatal:"), "stderr:\n{stderr}");
 }

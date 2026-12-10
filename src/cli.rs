@@ -192,8 +192,41 @@ fn normalize_sort(sort_by: &str) -> String {
 /// piped and JSON output stay clean.
 fn notify_fetch(theme: &Theme, message: &str) {
     if theme.is_tty() {
-        eprintln!("{}", theme.muted(message));
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(stderr, "{}", theme.muted(message));
     }
+}
+
+fn is_broken_pipe(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::BrokenPipe {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(109 | 232)) {
+        return true;
+    }
+    false
+}
+
+fn map_stdout_error(err: io::Error) -> CvcError {
+    if is_broken_pipe(&err) {
+        CvcError::BrokenPipe
+    } else {
+        CvcError::Io(err)
+    }
+}
+
+fn write_stdout(text: &str) -> crate::error::Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(text.as_bytes()).map_err(map_stdout_error)?;
+    stdout.flush().map_err(map_stdout_error)
+}
+
+fn write_stdout_line(text: &str) -> crate::error::Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(text.as_bytes()).map_err(map_stdout_error)?;
+    stdout.write_all(b"\n").map_err(map_stdout_error)?;
+    stdout.flush().map_err(map_stdout_error)
 }
 
 #[derive(Debug, Clone, Copy, Default, Args)]
@@ -466,12 +499,9 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
             }
             let d = Box::pin(service.analyze_ticker(&symbol, refresh)).await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&d)?);
+                write_stdout_line(&serde_json::to_string_pretty(&d)?)?;
             } else {
-                print!(
-                    "{}",
-                    output::render_dossier(&d, url_output.show_urls(), &theme)
-                );
+                write_stdout(&output::render_dossier(&d, url_output.show_urls(), &theme))?;
             }
             Ok(())
         }
@@ -491,15 +521,12 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
             };
             if json {
                 if let Some(reports) = diff_reports {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "scan": rows,
-                            "diff": reports,
-                        }))?
-                    );
+                    write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({
+                        "scan": rows,
+                        "diff": reports,
+                    }))?)?;
                 } else {
-                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                    write_stdout_line(&serde_json::to_string_pretty(&rows)?)?;
                 }
             } else {
                 if let Some(reports) = &diff_reports {
@@ -507,12 +534,9 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                         .get_watchlist_market_titles()
                         .await
                         .unwrap_or_default();
-                    print!(
-                        "{}",
-                        output::render_watchlist_diff(reports, &theme, &titles)
-                    );
+                    write_stdout(&output::render_watchlist_diff(reports, &theme, &titles))?;
                 }
-                print!("{}", output::render_scan(&rows, &sort_by, &theme));
+                write_stdout(&output::render_scan(&rows, &sort_by, &theme))?;
             }
             Ok(())
         }
@@ -523,13 +547,12 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
         } => {
             let report = service.get_ticker_diff(&symbol, Some(&since)).await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                write_stdout_line(&serde_json::to_string_pretty(&report)?)?;
             } else {
                 let titles = service.get_market_titles(&symbol).await?;
-                print!(
-                    "{}",
-                    output::render_snapshot_diff_report(&report, &theme, &titles)
-                );
+                write_stdout(&output::render_snapshot_diff_report(
+                    &report, &theme, &titles,
+                ))?;
             }
             Ok(())
         }
@@ -564,24 +587,18 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                 .search_prediction_markets_with_options(&query, &venue, limit, options)
                 .await?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "markets": markets,
-                        "source_errors": errors
-                    }))?
-                );
+                write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({
+                    "markets": markets,
+                    "source_errors": errors
+                }))?)?;
             } else {
-                print!(
-                    "{}",
-                    output::render_markets(
-                        &query,
-                        &markets,
-                        &errors,
-                        url_output.show_urls(),
-                        &theme,
-                    )
-                );
+                write_stdout(&output::render_markets(
+                    &query,
+                    &markets,
+                    &errors,
+                    url_output.show_urls(),
+                    &theme,
+                ))?;
             }
             Ok(())
         }
@@ -601,19 +618,13 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                 .link_prediction_market_with_basis(&symbol, &contract_id, &relation, link_basis)
                 .await?;
             if json || !io::stdout().is_terminal() {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "link": link,
-                        "initial_snapshot": snap,
-                        "source_errors": errors
-                    }))?
-                );
+                write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({
+                    "link": link,
+                    "initial_snapshot": snap,
+                    "source_errors": errors
+                }))?)?;
             } else {
-                print!(
-                    "{}",
-                    output::render_link(&link, snap.as_ref(), &errors, &theme)
-                );
+                write_stdout(&output::render_link(&link, snap.as_ref(), &errors, &theme))?;
             }
             Ok(())
         }
@@ -626,14 +637,11 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                 .unlink_prediction_market(&symbol, &contract_id)
                 .await?;
             if json || !io::stdout().is_terminal() {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "unlinked": removed,
-                    }))?
-                );
+                write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({
+                    "unlinked": removed,
+                }))?)?;
             } else {
-                print!("{}", output::render_unlink(removed.as_ref(), &theme));
+                write_stdout(&output::render_unlink(removed.as_ref(), &theme))?;
             }
             Ok(())
         }
@@ -645,9 +653,9 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
             } => {
                 let rec = service.add_or_update_ticker(&symbol, wiki_slug).await?;
                 if json || !io::stdout().is_terminal() {
-                    println!("{}", serde_json::to_string_pretty(&rec)?);
+                    write_stdout_line(&serde_json::to_string_pretty(&rec)?)?;
                 } else {
-                    print!("{}", output::render_watch_added(&rec, &theme));
+                    write_stdout(&output::render_watch_added(&rec, &theme))?;
                 }
                 Ok(())
             }
@@ -659,33 +667,31 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                     ));
                 }
                 if is_tty && !json && !yes && !confirm_remove(&symbol)? {
-                    println!("Removal cancelled. No local data was changed.");
+                    write_stdout_line("Removal cancelled. No local data was changed.")?;
                     return Ok(());
                 }
                 let removed = service.remove_ticker(&symbol).await?;
                 let normalized_symbol = symbol.trim().trim_start_matches('$').to_uppercase();
                 if json || !io::stdout().is_terminal() {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "symbol": normalized_symbol,
-                            "removed": removed
-                        }))?
-                    );
+                    write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({
+                        "symbol": normalized_symbol,
+                        "removed": removed
+                    }))?)?;
                 } else {
-                    print!(
-                        "{}",
-                        output::render_watch_removed(&normalized_symbol, removed, &theme)
-                    );
+                    write_stdout(&output::render_watch_removed(
+                        &normalized_symbol,
+                        removed,
+                        &theme,
+                    ))?;
                 }
                 Ok(())
             }
             WatchAction::List { json } => {
                 let list = service.list_watchlist().await?;
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&list)?);
+                    write_stdout_line(&serde_json::to_string_pretty(&list)?)?;
                 } else {
-                    print!("{}", output::render_watchlist(&list, &theme));
+                    write_stdout(&output::render_watchlist(&list, &theme))?;
                 }
                 Ok(())
             }
@@ -715,18 +721,15 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                 })
                 .await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&r)?);
+                write_stdout_line(&serde_json::to_string_pretty(&r)?)?;
             } else {
-                print!(
-                    "{}",
-                    output::render_macro_with_options(
-                        &r,
-                        url_output.show_urls(),
-                        parsed_section,
-                        compact,
-                        &theme,
-                    )
-                );
+                write_stdout(&output::render_macro_with_options(
+                    &r,
+                    url_output.show_urls(),
+                    parsed_section,
+                    compact,
+                    &theme,
+                ))?;
             }
             Ok(())
         }
@@ -746,9 +749,9 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                 )
                 .await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&r)?);
+                write_stdout_line(&serde_json::to_string_pretty(&r)?)?;
             } else {
-                print!("{}", output::render_sync(&r, &theme));
+                write_stdout(&output::render_sync(&r, &theme))?;
             }
             // Exit non-zero when the local database refused writes so callers see the sync
             // actually failed instead of reading success-shaped output.
@@ -757,7 +760,6 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                 .any(|e| crate::error::is_storage_error(&e.message))
             {
                 drop(service);
-                io::stdout().flush()?;
                 std::process::exit(2);
             }
             Ok(())
@@ -765,12 +767,9 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
         Commands::Status { json } => {
             let r = service.sync_and_status(None, true).await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&r)?);
+                write_stdout_line(&serde_json::to_string_pretty(&r)?)?;
             } else {
-                print!(
-                    "{}",
-                    output::render_status(&r, &service.config.db_path, &theme)
-                );
+                write_stdout(&output::render_status(&r, &service.config.db_path, &theme))?;
             }
             Ok(())
         }
@@ -797,19 +796,18 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
             if let Some(path) = output {
                 std::fs::write(&path, rendered)?;
             } else {
-                print!("{rendered}");
+                write_stdout(&rendered)?;
             }
             Ok(())
         }
     }
 }
 
-fn confirm_remove(symbol: &str) -> io::Result<bool> {
-    print!(
+fn confirm_remove(symbol: &str) -> crate::error::Result<bool> {
+    write_stdout(&format!(
         "Remove {symbol} from your watchlist?\n\
          This permanently deletes its local metrics, dossier history, and linked prediction markets. [y/N] "
-    );
-    io::stdout().flush()?;
+    ))?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))

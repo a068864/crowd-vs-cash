@@ -33,9 +33,19 @@ pub enum CvcError {
 
     #[error("mcp server error: {0}")]
     Mcp(String),
+
+    #[error("broken pipe")]
+    BrokenPipe,
 }
 
 impl CvcError {
+    pub fn exit_code(&self) -> std::process::ExitCode {
+        match self {
+            Self::BrokenPipe => std::process::ExitCode::SUCCESS,
+            _ => std::process::ExitCode::FAILURE,
+        }
+    }
+
     pub(crate) fn source(source_name: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Source {
             source_name: source_name.into(),
@@ -125,6 +135,7 @@ impl CvcError {
             Self::Mcp(_) => {
                 "The MCP server encountered an error.\n\nHow to fix:\n  Retry the command. If the problem continues, run with CVC_LOG=debug for technical details.".to_string()
             }
+            Self::BrokenPipe => String::new(),
         }
     }
 }

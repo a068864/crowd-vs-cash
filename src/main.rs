@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, FromArgMatches};
@@ -7,9 +8,15 @@ use crowd_vs_cash::cli::{Cli, run_cli};
 use crowd_vs_cash::cli_banner;
 use crowd_vs_cash::cli_style::Theme;
 use crowd_vs_cash::config::AppConfig;
+use crowd_vs_cash::error::CvcError;
 use crowd_vs_cash::service::CvcService;
 
 const MAIN_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+
+fn write_stderr_line(line: &str) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{line}");
+}
 
 fn main() -> ExitCode {
     let builder = std::thread::Builder::new()
@@ -19,12 +26,12 @@ fn main() -> ExitCode {
         Ok(handle) => match handle.join() {
             Ok(code) => code,
             Err(_) => {
-                eprintln!("fatal: worker thread panicked");
+                write_stderr_line("fatal: worker thread panicked");
                 ExitCode::FAILURE
             }
         },
         Err(err) => {
-            eprintln!("fatal: failed to spawn main thread: {err}");
+            write_stderr_line(&format!("fatal: failed to spawn main thread: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -38,7 +45,7 @@ fn run_threaded() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("fatal: failed to initialize async runtime: {err}");
+            write_stderr_line(&format!("fatal: failed to initialize async runtime: {err}"));
             return ExitCode::FAILURE;
         }
     };
@@ -55,9 +62,13 @@ async fn async_main() -> ExitCode {
         .init();
 
     if let Err(error) = run().await {
+        if matches!(error, CvcError::BrokenPipe) {
+            tracing::debug!("stdout pipe closed; exiting cleanly");
+            return ExitCode::SUCCESS;
+        }
         tracing::debug!(?error, "command failed");
-        eprintln!("{}", crowd_vs_cash::error::render_cli_error(&error));
-        return ExitCode::FAILURE;
+        write_stderr_line(&crowd_vs_cash::error::render_cli_error(&error));
+        return error.exit_code();
     }
     ExitCode::SUCCESS
 }
