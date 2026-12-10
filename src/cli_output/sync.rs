@@ -112,11 +112,12 @@ pub(crate) fn render_status_with_freshness(
     let finnhub = r.active_optional_sources.contains(&"finnhub");
     let fred = r.active_optional_sources.contains(&"fred");
     let _ = writeln!(out, "{}", theme.header("LOCAL DATA"));
+    let display_db = crate::config::normalize_path(db_path.to_path_buf());
     kv(
         &mut out,
         "  ",
         "Database",
-        &db_path.display().to_string(),
+        &display_db.display().to_string(),
         theme,
     );
     kv(
@@ -259,12 +260,18 @@ pub(crate) fn render_status_with_freshness(
                 Tone::Plain,
             );
         }
-        let env_path = db_path
+        let env_path = display_db
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map_or_else(
-                || "~/.crowd-vs-cash/.env".to_string(),
-                |p| p.join(".env").display().to_string().replace('\\', "/"),
+                || {
+                    crate::config::normalize_path(
+                        std::path::PathBuf::from("~/.crowd-vs-cash/.env"),
+                    )
+                    .display()
+                    .to_string()
+                },
+                |p| p.join(".env").display().to_string(),
             );
         let _ = writeln!(out, "\n{}", theme.header("How to fix:"));
         if !finnhub {

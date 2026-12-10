@@ -50,6 +50,9 @@ pub enum CvcError {
 
     #[error("broken pipe")]
     BrokenPipe,
+
+    #[error("{0}")]
+    NotFound(String),
 }
 
 impl CvcError {
@@ -163,6 +166,9 @@ impl CvcError {
                 "All upstream data sources failed for cvc {command} and no cached baseline exists ({warning_count} source warning(s)).\n\nHow to fix:\n  Check your internet or proxy connection, then retry.\n  Run cvc status to inspect local data and source configuration."
             ),
             Self::BrokenPipe => String::new(),
+            Self::NotFound(message) => format!(
+                "{message}\n\nHow to fix:\n  Run cvc watch list or cvc analyze <SYMBOL> to check tracked entries."
+            ),
         }
     }
 }

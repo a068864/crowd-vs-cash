@@ -219,23 +219,90 @@ fn clean_company_name(sec_title: &str) -> String {
     }
     upper
         .split_whitespace()
-        .map(|w| {
-            let mut chars = w.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(first) => {
-                    let rest: String = chars.as_str().to_lowercase();
-                    format!("{first}{rest}")
-                }
-            }
-        })
+        .map(format_company_token)
         .collect::<Vec<_>>()
         .join(" ")
 }
 
+fn is_acronym_token(upper: &str) -> bool {
+    const ACRONYMS: &[&str] = &[
+        "SPDR", "ETF", "ETN", "ETP", "S&P", "REIT", "LP", "L.P.", "LLC", "LLP", "PLC", "NV",
+        "N.V.", "SA", "S.A.", "AG", "SE", "AI", "USA", "US", "U.S.", "UK", "EU", "GDP", "IPO",
+        "SPAC", "ADR", "ADS", "QQQ", "SPY", "IWM", "DIA", "VOO", "VTI", "ARK", "IBM", "AMD",
+        "TSMC", "ASML", "AT&T", "HP", "GE", "GM", "BP", "CME", "ICE", "CBOE", "MSCI", "NASDAQ",
+        "NYSE", "ESG", "EV", "C3.AI", "II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII",
+    ];
+    if ACRONYMS.contains(&upper) {
+        return true;
+    }
+    // Dotted initials such as "N.V.", "S.A.", "L.P.", "J.P."
+    if upper.contains('.') {
+        let mut parts = upper.split('.').peekable();
+        let mut letter_groups = 0usize;
+        let mut valid_dotted = true;
+        while let Some(seg) = parts.next() {
+            if seg.is_empty() {
+                // Allow a single trailing empty segment after final '.'.
+                if parts.peek().is_some() {
+                    valid_dotted = false;
+                    break;
+                }
+            } else if seg.len() == 1 && seg.chars().all(|c| c.is_ascii_uppercase()) {
+                letter_groups += 1;
+            } else {
+                valid_dotted = false;
+                break;
+            }
+        }
+        if valid_dotted && letter_groups >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+fn format_company_word(upper: &str) -> String {
+    if is_acronym_token(upper) {
+        return upper.to_string();
+    }
+    for delim in ['&', '/', '-'] {
+        if upper.contains(delim) {
+            return upper
+                .split(delim)
+                .map(format_company_word)
+                .collect::<Vec<_>>()
+                .join(&delim.to_string());
+        }
+    }
+    let mut chars = upper.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => {
+            let rest: String = chars.as_str().to_lowercase();
+            format!("{first}{rest}")
+        }
+    }
+}
+
+fn format_company_token(upper: &str) -> String {
+    let lead_len = upper
+        .char_indices()
+        .find(|(_, c)| !matches!(c, '(' | '[' | '"' | '\''))
+        .map_or(upper.len(), |(i, _)| i);
+    let (lead, rest) = upper.split_at(lead_len);
+    let trim_len = rest
+        .trim_end_matches([',', ';', ':', ')', ']', '"', '\''])
+        .len();
+    let (core, trail) = rest.split_at(trim_len);
+    if core.is_empty() {
+        return upper.to_string();
+    }
+    format!("{lead}{}{trail}", format_company_word(core))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::normalize_symbol;
+    use super::{clean_company_name, normalize_symbol};
 
     #[test]
     fn degenerate_symbols_are_rejected() {
@@ -249,6 +316,23 @@ mod tests {
             ("AAPL", "AAPL"),
         ] {
             assert_eq!(normalize_symbol(raw).unwrap(), want, "rejected {raw:?}");
+        }
+    }
+
+    #[test]
+    fn clean_company_name_preserves_financial_acronyms() {
+        for (raw, want) in [
+            ("SPDR S&P 500 ETF TRUST", "SPDR S&P 500 ETF Trust"),
+            ("INVESCO QQQ TRUST, SERIES 1", "Invesco QQQ Trust, Series 1"),
+            ("PROLOGIS REIT INC.", "Prologis REIT"),
+            ("C3.AI, INC.", "C3.AI"),
+            ("AT&T INC.", "AT&T"),
+            ("ASML HOLDING N.V.", "ASML Holding N.V."),
+            ("BANCO SANTANDER, S.A.", "Banco Santander, S.A."),
+            ("USA RARE EARTH INC.", "USA Rare Earth"),
+            ("APPLE INC.", "Apple"),
+        ] {
+            assert_eq!(clean_company_name(raw), want, "input {raw:?}");
         }
     }
 }

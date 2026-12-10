@@ -216,6 +216,10 @@ pub fn should_enable_color(is_tty: bool, no_color: Option<&OsStr>) -> bool {
     )
 }
 
+/// Decide whether ANSI styling should be enabled according to `no-color.org`
+/// and `clicolors` precedence:
+/// `NO_COLOR` (non-empty) > `CLICOLOR_FORCE` / `FORCE_COLOR` (non-empty and != `"0"`)
+/// > interactive TTY & `!TERM=dumb` & `CLICOLOR != "0"`.
 fn color_decision(
     is_tty: bool,
     no_color: Option<&OsStr>,
@@ -869,6 +873,30 @@ mod tests {
             assert!(
                 visible_width(line) <= 32,
                 "overlong token leaked past 32 cols: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn color_precedence_matrix_no_color_beats_force_beats_dumb_term() {
+        let s = OsStr::new;
+        let cases = [
+            // (is_tty, no_color, clicolor_force, force_color, clicolor, term, expected)
+            (false, None, None, None, None, Some(s("xterm-256color")), false),
+            (true, None, None, None, None, Some(s("xterm-256color")), true),
+            (true, None, None, None, None, Some(s("dumb")), false),
+            (false, None, Some(s("1")), None, None, Some(s("dumb")), true),
+            (true, None, Some(s("1")), None, Some(s("0")), Some(s("dumb")), true),
+            (false, None, None, Some(s("1")), None, Some(s("dumb")), true),
+            (true, None, Some(s("0")), None, None, Some(s("dumb")), false),
+            (true, Some(s("1")), Some(s("1")), Some(s("1")), Some(s("1")), Some(s("xterm-256color")), false),
+            (false, Some(s("0")), Some(s("1")), None, None, None, false),
+        ];
+        for (tty, no_c, force, force_c, cli_c, term, want) in cases {
+            assert_eq!(
+                color_decision(tty, no_c, force, force_c, cli_c, term),
+                want,
+                "tty={tty} no_color={no_c:?} force={force:?} force_color={force_c:?} clicolor={cli_c:?} term={term:?}"
             );
         }
     }

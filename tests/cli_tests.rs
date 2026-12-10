@@ -874,3 +874,102 @@ fn narrow_columns_40_and_60_scan_and_analyze_do_not_overflow() {
         }
     }
 }
+
+#[test]
+fn watch_remove_missing_ticker_reports_not_on_watchlist_without_tty() {
+    let dir = TestDir::new("watch_remove_missing");
+    let out = cvc(&dir)
+        .args(["watch", "remove", "NOSUCH"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "expected exit 1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("NOSUCH") && stderr.contains("not on your watchlist"),
+        "expected missing-ticker error on stderr, got: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("--yes") && !stderr.contains("interactive terminal"),
+        "should not blame --yes or terminal for missing ticker: {stderr:?}"
+    );
+}
+
+#[test]
+fn unlink_nonexistent_contract_exits_nonzero_with_clear_error() {
+    let dir = TestDir::new("unlink_missing");
+    init_db(&dir);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let db = crowd_vs_cash::db::Db::open(&dir.db_path()).await.unwrap();
+        let rec = crowd_vs_cash::db::repo::TickerRecord {
+            symbol: "NVDA".to_string(),
+            name: "Nvidia Corp".to_string(),
+            cik: Some("0001045810".to_string()),
+            wiki_slug: None,
+            added_at: 1_700_000_000,
+        };
+        db.upsert_ticker(&rec).await.unwrap();
+        db.upsert_event_link(
+            "NVDA",
+            "kalshi",
+            "KXNVDA",
+            "Nvidia milestone",
+            "bullish",
+            Some("https://kalshi.com/markets/kxnvd"),
+        )
+        .await
+        .unwrap();
+    });
+
+    let miss = cvc(&dir)
+        .args(["unlink", "NVDA", "nonexistent-contract"])
+        .output()
+        .unwrap();
+    assert_eq!(miss.status.code(), Some(1), "missing unlink should fail");
+    let miss_stderr = String::from_utf8_lossy(&miss.stderr);
+    assert!(
+        miss_stderr.contains("No active link"),
+        "expected clear missing-link error on stderr, got: {miss_stderr:?}"
+    );
+
+    let hit = cvc(&dir)
+        .args(["unlink", "NVDA", "KXNVDA", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(hit.status.code(), Some(0), "existing unlink should succeed");
+    let val: serde_json::Value = serde_json::from_slice(&hit.stdout).unwrap();
+    assert_eq!(val["unlinked"]["external_id"], "KXNVDA");
+}
+
+#[test]
+fn status_normalizes_mixed_path_separators() {
+    let dir = TestDir::new("status_paths");
+    let forward_dir = dir.0.to_string_lossy().replace('\\', "/");
+    let out = Command::new(env!("CARGO_BIN_EXE_cvc"))
+        .env("CVC_DATA_DIR", &forward_dir)
+        .env_remove("CVC_DB_PATH")
+        .env_remove("FINNHUB_API_KEY")
+        .env_remove("FRED_API_KEY")
+        .env("NO_COLOR", "1")
+        .args(["status"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let db_line = stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("Database"))
+        .expect("missing Database row in status");
+    let path_part = db_line
+        .trim_start()
+        .strip_prefix("Database")
+        .unwrap()
+        .trim();
+    assert!(
+        !(path_part.contains('/') && path_part.contains('\\')),
+        "Database path mixed separators: {path_part:?}"
+    );
+}

@@ -270,7 +270,7 @@ cvc link NVDA <CONTRACT_ID> --relation bullish
 #### `cvc unlink <SYMBOL> <CONTRACT_ID>`
 Deactivates a previously linked contract so it no longer appears in `cvc analyze` or `cvc sync` reports. Runs completely offline—the link is matched by symbol and contract ID, and cached snapshots are kept. Exits with an error message when no active link matches.
 
-* `--json` — Output the unlink result (`unlinked` is `null` when nothing matched).
+* `--json` — Output the unlinked contract record as JSON on success (exits non-zero when no active link matches).
 
 ```bash
 cvc unlink NVDA <CONTRACT_ID>

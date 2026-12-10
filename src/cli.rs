@@ -652,15 +652,21 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
             contract_id,
             json,
         } => {
+            let normalized_symbol = crate::service::normalize_symbol(&symbol)?;
             let removed = service
-                .unlink_prediction_market(&symbol, &contract_id)
+                .unlink_prediction_market(&normalized_symbol, &contract_id)
                 .await?;
+            let Some(removed_link) = removed else {
+                return Err(CvcError::NotFound(format!(
+                    "No active link matches {normalized_symbol} / {contract_id}."
+                )));
+            };
             if json || !io::stdout().is_terminal() {
                 write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({
-                    "unlinked": removed,
+                    "unlinked": removed_link,
                 }))?)?;
             } else {
-                write_stdout(&output::render_unlink(removed.as_ref(), &theme))?;
+                write_stdout(&output::render_unlink(Some(&removed_link), &theme))?;
             }
             Ok(())
         }
@@ -679,18 +685,23 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                 Ok(())
             }
             WatchAction::Remove { symbol, yes, json } => {
+                let normalized_symbol = crate::service::normalize_symbol(&symbol)?;
+                if service.db.get_ticker(&normalized_symbol).await?.is_none() {
+                    return Err(CvcError::NotFound(format!(
+                        "{normalized_symbol} is not on your watchlist; nothing was removed."
+                    )));
+                }
                 let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
                 if !is_tty && !yes && !json {
                     return Err(CvcError::InvalidArg(
                         "cannot confirm ticker removal outside an interactive terminal; re-run with --yes to confirm".into(),
                     ));
                 }
-                if is_tty && !json && !yes && !confirm_remove(&symbol)? {
+                if is_tty && !json && !yes && !confirm_remove(&normalized_symbol)? {
                     write_stdout_line("Removal cancelled. No local data was changed.")?;
                     return Ok(());
                 }
-                let removed = service.remove_ticker(&symbol).await?;
-                let normalized_symbol = symbol.trim().trim_start_matches('$').to_uppercase();
+                let removed = service.remove_ticker(&normalized_symbol).await?;
                 if json || !io::stdout().is_terminal() {
                     write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({
                         "symbol": normalized_symbol,

@@ -78,11 +78,22 @@ impl Default for AppConfig {
     }
 }
 
+/// Normalize path separators cleanly so Windows paths never mix `/` and `\`.
+#[must_use]
+pub(crate) fn normalize_path(path: PathBuf) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return path;
+    }
+    path.components().collect()
+}
+
 impl AppConfig {
     pub fn load() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let data_dir = non_empty_env("CVC_DATA_DIR")
-            .map_or_else(|| home.join(DEFAULT_DATA_DIR_NAME), PathBuf::from);
+        let data_dir = normalize_path(
+            non_empty_env("CVC_DATA_DIR")
+                .map_or_else(|| home.join(DEFAULT_DATA_DIR_NAME), PathBuf::from),
+        );
 
         // Load trusted ~/.crowd-vs-cash/.env only (do not load untrusted CWD .env)
         let global_env = data_dir.join(".env");
@@ -92,8 +103,10 @@ impl AppConfig {
             tracing::warn!(path = %global_env.display(), error = %e, "failed loading global .env");
         }
 
-        let db_path = non_empty_env("CVC_DB_PATH")
-            .map_or_else(|| data_dir.join(DEFAULT_DB_FILENAME), PathBuf::from);
+        let db_path = normalize_path(
+            non_empty_env("CVC_DB_PATH")
+                .map_or_else(|| data_dir.join(DEFAULT_DB_FILENAME), PathBuf::from),
+        );
 
         let sec_env = non_empty_env("SEC_USER_AGENT");
         let wiki_env = non_empty_env("WIKI_USER_AGENT");
