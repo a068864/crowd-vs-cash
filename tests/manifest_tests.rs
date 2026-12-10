@@ -93,7 +93,7 @@ fn skill_manifests_and_report_persistence_parity() {
         ["contrarian", "scan"].join("-"),
         ["macro", "explain"].join("-"),
     ];
-    const REPORT_PATTERN: &str = "doc/YYYY-MM-DD/<report-slug>.md";
+    const REPORT_PATTERN: &str = "docs/YYYY-MM-DD/<report-slug>.md";
 
     let assert_no_stale = |label: &str, text: &str| {
         for stale in &stale_names {
@@ -137,20 +137,19 @@ fn skill_manifests_and_report_persistence_parity() {
             text.contains(REPORT_PATTERN),
             "{rel} missing `{REPORT_PATTERN}` persistence requirement"
         );
+        assert!(
+            !text.contains("references/"),
+            "{rel} still contains fragile Level-2 `references/` link"
+        );
         assert_no_stale(&rel, &text);
     }
 
-    for rel in [
-        "skills/expectations-audit/references/modes-and-templates.md",
-        "rules/AGENTS.md",
-    ] {
-        let text = std::fs::read_to_string(root().join(rel)).unwrap();
-        assert!(
-            text.contains(REPORT_PATTERN),
-            "{rel} missing `{REPORT_PATTERN}` persistence requirement"
-        );
-        assert_no_stale(rel, &text);
-    }
+    let rules_text = std::fs::read_to_string(root().join("rules/AGENTS.md")).unwrap();
+    assert!(
+        rules_text.contains(REPORT_PATTERN),
+        "rules/AGENTS.md missing `{REPORT_PATTERN}` persistence requirement"
+    );
+    assert_no_stale("rules/AGENTS.md", &rules_text);
 
     for rel in [
         "plugin.json",

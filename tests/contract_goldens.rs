@@ -1570,3 +1570,133 @@ async fn mcp_staleness_gate_returns_is_error_and_allows_stale_override() {
     assert_eq!(scan_val["is_stale"], true);
     assert!(scan_val["cache_age_hours"].as_f64().unwrap() >= 239.0);
 }
+
+#[tokio::test]
+async fn mcp_retailer_leases_emits_lease_adjusted_net_cash() {
+    use crowd_vs_cash::mcp::invoke_get_dossier_for_test;
+
+    let db = common::db().await;
+    let config = AppConfig {
+        finnhub_api_key: Some("test-fh".to_string()),
+        ..AppConfig::default()
+    };
+    let svc = common::svc_with_config(config, db.clone());
+    let now = Utc::now();
+    let now_ts = now.timestamp();
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. Seed RETL from real retailer_leases XBRL fixture
+    let retl_raw = std::fs::read_to_string(
+        manifest_dir.join("tests/fixtures/xbrl/retailer_leases/companyfacts.json"),
+    )
+    .unwrap();
+    db.upsert_ticker(&TickerRecord {
+        symbol: "RETL".into(),
+        name: "Retailer Leases Corp".into(),
+        cik: Some("0000444444".into()),
+        wiki_slug: None,
+        added_at: now_ts,
+    })
+    .await
+    .unwrap();
+    let retl_xbrl = parse_xbrl_company_facts_json(&retl_raw, "RETL").unwrap();
+    db.upsert_sec_xbrl_quarters(&retl_xbrl).await.unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "RETL".into(),
+        source: "finnhub".into(),
+        price: 50.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_company_valuation(&CompanyValuationRecord {
+        symbol: "RETL".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: Some("Specialty Retail".into()),
+        market_cap_usd: Some(2_000_000_000.0),
+        shares_outstanding: Some(40_000_000.0),
+        pe_ttm: Some(14.0),
+        forward_pe: Some(12.5),
+        pb_annual: Some(2.2),
+        equity_p_fcf_ttm: Some(20.0),
+        ev_to_ebitda_ttm: Some(8.5),
+        operating_margin_ttm_pct: Some(8.0),
+        week_52_high: Some(60.0),
+        week_52_low: Some(40.0),
+        series_json: None,
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+
+    let retl_res = invoke_get_dossier_for_test(svc.clone(), "RETL", Some("summary"), Some(true)).await;
+    assert_eq!(retl_res.is_error, Some(false));
+    let retl_val: Value =
+        serde_json::from_str(&retl_res.content[0].as_text().unwrap().text).unwrap();
+    assert!(
+        retl_val["archetype_tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "retailer_leases"),
+        "expected retailer_leases tag, got: {:?}",
+        retl_val["archetype_tags"]
+    );
+    let net_debt = retl_val["valuation"]["net_debt_mrq_usd"].as_f64().unwrap();
+    let lease = retl_val["valuation"]["operating_lease_mrq_usd"].as_f64().unwrap();
+    let lease_adj = retl_val["valuation"]["net_cash_lease_adjusted_usd"]
+        .as_f64()
+        .expect("retailer_leases should emit net_cash_lease_adjusted_usd");
+    assert!(
+        (lease_adj - (-(net_debt + lease))).abs() < 0.02,
+        "expected -(net_debt + lease), got {lease_adj} vs {}",
+        -(net_debt + lease)
+    );
+
+    // 2. Seed INDU from industrial fixture and verify net_cash_lease_adjusted_usd is omitted
+    let indu_raw =
+        std::fs::read_to_string(manifest_dir.join("tests/fixtures/xbrl/industrial/companyfacts.json"))
+            .unwrap();
+    db.upsert_ticker(&TickerRecord {
+        symbol: "INDU".into(),
+        name: "Industrial Corp".into(),
+        cik: Some("0000555555".into()),
+        wiki_slug: None,
+        added_at: now_ts,
+    })
+    .await
+    .unwrap();
+    let indu_xbrl = parse_xbrl_company_facts_json(&indu_raw, "INDU").unwrap();
+    db.upsert_sec_xbrl_quarters(&indu_xbrl).await.unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "INDU".into(),
+        source: "finnhub".into(),
+        price: 100.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    let indu_res = invoke_get_dossier_for_test(svc, "INDU", Some("summary"), Some(true)).await;
+    assert_eq!(indu_res.is_error, Some(false));
+    let indu_val: Value =
+        serde_json::from_str(&indu_res.content[0].as_text().unwrap().text).unwrap();
+    assert!(
+        indu_val["valuation"].get("net_cash_lease_adjusted_usd").is_none(),
+        "non-retailer must omit net_cash_lease_adjusted_usd"
+    );
+}

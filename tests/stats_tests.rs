@@ -3726,55 +3726,25 @@ fn empirical_flags_doc_parity_is_exact() {
     assert_eq!(
         emitted.len(),
         39,
-        "emitted flag count changed ({}); update the field-guide Section 3 and this expectation",
+        "emitted flag count changed ({}); update describe_flag and this expectation",
         emitted.len()
     );
 
-    let doc = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/skills/expectations-audit/references/field-guide-and-fallbacks.md"
-    ))
-    .expect("field guide");
-    let section = doc
-        .split("## 3.")
-        .nth(1)
-        .and_then(|s| s.split("\n## ").next())
-        .expect("section 3");
-    let bullet_names: BTreeSet<String> = section
-        .lines()
-        .filter_map(|l| {
-            let t = l.trim().strip_prefix("* `")?;
-            let end = t.find('`')?;
-            let name = &t[..end];
-            (name
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
-                && name.contains('_'))
-            .then(|| name.to_string())
-        })
-        .collect();
-    let undocumented: Vec<_> = emitted.difference(&bullet_names).collect();
-    assert!(
-        undocumented.is_empty(),
-        "flags missing from the field-guide: {undocumented:?}"
-    );
-    // Reverse: every backticked identifier in section 3 must exist in flags.rs.
-    let stale: Vec<String> = section
-        .split('`')
-        .skip(1)
-        .step_by(2)
-        .filter(|t| {
-            t.contains('_')
-                && t.chars()
-                    .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
-        })
-        .filter(|t| !flags_src.contains(t))
-        .map(str::to_string)
-        .collect();
-    assert!(
-        stale.is_empty(),
-        "field-guide section 3 references unknown identifiers: {stale:?}"
-    );
+    for code in &emitted {
+        let desc = crowd_vs_cash::stats::describe_flag(code);
+        assert_eq!(
+            desc.code, code,
+            "flag `{code}` missing explicit describe_flag arm"
+        );
+        assert_ne!(
+            desc.label, "Empirical flag",
+            "flag `{code}` fell through to generic describe_flag fallback"
+        );
+        assert!(
+            !desc.plain_english.trim().is_empty(),
+            "flag `{code}` has empty plain_english description"
+        );
+    }
 }
 
 #[test]

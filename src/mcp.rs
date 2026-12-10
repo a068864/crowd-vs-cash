@@ -117,6 +117,8 @@ struct McpWatchlistScan {
     cap_reasons: Vec<String>,
     tracked_count: usize,
     returned_count: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    degraded_tickers: usize,
     #[serde(skip_serializing_if = "is_false")]
     truncated: bool,
     rows: CompactTable,
@@ -188,6 +190,8 @@ struct McpValuation {
     net_cash_pct_mcap: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     operating_lease_mrq_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    net_cash_lease_adjusted_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pe_ttm_x: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -648,6 +652,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 fn ok_json<T: Serialize>(value: &T) -> CallToolResult {
     match serde_json::to_string(value) {
         Ok(json) => CallToolResult::success(vec![ContentBlock::text(json)]),
@@ -844,6 +852,11 @@ impl CvcMcpServer {
             Err(e) => return err_text(&e.to_string()),
         };
 
+        let degraded_tickers = rows
+            .iter()
+            .filter(|r| !r.degraded_sources.is_empty())
+            .count();
+
         let table_rows: Vec<Vec<Value>> = rows
             .into_iter()
             .map(|r| {
@@ -877,6 +890,7 @@ impl CvcMcpServer {
             cap_reasons: vec!["watchlist_scan_forensics_unverified".to_string()],
             tracked_count: freshness.tracked_count,
             returned_count: table_rows.len(),
+            degraded_tickers,
             truncated: false,
             rows: CompactTable::new(
                 &[
@@ -1435,6 +1449,22 @@ fn project_mcp_dossier(
         .ev_components
         .as_ref()
         .and_then(|ev| ev.operating_lease_liability_usd);
+    let net_cash_lease_adjusted_usd = if dossier
+        .fundamental_context
+        .forensic_summary
+        .archetype_tags
+        .iter()
+        .any(|t| t == "retailer_leases")
+    {
+        match (net_debt_mrq_usd, operating_lease_mrq_usd) {
+            (Some(nd), Some(lease)) if nd.is_finite() && lease.is_finite() => {
+                Some(round2(-(nd + lease)))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     let ev_ebitda_suppressed = val
         .suppressed_multiples
@@ -1484,6 +1514,7 @@ fn project_mcp_dossier(
         net_debt_mrq_usd,
         net_cash_pct_mcap: val.net_cash_pct_mcap,
         operating_lease_mrq_usd,
+        net_cash_lease_adjusted_usd,
         pe_ttm_x: val.pe_ttm,
         pe_5y_pctl: val.pe_ttm_5y_pctl,
         forward_pe_x: val.forward_pe,

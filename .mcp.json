@@ -3,10 +3,13 @@
     "crowd-vs-cash": {
       "type": "stdio",
       "command": "cvc",
-      "args": ["mcp"],
+      "args": [
+        "mcp"
+      ],
       "env": {
         "CVC_LOG": "warn"
-      }
+      },
+      "directTools": true
     }
   }
 }
