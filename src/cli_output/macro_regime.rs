@@ -36,7 +36,7 @@ pub(crate) fn render_macro_with_options(
         &r.data_completeness.cap_reasons,
         theme,
     );
-    let _ = writeln!(out, "{}", theme.divider(108));
+    let _ = writeln!(out, "{}", theme.divider(theme.max_width().min(108)));
 
     // Regime & Divergence Synthesis Banner (always shown right below Data status)
     if !r.synthesis.banner_lines.is_empty()
@@ -350,15 +350,22 @@ pub(crate) fn render_macro_with_options(
 
     if show_cot {
         if r.cftc_macro_cot.is_empty() {
-            let _ = writeln!(
-                out,
-                "\n{}",
-                theme.header("FUTURES POSITIONING · CFTC COT (Legacy + TFF / Disaggregated)")
+            out.push('\n');
+            append_wrapped_text(
+                &mut out,
+                "",
+                "",
+                "FUTURES POSITIONING · CFTC COT (Legacy + TFF / Disaggregated)",
+                theme,
+                Tone::Header,
             );
-            let _ = writeln!(
-                out,
-                "  {}",
-                theme.muted("Not available — no cached CFTC reports.")
+            append_wrapped_text(
+                &mut out,
+                "  ",
+                "  ",
+                "Not available — no cached CFTC reports.",
+                theme,
+                Tone::Muted,
             );
         } else {
             // Hoist shared metadata: when every contract shares one report date
@@ -377,12 +384,22 @@ pub(crate) fn render_macro_with_options(
             } else {
                 String::new()
             };
-            let _ = writeln!(
-                out,
-                "\n{}{}",
-                theme.header("FUTURES POSITIONING · CFTC COT (Legacy + TFF / Disaggregated)"),
-                theme.muted(&header_meta)
-            );
+            let title = "FUTURES POSITIONING · CFTC COT (Legacy + TFF / Disaggregated)";
+            if visible_width(title) + visible_width(&header_meta) <= theme.max_width() {
+                let _ = writeln!(
+                    out,
+                    "\n{}{}",
+                    theme.header(title),
+                    theme.muted(&header_meta)
+                );
+            } else {
+                out.push('\n');
+                append_wrapped_text(&mut out, "", "", title, theme, Tone::Header);
+                if !header_meta.is_empty() {
+                    let meta_trimmed = header_meta.trim_start_matches(" · ");
+                    append_wrapped_text(&mut out, "  ", "  ", meta_trimmed, theme, Tone::Muted);
+                }
+            }
             let market_w = r
                 .cftc_macro_cot
                 .iter()
@@ -399,7 +416,12 @@ pub(crate) fn render_macro_with_options(
                 Col::left("Code", 6),
             ];
             let divider_w = market_w + 2 + 13 + 2 + 7 + 2 + 12 + 2 + 17 + 2 + 6;
-            append_table_header(&mut out, "  ", &cot_cols, 2, divider_w, theme);
+            let compact_cot = theme.max_width() < divider_w + 2;
+            if compact_cot {
+                let _ = writeln!(out, "  {}", theme.divider(theme.max_width().saturating_sub(2)));
+            } else {
+                append_table_header(&mut out, "  ", &cot_cols, 2, divider_w, theme);
+            }
 
             for c in &r.cftc_macro_cot {
                 let market = fmt_cot_market_name(&c.market_name);
@@ -411,41 +433,68 @@ pub(crate) fn render_macro_with_options(
                     .noncomm_net_4w_change_contracts
                     .map_or_else(|| MISSING.to_string(), |v| fmt_signed_f64_commas(v, 0));
                 let pctl_str = fmt_pctl_bar(c.percentile_52w);
+                let net_tone = if c.noncomm_net_contracts.is_none() {
+                    Tone::Muted
+                } else {
+                    Tone::Plain
+                };
+                let oi_tone =
+                    tone_from_signal(crate::stats::classify_signed_tone(c.noncomm_net_pct_oi));
+                let chg_tone = tone_from_signal(crate::stats::classify_signed_tone(
+                    c.noncomm_net_4w_change_contracts,
+                ));
+                let pctl_tone = tone_from_macro_band(c.percentile_band);
 
-                let market_fit = visible_width(&market) <= market_w;
-                let cells = [
-                    (
-                        if market_fit { market.as_str() } else { "" },
-                        if market_fit {
-                            Tone::Symbol
-                        } else {
-                            Tone::Plain
-                        },
-                    ),
-                    (
-                        net_str.as_str(),
-                        if c.noncomm_net_contracts.is_none() {
-                            Tone::Muted
-                        } else {
-                            Tone::Plain
-                        },
-                    ),
-                    (
-                        oi_str.as_str(),
-                        tone_from_signal(crate::stats::classify_signed_tone(c.noncomm_net_pct_oi)),
-                    ),
-                    (
-                        chg_str.as_str(),
-                        tone_from_signal(crate::stats::classify_signed_tone(
-                            c.noncomm_net_4w_change_contracts,
-                        )),
-                    ),
-                    (pctl_str.as_str(), tone_from_macro_band(c.percentile_band)),
-                    (c.contract_code.as_str(), Tone::Muted),
-                ];
-                append_table_row(&mut out, "  ", &cot_cols, &cells, 2, theme);
-                if !market_fit {
-                    let _ = writeln!(out, "{}", theme.detail_line(2, &theme.symbol(&market)));
+                if compact_cot {
+                    append_wrapped_text(
+                        &mut out,
+                        "  ",
+                        "  ",
+                        &format!("{market} ({})", c.contract_code),
+                        theme,
+                        Tone::Symbol,
+                    );
+                    let card_items = vec![
+                        format!("{} {}", theme.muted("Net"), theme.paint(net_tone, &net_str)),
+                        format!("{} {}", theme.muted("OI"), theme.paint(oi_tone, &oi_str)),
+                        format!("{} {}", theme.muted("4w"), theme.paint(chg_tone, &chg_str)),
+                        format!(
+                            "{} {}",
+                            theme.muted("52w"),
+                            theme.paint(pctl_tone, &pctl_str)
+                        ),
+                    ];
+                    let first_prefix = theme.detail_line(2, "");
+                    for line in wrap_styled_items(
+                        &card_items,
+                        " · ",
+                        &first_prefix,
+                        "     ",
+                        theme.max_width(),
+                    ) {
+                        let _ = writeln!(out, "{line}");
+                    }
+                } else {
+                    let market_fit = visible_width(&market) <= market_w;
+                    let cells = [
+                        (
+                            if market_fit { market.as_str() } else { "" },
+                            if market_fit {
+                                Tone::Symbol
+                            } else {
+                                Tone::Plain
+                            },
+                        ),
+                        (net_str.as_str(), net_tone),
+                        (oi_str.as_str(), oi_tone),
+                        (chg_str.as_str(), chg_tone),
+                        (pctl_str.as_str(), pctl_tone),
+                        (c.contract_code.as_str(), Tone::Muted),
+                    ];
+                    append_table_row(&mut out, "  ", &cot_cols, &cells, 2, theme);
+                    if !market_fit {
+                        let _ = writeln!(out, "{}", theme.detail_line(2, &theme.symbol(&market)));
+                    }
                 }
 
                 if let (Some(fast_lbl), Some(slow_lbl), Some(fast_pct), Some(slow_pct)) = (
@@ -465,7 +514,16 @@ pub(crate) fn render_macro_with_options(
                     let split_text = format!(
                         "Split: {fast_lbl} {fast_pct:+.1}% OI vs. {slow_lbl} {slow_pct:+.1}% OI{div_note}"
                     );
-                    let _ = writeln!(out, "{}", theme.detail_line(2, &split_text));
+                    if visible_width(&split_text) + 5 <= theme.max_width() {
+                        let _ = writeln!(out, "{}", theme.detail_line(2, &split_text));
+                    } else {
+                        let plain_split = format!(
+                            "Split: {fast_lbl} {fast_pct:+.1}% OI vs. {slow_lbl} {slow_pct:+.1}% OI{}",
+                            c.fast_vs_slow_divergence_pp
+                                .map_or_default(|d| format!(" · {d:+.1} pp"))
+                        );
+                        append_detail_wrapped(&mut out, &plain_split, Tone::Plain, theme);
+                    }
                 }
                 if (!uniform || c.as_of != first.as_of || c.status != MetricStatus::Ok)
                     && let Some(date) = &c.as_of
@@ -628,6 +686,10 @@ pub(super) fn append_fred_table_header<'a>(
     theme: &Theme,
 ) -> usize {
     const FRED_FIXED_COLS: usize = 2 + 2 + 11 + 2 + 11 + 2 + 14 + 2 + 17;
+    if theme.max_width() < 76 {
+        let _ = writeln!(out, "  {}", theme.divider(theme.max_width().saturating_sub(2)));
+        return 0;
+    }
     let max_ind_w = theme.max_width().saturating_sub(FRED_FIXED_COLS);
     let ind_w = series
         .map(|s| visible_width(&format!("{} ({})", s.label, s.unit)))
@@ -671,7 +733,7 @@ pub(super) fn append_fred_series_row(
     let change = format_fred_change(series);
     let pctl = fmt_pctl_bar(series.percentile_52w);
 
-    if visible_width(&label) <= ind_w {
+    if ind_w > 0 && visible_width(&label) <= ind_w {
         let cells = [
             (label.as_str(), Tone::Plain),
             (latest.as_str(), Tone::Plain),
@@ -690,6 +752,30 @@ pub(super) fn append_fred_series_row(
                 theme.paint(tone_from_level_band(band), band)
             );
             let _ = writeln!(out, "{}", theme.detail_line(4, &line));
+        }
+    } else if ind_w == 0 {
+        append_wrapped_text(out, "  ", "  ", &label, theme, Tone::Symbol);
+        let card_items = vec![
+            format!("{} {latest}", theme.muted("Latest")),
+            theme.muted(&series.observation_date),
+            format!(
+                "{} {}",
+                theme.muted("4w"),
+                style_signal(series.change_4w_tone, &change, theme)
+            ),
+            theme.paint(tone_from_macro_band(series.percentile_band), &pctl),
+        ];
+        let first_prefix = theme.detail_line(2, "");
+        for line in wrap_styled_items(&card_items, " · ", &first_prefix, "     ", theme.max_width()) {
+            let _ = writeln!(out, "{line}");
+        }
+        if let Some(band) = series.level_band.as_deref() {
+            append_detail_wrapped(
+                out,
+                &format!("Level band: {band}"),
+                tone_from_level_band(band),
+                theme,
+            );
         }
     } else {
         append_wrapped_text(out, "  ", "  ", &label, theme, Tone::Symbol);

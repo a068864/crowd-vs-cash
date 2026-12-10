@@ -90,19 +90,25 @@ pub(crate) fn render_watch_added(record: &TickerRecord, theme: &Theme) -> String
     let mut out = String::new();
     let incomplete = record.is_incomplete();
     if incomplete {
-        let _ = writeln!(
-            out,
-            "{}",
-            theme.warning(&format!(
+        append_wrapped_text(
+            &mut out,
+            "",
+            "",
+            &format!(
                 "{} is on your watchlist, but some company details are incomplete.",
                 record.symbol
-            ))
+            ),
+            theme,
+            Tone::Warning,
         );
     } else {
-        let _ = writeln!(
-            out,
-            "{}",
-            theme.positive(&format!("{} is on your watchlist", record.symbol))
+        append_wrapped_text(
+            &mut out,
+            "",
+            "",
+            &format!("{} is on your watchlist", record.symbol),
+            theme,
+            Tone::Positive,
         );
     }
     let _ = writeln!(out);
@@ -206,6 +212,44 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
         .max()
         .unwrap_or(7)
         .max(7);
+    if theme.max_width() < 48 {
+        let _ = writeln!(out, "{}", theme.divider(theme.max_width()));
+        for (idx, t) in list.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            let cik_text = t.cik.as_deref().unwrap_or("Not found");
+            let cik_tone = if t.cik.is_some() {
+                Tone::Plain
+            } else {
+                Tone::Warning
+            };
+            let added_text = fmt_unix_timestamp(t.added_at);
+            let card_items = vec![
+                theme.symbol(&t.symbol),
+                format!(
+                    "{} {}",
+                    theme.muted("SEC"),
+                    theme.paint(cik_tone, cik_text)
+                ),
+            ];
+            for line in wrap_styled_items(&card_items, " · ", "  ", "  ", theme.max_width()) {
+                let _ = writeln!(out, "{line}");
+            }
+            append_wrapped_text(
+                &mut out,
+                "  ",
+                "  ",
+                &format!("Added: {added_text}"),
+                theme,
+                Tone::Muted,
+            );
+            append_detail_wrapped(&mut out, &t.name, Tone::Plain, theme);
+            append_wiki_detail(&mut out, false, t.wiki_slug.as_deref(), theme);
+        }
+        return out;
+    }
+
     let company_on_line1 = 8 + 2 + max_company + 2 + 12 + 2 + 22 <= theme.max_width();
     let cols_wide = [
         Col::left("Symbol", 8),

@@ -20,15 +20,25 @@ pub(crate) fn render_sync(r: &SyncStatusReport, theme: &Theme) -> String {
     }
     let mut out = String::new();
     if r.source_errors.is_empty() {
-        let _ = writeln!(out, "{}", theme.positive("WATCHLIST UPDATE — COMPLETE"));
+        append_wrapped_text(
+            &mut out,
+            "",
+            "",
+            "WATCHLIST UPDATE — COMPLETE",
+            theme,
+            Tone::Positive,
+        );
     } else {
-        let _ = writeln!(
-            out,
-            "{}",
-            theme.warning("WATCHLIST UPDATE — COMPLETED WITH WARNINGS")
+        append_wrapped_text(
+            &mut out,
+            "",
+            "",
+            "WATCHLIST UPDATE — COMPLETED WITH WARNINGS",
+            theme,
+            Tone::Warning,
         );
     }
-    let _ = writeln!(out, "{}\n", theme.divider(48));
+    let _ = writeln!(out, "{}\n", theme.divider(theme.max_width().min(48)));
 
     kv_tone(
         &mut out,
@@ -230,15 +240,23 @@ pub(crate) fn render_status_with_freshness(
     if !finnhub || !fred {
         let _ = writeln!(out, "\n{}", theme.warning("LIMITED DATA"));
         if !finnhub {
-            let _ = writeln!(
-                out,
-                "  Finnhub: Quotes, valuation, analyst, earnings, and company-news sections are limited."
+            append_wrapped_text(
+                &mut out,
+                "  ",
+                "  ",
+                "Finnhub: Quotes, valuation, analyst, earnings, and company-news sections are limited.",
+                theme,
+                Tone::Plain,
             );
         }
         if !fred {
-            let _ = writeln!(
-                out,
-                "  FRED: Macro rates, credit, inflation, labor, and liquidity series are unavailable."
+            append_wrapped_text(
+                &mut out,
+                "  ",
+                "  ",
+                "FRED: Macro rates, credit, inflation, labor, and liquidity series are unavailable.",
+                theme,
+                Tone::Plain,
             );
         }
         let env_path = db_path
@@ -250,13 +268,24 @@ pub(crate) fn render_status_with_freshness(
             );
         let _ = writeln!(out, "\n{}", theme.header("How to fix:"));
         if !finnhub {
-            let _ = writeln!(
-                out,
-                "  Add FINNHUB_API_KEY to {env_path}, then run cvc sync."
+            append_wrapped_text(
+                &mut out,
+                "  ",
+                "  ",
+                &format!("Add FINNHUB_API_KEY to {env_path}, then run cvc sync."),
+                theme,
+                Tone::Plain,
             );
         }
         if !fred {
-            let _ = writeln!(out, "  Add FRED_API_KEY to {env_path}, then run cvc macro.");
+            append_wrapped_text(
+                &mut out,
+                "  ",
+                "  ",
+                &format!("Add FRED_API_KEY to {env_path}, then run cvc macro."),
+                theme,
+                Tone::Plain,
+            );
         }
     }
     append_source_errors(&mut out, &r.source_errors, theme);

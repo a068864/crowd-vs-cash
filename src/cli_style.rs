@@ -278,9 +278,123 @@ pub fn write_padded(
     }
 }
 
+/// Truncate `s` cleanly to at most `max_width` visible display columns, appending
+/// `'…'` when shortened. Preserves full characters and ANSI CSI escape
+/// sequences without splitting mid-scalar or mid-escape.
+#[must_use]
+pub fn truncate_display_width(s: &str, max_width: usize) -> String {
+    if visible_width(s) <= max_width {
+        return s.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let budget = max_width - 1;
+    let mut out = String::with_capacity(s.len().min(max_width * 4));
+    let mut used = 0usize;
+    let mut saw_ansi = false;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            saw_ansi = true;
+            out.push(ch);
+            if let Some(bracket) = chars.next() {
+                out.push(bracket);
+            }
+            for c in chars.by_ref() {
+                out.push(c);
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        let w = ch.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    if saw_ansi {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+/// Split a single whitespace-free token that exceeds `first_max` / `cont_max`
+/// into display-width-bounded pieces, preferring punctuation boundaries.
+fn split_overlong_token(
+    word: &str,
+    first_max: usize,
+    cont_max: usize,
+    starts_first_line: bool,
+) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut chunk = String::new();
+    let mut chunk_w = 0usize;
+    let mut split_sep: Option<(usize, usize)> = None;
+    let mut chars = word.chars().peekable();
+
+    let current_limit = |out_len: usize| -> usize {
+        if starts_first_line && out_len == 0 {
+            first_max
+        } else {
+            cont_max
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chunk.push(ch);
+            if let Some(bracket) = chars.next() {
+                chunk.push(bracket);
+            }
+            for c in chars.by_ref() {
+                chunk.push(c);
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let w = ch.width().unwrap_or(0);
+        let limit = current_limit(out.len());
+        if chunk_w > 0 && chunk_w + w > limit {
+            if let Some((byte_idx, sep_w)) = split_sep.filter(|(_, sw)| *sw * 2 >= limit) {
+                let remainder = chunk.split_off(byte_idx);
+                out.push((chunk, sep_w));
+                chunk = remainder;
+                chunk_w = visible_width(&chunk);
+            } else {
+                out.push((chunk, chunk_w));
+                chunk = String::new();
+                chunk_w = 0;
+            }
+            split_sep = None;
+        }
+
+        chunk.push(ch);
+        chunk_w += w;
+        if matches!(ch, ':' | '/' | '_' | '-' | ',' | '.') && chunk_w > 0 {
+            split_sep = Some((chunk.len(), chunk_w));
+        }
+    }
+
+    if !chunk.is_empty() {
+        out.push((chunk, chunk_w));
+    }
+    out
+}
+
 /// Wrap plain text at whitespace boundaries into lines fitting within `first_width` (line 0)
-/// and `cont_width` (subsequent lines), preserving full text without truncation.
-/// ANSI escape sequences are invisible, so they add nothing to the measured width.
+/// and `cont_width` (subsequent lines), splitting overlong tokens cleanly so lines never
+/// exceed the target width. ANSI escape sequences are invisible and kept intact.
 #[must_use]
 pub fn wrap_plain_text(text: &str, first_width: usize, cont_width: usize) -> Vec<String> {
     let trimmed = text.trim();
@@ -301,17 +415,35 @@ pub fn wrap_plain_text(text: &str, first_width: usize, cont_width: usize) -> Vec
         } else {
             cont_max
         };
-        if current.is_empty() {
-            current.push_str(word);
-            current_len = word_len;
-        } else if current_len + 1 + word_len <= max_w {
+        if !current.is_empty() && current_len + 1 + word_len <= max_w {
             current.push(' ');
             current.push_str(word);
             current_len += 1 + word_len;
         } else {
-            lines.push(current);
-            current = word.to_string();
-            current_len = word_len;
+            if !current.is_empty() {
+                lines.push(current);
+                current = String::new();
+                current_len = 0;
+            }
+            let active_max = if lines.is_empty() {
+                first_max
+            } else {
+                cont_max
+            };
+            if word_len <= active_max {
+                current = word.to_string();
+                current_len = word_len;
+            } else {
+                let mut chunks =
+                    split_overlong_token(word, first_max, cont_max, lines.is_empty());
+                if let Some((last, last_w)) = chunks.pop() {
+                    for (piece, _) in chunks {
+                        lines.push(piece);
+                    }
+                    current = last;
+                    current_len = last_w;
+                }
+            }
         }
     }
     if !current.is_empty() {
@@ -709,6 +841,34 @@ mod tests {
                 visible_width(line) <= 48,
                 "pipe line overflow: {}",
                 visible_width(line)
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_and_overlong_token_wrap_respect_unicode_display_width() {
+        assert_eq!(truncate_display_width("Apple Inc.", 20), "Apple Inc.");
+        assert_eq!(truncate_display_width("Apple Inc.", 0), "");
+        assert_eq!(truncate_display_width("Apple Inc.", 1), "…");
+        assert_eq!(truncate_display_width("NVIDIA Corporation", 10), "NVIDIA Co…");
+        assert_eq!(truncate_display_width("日本株ETF信託", 7), "日本株…");
+        assert_eq!(visible_width(&truncate_display_width("日本株ETF信託", 6)), 5);
+
+        let styled = Theme::colored().header("LONG_COMPANY_NAME_HEADER");
+        let truncated_styled = truncate_display_width(&styled, 12);
+        assert!(visible_width(&truncated_styled) <= 12);
+        assert!(truncated_styled.ends_with("\x1b[0m"));
+
+        let wrapped = wrap_plain_text(
+            "prefix us-gaap:LongCommonStockSharesOutstandingIdentifier suffix",
+            32,
+            32,
+        );
+        assert!(wrapped.len() >= 3);
+        for line in &wrapped {
+            assert!(
+                visible_width(line) <= 32,
+                "overlong token leaked past 32 cols: {line:?}"
             );
         }
     }

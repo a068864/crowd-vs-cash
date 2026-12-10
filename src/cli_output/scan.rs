@@ -16,6 +16,8 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
     render_scan_with_freshness(rows, sort_by, None, theme)
 }
 
+const SCAN_TABLE_MIN_WIDTH: usize = 113;
+
 pub(crate) fn render_scan_with_freshness(
     rows: &[WatchlistScanRow],
     sort_by: &str,
@@ -24,10 +26,13 @@ pub(crate) fn render_scan_with_freshness(
 ) -> String {
     let mut out = String::new();
     if rows.is_empty() {
-        let _ = writeln!(
-            out,
-            "{}",
-            theme.muted("Your watchlist is empty or has no cached rows.")
+        append_wrapped_text(
+            &mut out,
+            "",
+            "",
+            "Your watchlist is empty or has no cached rows.",
+            theme,
+            Tone::Muted,
         );
         append_get_started(&mut out, "cvc scan", theme);
         return out;
@@ -45,14 +50,11 @@ pub(crate) fn render_scan_with_freshness(
         "fcf_yield_desc" => "FCF yield",
         _ => sort_by,
     };
-    let _ = writeln!(
-        out,
-        "{}",
-        theme.muted(&format!(
-            "{} · Sorted by {sort_label} · Cached data only",
-            plural(rows.len(), "company", "companies")
-        ))
+    let subtitle = format!(
+        "{} · Sorted by {sort_label} · Cached data only",
+        plural(rows.len(), "company", "companies")
     );
+    append_wrapped_text(&mut out, "", "", &subtitle, theme, Tone::Muted);
     if let Some(f) = freshness.filter(|f| f.tracked_count > 0 && f.is_stale) {
         let msg = match f.stalest_age_hours {
             Some(age) => format!(
@@ -64,7 +66,12 @@ pub(crate) fn render_scan_with_freshness(
         append_wrapped_text(&mut out, "", "", &msg, theme, Tone::Warning);
     }
     out.push('\n');
-    append_table_header(&mut out, "", SCAN_COLS, 2, 113, theme);
+    let compact_cards = theme.max_width() < SCAN_TABLE_MIN_WIDTH;
+    if compact_cards {
+        let _ = writeln!(out, "{}", theme.divider(theme.max_width()));
+    } else {
+        append_table_header(&mut out, "", SCAN_COLS, 2, SCAN_TABLE_MIN_WIDTH, theme);
+    }
 
     for (idx, r) in rows.iter().enumerate() {
         if idx > 0 {
@@ -78,78 +85,144 @@ pub(crate) fn render_scan_with_freshness(
         let buy_ratings_raw = fmt_opt_pct(r.analyst_buy_pct);
         let pe_raw = fmt_opt_f64(r.pe_ttm, 1);
 
-        let cells = [
-            (r.symbol.as_str(), Tone::Symbol),
-            (
-                signals_raw.as_str(),
-                if r.flag_count > 0 {
-                    Tone::Symbol
-                } else {
-                    Tone::Muted
-                },
-            ),
-            (
-                attention_raw.as_str(),
-                if r.wiki_status == MetricStatus::Suspect {
-                    Tone::Warning
-                } else {
-                    tone_from_attention_band(r.wiki_percentile_band)
-                },
-            ),
-            (
-                news_raw.as_str(),
-                tone_from_attention_band(r.news_vel_percentile_band),
-            ),
-            (
-                short_raw.as_str(),
-                tone_from_short_band(r.finra_short_percentile_band),
-            ),
-            (
-                buys_raw.as_str(),
-                match r.insider_regime {
-                    InsiderRegime::NetBuying | InsiderRegime::Mixed => Tone::Positive,
-                    InsiderRegime::ClusteredSelling | InsiderRegime::Quiet => Tone::Muted,
-                },
-            ),
-            (
-                buy_ratings_raw.as_str(),
-                match r.analyst_crowding {
-                    AnalystCrowding::CrowdedBuy => Tone::Warning,
-                    AnalystCrowding::CrowdedSellHold => Tone::Positive,
-                    AnalystCrowding::Neutral => Tone::Plain,
-                    AnalystCrowding::Unrated => Tone::Muted,
-                },
-            ),
-            (
-                pe_raw.as_str(),
-                if r.pe_ttm.is_none() {
-                    Tone::Muted
-                } else {
-                    match r.pe_valuation_band {
-                        Some(PercentileBand::BottomDecile | PercentileBand::BottomQuintile) => {
-                            Tone::Positive
-                        }
-                        Some(PercentileBand::TopQuintile | PercentileBand::TopDecile) => {
-                            Tone::Danger
-                        }
-                        _ => Tone::Plain,
-                    }
-                },
-            ),
-        ];
-        append_table_row(&mut out, "", SCAN_COLS, &cells, 2, theme);
+        let attention_tone = if r.wiki_status == MetricStatus::Suspect {
+            Tone::Warning
+        } else {
+            tone_from_attention_band(r.wiki_percentile_band)
+        };
+        let news_tone = tone_from_attention_band(r.news_vel_percentile_band);
+        let short_tone = tone_from_short_band(r.finra_short_percentile_band);
+        let buys_tone = match r.insider_regime {
+            InsiderRegime::NetBuying | InsiderRegime::Mixed => Tone::Positive,
+            InsiderRegime::ClusteredSelling | InsiderRegime::Quiet => Tone::Muted,
+        };
+        let buy_ratings_tone = match r.analyst_crowding {
+            AnalystCrowding::CrowdedBuy => Tone::Warning,
+            AnalystCrowding::CrowdedSellHold => Tone::Positive,
+            AnalystCrowding::Neutral => Tone::Plain,
+            AnalystCrowding::Unrated => Tone::Muted,
+        };
+        let pe_tone = if r.pe_ttm.is_none() {
+            Tone::Muted
+        } else {
+            match r.pe_valuation_band {
+                Some(PercentileBand::BottomDecile | PercentileBand::BottomQuintile) => {
+                    Tone::Positive
+                }
+                Some(PercentileBand::TopQuintile | PercentileBand::TopDecile) => Tone::Danger,
+                _ => Tone::Plain,
+            }
+        };
+
+        if compact_cards {
+            let sig_tone = if r.flag_count > 0 {
+                Tone::Symbol
+            } else {
+                Tone::Muted
+            };
+            let sig_label = plural(r.flag_count, "signal", "signals");
+            let sym_part = theme.symbol(&r.symbol);
+            let sig_part = theme.paint(sig_tone, &sig_label);
+            let name_budget = theme
+                .max_width()
+                .saturating_sub(visible_width(&r.symbol) + visible_width(&sig_label) + 7);
+            if name_budget >= 8 && !r.name.is_empty() {
+                let name_fitted = truncate_display_width(&r.name, name_budget);
+                let _ = writeln!(
+                    out,
+                    "{sym_part}  {}  ·  {sig_part}",
+                    theme.muted(&name_fitted)
+                );
+            } else {
+                let _ = writeln!(out, "{sym_part} · {sig_part}");
+            }
+
+            let card_metrics = vec![
+                format!(
+                    "{} {}",
+                    theme.muted("Attn"),
+                    theme.paint(attention_tone, &attention_raw)
+                ),
+                format!(
+                    "{} {}",
+                    theme.muted("News"),
+                    theme.paint(news_tone, &news_raw)
+                ),
+                format!(
+                    "{} {}",
+                    theme.muted("Short"),
+                    theme.paint(short_tone, &short_raw)
+                ),
+                format!(
+                    "{} {}",
+                    theme.muted("Ins"),
+                    theme.paint(buys_tone, &buys_raw)
+                ),
+                format!(
+                    "{} {}",
+                    theme.muted("Buy"),
+                    theme.paint(buy_ratings_tone, &buy_ratings_raw)
+                ),
+                format!("{} {}", theme.muted("P/E"), theme.paint(pe_tone, &pe_raw)),
+            ];
+            for line in wrap_styled_items(&card_metrics, "  ", "  ", "  ", theme.max_width()) {
+                let _ = writeln!(out, "{line}");
+            }
+        } else {
+            let cells = [
+                (r.symbol.as_str(), Tone::Symbol),
+                (
+                    signals_raw.as_str(),
+                    if r.flag_count > 0 {
+                        Tone::Symbol
+                    } else {
+                        Tone::Muted
+                    },
+                ),
+                (attention_raw.as_str(), attention_tone),
+                (news_raw.as_str(), news_tone),
+                (short_raw.as_str(), short_tone),
+                (buys_raw.as_str(), buys_tone),
+                (buy_ratings_raw.as_str(), buy_ratings_tone),
+                (pe_raw.as_str(), pe_tone),
+            ];
+            append_table_row(&mut out, "", SCAN_COLS, &cells, 2, theme);
+        }
 
         if !r.empirical_flags.is_empty() {
-            let styled_flags: Vec<String> = r
+            let max_item_w = theme.max_width().saturating_sub(6);
+            let all_flags_fit = r
                 .empirical_flags
                 .iter()
-                .map(|f| style_flag(f, &human_flag(f), theme))
-                .collect();
+                .all(|f| visible_width(&human_flag(f)) <= max_item_w);
             let prefix = theme.detail_line(2, "");
-            for flag_line in
-                wrap_styled_items(&styled_flags, "; ", &prefix, "     ", theme.max_width())
-            {
-                let _ = writeln!(out, "{flag_line}");
+            if all_flags_fit {
+                let styled_flags: Vec<String> = r
+                    .empirical_flags
+                    .iter()
+                    .map(|f| style_flag(f, &human_flag(f), theme))
+                    .collect();
+                for flag_line in
+                    wrap_styled_items(&styled_flags, "; ", &prefix, "     ", theme.max_width())
+                {
+                    let _ = writeln!(out, "{flag_line}");
+                }
+            } else {
+                let avail = theme.max_width().saturating_sub(5).max(1);
+                for (flag_idx, f) in r.empirical_flags.iter().enumerate() {
+                    let label = human_flag(f);
+                    for (line_idx, part) in wrap_plain_text(&label, avail, avail).iter().enumerate()
+                    {
+                        let lead = if flag_idx == 0 && line_idx == 0 {
+                            prefix.as_str()
+                        } else if line_idx == 0 {
+                            "  •  "
+                        } else {
+                            "     "
+                        };
+                        let _ = writeln!(out, "{lead}{}", style_flag(f, part, theme));
+                    }
+                }
             }
         }
         if !r.degraded_sources.is_empty() {
@@ -162,7 +235,7 @@ pub(crate) fn render_scan_with_freshness(
             let prefix = theme.detail_line(2, "degraded: ");
             for line in wrap_plain_text(
                 &list,
-                theme.max_width().saturating_sub(12),
+                theme.max_width().saturating_sub(15),
                 theme.max_width().saturating_sub(5),
             )
             .into_iter()
@@ -176,15 +249,22 @@ pub(crate) fn render_scan_with_freshness(
             }
         }
     }
-    let _ = writeln!(
-        out,
-        "\n{}",
-        theme.muted("Percentiles compare each company with its own 90-day history.")
+    out.push('\n');
+    append_wrapped_text(
+        &mut out,
+        "",
+        "",
+        "Percentiles compare each company with its own 90-day history.",
+        theme,
+        Tone::Muted,
     );
-    let _ = writeln!(
-        out,
-        "{}",
-        theme.muted("FINRA short-volume share is not short interest.")
+    append_wrapped_text(
+        &mut out,
+        "",
+        "",
+        "FINRA short-volume share is not short interest.",
+        theme,
+        Tone::Muted,
     );
     out
 }
@@ -326,5 +406,46 @@ mod tests {
             !rendered.contains("└─ —"),
             "empty-flag row still renders a dash branch: {rendered}"
         );
+    }
+
+    #[test]
+    fn scan_narrow_viewports_40_and_60_stack_without_overflow_or_slicing() {
+        let rows = vec![WatchlistScanRow {
+            symbol: "ORCL".into(),
+            name: "日本電信電話株式会社 Very Long International Corporation Name".into(),
+            flag_count: 2,
+            empirical_flags: vec![
+                "finra_short_top_decile".into(),
+                "analyst_crowded_buy".into(),
+            ],
+            wiki_status: MetricStatus::Ok,
+            wiki_90d_pctl: Some(20.0),
+            news_vel_90d_pctl: Some(55.0),
+            finra_short_90d_pctl: Some(94.0),
+            insider_discretionary_buys_usd_90d: Some(3_480_000.0),
+            analyst_buy_pct: Some(85.1),
+            pe_ttm: Some(16.0),
+            degraded_sources: vec![crate::service::DegradedSource {
+                source_name: "seeking_alpha".into(),
+                last_good_sync_utc: None,
+                failure_kind: crate::service::SourceFailureKind::NetworkError,
+            }],
+            ..Default::default()
+        }];
+
+        for width in [40usize, 60, 116] {
+            let rendered = render_scan(&rows, "flag_count", &Theme::plain().with_max_width(width));
+            assert!(rendered.contains("ORCL"), "missing symbol at width {width}");
+            assert!(rendered.contains("$3.48M"), "sliced buy number at {width}: {rendered}");
+            assert!(rendered.contains("85.1%"), "sliced pct at {width}: {rendered}");
+            assert!(rendered.contains("16.0"), "sliced P/E at {width}: {rendered}");
+            for line in rendered.lines() {
+                assert!(
+                    visible_width(line) <= width,
+                    "scan overflow at width {width} (line width {}): {line}",
+                    visible_width(line)
+                );
+            }
+        }
     }
 }

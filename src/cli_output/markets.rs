@@ -16,30 +16,60 @@ pub(crate) fn render_markets(
     theme: &Theme,
 ) -> String {
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "{}",
-        theme.header(&format!("PREDICTION MARKETS — “{query}”"))
+    append_wrapped_text(
+        &mut out,
+        "",
+        "",
+        &format!("PREDICTION MARKETS — “{query}”"),
+        theme,
+        Tone::Header,
     );
     let _ = writeln!(
         out,
         "{}\n",
         theme.muted(&plural(markets.len(), "match", "matches"))
     );
+    let compact_cards = theme.max_width() < 69;
     if markets.is_empty() {
         if errors.is_empty() {
-            let _ = writeln!(out, "No active markets matched this search.");
-            let _ = writeln!(out, "\n{}", theme.header("How to fix:"));
-            let _ = writeln!(out, "  Try fewer words, a company name, or --venue all.");
-        } else {
-            let _ = writeln!(
-                out,
-                "{}",
-                theme.warning("No matches were returned; the search was incomplete.")
+            append_wrapped_text(
+                &mut out,
+                "",
+                "",
+                "No active markets matched this search.",
+                theme,
+                Tone::Plain,
             );
             let _ = writeln!(out, "\n{}", theme.header("How to fix:"));
-            let _ = writeln!(out, "  Review the source warnings below, then retry.");
+            append_wrapped_text(
+                &mut out,
+                "  ",
+                "  ",
+                "Try fewer words, a company name, or --venue all.",
+                theme,
+                Tone::Plain,
+            );
+        } else {
+            append_wrapped_text(
+                &mut out,
+                "",
+                "",
+                "No matches were returned; the search was incomplete.",
+                theme,
+                Tone::Warning,
+            );
+            let _ = writeln!(out, "\n{}", theme.header("How to fix:"));
+            append_wrapped_text(
+                &mut out,
+                "  ",
+                "  ",
+                "Review the source warnings below, then retry.",
+                theme,
+                Tone::Plain,
+            );
         }
+    } else if compact_cards {
+        let _ = writeln!(out, "{}", theme.divider(theme.max_width()));
     } else {
         append_table_header(&mut out, "", MARKETS_COLS, 2, 69, theme);
     }
@@ -54,35 +84,48 @@ pub(crate) fn render_markets(
             .end_date
             .as_deref()
             .map_or_else(|| MISSING.to_string(), fmt_timestamp);
+        let yes_tone = if m.yes_prob.is_none() {
+            Tone::Muted
+        } else if m.signals.is_extreme_prob {
+            Tone::Warning
+        } else {
+            Tone::Symbol
+        };
+        let vol_tone = if m.volume_usd.is_none() {
+            Tone::Muted
+        } else if m.signals.is_high_volume {
+            Tone::Positive
+        } else if m.volume_usd == Some(0.0) {
+            Tone::Muted
+        } else {
+            Tone::Plain
+        };
 
-        let cells = [
-            (idx_str.as_str(), Tone::Muted),
-            (human_venue(&m.venue), Tone::Plain),
-            (
-                yes_str.as_str(),
-                if m.yes_prob.is_none() {
-                    Tone::Muted
-                } else if m.signals.is_extreme_prob {
-                    Tone::Warning
-                } else {
-                    Tone::Symbol
-                },
-            ),
-            (
-                vol_str.as_str(),
-                if m.volume_usd.is_none() {
-                    Tone::Muted
-                } else if m.signals.is_high_volume {
-                    Tone::Positive
-                } else if m.volume_usd == Some(0.0) {
-                    Tone::Muted
-                } else {
-                    Tone::Plain
-                },
-            ),
-            (end_str.as_str(), Tone::Muted),
-        ];
-        append_table_row(&mut out, "", MARKETS_COLS, &cells, 2, theme);
+        if compact_cards {
+            let _ = writeln!(
+                out,
+                "  {} {}",
+                theme.muted(&idx_str),
+                human_venue(&m.venue)
+            );
+            let card_metrics = vec![
+                format!("{} {}", theme.muted("YES"), theme.paint(yes_tone, &yes_str)),
+                format!("{} {}", theme.muted("Vol"), theme.paint(vol_tone, &vol_str)),
+                format!("{} {}", theme.muted("End"), theme.muted(&end_str)),
+            ];
+            for line in wrap_styled_items(&card_metrics, "  ", "     ", "     ", theme.max_width()) {
+                let _ = writeln!(out, "{line}");
+            }
+        } else {
+            let cells = [
+                (idx_str.as_str(), Tone::Muted),
+                (human_venue(&m.venue), Tone::Plain),
+                (yes_str.as_str(), yes_tone),
+                (vol_str.as_str(), vol_tone),
+                (end_str.as_str(), Tone::Muted),
+            ];
+            append_table_row(&mut out, "", MARKETS_COLS, &cells, 2, theme);
+        }
         append_detail_wrapped(&mut out, &m.title, Tone::Symbol, theme);
 
         let mut signals = Vec::new();
@@ -122,26 +165,38 @@ pub(crate) fn render_markets(
                 let _ = writeln!(out, "{sig_line}");
             }
         }
-        let _ = writeln!(
-            out,
-            "     {}",
-            theme.muted(&format!("Contract ID: {}", m.external_id))
+        append_wrapped_text(
+            &mut out,
+            "     ",
+            "     ",
+            &format!("Contract ID: {}", m.external_id),
+            theme,
+            Tone::Muted,
         );
         append_url_line(&mut out, "   ", m.url.as_deref(), show_urls, theme);
         if let Some(via) = &m.matched_query {
-            let _ = writeln!(out, "     {}", theme.muted(&format!("Matched via: {via}")));
+            append_wrapped_text(
+                &mut out,
+                "     ",
+                "     ",
+                &format!("Matched via: {via}"),
+                theme,
+                Tone::Muted,
+            );
         }
     }
     if markets
         .iter()
         .any(|m| m.venue.eq_ignore_ascii_case("kalshi"))
     {
-        let _ = writeln!(
-            out,
-            "\n{}",
-            theme.muted(
-                "Note: Kalshi volumes report payout notional ($1/contract), not cash premium traded."
-            )
+        out.push('\n');
+        append_wrapped_text(
+            &mut out,
+            "",
+            "",
+            "Note: Kalshi volumes report payout notional ($1/contract), not cash premium traded.",
+            theme,
+            Tone::Muted,
         );
     }
     append_source_errors(&mut out, errors, theme);

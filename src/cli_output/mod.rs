@@ -10,7 +10,8 @@ use crate::cli_format::{
     plural, sanitize_market_title,
 };
 use crate::cli_style::{
-    Theme, Tone, visible_width, wrap_plain_text, wrap_styled_items, write_padded,
+    Theme, Tone, truncate_display_width, visible_width, wrap_plain_text, wrap_styled_items,
+    write_padded,
 };
 use crate::db::repo::{EventLinkRecord, TickerRecord};
 use crate::error::{SourceErrorRecord, format_source_warning};
@@ -92,7 +93,7 @@ fn append_get_started(out: &mut String, step3: &str, theme: &Theme) {
 }
 
 fn append_detail_wrapped(out: &mut String, text: &str, tone: Tone, theme: &Theme) {
-    let width = theme.max_width().saturating_sub(5).max(20);
+    let width = theme.max_width().saturating_sub(5).max(1);
     for (idx, part) in wrap_plain_text(text, width, width).iter().enumerate() {
         if idx == 0 {
             out.push_str("  ");
@@ -212,10 +213,13 @@ fn append_data_status(
         parts.push(format!("{suspect_count} check source"));
     }
     if readiness == DataReadiness::Ready && parts.is_empty() && errors.is_empty() {
-        let _ = writeln!(
+        append_wrapped_text(
             out,
-            "{}",
-            theme.positive("Data status: READY — no source warnings")
+            "",
+            "  ",
+            "Data status: READY — no source warnings",
+            theme,
+            Tone::Positive,
         );
         return;
     }
@@ -229,16 +233,16 @@ fn append_data_status(
             parts.push(format!("{} source warning(s)", errors.len()));
         }
     }
-    let _ = writeln!(
-        out,
-        "{}",
-        theme.warning(&format!("Data status: PARTIAL — {}", parts.join(", ")))
-    );
+    let partial_msg = format!("Data status: PARTIAL — {}", parts.join(", "));
+    append_wrapped_text(out, "", "  ", &partial_msg, theme, Tone::Warning);
     if identity_unresolved {
-        let _ = writeln!(
+        append_wrapped_text(
             out,
-            "  {}",
-            theme.muted("No source confirmed this symbol; verify the ticker and wiki slug.")
+            "  ",
+            "  ",
+            "No source confirmed this symbol; verify the ticker and wiki slug.",
+            theme,
+            Tone::Muted,
         );
     }
 }
@@ -311,29 +315,65 @@ fn append_section_header(
     theme: &Theme,
 ) {
     out.push('\n');
-    theme.write_painted(out, Tone::Header, title);
-    if let Some(st) = status {
+    let max_w = theme.max_width();
+    let title_fitted = truncate_display_width(title, max_w);
+    let title_w = visible_width(&title_fitted);
+    let badge_info = status.map(|st| {
         let tone = match st {
             MetricStatus::Ok => Tone::Positive,
             MetricStatus::Thin | MetricStatus::Suspect => Tone::Warning,
             MetricStatus::Missing => Tone::Muted,
         };
-        out.push(' ');
-        let badge = format!("[{}]", metric_status(st));
-        theme.write_painted(out, tone, &badge);
+        (format!("[{}]", metric_status(st)), tone)
+    });
+    let ts_plain = as_of.map(fmt_timestamp);
+    let ts_suffix = ts_plain.as_deref().map(|ts| format!(" · {ts}"));
+
+    let badge_w = badge_info
+        .as_ref()
+        .map_or(0, |(badge, _)| 1 + visible_width(badge));
+    let ts_w = ts_suffix.as_deref().map_or(0, visible_width);
+
+    if title_w + badge_w + ts_w <= max_w {
+        theme.write_painted(out, Tone::Header, &title_fitted);
+        if let Some((badge, tone)) = badge_info {
+            out.push(' ');
+            theme.write_painted(out, tone, &badge);
+        }
+        if let Some(suffix) = ts_suffix {
+            theme.write_painted(out, Tone::Muted, &suffix);
+        }
+        out.push('\n');
+        return;
     }
-    if let Some(ts) = as_of {
-        let suffix = format!(" · {}", fmt_timestamp(ts));
-        theme.write_painted(out, Tone::Muted, &suffix);
+
+    theme.write_painted(out, Tone::Header, &title_fitted);
+    let mut second_parts: Vec<String> = Vec::new();
+    if let Some((badge, tone)) = badge_info {
+        if title_w + 1 + visible_width(&badge) <= max_w {
+            out.push(' ');
+            theme.write_painted(out, tone, &badge);
+        } else {
+            second_parts.push(theme.paint(tone, &badge));
+        }
     }
     out.push('\n');
+    if let Some(ts) = ts_plain {
+        second_parts.push(theme.muted(&ts));
+    }
+    for line in wrap_styled_items(&second_parts, " · ", "  ", "  ", max_w) {
+        out.push_str(&line);
+        out.push('\n');
+    }
 }
 
 /// The one global KV standard: every key column is 20 visible chars and the
 /// gutter between label and value is at least two spaces, in every section of
 /// every command. Labels longer than 20 push the value out instead of
-/// colliding with a single space.
+/// colliding with a single space. Only when the remaining value column would
+/// shrink below [`MIN_KV_VALUE_WIDTH`] does the row stack label over value.
 const KV_LABEL_WIDTH: usize = 20;
+const MIN_KV_VALUE_WIDTH: usize = 12;
 
 fn kv_present(out: &mut String, indent: &str, label: &str, value: String, theme: &Theme) {
     // Rows whose joined value is empty (all legs absent) are metric templates
@@ -362,6 +402,28 @@ fn kv_col(
 ) {
     let width = min_width.max(visible_width(label) + 2);
     let indent_w = visible_width(indent) + width;
+    if indent_w + MIN_KV_VALUE_WIDTH > theme.max_width() {
+        let label_budget = theme
+            .max_width()
+            .saturating_sub(visible_width(indent))
+            .max(1);
+        let fitted_label = truncate_display_width(label, label_budget);
+        out.push_str(indent);
+        theme.write_painted(out, Tone::Muted, &fitted_label);
+        out.push('\n');
+        let val_indent = format!("{indent}  ");
+        let val_w = theme
+            .max_width()
+            .saturating_sub(visible_width(&val_indent))
+            .max(1);
+        for line in wrap_plain_text(value, val_w, val_w) {
+            out.push_str(&val_indent);
+            theme.write_painted(out, tone, &line);
+            out.push('\n');
+        }
+        return;
+    }
+
     let first_w = theme.max_width().saturating_sub(indent_w);
     let cont_w = theme.max_width().saturating_sub(indent_w);
     for (idx, line) in wrap_plain_text(value, first_w, cont_w).iter().enumerate() {

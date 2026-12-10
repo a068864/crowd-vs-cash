@@ -78,10 +78,11 @@ async fn async_main() -> ExitCode {
     reason = "clap has already validated the argument matches"
 )]
 async fn run() -> crowd_vs_cash::error::Result<()> {
-    // CRT boot plate precedes clap's help on root `cvc` and `cvc --help`.
-    let cmd = Cli::command()
-        .bin_name("cvc")
-        .before_help(cli_banner::render(&Theme::detect()));
+    // CRT boot plate precedes clap's help on interactive wide terminals.
+    let mut cmd = Cli::command().bin_name("cvc");
+    if let Some(banner) = cli_banner::render_if_appropriate(&Theme::detect()) {
+        cmd = cmd.before_help(banner);
+    }
     let cli = Cli::from_arg_matches(&cmd.get_matches()).expect("clap validated arguments");
     cli.validate()?;
     let config = AppConfig::load();

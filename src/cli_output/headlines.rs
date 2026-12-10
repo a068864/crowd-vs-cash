@@ -147,16 +147,23 @@ pub(super) fn append_formatted_headlines(
     }
     for h in &formatted {
         let prefix_plain = format!("[{}] {} [{}]", h.id, h.date, h.publisher);
-        let prefix_styled = theme.muted(&prefix_plain);
-        let first_avail = theme
-            .max_width()
-            .saturating_sub(4 + visible_width(&prefix_plain) + 1);
-        let cont_avail = theme.max_width().saturating_sub(4);
-        let wrapped = wrap_plain_text(&h.title, first_avail, cont_avail);
-        if let Some((first, rest)) = wrapped.split_first() {
-            let _ = writeln!(out, "  - {prefix_styled} {first}");
-            for line in rest {
+        let cont_avail = theme.max_width().saturating_sub(4).max(1);
+        let prefix_col = 4 + visible_width(&prefix_plain) + 1;
+        if prefix_col + 12 > theme.max_width() {
+            let fitted_prefix = truncate_display_width(&prefix_plain, cont_avail);
+            let _ = writeln!(out, "  - {}", theme.muted(&fitted_prefix));
+            for line in wrap_plain_text(&h.title, cont_avail, cont_avail) {
                 let _ = writeln!(out, "    {line}");
+            }
+        } else {
+            let prefix_styled = theme.muted(&prefix_plain);
+            let first_avail = theme.max_width().saturating_sub(prefix_col);
+            let wrapped = wrap_plain_text(&h.title, first_avail, cont_avail);
+            if let Some((first, rest)) = wrapped.split_first() {
+                let _ = writeln!(out, "  - {prefix_styled} {first}");
+                for line in rest {
+                    let _ = writeln!(out, "    {line}");
+                }
             }
         }
         append_url_line(out, "    ", h.url.as_deref(), show_urls, theme);

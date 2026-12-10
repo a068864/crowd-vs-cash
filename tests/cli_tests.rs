@@ -252,8 +252,8 @@ fn sync_storage_failure_prints_json_and_exits_two() {
 }
 
 #[test]
-fn root_and_help_output_show_boot_banner() {
-    let dir = TestDir::new("banner");
+fn piped_root_and_help_suppress_boot_banner() {
+    let dir = TestDir::new("banner-suppressed");
     let arg_sets: [&[&str]; 2] = [&[], &["--help"]];
     for args in arg_sets {
         let output = cvc(&dir).args(args).output().unwrap();
@@ -270,16 +270,14 @@ fn root_and_help_output_show_boot_banner() {
             String::from_utf8_lossy(&output.stderr),
         );
         assert!(
-            text.contains("CROWD VS. CASH // TERMLINK v0.1.0"),
-            "banner missing for args {args:?}:\n{text}"
+            !text.contains("CROWD VS. CASH // TERMLINK"),
+            "unexpected banner in piped output for {args:?}:\n{text}"
         );
-        assert!(text.contains("RULES  ZERO SCORES · FACTUAL ONLY"));
-        // Plate precedes clap's own help text.
         assert!(
-            text.find('╔')
-                .is_some_and(|banner| text.find("Usage:").is_some_and(|usage| banner < usage))
+            !text.contains('╔') && !text.contains("══"),
+            "unexpected box-art in piped output for {args:?}:\n{text}"
         );
-        // NO_COLOR plus piped streams: the plate must render plain.
+        assert!(text.contains("Usage:"), "missing Usage: in {text}");
         assert!(!text.contains('\x1b'), "unexpected ANSI in: {text}");
     }
 }
@@ -810,4 +808,69 @@ fn mcp_non_initialize_request_before_handshake_exits_nonzero() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn narrow_columns_40_and_60_scan_and_analyze_do_not_overflow() {
+    let dir = TestDir::new("narrow-cols");
+    init_db(&dir);
+    let proxy = RejectProxy::start();
+
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    conn.execute(
+        "INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at) VALUES ('AAPL', 'Apple Incorporated Long Name', '0000320193', 'Apple_Inc.', ?1)",
+        [now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO market_quotes (symbol, source, price, updated_at) VALUES ('AAPL', 'finnhub', 212.34, ?1)",
+        [now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO daily_metrics (symbol, trade_date, wiki_views, finra_short_vol, finra_total_vol, finra_short_ratio, updated_at)
+         VALUES ('AAPL', ?1, 12345, 650.0, 1000.0, 0.65, ?2)",
+        rusqlite::params![today, now_ts],
+    )
+    .unwrap();
+    drop(conn);
+
+    for cols in [40usize, 60, 116] {
+        let scan_out = cvc(&dir)
+            .env("COLUMNS", cols.to_string())
+            .args(["scan"])
+            .output()
+            .unwrap();
+        assert_eq!(scan_out.status.code(), Some(0));
+        let scan_stdout = String::from_utf8_lossy(&scan_out.stdout);
+        for line in scan_stdout.lines() {
+            assert!(
+                crowd_vs_cash::cli_style::visible_width(line) <= cols,
+                "scan overflow at COLUMNS={cols} (width={}): {line}",
+                crowd_vs_cash::cli_style::visible_width(line)
+            );
+        }
+
+        let mut analyze_cmd = cvc(&dir);
+        proxy.apply(&mut analyze_cmd);
+        let analyze_out = analyze_cmd
+            .env("COLUMNS", cols.to_string())
+            .args(["analyze", "AAPL"])
+            .output()
+            .unwrap();
+        assert_eq!(analyze_out.status.code(), Some(0));
+        let analyze_stdout = String::from_utf8_lossy(&analyze_out.stdout);
+        for line in analyze_stdout.lines() {
+            assert!(
+                crowd_vs_cash::cli_style::visible_width(line) <= cols,
+                "analyze overflow at COLUMNS={cols} (width={}): {line}",
+                crowd_vs_cash::cli_style::visible_width(line)
+            );
+        }
+    }
 }

@@ -12,11 +12,13 @@ pub(crate) fn render_dossier_with_freshness(
     theme: &Theme,
 ) -> String {
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "{}",
-        theme.header(&format!("{} ({})", d.name, d.symbol))
-    );
+    let sym_suffix = format!(" ({})", d.symbol);
+    let max_name_w = theme
+        .max_width()
+        .saturating_sub(visible_width(&sym_suffix))
+        .max(1);
+    let fitted_name = truncate_display_width(&d.name, max_name_w);
+    let _ = writeln!(out, "{}", theme.header(&format!("{fitted_name}{sym_suffix}")));
     let _ = writeln!(
         out,
         "{}",
@@ -48,14 +50,20 @@ pub(crate) fn render_dossier_with_freshness(
         );
         append_wrapped_text(&mut out, "", "  ", &msg, theme, Tone::Warning);
     }
-    let _ = writeln!(out, "{}", theme.divider(78));
+    let _ = writeln!(out, "{}", theme.divider(theme.max_width().min(78)));
 
-    let _ = writeln!(
-        out,
-        "\n{} {}",
-        theme.header("KEY SIGNALS"),
-        theme.muted("— factual indicators, not a recommendation")
-    );
+    let key_signals_sub = "— factual indicators, not a recommendation";
+    if visible_width("KEY SIGNALS") + 1 + visible_width(key_signals_sub) <= theme.max_width() {
+        let _ = writeln!(
+            out,
+            "\n{} {}",
+            theme.header("KEY SIGNALS"),
+            theme.muted(key_signals_sub)
+        );
+    } else {
+        let _ = writeln!(out, "\n{}", theme.header("KEY SIGNALS"));
+        append_wrapped_text(&mut out, "  ", "  ", key_signals_sub, theme, Tone::Muted);
+    }
     kv(
         &mut out,
         "  ",
@@ -114,9 +122,13 @@ pub(crate) fn render_dossier_with_freshness(
 
     if !d.empirical_flags.is_empty() {
         let _ = writeln!(out, "\n{}", theme.header("SIGNAL DETAILS"));
+        let avail = theme.max_width().saturating_sub(4).max(1);
         for flag in &d.empirical_flags {
-            let styled = style_flag(flag, &human_flag(flag), theme);
-            let _ = writeln!(out, "  - {styled}");
+            let label = human_flag(flag);
+            for (idx, part) in wrap_plain_text(&label, avail, avail).iter().enumerate() {
+                let prefix = if idx == 0 { "  - " } else { "    " };
+                let _ = writeln!(out, "{prefix}{}", style_flag(flag, part, theme));
+            }
         }
     }
 
@@ -392,10 +404,13 @@ pub(crate) fn render_dossier_with_freshness(
         f.as_of.as_deref(),
         theme,
     );
-    let _ = writeln!(
-        out,
-        "  {}",
-        theme.muted("Not short interest; this is off-exchange short volume / total volume.")
+    append_wrapped_text(
+        &mut out,
+        "  ",
+        "  ",
+        "Not short interest; this is off-exchange short volume / total volume.",
+        theme,
+        Tone::Muted,
     );
     kv_present(
         &mut out,
@@ -440,13 +455,13 @@ pub(crate) fn render_dossier_with_freshness(
         let _ = writeln!(out, "\n{}", theme.warning("DEGRADED SOURCES"));
         for ds in &d.degraded_sources {
             let last_good = ds.last_good_sync_utc.as_deref().unwrap_or("never");
-            let _ = writeln!(
-                out,
-                "  - {} ({}, last clean sync: {})",
+            let line = format!(
+                "{} ({}, last clean sync: {})",
                 ds.source_name,
                 ds.failure_kind.as_str(),
                 last_good
             );
+            append_wrapped_text(&mut out, "  - ", "    ", &line, theme, Tone::Plain);
         }
     }
     append_source_errors(&mut out, &d.source_errors, theme);
@@ -1985,6 +2000,91 @@ mod tests {
         assert!(!out.contains("Legal"));
         for line in out.lines() {
             assert!(visible_width(line) <= theme.max_width(), "overflow: {line}");
+        }
+    }
+
+    #[test]
+    fn dossier_narrow_viewports_40_and_60_never_overflow_with_unicode_and_xbrl_tags() {
+        use crate::stats::{CapitalStats, ForensicsStats};
+        let sec = SecFundamentalsStats {
+            status: MetricStatus::Missing,
+            reason: Some(
+                "Missing required XBRL tags (us-gaap:NetCashProvidedByUsedInOperatingActivities, us-gaap:PaymentsToAcquirePropertyPlantAndEquipment)"
+                    .into(),
+            ),
+            as_of: Some("2026-09-26".into()),
+            latest_form_type: Some("10-Q".into()),
+            latest_filed_date: Some("2026-11-04".into()),
+            latest_fiscal_period: Some("Q3".into()),
+            latest_quarterly_revenue_usd: None,
+            yoy_revenue_growth_pct: None,
+            latest_quarterly_eps_diluted_usd: None,
+            recent_periods: None,
+            latest_period_basis_label: None,
+        };
+        let fc = FundamentalContext {
+            issuer_class: IssuerClass::GeneralCorporate,
+            forensics: ForensicsStats {
+                issuer_class: IssuerClass::GeneralCorporate,
+                sbc_fcf: MetricValue::unavailable(&["ocf"]),
+                dilution: MetricValue::unavailable(&["diluted_shares"]),
+                sloan_accruals: MetricValue::unavailable(&["current_assets"]),
+                piotroski: MetricValue::unavailable(&["net_income"]),
+                beneish: MetricValue::unavailable(&["revenue"]),
+                working_capital_divergence: MetricValue::unavailable(&["ar"]),
+                roic: MetricValue::unavailable(&["operating_income"]),
+                refinancing_cliff: MetricValue::unavailable(&["short_term_debt"]),
+                balance_sheet_delta: MetricValue::unavailable(&["total_debt"]),
+                acute_sec_shocks_90d: Vec::new(),
+                acute_sec_events_90d: Vec::new(),
+            },
+            expectations: MetricValue::unavailable(&["market_cap"]),
+            capital: CapitalStats {
+                issuer_class: IssuerClass::GeneralCorporate,
+                waterfall_ttm: MetricValue::unavailable(&["ocf"]),
+                waterfall_period_basis: None,
+                buyback_efficiency: MetricValue::unavailable(&["buybacks"]),
+                shareholder_yield: MetricValue::unavailable(&["ocf"]),
+                refinancing: MetricValue::unavailable(&["total_debt"]),
+            },
+            filing_text_diffs: vec![],
+            forensic_summary: crate::service::ForensicSummary::default(),
+        };
+        let headlines = [HeadlineInput {
+            date: Some("2026-12-10"),
+            source: Some("日本経済新聞社"),
+            title: "日本電信電話株式会社 reports quarterly revenue and capital allocation update",
+            url: None,
+        }];
+
+        for width in [40usize, 60, 116] {
+            let theme = Theme::plain().with_max_width(width);
+            let mut out = String::new();
+            append_data_status(
+                &mut out,
+                DataReadiness::Partial,
+                (14, 1, 1),
+                &[SourceErrorRecord::new("edgar", "request failed")],
+                true,
+                &theme,
+            );
+            append_confidence_cap(
+                &mut out,
+                "low",
+                &[
+                    "valuation is missing; sec_fundamentals is missing; both insiders and short_volume positioning missing".into(),
+                ],
+                &theme,
+            );
+            render_sec_fundamentals_and_forensics(&mut out, &sec, &fc, &theme);
+            append_formatted_headlines(&mut out, &headlines, None, false, &theme);
+            for line in out.lines() {
+                assert!(
+                    visible_width(line) <= width,
+                    "dossier overflow at width {width} (line width {}): {line}",
+                    visible_width(line)
+                );
+            }
         }
     }
 }

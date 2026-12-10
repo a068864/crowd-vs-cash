@@ -5,7 +5,9 @@
 //! detection, `NO_COLOR`, `CLICOLOR_FORCE`) and the crate's strict 16-color ANSI
 //! constraint; no new dependencies.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
+use std::io::IsTerminal as _;
 
 use anstyle::{AnsiColor, Color, Effects, Style};
 
@@ -89,6 +91,43 @@ pub fn render(theme: &Theme) -> String {
     out
 }
 
+/// Decide whether the CRT boot plate should render for a terminal session.
+///
+/// Suppressed automatically when piped/redirected (`!is_tty`), when the
+/// viewport is narrower than [`BANNER_WIDTH`], when `NO_COLOR` is set, when
+/// `TERM=dumb`, or when `CVC_NO_BANNER` is non-empty and not `"0"`.
+#[must_use]
+pub fn should_render_banner(
+    is_tty: bool,
+    width: usize,
+    no_color: Option<&OsStr>,
+    term: Option<&OsStr>,
+    no_banner: Option<&OsStr>,
+) -> bool {
+    let no_color_set = no_color.is_some_and(|v| !v.is_empty());
+    let dumb_term = term.is_some_and(|v| v.eq_ignore_ascii_case("dumb"));
+    let no_banner_set = no_banner.is_some_and(|v| !v.is_empty() && v != "0");
+    is_tty && width >= BANNER_WIDTH && !no_color_set && !dumb_term && !no_banner_set
+}
+
+/// Render the CRT boot plate only when both stdout and stderr are interactive
+/// terminals and neither accessibility nor width constraints suppress it.
+#[must_use]
+pub fn render_if_appropriate(theme: &Theme) -> Option<String> {
+    let is_tty = theme.is_tty() && std::io::stderr().is_terminal();
+    let no_color = std::env::var_os("NO_COLOR");
+    let term = std::env::var_os("TERM");
+    let no_banner = std::env::var_os("CVC_NO_BANNER");
+    should_render_banner(
+        is_tty,
+        theme.max_width(),
+        no_color.as_deref(),
+        term.as_deref(),
+        no_banner.as_deref(),
+    )
+    .then(|| render(theme))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +158,18 @@ mod tests {
             .fg_color(Some(Color::Ansi(AnsiColor::Green)))
             .effects(Effects::BOLD);
         assert!(banner.contains(&format!("{plate_style}")));
+    }
+
+    #[test]
+    fn banner_suppression_rules() {
+        let s = OsStr::new;
+        assert!(should_render_banner(true, 68, None, Some(s("xterm-256color")), None));
+        assert!(should_render_banner(true, 120, Some(s("")), None, Some(s("0"))));
+        assert!(!should_render_banner(false, 120, None, None, None));
+        assert!(!should_render_banner(true, 67, None, None, None));
+        assert!(!should_render_banner(true, 120, Some(s("1")), None, None));
+        assert!(!should_render_banner(true, 120, None, Some(s("dumb")), None));
+        assert!(!should_render_banner(true, 120, None, Some(s("DUMB")), None));
+        assert!(!should_render_banner(true, 120, None, None, Some(s("1"))));
     }
 }
