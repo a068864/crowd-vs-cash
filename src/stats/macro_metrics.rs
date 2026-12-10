@@ -1004,6 +1004,22 @@ pub fn classify_fred_level_band(series_id: &str, value: f64) -> Option<&'static 
     }
 }
 
+/// Deterministic falsification boundary anchors for the core macro series emitted in MCP payloads,
+/// matching [`classify_fred_level_band`] cutoffs.
+#[must_use]
+pub fn fred_level_band_anchors(series_id: &str) -> Option<&'static str> {
+    match series_id {
+        "SAHMREALTIME" => Some("SAHMREALTIME>=0.50"),
+        "ICSA" => Some("ICSA>300000"),
+        "CCSA" => Some("CCSA>2000000"),
+        "BAMLH0A0HYM2" => Some("BAMLH0A0HYM2>5.0"),
+        "NFCI" => Some("NFCI>0.50"),
+        "T10Y3M" => Some("T10Y3M<0.0"),
+        "VIXCLS" => Some("VIXCLS>20.0"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(
     description = "Claudia Sahm Gate 1: separates mechanical Sahm Rule threshold crossings from layoff-confirmed demand destruction vs. labor-supply expansion or low-hire/low-fire freezes."

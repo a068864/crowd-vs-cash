@@ -1368,6 +1368,21 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
         macro_val["fred_series"][0]["fred_url"],
         "https://fred.stlouisfed.org/series/BAMLH0A0HYM2"
     );
+    assert!(macro_txt.len() <= 5_800, "macro summary {} > 5800", macro_txt.len());
+    assert!(
+        macro_val["allowed_verdicts"].as_array().is_some_and(|a| !a.is_empty()),
+        "macro must emit allowed_verdicts"
+    );
+    assert!(
+        macro_val["mandatory_disclosures"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("confidence_cap=")))),
+        "macro must emit mandatory_disclosures"
+    );
+    assert!(
+        macro_val["falsification_anchors"].as_array().is_some_and(|a| !a.is_empty()),
+        "macro must emit falsification_anchors"
+    );
 }
 
 #[tokio::test]
@@ -1639,8 +1654,24 @@ async fn mcp_retailer_leases_emits_lease_adjusted_net_cash() {
 
     let retl_res = invoke_get_dossier_for_test(svc.clone(), "RETL", Some("summary"), Some(true)).await;
     assert_eq!(retl_res.is_error, Some(false));
-    let retl_val: Value =
-        serde_json::from_str(&retl_res.content[0].as_text().unwrap().text).unwrap();
+    let retl_txt = &retl_res.content[0].as_text().unwrap().text;
+    assert!(retl_txt.len() <= 5_800, "dossier summary {} > 5800", retl_txt.len());
+    let retl_val: Value = serde_json::from_str(retl_txt).unwrap();
+    assert!(
+        retl_val["allowed_verdicts"].as_array().is_some_and(|a| !a.is_empty()),
+        "dossier must emit allowed_verdicts"
+    );
+    assert!(
+        retl_val["mandatory_disclosures"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("confidence_cap=")))),
+        "dossier must emit mandatory_disclosures"
+    );
+    assert!(
+        retl_val["falsification_anchors"].as_array().is_some_and(|a| !a.is_empty()),
+        "dossier must emit falsification_anchors"
+    );
+    assert!(retl_val["valuation"]["ev_to_mcap_x"].as_f64().is_some());
     assert!(
         retl_val["archetype_tags"]
             .as_array()
