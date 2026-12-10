@@ -234,8 +234,49 @@ pub fn detect_non_corporate_slug_repair(body: &str, current_slug: &str) -> Resul
     Ok(best.filter(|slug| !slug.eq_ignore_ascii_case(current_slug.trim())))
 }
 
+/// Probes `MediaWiki` canonical redirects and article descriptions for explicit corporate/fund
+/// pages matching `query`, returning `None` when no corporate/fund article exists and propagating
+/// upstream/transport errors instead of swallowing them.
+pub async fn resolve_corporate_wiki_slug(
+    clients: &SourceClients,
+    db: &Db,
+    query: &str,
+) -> Result<Option<String>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let candidates = corporate_title_candidates(trimmed, None);
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let joined = candidates.join("|");
+    let encoded_titles = urlencoding::encode(&joined);
+    let probe_url = format!(
+        "https://en.wikipedia.org/w/api.php?action=query&redirects=1&prop=description&titles={encoded_titles}&format=json&formatversion=2"
+    );
+    let probe_key = format!("wiki:corp:{}", trimmed.to_lowercase());
+    let _permit = clients.wiki_sem.acquire().await.ok();
+    let (slug, _) = clients
+        .cached_get_profile(
+            db,
+            HttpProfile::Wiki,
+            Some(&clients.wiki_limiter),
+            FetchSpec::new(
+                "wikipedia",
+                &probe_key,
+                &probe_url,
+                TTL_OPENSEARCH_SECS,
+                false,
+            ),
+            parse_corporate_wiki_slug_json,
+        )
+        .await?;
+    Ok(slug)
+}
+
 /// Uses `MediaWiki` canonical redirect + description probing (with `OpenSearch` fallback) to infer a
-/// canonical English Wikipedia article slug for a company/topic without landing on common nouns.
+/// canonical English Wikipedia article slug for a confirmed company/topic without landing on common nouns.
 pub async fn resolve_wiki_slug(
     clients: &SourceClients,
     db: &Db,
@@ -247,33 +288,8 @@ pub async fn resolve_wiki_slug(
     }
 
     // Step 1: single-call canonical redirect + description probe for corporate variants
-    let candidates = corporate_title_candidates(trimmed, None);
-    if !candidates.is_empty() {
-        let joined = candidates.join("|");
-        let encoded_titles = urlencoding::encode(&joined);
-        let probe_url = format!(
-            "https://en.wikipedia.org/w/api.php?action=query&redirects=1&prop=description&titles={encoded_titles}&format=json&formatversion=2"
-        );
-        let probe_key = format!("wiki:corp:{}", trimmed.to_lowercase());
-        let _permit = clients.wiki_sem.acquire().await.ok();
-        if let Ok((Some(slug), _)) = clients
-            .cached_get_profile(
-                db,
-                HttpProfile::Wiki,
-                Some(&clients.wiki_limiter),
-                FetchSpec::new(
-                    "wikipedia",
-                    &probe_key,
-                    &probe_url,
-                    TTL_OPENSEARCH_SECS,
-                    false,
-                ),
-                parse_corporate_wiki_slug_json,
-            )
-            .await
-        {
-            return Ok(Some(slug));
-        }
+    if let Ok(Some(slug)) = resolve_corporate_wiki_slug(clients, db, trimmed).await {
+        return Ok(Some(slug));
     }
 
     // Step 2: OpenSearch fallback, preferring explicit corporate-titled hits over bare nouns

@@ -2212,3 +2212,73 @@ async fn suppressed_high_churn_diff_rows_never_trigger_gate_or_highlights() {
     let (_, cached_diffs, _, total) = svc.read_cached_filing_diffs("NOIS", None, 10).await.unwrap().unwrap();
     assert!(cached_diffs.is_empty() && total == 0);
 }
+
+#[tokio::test]
+async fn unconfirmed_symbol_with_fuzzy_wikipedia_slug_is_rejected_while_etf_resolves() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let body = if path.starts_with("/files/company_tickers.json") {
+                    r#"{"0":{"cik_str":884394,"ticker":"SPY","title":"SPDR S&P 500 ETF TRUST"}}"#
+                        .to_string()
+                } else if path.contains("action=query") && path.contains("ZZZZZZ") {
+                    r#"{"batchcomplete":true,"query":{"pages":[{"pageid":1,"title":"ZZZZZZ","missing":true}]}}"#
+                        .to_string()
+                } else if path.contains("action=query") {
+                    r#"{"batchcomplete":true,"query":{"pages":[{"pageid":2,"title":"SPDR S&P 500 ETF Trust","description":"Exchange-traded fund"}]}}"#
+                        .to_string()
+                } else if path.contains("action=opensearch") && path.contains("ZZZZZZ") {
+                    r#"["ZZZZZZ",["Zzz"],[""],["https://en.wikipedia.org/wiki/Zzz"]]"#.to_string()
+                } else {
+                    r#"["query",[],[],[]]"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let db = common::db().await;
+    let config = AppConfig {
+        url_rewrites: vec![
+            ("https://www.sec.gov".to_string(), base_url.clone()),
+            ("https://en.wikipedia.org".to_string(), base_url),
+        ],
+        retry_max_attempts: Some(0),
+        ..AppConfig::default()
+    };
+    let svc = common::svc_with_config(config, db.clone());
+
+    let err = svc.add_or_update_ticker("ZZZZZZ", None).await.unwrap_err();
+    assert!(
+        err.to_string().contains("ZZZZZZ"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        db.get_ticker("ZZZZZZ").await.unwrap().is_none(),
+        "unconfirmed symbol ZZZZZZ must not be persisted"
+    );
+
+    let spy = svc.add_or_update_ticker("SPY", None).await.unwrap();
+    assert_eq!(spy.symbol, "SPY");
+    assert_eq!(spy.cik.as_deref(), Some("0000884394"));
+
+    server.abort();
+}

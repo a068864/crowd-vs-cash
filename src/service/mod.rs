@@ -68,28 +68,66 @@ impl CvcService {
     ) -> Result<TickerRecord> {
         let symbol = normalize_symbol(raw_symbol)?;
         let existing = self.db.get_ticker(&symbol).await?;
+        let wiki_override = wiki_slug_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.replace(' ', "_"));
 
         let (mut cik, mut name) = match &existing {
             Some(t) => (t.cik.clone(), t.name.clone()),
             None => (None, symbol.clone()),
         };
 
-        if cik.is_none()
-            && let Ok(Some((found_cik, found_name))) =
-                edgar::resolve_cik_and_name(&self.clients, &self.db, &symbol).await
-        {
-            cik = Some(found_cik);
-            name = clean_company_name(&found_name);
+        let edgar_res = if cik.is_none() {
+            Some(edgar::resolve_cik_and_name(&self.clients, &self.db, &symbol).await)
+        } else {
+            None
+        };
+        if let Some(Ok(Some((found_cik, found_name)))) = &edgar_res {
+            cik = Some(found_cik.clone());
+            name = clean_company_name(found_name);
         }
 
-        let wiki_slug = match wiki_slug_override {
-            Some(s) if !s.trim().is_empty() => Some(s.trim().replace(' ', "_")),
-            _ => match existing.as_ref().and_then(|t| t.wiki_slug.clone()) {
+        let mut confirmed_wiki_slug: Option<String> = None;
+        if existing.is_none() && wiki_override.is_none() && cik.is_none() {
+            match &edgar_res {
+                Some(Err(err)) => {
+                    return Err(CvcError::SymbolResolutionUnavailable {
+                        symbol,
+                        reason: err.to_string(),
+                    });
+                }
+                Some(Ok(None)) => {
+                    match wikipedia::resolve_corporate_wiki_slug(&self.clients, &self.db, &symbol)
+                        .await
+                    {
+                        Ok(Some(slug)) => confirmed_wiki_slug = Some(slug),
+                        Ok(None) => return Err(CvcError::UnresolvedSymbol { symbol }),
+                        Err(err) => {
+                            return Err(CvcError::SymbolResolutionUnavailable {
+                                symbol,
+                                reason: err.to_string(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let wiki_slug = match wiki_override {
+            Some(s) => Some(s),
+            None => match existing.as_ref().and_then(|t| t.wiki_slug.clone()) {
                 Some(s) => Some(s),
-                None => wikipedia::resolve_wiki_slug(&self.clients, &self.db, &name)
-                    .await
-                    .ok()
-                    .flatten(),
+                None if confirmed_wiki_slug.is_some() => confirmed_wiki_slug,
+                None if cik.is_some() => {
+                    wikipedia::resolve_wiki_slug(&self.clients, &self.db, &name)
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                None => None,
             },
         };
 

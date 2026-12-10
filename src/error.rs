@@ -34,6 +34,12 @@ pub enum CvcError {
     #[error("mcp server error: {0}")]
     Mcp(String),
 
+    #[error("unresolved symbol '{symbol}': no upstream source confirmed this symbol")]
+    UnresolvedSymbol { symbol: String },
+
+    #[error("could not verify symbol '{symbol}': {reason}")]
+    SymbolResolutionUnavailable { symbol: String, reason: String },
+
     #[error("broken pipe")]
     BrokenPipe,
 }
@@ -135,6 +141,12 @@ impl CvcError {
             Self::Mcp(_) => {
                 "The MCP server encountered an error.\n\nHow to fix:\n  Retry the command. If the problem continues, run with CVC_LOG=debug for technical details.".to_string()
             }
+            Self::UnresolvedSymbol { symbol } => format!(
+                "No upstream source confirmed symbol '{symbol}'. It was not added to the watchlist.\n\nHow to fix:\n  Check the ticker spelling (e.g., BRK.B instead of BRKB).\n  For non-SEC instruments, pass --wiki-slug <SLUG> with cvc watch add."
+            ),
+            Self::SymbolResolutionUnavailable { symbol, .. } => format!(
+                "Could not verify symbol '{symbol}' because upstream symbol lookup is unreachable. Nothing was added to the watchlist.\n\nHow to fix:\n  Check your internet or proxy connection, then retry.\n  If the symbol is already on your watchlist, cvc analyze will use cached data."
+            ),
             Self::BrokenPipe => String::new(),
         }
     }

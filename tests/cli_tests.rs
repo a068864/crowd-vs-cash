@@ -481,3 +481,92 @@ fn zero_cache_age_ttl_renders_stale_indicators_across_status_scan_and_analyze() 
         "analyze missing STALE indicator:\n{analyze_stdout}"
     );
 }
+
+#[test]
+fn unresolved_symbol_and_offline_watch_add_fail_without_polluting_watchlist() {
+    let dir = TestDir::new("unresolved-hygiene");
+    init_db(&dir);
+    let proxy = RejectProxy::start();
+
+    let mut add_cmd = cvc(&dir);
+    proxy.apply(&mut add_cmd);
+    let add_out = add_cmd.args(["watch", "add", "MSFT"]).output().unwrap();
+    assert_ne!(
+        add_out.status.code(),
+        Some(0),
+        "offline watch add MSFT should fail; stdout:\n{}",
+        String::from_utf8_lossy(&add_out.stdout)
+    );
+
+    let mut analyze_cmd = cvc(&dir);
+    proxy.apply(&mut analyze_cmd);
+    let zzz_out = analyze_cmd.args(["analyze", "ZZZZZZ"]).output().unwrap();
+    assert_ne!(
+        zzz_out.status.code(),
+        Some(0),
+        "unresolved analyze ZZZZZZ should fail; stdout:\n{}",
+        String::from_utf8_lossy(&zzz_out.stdout)
+    );
+
+    let list_out = cvc(&dir).args(["watch", "list", "--json"]).output().unwrap();
+    assert_eq!(list_out.status.code(), Some(0));
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(
+        list_json.as_array().unwrap().len(),
+        0,
+        "watchlist was polluted: {list_json}"
+    );
+
+    let scan_out = cvc(&dir).args(["scan"]).output().unwrap();
+    assert_eq!(scan_out.status.code(), Some(0));
+    let scan_stdout = String::from_utf8_lossy(&scan_out.stdout);
+    assert!(
+        scan_stdout.contains("watchlist is empty") && !scan_stdout.contains("ZZZZZZ") && !scan_stdout.contains("MSFT"),
+        "scan was polluted:\n{scan_stdout}"
+    );
+
+    // Guardrail: already-known tickers in SQLite still read cached data offline
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    conn.execute(
+        "INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at) VALUES ('KNOWN', 'Known Co', '0000320193', 'Apple_Inc.', ?1)",
+        [now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at) VALUES ('NOWIKI', 'No Wiki Co', '0000320194', NULL, ?1)",
+        [now_ts],
+    )
+    .unwrap();
+    for sym in ["KNOWN", "NOWIKI"] {
+        conn.execute(
+            "INSERT INTO market_quotes (symbol, source, price, updated_at) VALUES (?1, 'finnhub', 120.0, ?2)",
+            rusqlite::params![sym, now_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO daily_metrics (symbol, trade_date, finra_short_vol, finra_total_vol, finra_short_ratio, updated_at)
+             VALUES (?1, ?2, 400.0, 1000.0, 0.4, ?3)",
+            rusqlite::params![sym, today, now_ts],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    for sym in ["KNOWN", "NOWIKI"] {
+        let mut known_cmd = cvc(&dir);
+        proxy.apply(&mut known_cmd);
+        let known_out = known_cmd.args(["analyze", sym]).output().unwrap();
+        assert_eq!(
+            known_out.status.code(),
+            Some(0),
+            "offline analyze of known ticker {sym} failed: {}",
+            String::from_utf8_lossy(&known_out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&known_out.stdout).contains(sym));
+    }
+}

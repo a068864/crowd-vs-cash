@@ -256,7 +256,7 @@ pub enum Commands {
 
     /// Fetch and display a factual contrarian dossier for a US stock
     #[command(
-        after_help = "Example:\n  cvc analyze <SYMBOL>\n  cvc analyze <SYMBOL> --refresh\n  cvc analyze <SYMBOL> --urls\n  cvc analyze <SYMBOL> --json"
+        after_help = "Confirmed new symbols are added to your local watchlist for caching; unconfirmed symbols are rejected.\n\nExample:\n  cvc analyze <SYMBOL>\n  cvc analyze <SYMBOL> --refresh\n  cvc analyze <SYMBOL> --urls\n  cvc analyze <SYMBOL> --json"
     )]
     Analyze {
         /// US ticker symbol, such as NVDA, TSLA, or AAPL
