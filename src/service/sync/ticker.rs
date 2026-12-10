@@ -17,7 +17,7 @@ use crate::error::{Result, SourceErrorRecord};
 use crate::sources::{apewisdom, edgar, finnhub, finra, social, wikipedia};
 use crate::stats::{IssuerClass, MetricStatus, compute_wiki_stats};
 
-use super::super::CvcService;
+use super::super::{CvcService, normalize_symbol};
 use super::circuit::{SourceClass, classify_message};
 use super::normalize_unique_symbols;
 
@@ -40,6 +40,7 @@ impl CvcService {
     pub(super) async fn run_watchlist_sync(
         &self,
         symbols: Option<Vec<String>>,
+        force_refresh: bool,
         errors: &mut Vec<SourceErrorRecord>,
     ) -> Result<Vec<String>> {
         let mut synced = Vec::new();
@@ -75,7 +76,7 @@ impl CvcService {
                         "finra",
                         "__MARKET__",
                         SourceClass::Core,
-                        self.sync_and_persist_finra(&sym_names, false),
+                        self.sync_and_persist_finra(&sym_names, force_refresh),
                     )
                     .await
                 {
@@ -90,13 +91,17 @@ impl CvcService {
                 "apewisdom",
                 "__MARKET__",
                 SourceClass::NonCoreCrowd,
-                apewisdom::fetch_apewisdom_retail_chatter(&self.clients, &self.db, false),
+                apewisdom::fetch_apewisdom_retail_chatter(&self.clients, &self.db, force_refresh),
             ),
             self.run_source_task(
                 "finnhub_calendar",
                 "__MARKET__",
                 SourceClass::NonCoreCrowd,
-                finnhub::fetch_market_earnings_calendar_snapshots(&self.clients, &self.db, false),
+                finnhub::fetch_market_earnings_calendar_snapshots(
+                    &self.clients,
+                    &self.db,
+                    force_refresh
+                ),
             ),
             targets_and_finra_fut,
         );
@@ -124,7 +129,7 @@ impl CvcService {
                     let mut ticker_errors = Vec::new();
                     self.sync_ticker_sources_with_apewisdom(
                         &mut ticker,
-                        false,
+                        force_refresh,
                         false,
                         &mut ticker_errors,
                     )
@@ -159,6 +164,29 @@ impl CvcService {
         }
         self.prune_stale_rows().await;
         Ok(synced)
+    }
+
+    /// Add/resolve a single ticker and sync all of its upstream sources into local SQLite.
+    pub async fn sync_single_ticker(
+        &self,
+        raw_symbol: &str,
+        force_refresh: bool,
+    ) -> Result<(TickerRecord, Vec<SourceErrorRecord>)> {
+        let symbol = normalize_symbol(raw_symbol)?;
+        let mut ticker = match self.db.get_ticker(&symbol).await? {
+            Some(t) if t.cik.is_some() && t.wiki_slug.is_some() => t,
+            Some(_) | None => self.add_or_update_ticker(&symbol, None).await?,
+        };
+        let mut errors = Vec::new();
+        self.sync_ticker_sources(&mut ticker, force_refresh, &mut errors)
+            .await;
+        if let Err(e) = self
+            .capture_synced_ticker_snapshot(&ticker, true, &mut errors, None)
+            .await
+        {
+            errors.push(SourceErrorRecord::new("snapshot", e.to_string()));
+        }
+        Ok((ticker, errors))
     }
 
     pub(crate) async fn sync_ticker_sources(

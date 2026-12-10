@@ -813,6 +813,31 @@ pub struct WatchlistScanRow {
     pub degraded_sources: Vec<DegradedSource>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TickerCacheFreshness {
+    pub exists: bool,
+    pub market_age_hours: Option<f64>,
+    pub sec_age_hours: Option<f64>,
+    pub cache_age_hours: Option<f64>,
+    pub last_synced_accession: Option<String>,
+    pub is_stale: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WatchlistCacheFreshness {
+    pub tracked_count: usize,
+    pub freshest_age_hours: Option<f64>,
+    pub stalest_age_hours: Option<f64>,
+    pub is_stale: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MacroCacheFreshness {
+    pub has_data: bool,
+    pub cache_age_hours: Option<f64>,
+    pub is_stale: bool,
+}
+
 impl Default for WatchlistScanRow {
     fn default() -> Self {
         Self {

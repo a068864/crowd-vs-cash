@@ -21,10 +21,11 @@ pub use markets::{
 pub use models::{
     AttentionDimension, DegradedSource, DimensionCaveat, DimensionDegradation, DossierCompleteness,
     EquityDivergenceContext, EvidenceItem, FilingTextDiffSummary, ForensicSummary,
-    FredSeriesSummary, FundamentalContext, MacroDataCompleteness, MacroRegimeOptions,
-    MacroRegimeReport, MacroSection, MarketContext, NarrativeDimension, SnapshotMetrics,
-    SourceFailureKind, SyncStatusReport, TICKER_DOSSIER_SCHEMA, TickerDossier, TickerSnapshot,
-    UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistScanRow, summarize_fred_series,
+    FredSeriesSummary, FundamentalContext, MacroCacheFreshness, MacroDataCompleteness,
+    MacroRegimeOptions, MacroRegimeReport, MacroSection, MarketContext, NarrativeDimension,
+    SnapshotMetrics, SourceFailureKind, SyncStatusReport, TICKER_DOSSIER_SCHEMA,
+    TickerCacheFreshness, TickerDossier, TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY,
+    UntrustedTextBlock, WatchlistCacheFreshness, WatchlistScanRow, summarize_fred_series,
 };
 
 use crate::sources::{SourceClients, edgar, wikipedia};

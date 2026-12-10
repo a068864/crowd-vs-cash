@@ -259,6 +259,11 @@ pub struct InsiderStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Accession number of the latest cached Form 4 filing.")]
     pub latest_accession_no: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Direct clickable SEC EDGAR Archives index URL for the latest Form 4 filing."
+    )]
+    pub latest_edgar_url: Option<String>,
     #[schemars(description = "Lookback window in calendar days (90).")]
     pub window_days: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -618,6 +623,7 @@ pub fn compute_insider_stats(
             net_30d_usd: None,
             net_30d_window_end: None,
             latest_accession_no: None,
+            latest_edgar_url: None,
             window_days: 90,
             confidence_flag: None,
             skipped_non_issuer_filings: None,
@@ -930,6 +936,7 @@ pub fn compute_insider_stats(
         net_30d_usd,
         net_30d_window_end,
         latest_accession_no,
+        latest_edgar_url: None,
         window_days: 90,
         confidence_flag,
         skipped_non_issuer_filings: None,

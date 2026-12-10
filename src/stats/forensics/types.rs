@@ -25,6 +25,9 @@ pub struct AcuteSecEventSummary {
     pub filing_date: String,
     #[schemars(description = "SEC accession number.")]
     pub accession_no: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Direct clickable SEC EDGAR Archives index URL for this filing.")]
+    pub edgar_url: Option<String>,
     #[schemars(
         description = "True for acute governance/accounting shocks (4.01, 4.02, 2.04, NT 10-K/Q)."
     )]

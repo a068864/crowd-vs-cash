@@ -69,6 +69,7 @@ pub fn compute_forensics(input: ForensicsInput) -> ForensicsStats {
             item_code: e.item_code.clone(),
             filing_date: e.filing_date.clone(),
             accession_no: e.accession_no.clone(),
+            edgar_url: crate::db::repo::edgar_filing_index_url(input.cik, &e.accession_no),
             is_distress_shock: e.event_kind.is_distress_shock(),
             label: e.event_kind.human_label().to_string(),
         })

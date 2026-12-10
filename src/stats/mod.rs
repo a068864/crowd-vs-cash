@@ -107,6 +107,7 @@ pub use positioning::{
     compute_stake_change_pct, count_14d_clusters,
 };
 pub use retail_chatter::{RetailChatterStats, compute_retail_chatter_stats};
+pub(crate) use valuation::ttm_xbrl_sum;
 pub use valuation::{
     EvComponents, SuppressedMetric, ValuationStats, compute_valuation_stats,
     compute_valuation_stats_for_issuer,

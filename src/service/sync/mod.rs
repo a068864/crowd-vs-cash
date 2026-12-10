@@ -35,11 +35,25 @@ impl CvcService {
         symbols: Option<Vec<String>>,
         dry_run: bool,
     ) -> Result<SyncStatusReport> {
+        self.sync_and_status_inner(symbols, dry_run, false).await
+    }
+
+    pub async fn sync_watchlist(&self, force_refresh: bool) -> Result<SyncStatusReport> {
+        self.sync_and_status_inner(None, false, force_refresh).await
+    }
+
+    async fn sync_and_status_inner(
+        &self,
+        symbols: Option<Vec<String>>,
+        dry_run: bool,
+        force_refresh: bool,
+    ) -> Result<SyncStatusReport> {
         let mut errors = Vec::new();
         let synced = if dry_run {
             Vec::new()
         } else {
-            self.run_watchlist_sync(symbols, &mut errors).await?
+            self.run_watchlist_sync(symbols, force_refresh, &mut errors)
+                .await?
         };
 
         let (tracked_tickers, (cache_total, cache_active), quota_ledger, degraded_sources) = self

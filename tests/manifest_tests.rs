@@ -180,3 +180,57 @@ fn skill_manifests_and_report_persistence_parity() {
         assert_no_stale(rel, &text);
     }
 }
+
+#[test]
+fn skill_mcp_tool_and_epistemic_invariant_parity() {
+    let legacy_tools = [
+        "analyze_ticker",
+        "get_fundamental_forensics",
+        "sync_and_status",
+        "manage_watchlist",
+        "search_prediction_markets",
+        "link_prediction_market",
+        "get_ticker_diff",
+        "get_watchlist_diff",
+        "`macro_regime(",
+        " macro_regime(",
+    ];
+
+    for (rel, expected_tools) in [
+        (
+            "skills/expectations-audit/SKILL.md",
+            &[
+                "get_dossier",
+                "get_filing_diff",
+                "scan_watchlist",
+                "get_macro_regime",
+                "sync_ticker",
+            ][..],
+        ),
+        (
+            "skills/macro-regime/SKILL.md",
+            &["get_macro_regime", "sync_ticker"][..],
+        ),
+    ] {
+        let text = std::fs::read_to_string(root().join(rel)).unwrap();
+        assert!(
+            text.contains("Local-First Isolation"),
+            "{rel} missing Local-First Isolation invariant"
+        );
+        for tag in ["[CONFIRMED:", "[ESTIMATED:", "[INFERRED:"] {
+            assert!(text.contains(tag), "{rel} missing provenance tag `{tag}`");
+        }
+        for tool in expected_tools {
+            assert!(
+                text.contains(tool),
+                "{rel} missing active MCP tool `{tool}`"
+            );
+        }
+        for legacy in legacy_tools {
+            assert!(
+                !text.contains(legacy),
+                "{rel} still contains removed MCP tool `{legacy}`"
+            );
+        }
+    }
+}

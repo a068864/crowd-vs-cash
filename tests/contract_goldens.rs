@@ -28,6 +28,7 @@ fn hash_json(val: &Value) -> String {
 }
 
 fn normalize_dynamic_fields(val: &mut Value, today_str: &str) {
+    let today_date = chrono::NaiveDate::parse_from_str(today_str, "%Y-%m-%d").ok();
     match val {
         Value::Object(map) => {
             for (k, v) in map.iter_mut() {
@@ -51,6 +52,16 @@ fn normalize_dynamic_fields(val: &mut Value, today_str: &str) {
         Value::Array(arr) => {
             for item in arr {
                 normalize_dynamic_fields(item, today_str);
+            }
+        }
+        Value::String(s) => {
+            if let Some(today) = today_date
+                && let Ok(dt) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            {
+                let days_ago = (today - dt).num_days();
+                if (0..=10).contains(&days_ago) {
+                    *s = format!("<TODAY-{days_ago}d>");
+                }
             }
         }
         _ => {}
@@ -149,12 +160,12 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_TickerDossier",
             hash_json(&serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap()),
-            "7c656807fc78ba3d13493ac42363e335a72a6a8e1e48b2c125a087c552a8fb77",
+            "f59340b550825451f14f5b38d9241929a6db7ede180ac809691809d5bffca8e4",
         ),
         (
             "schema_FundamentalContext",
             hash_json(&serde_json::to_value(schemars::schema_for!(FundamentalContext)).unwrap()),
-            "80532c79c611c77839e1c747dbe5aa8e7ae4c82ea629617ca0d1b86f8be5204b",
+            "f9af9a9c740b1dd03bf400a644a865e17dc1d17fbd233b4cd37782b740cdc52c",
         ),
         (
             "schema_WatchlistScanRow",
@@ -184,7 +195,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_ForensicsStats",
             hash_json(&serde_json::to_value(schemars::schema_for!(ForensicsStats)).unwrap()),
-            "67767b897039d118037950d1191d6a416ea90b00a100a054c0f308d00bd81958",
+            "d9ec0f57026d31bbf5d9e46b924d86a25af7f8dc1defc75da0a93cd749f38148",
         ),
     ];
     for (name, actual, exp) in schemas {
@@ -521,7 +532,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_build_ticker_dossier",
         &hash_json(&d1_val),
-        "b74eb10778dd761cb3cad5723c2392ee8527ccb50811be74ab2657d8e7fc1e31",
+        "1f6b9ec054575d87ea14478724a1666d18bf95d512836012c580dd77cac91185",
     );
 
     let forensics_ctx = svc.get_fundamental_forensics("ACME").await.unwrap();
@@ -530,7 +541,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_get_fundamental_forensics",
         &hash_json(&f_val),
-        "4ec286151495bee7288a64027a3a679c81dad40741bd5d09f4eb86c9dbeda4f4",
+        "c0d553a615d03a5f312f5aee8b1976e25729c60fef4ab558593dcf6f7abfe78b",
     );
 
     let scan = svc.scan_watchlist("flag_count", 25).await.unwrap();
@@ -562,7 +573,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_get_ticker_diff",
         &hash_json(&td_val),
-        "e02d11b9aaa59a303e61a8ac4f0c85df88e8b49dfe3836586ba3b276fb76a56d",
+        "6481bcefb9ced40473471fb4cb4e80d56fae8708f7f8db65eec6335eec7a3941",
     );
 
     let wdiff = svc.get_watchlist_diff(None).await.unwrap();
@@ -571,7 +582,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_get_watchlist_diff",
         &hash_json(&wd_val),
-        "b590bf1e6a8e288494e8bf071ffd470f9460847d64b7350f445df88cf72da9f7",
+        "be9936dbefa51d66ef11cc68cf9857531df40e1e6c967ec1cdad828234a342e1",
     );
 
     let status = svc.sync_and_status(None, true).await.unwrap();
@@ -816,4 +827,746 @@ async fn presentation_parity_cli_publisher_and_mcp_emit_identical_flags() {
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
     assert_eq!(mcp_flags, expected);
+}
+
+#[test]
+fn mcp_tools_list_budget_and_annotations() {
+    let tools = crowd_vs_cash::mcp::list_tools_for_test();
+    assert!(tools.len() <= 5, "expected <= 5 tools, got {}", tools.len());
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(
+        names,
+        [
+            "get_dossier",
+            "get_filing_diff",
+            "get_macro_regime",
+            "scan_watchlist",
+            "sync_ticker",
+        ]
+    );
+
+    let serialized = serde_json::to_string(&serde_json::json!({ "tools": &tools })).unwrap();
+    assert!(
+        serialized.len() < 6_000,
+        "tools/list payload {} bytes exceeds 6,000 byte limit",
+        serialized.len()
+    );
+
+    for tool in &tools {
+        let ann = tool
+            .annotations
+            .as_ref()
+            .unwrap_or_else(|| panic!("tool {} missing annotations", tool.name));
+        assert_eq!(ann.destructive_hint, Some(false), "{}", tool.name);
+        assert_eq!(ann.idempotent_hint, Some(true), "{}", tool.name);
+        if tool.name == "sync_ticker" {
+            assert_eq!(ann.read_only_hint, Some(false), "sync_ticker");
+            assert_eq!(ann.open_world_hint, Some(true), "sync_ticker");
+        } else {
+            assert_eq!(ann.read_only_hint, Some(true), "{}", tool.name);
+            assert_eq!(ann.open_world_hint, Some(false), "{}", tool.name);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
+    use crowd_vs_cash::db::repo::{CftcCotRecord, SecAcuteEventKind, SecAcuteEventRecord};
+    use crowd_vs_cash::mcp::{
+        invoke_get_dossier_for_test, invoke_get_filing_diff_for_test,
+        invoke_get_macro_regime_for_test, invoke_scan_watchlist_for_test,
+    };
+
+    let db = common::db().await;
+    let config = AppConfig {
+        finnhub_api_key: Some("test-fh".to_string()),
+        fred_api_key: Some("test-fred".to_string()),
+        ..AppConfig::default()
+    };
+    let svc = common::svc_with_config(config, db.clone());
+
+    let now = Utc::now();
+    let today = now.date_naive();
+    let now_ts = now.timestamp();
+
+    // 1. Seed rich ACME (GeneralCorporate) + BANK (BankOrInsurer) + 23 extra watchlist tickers
+    let acme = TickerRecord {
+        symbol: "ACME".into(),
+        name: "Acme Corp".into(),
+        cik: Some("0000123456".into()),
+        wiki_slug: Some("Acme_Corp".into()),
+        added_at: now_ts,
+    };
+    db.upsert_ticker(&acme).await.unwrap();
+    db.set_issuer_class("ACME", Some("general_corporate"))
+        .await
+        .unwrap();
+
+    let bank = TickerRecord {
+        symbol: "BANK".into(),
+        name: "First Bank Corp".into(),
+        cik: Some("0000654321".into()),
+        wiki_slug: Some("First_Bank".into()),
+        added_at: now_ts,
+    };
+    db.upsert_ticker(&bank).await.unwrap();
+    db.set_issuer_class("BANK", Some("bank_or_insurer"))
+        .await
+        .unwrap();
+
+    for idx in 1..=23 {
+        let sym = format!("T{idx:02}");
+        db.upsert_ticker(&TickerRecord {
+            symbol: sym.clone(),
+            name: format!("Ticker {idx} Corp"),
+            cik: (idx != 1).then(|| format!("0000900{idx:03}")),
+            wiki_slug: None,
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_market_quote(&MarketQuoteRecord {
+            symbol: sym,
+            source: "finnhub".into(),
+            price: 50.0 + f64::from(idx),
+            change: Some(0.5),
+            change_pct: Some(1.0),
+            high: None,
+            low: None,
+            open: None,
+            prev_close: None,
+            quote_ts: Some(now_ts),
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+    }
+
+    let daily: Vec<(String, i64)> = (0..35)
+        .map(|i| {
+            let d = (today - Duration::days(35 - i))
+                .format("%Y-%m-%d")
+                .to_string();
+            (d, 1_500)
+        })
+        .collect();
+    db.upsert_wiki_views("ACME", &daily).await.unwrap();
+
+    let finra: Vec<(String, String, f64, f64, f64)> = (0..25)
+        .map(|i| {
+            let d = (today - Duration::days(25 - i))
+                .format("%Y-%m-%d")
+                .to_string();
+            ("ACME".into(), d, 520.0, 1_000.0, 0.52)
+        })
+        .collect();
+    db.upsert_finra_short_rows(&finra).await.unwrap();
+
+    let trade_date = (today - Duration::days(2)).format("%Y-%m-%d").to_string();
+    db.replace_insider_transactions_for_symbol(
+        "ACME",
+        &(today - Duration::days(90)).format("%Y-%m-%d").to_string(),
+        &[InsiderTxRecord {
+            accession_no: "0000123456-26-000007".into(),
+            line_idx: 0,
+            symbol: "ACME".into(),
+            filing_date: trade_date.clone(),
+            trade_date,
+            insider_name: "JANE DOE".into(),
+            insider_title: "Chief Executive Officer".into(),
+            tx_code: "P".into(),
+            shares: 4_000.0,
+            price: 100.0,
+            usd_value: 400_000.0,
+            is_10b5_1: false,
+            is_corporate_insider: true,
+            is_ten_pct_owner: false,
+            ownership_type: "D".into(),
+            nature_of_ownership: None,
+            post_tx_shares: Some(40_000.0),
+            rpt_owner_cik: Some("000999".into()),
+            is_amendment: false,
+            pre_tx_shares: Some(36_000.0),
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
+            ..Default::default()
+        }],
+    )
+    .await
+    .unwrap();
+    db.upsert_insider_sync_meta(&InsiderSyncMetaRecord {
+        symbol: "ACME".into(),
+        skipped_non_issuer_filings: 0,
+        truncated_by_fetch_cap: false,
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+
+    for sym in ["ACME", "BANK"] {
+        db.upsert_market_quote(&MarketQuoteRecord {
+            symbol: sym.into(),
+            source: "finnhub".into(),
+            price: 105.0,
+            change: Some(2.0),
+            change_pct: Some(1.94),
+            high: Some(106.0),
+            low: Some(102.0),
+            open: Some(103.0),
+            prev_close: Some(103.0),
+            quote_ts: Some(now_ts),
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_company_valuation(&CompanyValuationRecord {
+            symbol: sym.into(),
+            source: "finnhub".into(),
+            currency: Some("USD".into()),
+            finnhub_industry: Some("Machinery".into()),
+            market_cap_usd: Some(10_500_000_000.0),
+            shares_outstanding: Some(100_000_000.0),
+            pe_ttm: Some(20.0),
+            forward_pe: Some(18.0),
+            pb_annual: Some(2.5),
+            equity_p_fcf_ttm: Some(22.0),
+            ev_to_ebitda_ttm: Some(14.0),
+            operating_margin_ttm_pct: Some(20.0),
+            week_52_high: Some(120.0),
+            week_52_low: Some(80.0),
+            series_json: None,
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        let make_fy = |pe: &str| SecXbrlQuarterRecord {
+            symbol: sym.into(),
+            period_end: pe.into(),
+            fiscal_period: "FY".into(),
+            form: "10-K".into(),
+            revenue_usd: Some(1_000_000_000.0),
+            eps_diluted: Some(1.1),
+            operating_income_usd: Some(200_000_000.0),
+            da_usd: Some(50_000_000.0),
+            net_income_usd: Some(110_000_000.0),
+            ocf_usd: Some(250_000_000.0),
+            capex_usd: Some(60_000_000.0),
+            buybacks_usd: Some(40_000_000.0),
+            cash_st_inv_usd: Some(300_000_000.0),
+            total_debt_usd: Some(500_000_000.0),
+            equity_usd: Some(900_000_000.0),
+            diluted_shares: Some(100_000_000.0),
+            total_assets_usd: Some(2_000_000_000.0),
+            current_assets_usd: Some(800_000_000.0),
+            current_liabilities_usd: Some(400_000_000.0),
+            accounts_receivable_usd: Some(150_000_000.0),
+            inventory_usd: Some(120_000_000.0),
+            ppe_net_usd: Some(500_000_000.0),
+            goodwill_intangibles_usd: Some(100_000_000.0),
+            operating_lease_liability_usd: None,
+            short_term_debt_usd: Some(50_000_000.0),
+            sbc_usd: Some(30_000_000.0),
+            interest_expense_usd: Some(20_000_000.0),
+            cogs_usd: Some(500_000_000.0),
+            sga_usd: Some(300_000_000.0),
+            total_liabilities_usd: Some(1_100_000_000.0),
+            dividends_paid_usd: Some(10_000_000.0),
+            acquisitions_usd: None,
+            debt_repayment_usd: None,
+            debt_issuance_usd: None,
+            cash_change_usd: None,
+            preferred_stock_usd: None,
+            minority_interest_usd: None,
+            accession_no: Some(if sym == "ACME" {
+                "0000123456-26-000002".into()
+            } else {
+                "0000654321-26-000002".into()
+            }),
+            fact_provenance_json: None,
+            currency: Some("USD".into()),
+            filed_date: Some("2026-02-15".into()),
+            updated_at: now_ts,
+        };
+        db.upsert_sec_xbrl_quarters(&[make_fy("2024-12-31"), make_fy("2025-12-31")])
+            .await
+            .unwrap();
+    }
+
+    let link_poly = db
+        .upsert_event_link(
+            "ACME",
+            "polymarket",
+            "21742633143463906290569050155826241533067272736897614950488156847949938836455",
+            "Will ACME win major contract in 2026?",
+            "bullish",
+            None,
+        )
+        .await
+        .unwrap();
+    db.insert_prediction_snapshot(link_poly.id, now_ts - 600, 0.62, Some(50_000.0), Some(0.02))
+        .await
+        .unwrap();
+    let link_kalshi = db
+        .upsert_event_link(
+            "ACME",
+            "kalshi",
+            "KXACME-26",
+            "ACME beats Q4 guidance?",
+            "bullish",
+            None,
+        )
+        .await
+        .unwrap();
+    db.insert_prediction_snapshot(
+        link_kalshi.id,
+        now_ts - 600,
+        0.54,
+        Some(40_000.0),
+        Some(0.02),
+    )
+    .await
+    .unwrap();
+
+    // Seed dense headlines, diffs, and acute events to stress summary payload trimming
+    let mut stress_diffs = vec![FilingTextDiffRecord {
+        symbol: "ACME".into(),
+        form: "10-K".into(),
+        period_key: "FY2025".into(),
+        item_code: "risk_factors".into(),
+        accession_no: "0000123456-26-000010".into(),
+        prev_accession: Some("0000123456-25-000010".into()),
+        filing_date: "2026-02-20".into(),
+        added_paragraphs: 2,
+        removed_paragraphs: 1,
+        jaccard_churn: Some(0.18),
+        risk_keywords: Some("material weakness,going concern,debt covenant".into()),
+        excerpt: Some("Added risk factor text. ".repeat(30)),
+        thesis_drift_excerpt: Some("Thesis drift text. ".repeat(25)),
+        extraction_confidence: "full".into(),
+        provenance_json: "{}".into(),
+        updated_at: now_ts,
+        ..Default::default()
+    }];
+    for i in 1..=3 {
+        stress_diffs.push(FilingTextDiffRecord {
+            symbol: "ACME".into(),
+            form: "10-Q".into(),
+            period_key: format!("2025Q{i}"),
+            item_code: format!("mda_q{i}"),
+            accession_no: format!("0000123456-25-00002{i}"),
+            prev_accession: None,
+            filing_date: format!("2025-0{i}-15"),
+            added_paragraphs: 1,
+            removed_paragraphs: 0,
+            jaccard_churn: Some(0.12),
+            risk_keywords: Some("liquidity".into()),
+            excerpt: Some("Quarterly MD&A excerpt.".into()),
+            thesis_drift_excerpt: None,
+            extraction_confidence: "full".into(),
+            provenance_json: "{}".into(),
+            updated_at: now_ts,
+            ..Default::default()
+        });
+    }
+    db.upsert_filing_text_diffs(&stress_diffs).await.unwrap();
+
+    let acute_list: Vec<SecAcuteEventRecord> = (0..5)
+        .map(|i| SecAcuteEventRecord {
+            symbol: "ACME".into(),
+            accession_no: format!("0000123456-26-00001{i}"),
+            event_kind: SecAcuteEventKind::Item203DirectFinancialObligation,
+            form: "8-K".into(),
+            item_code: Some("2.03".into()),
+            filing_date: (today - Duration::days(3 + i))
+                .format("%Y-%m-%d")
+                .to_string(),
+            acceptance_datetime: None,
+            updated_at: now_ts,
+        })
+        .collect();
+    db.upsert_sec_acute_events(&acute_list).await.unwrap();
+
+    let dense_news: Vec<TextEvidenceRecord> = (1..=8)
+        .map(|i| TextEvidenceRecord {
+            id: format!("news{i}"),
+            symbol: "ACME".into(),
+            source: "google_news".into(),
+            published_at: now_ts - 3_600 * i,
+            title_or_text: format!(
+                "Acme Corp headline #{i} with long commentary on supply chain and margin outlook - Outlet{i}"
+            ),
+            url: Some(format!("https://example.com/acme/{i}")),
+        })
+        .collect();
+    db.upsert_text_evidence(&dense_news).await.unwrap();
+
+    db.upsert_macro_series_observations(&[
+        MacroSeriesObservationRecord {
+            series_id: "BAMLH0A0HYM2".into(),
+            observation_date: today.format("%Y-%m-%d").to_string(),
+            value: 3.25,
+            fetched_at: now_ts,
+        },
+        MacroSeriesObservationRecord {
+            series_id: "T10Y2Y".into(),
+            observation_date: today.format("%Y-%m-%d").to_string(),
+            value: 0.42,
+            fetched_at: now_ts,
+        },
+    ])
+    .await
+    .unwrap();
+    db.upsert_cftc_cot_reports(&[CftcCotRecord {
+        contract_code: "13874A".into(),
+        report_date: (today - Duration::days(4)).format("%Y-%m-%d").to_string(),
+        market_name: "E-MINI S&P 500".into(),
+        open_interest: 2_000_000.0,
+        noncomm_long: 400_000.0,
+        noncomm_short: 350_000.0,
+        noncomm_net: 50_000.0,
+        comm_long: None,
+        comm_short: None,
+        updated_at: now_ts,
+        ..Default::default()
+    }])
+    .await
+    .unwrap();
+
+    // Assert get_dossier ACME budget, provenance URLs, and flat self-describing fields
+    let dos_res = invoke_get_dossier_for_test(svc.clone(), "ACME", None, None).await;
+    assert_eq!(dos_res.is_error, Some(false));
+    let dos_txt = &dos_res.content[0].as_text().unwrap().text;
+    assert!(
+        dos_txt.len() < 6_000,
+        "default get_dossier {} bytes exceeds 6,000 byte limit",
+        dos_txt.len()
+    );
+    let dos_val: Value = serde_json::from_str(dos_txt).unwrap();
+    assert!(dos_val["as_of_utc"].is_string());
+    assert!(dos_val["cache_age_hours"].is_number());
+    assert_eq!(dos_val["is_stale"], false);
+    assert!(
+        dos_val["last_synced_edgar_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://www.sec.gov/Archives/edgar/data/123456/")
+    );
+    assert!(dos_val["valuation"]["net_debt_mrq_usd"].is_number());
+    assert!(dos_val["valuation"]["ev_ebit_ttm_x"].is_number());
+    assert!(dos_val["forensics"]["fcf_ttm_usd"].is_number());
+    assert!(
+        dos_val["forensics"]["acute_events_90d"][0]["edgar_url"]
+            .as_str()
+            .unwrap()
+            .contains("sec.gov/Archives/edgar/data/123456/")
+    );
+    assert!(
+        dos_val["positioning"]["ins_notable"][0]["edgar_url"]
+            .as_str()
+            .unwrap()
+            .contains("sec.gov/Archives/edgar/data/123456/")
+    );
+    let pm_contracts = dos_val["positioning"]["pm_contracts"].as_array().unwrap();
+    assert!(!pm_contracts.is_empty());
+    let poly_entry = pm_contracts
+        .iter()
+        .find(|c| c["venue"] == "Polymarket")
+        .expect("Polymarket contract should use capitalized venue name");
+    assert!(
+        poly_entry.get("url").is_none(),
+        "numeric Polymarket token ID without url must omit broken /event/ URL"
+    );
+    let kalshi_entry = pm_contracts
+        .iter()
+        .find(|c| c["venue"] == "Kalshi")
+        .expect("Kalshi contract should use capitalized venue name");
+    assert_eq!(kalshi_entry["url"], "https://kalshi.com/markets/kxacme-26");
+
+    // Assert ticker without CIK omits missing insider totals rather than coercing to 0.0
+    let t01_res = invoke_get_dossier_for_test(svc.clone(), "T01", None, None).await;
+    assert_eq!(t01_res.is_error, Some(false));
+    let t01_val: Value = serde_json::from_str(&t01_res.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(t01_val["positioning"]["ins_status"], "missing");
+    assert!(
+        t01_val["positioning"]
+            .get("ins_disc_buys_90d_usd")
+            .is_none()
+    );
+    assert!(
+        t01_val["positioning"]
+            .get("ins_disc_sells_90d_usd")
+            .is_none()
+    );
+    assert!(
+        t01_val["positioning"]
+            .get("ins_10b5_1_sells_90d_usd")
+            .is_none()
+    );
+
+    // Assert BANK omits industrial FCF/EV-EBITDA/NetDebt metrics and populates not_applicable
+    let bank_res = invoke_get_dossier_for_test(svc.clone(), "BANK", None, None).await;
+    assert_eq!(bank_res.is_error, Some(false));
+    let bank_val: Value =
+        serde_json::from_str(&bank_res.content[0].as_text().unwrap().text).unwrap();
+    let bank_na = bank_val["not_applicable"].as_array().unwrap();
+    assert!(!bank_na.is_empty(), "bank must populate not_applicable");
+    assert!(
+        bank_na
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("net_debt_mrq_usd"))),
+        "bank not_applicable should list net_debt_mrq_usd"
+    );
+    assert!(bank_val["valuation"].get("net_debt_mrq_usd").is_none());
+    assert!(bank_val["valuation"].get("ev_ebitda_ttm_x").is_none());
+    assert!(bank_val["valuation"].get("ev_ebit_ttm_x").is_none());
+    assert!(bank_val["forensics"].get("fcf_ttm_usd").is_none());
+
+    // Assert 25-row scan_watchlist stays < 6,000 bytes
+    let scan_res = invoke_scan_watchlist_for_test(svc.clone(), "flag_count", 25, None).await;
+    assert_eq!(scan_res.is_error, Some(false));
+    let scan_txt = &scan_res.content[0].as_text().unwrap().text;
+    assert!(
+        scan_txt.len() < 6_000,
+        "25-row scan_watchlist {} bytes exceeds 6,000 byte limit",
+        scan_txt.len()
+    );
+    let scan_val: Value = serde_json::from_str(scan_txt).unwrap();
+    assert_eq!(scan_val["tracked_count"], 25);
+
+    // Assert get_filing_diff includes clickable edgar_url & prev_edgar_url
+    let diff_res =
+        invoke_get_filing_diff_for_test(svc.clone(), "ACME", Some("risk_factors"), Some(5), None)
+            .await;
+    assert_eq!(diff_res.is_error, Some(false));
+    let diff_val: Value =
+        serde_json::from_str(&diff_res.content[0].as_text().unwrap().text).unwrap();
+    assert!(
+        diff_val["diffs"][0]["edgar_url"]
+            .as_str()
+            .unwrap()
+            .contains("sec.gov/Archives/edgar/data/123456/")
+    );
+    assert!(
+        diff_val["diffs"][0]["prev_edgar_url"]
+            .as_str()
+            .unwrap()
+            .contains("sec.gov/Archives/edgar/data/123456/")
+    );
+
+    // Assert get_macro_regime stays < 6,000 bytes (even with 30d diff) and includes clickable fred_url
+    let macro_res = invoke_get_macro_regime_for_test(svc, Some("summary"), Some("30d"), None).await;
+    assert_eq!(macro_res.is_error, Some(false));
+    let macro_txt = &macro_res.content[0].as_text().unwrap().text;
+    assert!(
+        macro_txt.len() < 6_000,
+        "get_macro_regime summary {} bytes exceeds 6,000 byte limit",
+        macro_txt.len()
+    );
+    let macro_val: Value = serde_json::from_str(macro_txt).unwrap();
+    assert_eq!(
+        macro_val["fred_series"][0]["fred_url"],
+        "https://fred.stlouisfed.org/series/BAMLH0A0HYM2"
+    );
+}
+
+#[tokio::test]
+async fn mcp_staleness_gate_returns_is_error_and_allows_stale_override() {
+    use crowd_vs_cash::mcp::{
+        invoke_get_dossier_for_test, invoke_get_filing_diff_for_test,
+        invoke_get_macro_regime_for_test, invoke_scan_watchlist_for_test,
+    };
+
+    let db = common::db().await;
+    let svc = common::svc_with_config(AppConfig::default(), db.clone());
+    let now_ts = Utc::now().timestamp();
+    let stale_mkt_ts = now_ts - 36 * 3600;
+    let stale_sec_ts = now_ts - 10 * 24 * 3600;
+
+    // 1. Missing cache -> isError: true with sync_ticker hint
+    let miss_res = invoke_get_dossier_for_test(svc.clone(), "MISS", None, Some(false)).await;
+    assert_eq!(miss_res.is_error, Some(true));
+    let miss_msg = &miss_res.content[0].as_text().unwrap().text;
+    assert!(
+        miss_msg.contains("sync_ticker(ticker='MISS')"),
+        "{miss_msg}"
+    );
+    assert!(miss_msg.contains("allow_stale=true"), "{miss_msg}");
+
+    // 2. Stale market cache (36h > 24h) -> isError: true when allow_stale=false, ok + is_stale=true when true
+    db.upsert_ticker(&TickerRecord {
+        symbol: "OLD".into(),
+        name: "Old Corp".into(),
+        cik: Some("0000111111".into()),
+        wiki_slug: None,
+        added_at: stale_mkt_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "OLD".into(),
+        source: "finnhub".into(),
+        price: 25.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(stale_mkt_ts),
+        updated_at: stale_mkt_ts,
+    })
+    .await
+    .unwrap();
+
+    let old_err = invoke_get_dossier_for_test(svc.clone(), "OLD", None, Some(false)).await;
+    assert_eq!(old_err.is_error, Some(true));
+    let old_msg = &old_err.content[0].as_text().unwrap().text;
+    assert!(old_msg.contains("sync_ticker(ticker='OLD')"), "{old_msg}");
+
+    let old_ok = invoke_get_dossier_for_test(svc.clone(), "OLD", None, Some(true)).await;
+    assert_eq!(old_ok.is_error, Some(false));
+    let old_val: Value = serde_json::from_str(&old_ok.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(old_val["is_stale"], true);
+    assert!(old_val["cache_age_hours"].as_f64().unwrap() >= 35.0);
+
+    // 3. Stale SEC cache (>7d) even with fresh quote -> isError: true
+    db.upsert_ticker(&TickerRecord {
+        symbol: "SECO".into(),
+        name: "Sec Old Corp".into(),
+        cik: Some("0000222222".into()),
+        wiki_slug: None,
+        added_at: stale_sec_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "SECO".into(),
+        source: "finnhub".into(),
+        price: 42.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_filing_text_diffs(&[FilingTextDiffRecord {
+        symbol: "SECO".into(),
+        form: "10-K".into(),
+        period_key: "FY2025".into(),
+        item_code: "risk_factors".into(),
+        accession_no: "0000222222-26-000001".into(),
+        prev_accession: None,
+        filing_date: "2026-02-01".into(),
+        added_paragraphs: 1,
+        removed_paragraphs: 0,
+        jaccard_churn: Some(0.1),
+        risk_keywords: None,
+        excerpt: Some("Risk".into()),
+        extraction_confidence: "full".into(),
+        provenance_json: "{}".into(),
+        updated_at: stale_sec_ts,
+        ..Default::default()
+    }])
+    .await
+    .unwrap();
+
+    let sec_diff_err =
+        invoke_get_filing_diff_for_test(svc.clone(), "SECO", None, None, Some(false)).await;
+    assert_eq!(sec_diff_err.is_error, Some(true));
+    let sec_diff_msg = &sec_diff_err.content[0].as_text().unwrap().text;
+    assert!(
+        !sec_diff_msg.contains("is 0.0h old"),
+        "stale SEC + fresh quote must report stale SEC age, got: {sec_diff_msg}"
+    );
+    assert!(
+        sec_diff_msg.contains("240.0h old"),
+        "expected ~240h age in stale SEC message, got: {sec_diff_msg}"
+    );
+    let sec_dos_err = invoke_get_dossier_for_test(svc.clone(), "SECO", None, Some(false)).await;
+    assert_eq!(sec_dos_err.is_error, Some(true));
+    let sec_dos_msg = &sec_dos_err.content[0].as_text().unwrap().text;
+    assert!(sec_dos_msg.contains("240.0h old"), "{sec_dos_msg}");
+
+    let sec_diff_ok =
+        invoke_get_filing_diff_for_test(svc.clone(), "SECO", None, None, Some(true)).await;
+    assert_eq!(sec_diff_ok.is_error, Some(false));
+    let sec_diff_val: Value =
+        serde_json::from_str(&sec_diff_ok.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(sec_diff_val["is_stale"], true);
+    assert!(sec_diff_val["cache_age_hours"].as_f64().unwrap() >= 239.0);
+
+    // 4. Stale macro cache -> isError: true when allow_stale=false, ok + is_stale=true when true
+    db.upsert_macro_series_observations(&[MacroSeriesObservationRecord {
+        series_id: "T10Y2Y".into(),
+        observation_date: "2026-12-01".into(),
+        value: 0.25,
+        fetched_at: stale_mkt_ts,
+    }])
+    .await
+    .unwrap();
+
+    let macro_err =
+        invoke_get_macro_regime_for_test(svc.clone(), Some("summary"), None, Some(false)).await;
+    assert_eq!(macro_err.is_error, Some(true));
+    assert!(
+        macro_err.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("sync_ticker(include_macro=true)")
+    );
+    let macro_ok =
+        invoke_get_macro_regime_for_test(svc.clone(), Some("summary"), None, Some(true)).await;
+    assert_eq!(macro_ok.is_error, Some(false));
+    let macro_val: Value =
+        serde_json::from_str(&macro_ok.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(macro_val["is_stale"], true);
+
+    // 5. Mixed-freshness watchlist (1 fresh ticker + OLD/SECO stale tickers) must fail with allow_stale=false
+    db.upsert_ticker(&TickerRecord {
+        symbol: "FRESH".into(),
+        name: "Fresh Corp".into(),
+        cik: Some("0000333333".into()),
+        wiki_slug: None,
+        added_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "FRESH".into(),
+        source: "finnhub".into(),
+        price: 99.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+
+    let scan_err = invoke_scan_watchlist_for_test(svc.clone(), "flag_count", 25, Some(false)).await;
+    assert_eq!(scan_err.is_error, Some(true));
+    let scan_err_msg = &scan_err.content[0].as_text().unwrap().text;
+    assert!(
+        !scan_err_msg.contains("is 0.0h old"),
+        "mixed watchlist must report stalest age, got: {scan_err_msg}"
+    );
+    assert!(scan_err_msg.contains("240.0h old"), "{scan_err_msg}");
+
+    let scan_ok = invoke_scan_watchlist_for_test(svc, "flag_count", 25, Some(true)).await;
+    assert_eq!(scan_ok.is_error, Some(false));
+    let scan_val: Value =
+        serde_json::from_str(&scan_ok.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(scan_val["is_stale"], true);
+    assert!(scan_val["cache_age_hours"].as_f64().unwrap() >= 239.0);
 }

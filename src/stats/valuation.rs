@@ -214,6 +214,101 @@ fn enterprise_value(
     market_cap + total_debt + preferred.unwrap_or(0.0) + minority_interest.unwrap_or(0.0) - cash
 }
 
+pub(crate) fn ttm_xbrl_sum(
+    xbrl_rows: &[SecXbrlQuarterRecord],
+    extract: fn(&SecXbrlQuarterRecord) -> Option<f64>,
+) -> Option<(f64, String)> {
+    let mut quarterly: Vec<&SecXbrlQuarterRecord> = xbrl_rows
+        .iter()
+        .filter(|r| r.fiscal_period != "FY")
+        .collect();
+    quarterly.sort_by(|a, b| b.period_end.cmp(&a.period_end));
+    let mut annual: Vec<&SecXbrlQuarterRecord> = xbrl_rows
+        .iter()
+        .filter(|r| r.fiscal_period == "FY")
+        .collect();
+    annual.sort_by(|a, b| b.period_end.cmp(&a.period_end));
+    ttm_xbrl_sum_sorted(&quarterly, &annual, extract)
+}
+
+fn ttm_xbrl_sum_sorted(
+    quarterly: &[&SecXbrlQuarterRecord],
+    annual: &[&SecXbrlQuarterRecord],
+    extract: fn(&SecXbrlQuarterRecord) -> Option<f64>,
+) -> Option<(f64, String)> {
+    let latest_fy = annual.first().copied();
+    let latest_quarter = quarterly.first().copied();
+    let prefer_fy = match (latest_fy, latest_quarter) {
+        (Some(fy), Some(q)) => {
+            fy.period_end > q.period_end
+                || (fy.period_end == q.period_end && q.fiscal_period != "Q4")
+        }
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if prefer_fy {
+        return latest_fy.and_then(|fy| {
+            extract(fy)
+                .filter(|v| v.is_finite())
+                .map(|v| (v, fy.period_end.clone()))
+        });
+    }
+
+    let four: Vec<&SecXbrlQuarterRecord> = quarterly.iter().take(4).copied().collect();
+    let consecutive = four.len() == 4
+        && four.windows(2).all(|pair| {
+            match (
+                NaiveDate::parse_from_str(&pair[0].period_end, "%Y-%m-%d"),
+                NaiveDate::parse_from_str(&pair[1].period_end, "%Y-%m-%d"),
+            ) {
+                (Ok(newer), Ok(older)) => (60..=125).contains(&(newer - older).num_days()),
+                _ => false,
+            }
+        })
+        && match (
+            NaiveDate::parse_from_str(&four[0].period_end, "%Y-%m-%d"),
+            NaiveDate::parse_from_str(&four[3].period_end, "%Y-%m-%d"),
+        ) {
+            // Four consecutive quarter-ends span three quarter gaps (~273 days;
+            // 240..=305 tolerates 52/53-week fiscal calendars).
+            (Ok(newest), Ok(oldest)) => (240..=305).contains(&(newest - oldest).num_days()),
+            _ => false,
+        };
+    if consecutive {
+        let vals: Vec<f64> = four
+            .iter()
+            .filter_map(|r| extract(r).filter(|v| v.is_finite()))
+            .collect();
+        if vals.len() == 4 {
+            let sum: f64 = vals.iter().sum();
+            if sum.is_finite() {
+                return Some((sum, four[0].period_end.clone()));
+            }
+        }
+    }
+
+    let fy_is_recent = match (latest_fy, latest_quarter) {
+        (Some(fy), Some(q)) => match (
+            NaiveDate::parse_from_str(&fy.period_end, "%Y-%m-%d"),
+            NaiveDate::parse_from_str(&q.period_end, "%Y-%m-%d"),
+        ) {
+            (Ok(fy_date), Ok(q_date)) => (q_date - fy_date).num_days() <= 400,
+            _ => false,
+        },
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if fy_is_recent {
+        latest_fy.and_then(|fy| {
+            extract(fy)
+                .filter(|v| v.is_finite())
+                .map(|v| (v, fy.period_end.clone()))
+        })
+    } else {
+        None
+    }
+}
+
 pub fn compute_valuation_stats(
     quote: Option<&MarketQuoteRecord>,
     val_cache: Option<&CompanyValuationRecord>,
@@ -306,77 +401,7 @@ pub fn compute_valuation_stats_for_issuer(
     let is_currency_mismatch = xbrl_ccy != "USD";
 
     let ttm_sum = |extract: fn(&SecXbrlQuarterRecord) -> Option<f64>| -> Option<(f64, String)> {
-        let latest_fy = annual.first();
-        let latest_quarter = quarterly.first();
-        let prefer_fy = match (latest_fy, latest_quarter) {
-            (Some(fy), Some(q)) => {
-                fy.period_end > q.period_end
-                    || (fy.period_end == q.period_end && q.fiscal_period != "Q4")
-            }
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if prefer_fy {
-            return latest_fy.and_then(|fy| {
-                extract(fy)
-                    .filter(|v| v.is_finite())
-                    .map(|v| (v, fy.period_end.clone()))
-            });
-        }
-
-        let four: Vec<&&SecXbrlQuarterRecord> = quarterly.iter().take(4).collect();
-        let consecutive = four.len() == 4
-            && four.windows(2).all(|pair| {
-                match (
-                    NaiveDate::parse_from_str(&pair[0].period_end, "%Y-%m-%d"),
-                    NaiveDate::parse_from_str(&pair[1].period_end, "%Y-%m-%d"),
-                ) {
-                    (Ok(newer), Ok(older)) => (60..=125).contains(&(newer - older).num_days()),
-                    _ => false,
-                }
-            })
-            && match (
-                NaiveDate::parse_from_str(&four[0].period_end, "%Y-%m-%d"),
-                NaiveDate::parse_from_str(&four[3].period_end, "%Y-%m-%d"),
-            ) {
-                // Four consecutive quarter-ends span three quarter gaps (~273 days;
-                // 240..=305 tolerates 52/53-week fiscal calendars).
-                (Ok(newest), Ok(oldest)) => (240..=305).contains(&(newest - oldest).num_days()),
-                _ => false,
-            };
-        if consecutive {
-            let vals: Vec<f64> = four
-                .iter()
-                .filter_map(|r| extract(r).filter(|v| v.is_finite()))
-                .collect();
-            if vals.len() == 4 {
-                let sum: f64 = vals.iter().sum();
-                if sum.is_finite() {
-                    return Some((sum, four[0].period_end.clone()));
-                }
-            }
-        }
-
-        let fy_is_recent = match (latest_fy, latest_quarter) {
-            (Some(fy), Some(q)) => match (
-                NaiveDate::parse_from_str(&fy.period_end, "%Y-%m-%d"),
-                NaiveDate::parse_from_str(&q.period_end, "%Y-%m-%d"),
-            ) {
-                (Ok(fy_date), Ok(q_date)) => (q_date - fy_date).num_days() <= 400,
-                _ => false,
-            },
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if fy_is_recent {
-            latest_fy.and_then(|fy| {
-                extract(fy)
-                    .filter(|v| v.is_finite())
-                    .map(|v| (v, fy.period_end.clone()))
-            })
-        } else {
-            None
-        }
+        ttm_xbrl_sum_sorted(&quarterly, &annual, extract)
     };
 
     let ttm_rev = ttm_sum(|r| r.revenue_usd);

@@ -157,3 +157,155 @@ impl Db {
         .await
     }
 }
+
+/// Build a direct clickable SEC EDGAR Archives index URL from an optional CIK and accession number.
+#[must_use]
+pub fn edgar_filing_index_url(cik: Option<&str>, accession_no: &str) -> Option<String> {
+    let cik_digits = cik
+        .map(str::trim)
+        .filter(|c| !c.is_empty())?
+        .trim_start_matches('0');
+    let acc = accession_no.trim();
+    if cik_digits.is_empty()
+        || !cik_digits.chars().all(|c| c.is_ascii_digit())
+        || acc.is_empty()
+        || !acc.chars().all(|c| c.is_ascii_digit() || c == '-')
+        || !acc.chars().any(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!(
+        "https://www.sec.gov/Archives/edgar/data/{cik_digits}/{}/{acc}-index.htm",
+        acc.replace('-', "")
+    ))
+}
+
+/// Build a direct clickable FRED series URL for non-derived FRED series IDs.
+#[must_use]
+pub fn fred_series_url(series_id: &str) -> Option<String> {
+    let id = series_id.trim();
+    if id.is_empty()
+        || id.starts_with("DERIVED_")
+        || id.starts_with("TREASURY_")
+        || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(format!("https://fred.stlouisfed.org/series/{id}"))
+}
+
+/// Resolve a clickable prediction-market URL, preserving an existing HTTP(S) URL or deriving by venue.
+#[must_use]
+pub fn prediction_market_url(
+    venue: &str,
+    external_id: &str,
+    existing_url: Option<&str>,
+) -> Option<String> {
+    if let Some(url) = existing_url.map(str::trim)
+        && (url.starts_with("https://") || url.starts_with("http://"))
+    {
+        return Some(url.to_string());
+    }
+    let id = external_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    match venue.trim().to_ascii_lowercase().as_str() {
+        "kalshi" => Some(format!(
+            "https://kalshi.com/markets/{}",
+            id.to_ascii_lowercase()
+        )),
+        "polymarket"
+            if !id.starts_with("0x")
+                && !id.starts_with("0X")
+                && id.chars().any(|c| c.is_ascii_alphabetic())
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') =>
+        {
+            Some(format!("https://polymarket.com/event/{id}"))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{edgar_filing_index_url, fred_series_url, prediction_market_url};
+
+    #[test]
+    fn edgar_filing_index_url_unpads_cik_and_strips_dashes() {
+        assert_eq!(
+            edgar_filing_index_url(Some("0000320193"), "0000320193-26-000001").as_deref(),
+            Some(
+                "https://www.sec.gov/Archives/edgar/data/320193/000032019326000001/0000320193-26-000001-index.htm"
+            )
+        );
+        assert_eq!(edgar_filing_index_url(None, "0000320193-26-000001"), None);
+        assert_eq!(
+            edgar_filing_index_url(Some("0000"), "0000320193-26-000001"),
+            None
+        );
+        assert_eq!(
+            edgar_filing_index_url(Some("abc"), "0000320193-26-000001"),
+            None
+        );
+        assert_eq!(
+            edgar_filing_index_url(Some("123/45"), "0000320193-26-000001"),
+            None
+        );
+        assert_eq!(edgar_filing_index_url(Some("0000320193"), "  "), None);
+        assert_eq!(
+            edgar_filing_index_url(Some("0000320193"), "0000320193/bad"),
+            None
+        );
+    }
+
+    #[test]
+    fn fred_series_url_excludes_derived_and_treasury_series() {
+        assert_eq!(
+            fred_series_url("BAMLH0A0HYM2").as_deref(),
+            Some("https://fred.stlouisfed.org/series/BAMLH0A0HYM2")
+        );
+        assert_eq!(fred_series_url("DERIVED_NET_LIQUIDITY"), None);
+        assert_eq!(fred_series_url("TREASURY_DAILY_TGA"), None);
+        assert_eq!(fred_series_url(""), None);
+        assert_eq!(fred_series_url("BAD/ID"), None);
+    }
+
+    #[test]
+    fn prediction_market_url_prefers_existing_http_and_derives_fallbacks() {
+        assert_eq!(
+            prediction_market_url(
+                "kalshi",
+                "KXFED-26JUN",
+                Some("https://kalshi.com/markets/custom")
+            )
+            .as_deref(),
+            Some("https://kalshi.com/markets/custom")
+        );
+        assert_eq!(
+            prediction_market_url("kalshi", "KXFED-26JUN", None).as_deref(),
+            Some("https://kalshi.com/markets/kxfed-26jun")
+        );
+        assert_eq!(
+            prediction_market_url("polymarket", "fed-cut-june", None).as_deref(),
+            Some("https://polymarket.com/event/fed-cut-june")
+        );
+        // Numeric CLOB token IDs and 0x hex IDs do not form valid /event/ slugs when url is missing
+        assert_eq!(
+            prediction_market_url(
+                "polymarket",
+                "21742633143463906290569050155826241533067272736897614950488156847949938836455",
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            prediction_market_url("polymarket", "0xdeadbeef1234", None),
+            None
+        );
+        assert_eq!(prediction_market_url("other", "abc", None), None);
+        assert_eq!(prediction_market_url("kalshi", " ", None), None);
+    }
+}

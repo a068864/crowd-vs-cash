@@ -32,6 +32,9 @@ pub const RSS_NEWS_SOURCES: &[&str] = &["yahoo", "seeking_alpha", "google_news"]
 pub const ALL_NEWS_SOURCES: &[&str] = &["finnhub", "yahoo", "seeking_alpha", "google_news"];
 pub const MACRO_NEWS_SOURCES: &[&str] = &["seeking_alpha", "google_news"];
 
+pub(crate) const DEFAULT_MAX_MARKET_CACHE_AGE_HOURS: f64 = 24.0;
+pub(crate) const DEFAULT_MAX_SEC_CACHE_AGE_HOURS: f64 = 168.0;
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub db_path: PathBuf,
@@ -42,6 +45,8 @@ pub struct AppConfig {
     pub has_custom_wiki_ua: bool,
     pub finnhub_api_key: Option<String>,
     pub fred_api_key: Option<String>,
+    pub max_market_cache_age_hours: f64,
+    pub max_sec_cache_age_hours: f64,
     #[doc(hidden)]
     pub url_rewrites: Vec<(String, String)>,
     #[doc(hidden)]
@@ -63,6 +68,8 @@ impl Default for AppConfig {
             has_custom_wiki_ua: false,
             finnhub_api_key: None,
             fred_api_key: None,
+            max_market_cache_age_hours: DEFAULT_MAX_MARKET_CACHE_AGE_HOURS,
+            max_sec_cache_age_hours: DEFAULT_MAX_SEC_CACHE_AGE_HOURS,
             url_rewrites: Vec::new(),
             crowd_timeout_ms: None,
             core_timeout_ms: None,
@@ -106,6 +113,10 @@ impl AppConfig {
             has_custom_wiki_ua,
             finnhub_api_key: non_empty_env("FINNHUB_API_KEY"),
             fred_api_key: non_empty_env("FRED_API_KEY"),
+            max_market_cache_age_hours: non_empty_env_f64("CVC_MAX_CACHE_AGE_HOURS")
+                .unwrap_or(DEFAULT_MAX_MARKET_CACHE_AGE_HOURS),
+            max_sec_cache_age_hours: non_empty_env_f64("CVC_MAX_SEC_CACHE_AGE_HOURS")
+                .unwrap_or(DEFAULT_MAX_SEC_CACHE_AGE_HOURS),
             url_rewrites: Vec::new(),
             crowd_timeout_ms: None,
             core_timeout_ms: None,
@@ -146,6 +157,12 @@ fn non_empty_env(key: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn non_empty_env_f64(key: &str) -> Option<f64> {
+    non_empty_env(key)
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
 }
 
 fn is_real_custom_user_agent(ua: &str) -> bool {

@@ -9,11 +9,12 @@ use crate::db::repo::{
     EventLinkRecord, FilingTextDiffRecord, InsiderSyncMetaRecord, InsiderTxRecord,
     MarketQuoteRecord, PredictionSnapshotRecord, RetailChatterRecord, SecAcuteEventRecord,
     SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord, TickerSnapshotRecord,
-    WikiSpikeAuditRecord, get_all_latest_two_snapshots_conn, get_analyst_recommendations_conn,
-    get_company_valuation_conn, get_daily_metrics_conn, get_earnings_records_conn,
-    get_eps_estimate_snapshots_conn, get_insider_sync_meta_conn, get_insider_transactions_conn,
-    get_issuer_class_conn, get_latest_snapshot_conn, get_macro_series_observations_conn,
-    get_market_quote_conn, get_prediction_snapshots_for_links_conn, get_previous_snapshot_conn,
+    WikiSpikeAuditRecord, edgar_filing_index_url, get_all_latest_two_snapshots_conn,
+    get_analyst_recommendations_conn, get_company_valuation_conn, get_daily_metrics_conn,
+    get_earnings_records_conn, get_eps_estimate_snapshots_conn, get_insider_sync_meta_conn,
+    get_insider_transactions_conn, get_issuer_class_conn, get_latest_snapshot_conn,
+    get_macro_series_observations_conn, get_market_quote_conn,
+    get_prediction_snapshots_for_links_conn, get_previous_snapshot_conn,
     get_retail_chatter_daily_conn, get_retail_chatter_sync_dates_conn, get_sec_xbrl_quarters_conn,
     get_snapshot_on_or_before_conn, get_ticker_conn, get_wiki_spike_audit_conn,
     list_all_active_market_titles_conn, list_degraded_sources_conn,
@@ -23,22 +24,22 @@ use crate::db::repo::{
 use crate::error::{CvcError, Result, SourceErrorRecord};
 use crate::sources::{clean_snippet, headline_matches_ticker};
 use crate::stats::{
-    AnalystRatingStats, CapitalInput, CapitalStats, CompactTable, ContrarianRegimeAssessment,
-    DataReadiness, EarningsStats, EmpiricalFlagInputs, EpsRevisionStats, ExpectationsStats,
-    FinraShortStats, ForensicsInput, ForensicsStats, InsiderStats, IssuerClass, LinkedMarketStats,
-    MarketQuoteStats, MetricStatus, MetricValue, NewsVelocityStats, PredictionMarketsStats,
-    RecentFilingsStats, RefinancingTier, RetailChatterStats, STORY_CLUSTER_CONTAINMENT_THRESHOLD,
-    STORY_CLUSTER_JACCARD_THRESHOLD, STORY_CLUSTER_MIN_TOKENS, STORY_CLUSTER_WINDOW_SECS,
-    SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus, SuppressedMetric,
-    TriageBucket, ValuationStats, WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter,
-    classify_contrarian_regime, compute_analyst_rating_stats, compute_capital,
-    compute_earnings_stats, compute_eps_revision_stats, compute_expectations,
-    compute_finra_short_stats, compute_forensics, compute_insider_stats,
-    compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
-    compute_retail_chatter_stats, compute_sec_fundamentals_stats,
+    AcuteSecEventSummary, AnalystRatingStats, CapitalInput, CapitalStats, CompactTable,
+    ContrarianRegimeAssessment, DataReadiness, EarningsStats, EmpiricalFlagInputs,
+    EpsRevisionStats, ExpectationsStats, FinraShortStats, ForensicsInput, ForensicsStats,
+    InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats, MetricStatus, MetricValue,
+    NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats, RefinancingTier,
+    RetailChatterStats, STORY_CLUSTER_CONTAINMENT_THRESHOLD, STORY_CLUSTER_JACCARD_THRESHOLD,
+    STORY_CLUSTER_MIN_TOKENS, STORY_CLUSTER_WINDOW_SECS, SecFundamentalsStats, SnapshotDiff,
+    SnapshotDiffReport, SnapshotDiffStatus, SuppressedMetric, TriageBucket, ValuationStats,
+    WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter, classify_contrarian_regime,
+    compute_analyst_rating_stats, compute_capital, compute_earnings_stats,
+    compute_eps_revision_stats, compute_expectations, compute_finra_short_stats, compute_forensics,
+    compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
+    compute_quote_stats, compute_retail_chatter_stats, compute_sec_fundamentals_stats,
     compute_valuation_stats_for_issuer, compute_wiki_stats, detect_financial_co_movement,
     diff_snapshots, evaluate_empirical_flags, extract_publisher_name, fcf_cagr_5y, fcf_provenance,
-    is_retailer_leases, round2, ttm_fcf_usd,
+    is_retailer_leases, round1, round2, ttm_fcf_usd, ttm_xbrl_sum,
 };
 
 use super::markets::build_cached_link_stats_from_snaps;
@@ -46,23 +47,16 @@ use super::{
     AttentionDimension, CvcService, DegradedSource, DimensionCaveat, DimensionDegradation,
     DossierCompleteness, EquityDivergenceContext, FilingTextDiffSummary, ForensicSummary,
     FundamentalContext, MarketContext, NarrativeDimension, SnapshotMetrics, TICKER_DOSSIER_SCHEMA,
-    TickerDossier, TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistScanRow,
-    normalize_symbol,
+    TickerCacheFreshness, TickerDossier, TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY,
+    UntrustedTextBlock, WatchlistCacheFreshness, WatchlistScanRow, normalize_symbol,
 };
 
-fn edgar_index_url(cik: Option<&str>, accession_no: &str) -> Option<String> {
-    let cik_digits = cik
-        .map(str::trim)
-        .filter(|c| !c.is_empty())?
-        .trim_start_matches('0');
-    let acc = accession_no.trim();
-    if cik_digits.is_empty() || acc.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "https://www.sec.gov/Archives/edgar/data/{cik_digits}/{}/{acc}-index.htm",
-        acc.replace('-', "")
-    ))
+struct CachedTickerBundle {
+    state: ComputedTickerState,
+    q_rows: Vec<SecXbrlQuarterRecord>,
+    raw_headlines: Vec<TextEvidenceRecord>,
+    diff_rows: Vec<FilingTextDiffRecord>,
+    txs: Vec<InsiderTxRecord>,
 }
 
 struct FundamentalContextInputs<'a> {
@@ -759,7 +753,12 @@ impl CvcService {
         );
         let filing_text_diffs: Vec<FilingTextDiffSummary> = diff_rows
             .into_iter()
-            .map(FilingTextDiffSummary::from)
+            .map(|row| {
+                let mut summary = FilingTextDiffSummary::from(row);
+                summary.edgar_url =
+                    edgar_filing_index_url(ticker.cik.as_deref(), &summary.accession_no);
+                summary
+            })
             .collect();
         let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
             valuation: Some(&valuation),
@@ -1026,12 +1025,7 @@ impl CvcService {
         include_dossier_extras: bool,
         errors: &mut Vec<SourceErrorRecord>,
         shared: Option<&SharedTickerState>,
-    ) -> Result<(
-        ComputedTickerState,
-        Vec<SecXbrlQuarterRecord>,
-        Vec<TextEvidenceRecord>,
-        Vec<FilingTextDiffRecord>,
-    )> {
+    ) -> Result<CachedTickerBundle> {
         let now = Utc::now();
         let now_ts = now.timestamp();
         let today = now.date_naive();
@@ -1100,7 +1094,12 @@ impl CvcService {
         let q_rows = inputs.q_rows.clone();
         let raw_headlines = std::mem::take(&mut inputs.raw_headlines);
         let diff_rows = std::mem::take(&mut inputs.diff_rows);
-        let st = assemble_ticker_state(
+        let txs = if include_dossier_extras {
+            inputs.txs.clone()
+        } else {
+            Vec::new()
+        };
+        let state = assemble_ticker_state(
             ticker,
             inputs,
             shared_ref,
@@ -1108,7 +1107,13 @@ impl CvcService {
             now_ts,
             &today_str,
         );
-        Ok((st, q_rows, raw_headlines, diff_rows))
+        Ok(CachedTickerBundle {
+            state,
+            q_rows,
+            raw_headlines,
+            diff_rows,
+            txs,
+        })
     }
 
     async fn capture_ticker_snapshot(
@@ -1160,10 +1165,10 @@ impl CvcService {
         shared: Option<&SharedTickerState>,
     ) -> Result<()> {
         let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let (state, _, _, _) = self
+        let bundle = self
             .compute_cached_ticker_state(ticker, refresh_links, false, false, errors, shared)
             .await?;
-        self.capture_ticker_snapshot(ticker, &state, &as_of_utc)
+        self.capture_ticker_snapshot(ticker, &bundle.state, &as_of_utc)
             .await?;
         Ok(())
     }
@@ -1186,7 +1191,7 @@ impl CvcService {
         mut errors: Vec<SourceErrorRecord>,
     ) -> Result<TickerDossier> {
         let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let (st, q_rows, raw_headlines_all, diff_rows) = self
+        let bundle = self
             .compute_cached_ticker_state(
                 ticker,
                 refresh_links,
@@ -1197,9 +1202,36 @@ impl CvcService {
             )
             .await?;
         let changes_since_last_scan = self
-            .capture_ticker_snapshot(ticker, &st, &as_of_utc)
+            .capture_ticker_snapshot(ticker, &bundle.state, &as_of_utc)
             .await?;
+        self.assemble_dossier_from_state(
+            ticker,
+            as_of_utc,
+            bundle.state,
+            bundle.q_rows,
+            bundle.raw_headlines,
+            bundle.diff_rows,
+            changes_since_last_scan,
+            errors,
+        )
+        .await
+    }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared dossier assembly between live build and offline cache read"
+    )]
+    async fn assemble_dossier_from_state(
+        &self,
+        ticker: &TickerRecord,
+        as_of_utc: String,
+        st: ComputedTickerState,
+        q_rows: Vec<SecXbrlQuarterRecord>,
+        raw_headlines_all: Vec<TextEvidenceRecord>,
+        diff_rows: Vec<FilingTextDiffRecord>,
+        changes_since_last_scan: Option<SnapshotDiff>,
+        errors: Vec<SourceErrorRecord>,
+    ) -> Result<TickerDossier> {
         // Dimension 2 (metadata) + Untrusted Text block (placed last)
         let raw_headlines: Vec<TextEvidenceRecord> = raw_headlines_all
             .into_iter()
@@ -1244,7 +1276,8 @@ impl CvcService {
             .into_iter()
             .map(|row| {
                 let mut summary = FilingTextDiffSummary::from(row);
-                summary.edgar_url = edgar_index_url(ticker.cik.as_deref(), &summary.accession_no);
+                summary.edgar_url =
+                    edgar_filing_index_url(ticker.cik.as_deref(), &summary.accession_no);
                 summary
             })
             .collect();
@@ -1330,6 +1363,470 @@ impl CvcService {
             untrusted_text,
         })
     }
+
+    /// Read-only freshness inspection for a single ticker's local SQLite cache.
+    pub async fn ticker_cache_freshness(&self, raw_symbol: &str) -> Result<TickerCacheFreshness> {
+        let symbol = normalize_symbol(raw_symbol)?;
+        let now_ts = Utc::now().timestamp();
+        let max_mkt = self.config.max_market_cache_age_hours;
+        let max_sec = self.config.max_sec_cache_age_hours;
+        let sym_q = symbol.clone();
+        let (exists, market_ts, sec_ts, last_synced_accession) = self
+            .db
+            .with_conn(move |conn| {
+                let exists = get_ticker_conn(conn, &sym_q)?.is_some();
+                if !exists {
+                    return Ok((false, None, None, None));
+                }
+                let (m_ts, s_ts, acc) = ticker_cache_timestamps_conn(conn, &sym_q)?;
+                Ok((true, m_ts, s_ts, acc))
+            })
+            .await?;
+
+        if !exists {
+            return Ok(TickerCacheFreshness {
+                exists: false,
+                market_age_hours: None,
+                sec_age_hours: None,
+                cache_age_hours: None,
+                last_synced_accession: None,
+                is_stale: true,
+            });
+        }
+
+        let (market_age_hours, sec_age_hours, cache_age_hours, is_stale) =
+            evaluate_ticker_freshness(market_ts, sec_ts, now_ts, max_mkt, max_sec);
+
+        Ok(TickerCacheFreshness {
+            exists: true,
+            market_age_hours,
+            sec_age_hours,
+            cache_age_hours,
+            last_synced_accession,
+            is_stale,
+        })
+    }
+
+    /// Read-only freshness inspection across all tracked watchlist tickers.
+    pub async fn watchlist_cache_freshness(&self) -> Result<WatchlistCacheFreshness> {
+        let now_ts = Utc::now().timestamp();
+        let max_mkt = self.config.max_market_cache_age_hours;
+        let max_sec = self.config.max_sec_cache_age_hours;
+        let per_ticker = self
+            .db
+            .with_conn(|conn| watchlist_cache_timestamps_conn(conn))
+            .await?;
+
+        let tracked_count = per_ticker.len();
+        if tracked_count == 0 {
+            return Ok(WatchlistCacheFreshness {
+                tracked_count: 0,
+                freshest_age_hours: None,
+                stalest_age_hours: None,
+                is_stale: true,
+            });
+        }
+
+        let mut freshest_age_hours: Option<f64> = None;
+        let mut stalest_age_hours: Option<f64> = None;
+        let mut any_stale = false;
+        for (m_ts, s_ts) in per_ticker {
+            let (_, _, eff_age, ticker_stale) =
+                evaluate_ticker_freshness(m_ts, s_ts, now_ts, max_mkt, max_sec);
+            any_stale |= ticker_stale;
+            if let Some(age) = eff_age {
+                freshest_age_hours = Some(freshest_age_hours.map_or(age, |prev| prev.min(age)));
+                stalest_age_hours = Some(stalest_age_hours.map_or(age, |prev| prev.max(age)));
+            }
+        }
+
+        Ok(WatchlistCacheFreshness {
+            tracked_count,
+            freshest_age_hours,
+            stalest_age_hours,
+            is_stale: any_stale,
+        })
+    }
+
+    /// Strictly offline, read-only dossier assembly from SQLite (zero network or DB writes).
+    pub async fn read_cached_ticker_dossier(
+        &self,
+        raw_symbol: &str,
+    ) -> Result<Option<(TickerDossier, Vec<InsiderTxRecord>, Option<f64>)>> {
+        let symbol = normalize_symbol(raw_symbol)?;
+        let now = Utc::now();
+        let as_of_utc = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let sym_q = symbol.clone();
+        let loaded = self
+            .db
+            .with_conn(move |conn| {
+                let Some(ticker) = get_ticker_conn(conn, &sym_q)? else {
+                    return Ok(None);
+                };
+                let curr_snap = get_latest_snapshot_conn(conn, &ticker.symbol)?;
+                let prev_snap = match curr_snap.as_ref() {
+                    Some(curr) => {
+                        get_previous_snapshot_conn(conn, &ticker.symbol, &curr.snapshot_date)?
+                    }
+                    None => None,
+                };
+                Ok(Some((ticker, curr_snap, prev_snap)))
+            })
+            .await?;
+
+        let Some((ticker, curr_snap, prev_snap)) = loaded else {
+            return Ok(None);
+        };
+
+        let changes_since_last_scan = match (curr_snap, prev_snap) {
+            (Some(curr_rec), Some(prev_rec)) => {
+                let curr = TickerSnapshot::from_record(curr_rec)?;
+                let prev = TickerSnapshot::from_record(prev_rec)?;
+                Some(diff_snapshots(&prev, &curr))
+            }
+            _ => None,
+        };
+
+        let mut errors = Vec::new();
+        let bundle = self
+            .compute_cached_ticker_state(&ticker, false, false, true, &mut errors, None)
+            .await?;
+
+        let ttm_ebit_usd = ttm_xbrl_sum(&bundle.q_rows, |r| r.operating_income_usd).map(|(v, _)| v);
+        let dossier = self
+            .assemble_dossier_from_state(
+                &ticker,
+                as_of_utc,
+                bundle.state,
+                bundle.q_rows,
+                bundle.raw_headlines,
+                bundle.diff_rows,
+                changes_since_last_scan,
+                errors,
+            )
+            .await?;
+        Ok(Some((dossier, bundle.txs, ttm_ebit_usd)))
+    }
+
+    /// Strictly offline, read-only SEC filing diff & 90d acute event reader with optional filter.
+    pub async fn read_cached_filing_diffs(
+        &self,
+        raw_symbol: &str,
+        section: Option<&str>,
+        limit: usize,
+    ) -> Result<
+        Option<(
+            TickerRecord,
+            Vec<FilingTextDiffSummary>,
+            Vec<AcuteSecEventSummary>,
+            usize,
+        )>,
+    > {
+        let symbol = normalize_symbol(raw_symbol)?;
+        let acute_since = (Utc::now().date_naive() - Duration::days(90))
+            .format("%Y-%m-%d")
+            .to_string();
+        let sym_q = symbol.clone();
+        let loaded = self
+            .db
+            .with_conn(move |conn| {
+                let Some(ticker) = get_ticker_conn(conn, &sym_q)? else {
+                    return Ok(None);
+                };
+                let diff_rows = list_filing_text_diffs_conn(conn, &ticker.symbol, 64)?;
+                let acute_events =
+                    list_sec_acute_events_conn(conn, &ticker.symbol, &acute_since, 100)?;
+                Ok(Some((ticker, diff_rows, acute_events)))
+            })
+            .await?;
+
+        let Some((ticker, diff_rows, acute_events)) = loaded else {
+            return Ok(None);
+        };
+
+        let filter_norm = section
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut diffs: Vec<FilingTextDiffSummary> = diff_rows
+            .into_iter()
+            .map(|row| {
+                let mut summary = FilingTextDiffSummary::from(row);
+                summary.edgar_url =
+                    edgar_filing_index_url(ticker.cik.as_deref(), &summary.accession_no);
+                summary
+            })
+            .filter(|d| {
+                let Some(ref f) = filter_norm else {
+                    return true;
+                };
+                d.item_code.eq_ignore_ascii_case(f)
+                    || d.form.eq_ignore_ascii_case(f)
+                    || d.item_code.to_ascii_lowercase().contains(f)
+            })
+            .collect();
+
+        let total_matching = diffs.len();
+        diffs.truncate(limit.clamp(1, 20));
+
+        let mut acute_summaries: Vec<AcuteSecEventSummary> = acute_events
+            .into_iter()
+            .map(|e| AcuteSecEventSummary {
+                event_kind: e.event_kind,
+                form: e.form,
+                item_code: e.item_code,
+                filing_date: e.filing_date,
+                accession_no: e.accession_no.clone(),
+                edgar_url: edgar_filing_index_url(ticker.cik.as_deref(), &e.accession_no),
+                is_distress_shock: e.event_kind.is_distress_shock(),
+                label: e.event_kind.human_label().to_string(),
+            })
+            .collect();
+        acute_summaries.sort_by(|a, b| {
+            b.filing_date
+                .cmp(&a.filing_date)
+                .then_with(|| b.is_distress_shock.cmp(&a.is_distress_shock))
+                .then_with(|| a.accession_no.cmp(&b.accession_no))
+        });
+
+        Ok(Some((ticker, diffs, acute_summaries, total_matching)))
+    }
+}
+
+fn age_hours_from_ts(now_ts: i64, ts: i64) -> f64 {
+    let secs = (now_ts - ts).max(0) as f64;
+    round1(secs / 3600.0)
+}
+
+fn evaluate_ticker_freshness(
+    market_ts: Option<i64>,
+    sec_ts: Option<i64>,
+    now_ts: i64,
+    max_mkt: f64,
+    max_sec: f64,
+) -> (Option<f64>, Option<f64>, Option<f64>, bool) {
+    let market_age = market_ts.map(|ts| age_hours_from_ts(now_ts, ts));
+    let sec_age = sec_ts.map(|ts| age_hours_from_ts(now_ts, ts));
+    let market_stale = market_age.is_some_and(|h| h > max_mkt);
+    let sec_stale = sec_age.is_some_and(|h| h > max_sec);
+    let is_stale = (market_age.is_none() && sec_age.is_none()) || market_stale || sec_stale;
+    let effective_age = if is_stale {
+        [
+            market_stale.then_some(market_age).flatten(),
+            sec_stale.then_some(sec_age).flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .max_by(f64::total_cmp)
+    } else {
+        [market_age, sec_age]
+            .into_iter()
+            .flatten()
+            .min_by(f64::total_cmp)
+    };
+    (market_age, sec_age, effective_age, is_stale)
+}
+
+fn watchlist_cache_timestamps_conn(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<(Option<i64>, Option<i64>)>> {
+    let tickers = list_tickers_conn(conn)?
+        .into_iter()
+        .filter(|t| !t.symbol.starts_with("__"))
+        .collect::<Vec<_>>();
+    if tickers.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut market_map: HashMap<String, i64> = HashMap::new();
+    let record_max_i64 = |sql: &str, target: &mut HashMap<String, i64>| -> rusqlite::Result<()> {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (sym, ts) = row?;
+            target
+                .entry(sym)
+                .and_modify(|prev| *prev = (*prev).max(ts))
+                .or_insert(ts);
+        }
+        Ok(())
+    };
+
+    for sql in [
+        "SELECT symbol, MAX(updated_at) FROM daily_metrics GROUP BY symbol",
+        "SELECT symbol, MAX(updated_at) FROM market_quotes GROUP BY symbol",
+        "SELECT symbol, MAX(updated_at) FROM company_valuation_cache GROUP BY symbol",
+        "SELECT symbol, MAX(updated_at) FROM analyst_recommendations GROUP BY symbol",
+        "SELECT symbol, MAX(updated_at) FROM earnings_records GROUP BY symbol",
+        "SELECT symbol, MAX(updated_at) FROM retail_chatter_daily GROUP BY symbol",
+        "SELECT l.symbol, MAX(ps.captured_at) FROM prediction_snapshots ps \
+         JOIN ticker_event_links l ON ps.link_id = l.id \
+         WHERE l.active = 1 GROUP BY l.symbol",
+    ] {
+        record_max_i64(sql, &mut market_map)?;
+    }
+
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT symbol, MAX(captured_at) FROM ticker_snapshots GROUP BY symbol",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (sym, captured_opt) = row?;
+            if let Some(ts) = captured_opt
+                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.timestamp())
+            {
+                market_map
+                    .entry(sym)
+                    .and_modify(|prev| *prev = (*prev).max(ts))
+                    .or_insert(ts);
+            }
+        }
+    }
+
+    let mut sec_map: HashMap<String, i64> = HashMap::new();
+    for sql in [
+        "SELECT symbol, MAX(updated_at) FROM sec_xbrl_quarters GROUP BY symbol",
+        "SELECT symbol, MAX(updated_at) FROM insider_sync_meta GROUP BY symbol",
+        "SELECT symbol, MAX(updated_at) FROM edgar_filing_text_diffs GROUP BY symbol",
+        "SELECT symbol, MAX(updated_at) FROM sec_acute_events GROUP BY symbol",
+    ] {
+        record_max_i64(sql, &mut sec_map)?;
+    }
+
+    Ok(tickers
+        .into_iter()
+        .map(|t| {
+            (
+                market_map.get(&t.symbol).copied(),
+                sec_map.get(&t.symbol).copied(),
+            )
+        })
+        .collect())
+}
+
+fn ticker_cache_timestamps_conn(
+    conn: &rusqlite::Connection,
+    sym: &str,
+) -> rusqlite::Result<(Option<i64>, Option<i64>, Option<String>)> {
+    use rusqlite::{OptionalExtension, params};
+
+    let max_i64 = |sql: &str| -> rusqlite::Result<Option<i64>> {
+        conn.prepare_cached(sql)?
+            .query_row(params![sym], |r| r.get::<_, Option<i64>>(0))
+    };
+
+    let snap_ts: Option<i64> = conn
+        .prepare_cached(
+            "SELECT captured_at FROM ticker_snapshots WHERE symbol = ?1 ORDER BY snapshot_date DESC LIMIT 1",
+        )?
+        .query_row(params![sym], |r| r.get::<_, String>(0))
+        .optional()?
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|dt| dt.timestamp());
+
+    let market_ts = [
+        max_i64("SELECT MAX(updated_at) FROM daily_metrics WHERE symbol = ?1")?,
+        max_i64("SELECT MAX(updated_at) FROM market_quotes WHERE symbol = ?1")?,
+        max_i64("SELECT MAX(updated_at) FROM company_valuation_cache WHERE symbol = ?1")?,
+        max_i64("SELECT MAX(updated_at) FROM analyst_recommendations WHERE symbol = ?1")?,
+        max_i64("SELECT MAX(updated_at) FROM earnings_records WHERE symbol = ?1")?,
+        max_i64("SELECT MAX(updated_at) FROM retail_chatter_daily WHERE symbol = ?1")?,
+        max_i64(
+            "SELECT MAX(ps.captured_at) FROM prediction_snapshots ps \
+             JOIN ticker_event_links l ON ps.link_id = l.id \
+             WHERE l.symbol = ?1 AND l.active = 1",
+        )?,
+        snap_ts,
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+
+    let sec_ts = [
+        max_i64("SELECT MAX(updated_at) FROM sec_xbrl_quarters WHERE symbol = ?1")?,
+        max_i64("SELECT MAX(updated_at) FROM insider_sync_meta WHERE symbol = ?1")?,
+        max_i64("SELECT MAX(updated_at) FROM edgar_filing_text_diffs WHERE symbol = ?1")?,
+        max_i64("SELECT MAX(updated_at) FROM sec_acute_events WHERE symbol = ?1")?,
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+
+    let acc_candidates = [
+        conn.prepare_cached(
+            "SELECT accession_no, COALESCE(filed_date, period_end), updated_at \
+             FROM sec_xbrl_quarters \
+             WHERE symbol = ?1 AND accession_no IS NOT NULL AND accession_no != '' \
+             ORDER BY COALESCE(filed_date, period_end) DESC, updated_at DESC LIMIT 1",
+        )?
+        .query_row(params![sym], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .optional()?,
+        conn.prepare_cached(
+            "SELECT accession_no, filing_date, updated_at \
+             FROM edgar_filing_text_diffs \
+             WHERE symbol = ?1 AND accession_no != '' \
+             ORDER BY filing_date DESC, updated_at DESC LIMIT 1",
+        )?
+        .query_row(params![sym], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .optional()?,
+        conn.prepare_cached(
+            "SELECT accession_no, filing_date, updated_at \
+             FROM sec_acute_events \
+             WHERE symbol = ?1 AND accession_no != '' \
+             ORDER BY filing_date DESC, updated_at DESC LIMIT 1",
+        )?
+        .query_row(params![sym], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .optional()?,
+        conn.prepare_cached(
+            "SELECT accession_no, filing_date, 0 \
+             FROM insider_transactions \
+             WHERE symbol = ?1 AND accession_no != '' \
+             ORDER BY filing_date DESC, accession_no DESC LIMIT 1",
+        )?
+        .query_row(params![sym], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .optional()?,
+    ];
+
+    let last_synced_accession = acc_candidates
+        .into_iter()
+        .flatten()
+        .max_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        })
+        .map(|(acc, _, _)| acc);
+
+    Ok((market_ts, sec_ts, last_synced_accession))
 }
 
 fn latest_refinancing_rates_conn(
@@ -1611,6 +2108,10 @@ fn assemble_ticker_state(
     let mut insiders =
         compute_insider_stats(&inputs.txs, ticker.cik.is_some(), short_volume.sample_days);
     apply_insider_sync_meta(&mut insiders, inputs.meta.as_ref());
+    insiders.latest_edgar_url = insiders
+        .latest_accession_no
+        .as_deref()
+        .and_then(|acc| edgar_filing_index_url(ticker.cik.as_deref(), acc));
 
     let prediction_markets = compute_prediction_markets_stats(&linked_market_rows);
     let quote = compute_quote_stats(inputs.quote_rec.as_ref());
