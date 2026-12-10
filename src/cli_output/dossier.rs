@@ -1,6 +1,16 @@
 use super::*;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) -> String {
+    render_dossier_with_freshness(d, show_urls, None, theme)
+}
+
+pub(crate) fn render_dossier_with_freshness(
+    d: &TickerDossier,
+    show_urls: bool,
+    freshness: Option<&crate::service::TickerCacheFreshness>,
+    theme: &Theme,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -30,6 +40,14 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         &d.data_completeness.cap_reasons,
         theme,
     );
+    if let Some(f) = freshness.filter(|f| f.exists && f.is_stale && f.cache_age_hours.is_some()) {
+        let age = f.cache_age_hours.unwrap_or(0.0);
+        let msg = format!(
+            "Cache status: STALE (cached data {age:.1}h old exceeds TTL) — run cvc analyze {} --refresh.",
+            d.symbol
+        );
+        append_wrapped_text(&mut out, "", "  ", &msg, theme, Tone::Warning);
+    }
     let _ = writeln!(out, "{}", theme.divider(78));
 
     let _ = writeln!(

@@ -309,6 +309,26 @@ Runs `cvc` as a Model Context Protocol (MCP) server over `stdio` for AI assistan
 cvc mcp
 ```
 
+### Environment Variables
+
+All configuration variables can be set in your shell environment or in `~/.crowd-vs-cash/.env` (or `$CVC_DATA_DIR/.env`):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SEC_USER_AGENT` | Built-in fallback | Contact header required by SEC EDGAR (`Name/Ver (you@domain)`) |
+| `WIKI_USER_AGENT` | Built-in fallback | Contact header recommended for Wikipedia Wikimedia API requests |
+| `FINNHUB_API_KEY` | Unset | Optional Finnhub API key for quotes, multiples, ratings, and earnings |
+| `FRED_API_KEY` | Unset | Optional FRED API key for real-economy macro series in `cvc macro` |
+| `CVC_DATA_DIR` | `~/.crowd-vs-cash` | Directory holding `.env` and default `data.db` |
+| `CVC_DB_PATH` | `$CVC_DATA_DIR/data.db` | Override path to the local SQLite WAL database |
+| `CVC_MAX_CACHE_AGE_HOURS` | `24` | Market/macro cache freshness TTL in hours (`0` forces immediate stale status; invalid/negative values warn and fall back to default) |
+| `CVC_MAX_SEC_CACHE_AGE_HOURS` | `168` | SEC EDGAR cache freshness TTL in hours (`0` forces immediate stale status; invalid/negative values warn and fall back to default) |
+| `CVC_LOG` | `warn` | `tracing` log filter for stderr diagnostics (e.g., `debug`) |
+| `CVC_NO_BANNER` | Unset | Set to `1` to suppress the boot banner on interactive `cvc` / `cvc --help` |
+| `NO_COLOR` | Unset | Set to `1` (or any non-empty value) to disable ANSI colors everywhere |
+| `CLICOLOR` / `CLICOLOR_FORCE` | Unset | Standard color toggles (`NO_COLOR` always takes precedence) |
+| `COLUMNS` | `116` | Override terminal layout width (clamped to `40..=116`) |
+
 ---
 
 <details>

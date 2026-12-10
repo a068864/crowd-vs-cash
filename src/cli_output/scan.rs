@@ -11,7 +11,17 @@ const SCAN_COLS: &[Col] = &[
     Col::right("P/E", 12),
 ];
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Theme) -> String {
+    render_scan_with_freshness(rows, sort_by, None, theme)
+}
+
+pub(crate) fn render_scan_with_freshness(
+    rows: &[WatchlistScanRow],
+    sort_by: &str,
+    freshness: Option<&crate::service::WatchlistCacheFreshness>,
+    theme: &Theme,
+) -> String {
     let mut out = String::new();
     if rows.is_empty() {
         let _ = writeln!(
@@ -37,12 +47,23 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
     };
     let _ = writeln!(
         out,
-        "{}\n",
+        "{}",
         theme.muted(&format!(
             "{} · Sorted by {sort_label} · Cached data only",
             plural(rows.len(), "company", "companies")
         ))
     );
+    if let Some(f) = freshness.filter(|f| f.tracked_count > 0 && f.is_stale) {
+        let msg = match f.stalest_age_hours {
+            Some(age) => format!(
+                "Cache status: STALE — cached watchlist data exceeds TTL (oldest {age:.1}h); run cvc sync to refresh."
+            ),
+            None => "Cache status: STALE — cached watchlist data exceeds TTL; run cvc sync to refresh."
+                .to_string(),
+        };
+        append_wrapped_text(&mut out, "", "", &msg, theme, Tone::Warning);
+    }
+    out.push('\n');
     append_table_header(&mut out, "", SCAN_COLS, 2, 113, theme);
 
     for (idx, r) in rows.iter().enumerate() {

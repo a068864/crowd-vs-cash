@@ -501,7 +501,13 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
             if json {
                 write_stdout_line(&serde_json::to_string_pretty(&d)?)?;
             } else {
-                write_stdout(&output::render_dossier(&d, url_output.show_urls(), &theme))?;
+                let freshness = service.ticker_cache_freshness(&symbol).await.ok();
+                write_stdout(&output::render_dossier_with_freshness(
+                    &d,
+                    url_output.show_urls(),
+                    freshness.as_ref(),
+                    &theme,
+                ))?;
             }
             Ok(())
         }
@@ -536,7 +542,13 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                         .unwrap_or_default();
                     write_stdout(&output::render_watchlist_diff(reports, &theme, &titles))?;
                 }
-                write_stdout(&output::render_scan(&rows, &sort_by, &theme))?;
+                let freshness = service.watchlist_cache_freshness().await.ok();
+                write_stdout(&output::render_scan_with_freshness(
+                    &rows,
+                    &sort_by,
+                    freshness.as_ref(),
+                    &theme,
+                ))?;
             }
             Ok(())
         }
@@ -769,7 +781,15 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
             if json {
                 write_stdout_line(&serde_json::to_string_pretty(&r)?)?;
             } else {
-                write_stdout(&output::render_status(&r, &service.config.db_path, &theme))?;
+                let freshness = service.watchlist_cache_freshness().await.ok();
+                write_stdout(&output::render_status_with_freshness(
+                    &r,
+                    &service.config.db_path,
+                    freshness.as_ref(),
+                    service.config.max_market_cache_age_hours,
+                    service.config.max_sec_cache_age_hours,
+                    &theme,
+                ))?;
             }
             Ok(())
         }

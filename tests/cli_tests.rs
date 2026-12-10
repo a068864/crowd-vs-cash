@@ -1,9 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TestDir(PathBuf);
@@ -79,6 +85,60 @@ fn init_db(dir: &TestDir) {
         .unwrap()
         .block_on(crowd_vs_cash::db::Db::open(&dir.db_path()))
         .unwrap();
+}
+
+struct RejectProxy {
+    addr: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RejectProxy {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn apply(&self, cmd: &mut Command) {
+        cmd.env("HTTP_PROXY", &self.addr)
+            .env("HTTPS_PROXY", &self.addr)
+            .env("ALL_PROXY", &self.addr)
+            .env("NO_PROXY", "");
+    }
+}
+
+impl Drop for RejectProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[test]
@@ -328,4 +388,96 @@ fn broken_pipe_after_10_bytes_on_large_output_exits_zero_without_panic() {
     assert_eq!(status.code(), Some(0), "stderr:\n{stderr}");
     assert!(!stderr.contains("panicked at"), "stderr:\n{stderr}");
     assert!(!stderr.contains("fatal:"), "stderr:\n{stderr}");
+}
+
+#[test]
+fn invalid_cache_age_env_emits_warning_on_stderr() {
+    let dir = TestDir::new("invalid-ttl-env");
+    init_db(&dir);
+
+    let output = cvc(&dir)
+        .env("CVC_MAX_CACHE_AGE_HOURS", "abc")
+        .env("CVC_MAX_SEC_CACHE_AGE_HOURS", "-5")
+        .args(["status"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("CVC_MAX_CACHE_AGE_HOURS") && stderr.contains("abc"),
+        "missing warning for CVC_MAX_CACHE_AGE_HOURS in stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("CVC_MAX_SEC_CACHE_AGE_HOURS") && stderr.contains("-5"),
+        "missing warning for CVC_MAX_SEC_CACHE_AGE_HOURS in stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn zero_cache_age_ttl_renders_stale_indicators_across_status_scan_and_analyze() {
+    let dir = TestDir::new("zero-ttl-stale");
+    init_db(&dir);
+    let proxy = RejectProxy::start();
+
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    conn.execute(
+        "INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at) VALUES ('AAPL', 'Apple', '0000320193', 'Apple_Inc.', ?1)",
+        [now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO market_quotes (symbol, source, price, updated_at) VALUES ('AAPL', 'finnhub', 200.0, ?1)",
+        [now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO daily_metrics (symbol, trade_date, wiki_views, finra_short_vol, finra_total_vol, finra_short_ratio, updated_at)
+         VALUES ('AAPL', ?1, 10000, 500.0, 1000.0, 0.5, ?2)",
+        rusqlite::params![today, now_ts],
+    )
+    .unwrap();
+    drop(conn);
+
+    let status_out = cvc(&dir)
+        .env("CVC_MAX_CACHE_AGE_HOURS", "0")
+        .args(["status"])
+        .output()
+        .unwrap();
+    assert_eq!(status_out.status.code(), Some(0));
+    let status_stdout = String::from_utf8_lossy(&status_out.stdout);
+    assert!(
+        status_stdout.contains("STALE"),
+        "status missing STALE indicator:\n{status_stdout}"
+    );
+
+    let scan_out = cvc(&dir)
+        .env("CVC_MAX_CACHE_AGE_HOURS", "0")
+        .args(["scan"])
+        .output()
+        .unwrap();
+    assert_eq!(scan_out.status.code(), Some(0));
+    let scan_stdout = String::from_utf8_lossy(&scan_out.stdout);
+    assert!(
+        scan_stdout.contains("STALE"),
+        "scan missing STALE indicator:\n{scan_stdout}"
+    );
+
+    let mut analyze_cmd = cvc(&dir);
+    proxy.apply(&mut analyze_cmd);
+    let analyze_out = analyze_cmd
+        .env("CVC_MAX_CACHE_AGE_HOURS", "0")
+        .args(["analyze", "AAPL"])
+        .output()
+        .unwrap();
+    assert_eq!(analyze_out.status.code(), Some(0));
+    let analyze_stdout = String::from_utf8_lossy(&analyze_out.stdout);
+    assert!(
+        analyze_stdout.contains("STALE"),
+        "analyze missing STALE indicator:\n{analyze_stdout}"
+    );
 }

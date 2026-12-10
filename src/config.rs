@@ -81,8 +81,8 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn load() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let data_dir = env::var("CVC_DATA_DIR")
-            .map_or_else(|_| home.join(DEFAULT_DATA_DIR_NAME), PathBuf::from);
+        let data_dir = non_empty_env("CVC_DATA_DIR")
+            .map_or_else(|| home.join(DEFAULT_DATA_DIR_NAME), PathBuf::from);
 
         // Load trusted ~/.crowd-vs-cash/.env only (do not load untrusted CWD .env)
         let global_env = data_dir.join(".env");
@@ -92,8 +92,8 @@ impl AppConfig {
             tracing::warn!(path = %global_env.display(), error = %e, "failed loading global .env");
         }
 
-        let db_path = env::var("CVC_DB_PATH")
-            .map_or_else(|_| data_dir.join(DEFAULT_DB_FILENAME), PathBuf::from);
+        let db_path = non_empty_env("CVC_DB_PATH")
+            .map_or_else(|| data_dir.join(DEFAULT_DB_FILENAME), PathBuf::from);
 
         let sec_env = non_empty_env("SEC_USER_AGENT");
         let wiki_env = non_empty_env("WIKI_USER_AGENT");
@@ -113,10 +113,16 @@ impl AppConfig {
             has_custom_wiki_ua,
             finnhub_api_key: non_empty_env("FINNHUB_API_KEY"),
             fred_api_key: non_empty_env("FRED_API_KEY"),
-            max_market_cache_age_hours: non_empty_env_f64("CVC_MAX_CACHE_AGE_HOURS")
-                .unwrap_or(DEFAULT_MAX_MARKET_CACHE_AGE_HOURS),
-            max_sec_cache_age_hours: non_empty_env_f64("CVC_MAX_SEC_CACHE_AGE_HOURS")
-                .unwrap_or(DEFAULT_MAX_SEC_CACHE_AGE_HOURS),
+            max_market_cache_age_hours: non_empty_env_f64(
+                "CVC_MAX_CACHE_AGE_HOURS",
+                DEFAULT_MAX_MARKET_CACHE_AGE_HOURS,
+            )
+            .unwrap_or(DEFAULT_MAX_MARKET_CACHE_AGE_HOURS),
+            max_sec_cache_age_hours: non_empty_env_f64(
+                "CVC_MAX_SEC_CACHE_AGE_HOURS",
+                DEFAULT_MAX_SEC_CACHE_AGE_HOURS,
+            )
+            .unwrap_or(DEFAULT_MAX_SEC_CACHE_AGE_HOURS),
             url_rewrites: Vec::new(),
             crowd_timeout_ms: None,
             core_timeout_ms: None,
@@ -159,10 +165,32 @@ fn non_empty_env(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn non_empty_env_f64(key: &str) -> Option<f64> {
-    non_empty_env(key)
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
+fn parse_non_negative_env_f64(
+    key: &str,
+    raw: Option<&str>,
+    default_hours: f64,
+) -> (Option<f64>, Option<String>) {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => (Some(v), None),
+        _ => (
+            None,
+            Some(format!(
+                "ignoring invalid {key}={trimmed:?} (expected finite number >= 0, using default {default_hours}h)"
+            )),
+        ),
+    }
+}
+
+fn non_empty_env_f64(key: &str, default_hours: f64) -> Option<f64> {
+    let raw = env::var(key).ok();
+    let (value, warning) = parse_non_negative_env_f64(key, raw.as_deref(), default_hours);
+    if let Some(msg) = warning {
+        tracing::warn!(env_var = key, "{msg}");
+    }
+    value
 }
 
 fn is_real_custom_user_agent(ua: &str) -> bool {
@@ -176,7 +204,7 @@ fn is_real_custom_user_agent(ua: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, is_real_custom_user_agent};
+    use super::{AppConfig, is_real_custom_user_agent, parse_non_negative_env_f64};
 
     #[test]
     fn default_config_is_isolated_from_host_environment() {
@@ -221,5 +249,33 @@ mod tests {
             &["seeking_alpha", "google_news"]
         );
         assert!(!config.active_optional_sources().contains(&"seeking_alpha"));
+    }
+
+    #[test]
+    fn cache_age_env_parser_accepts_zero_and_warns_on_invalid_values() {
+        assert_eq!(
+            parse_non_negative_env_f64("CVC_MAX_CACHE_AGE_HOURS", None, 24.0),
+            (None, None)
+        );
+        assert_eq!(
+            parse_non_negative_env_f64("CVC_MAX_CACHE_AGE_HOURS", Some("  "), 24.0),
+            (None, None)
+        );
+        assert_eq!(
+            parse_non_negative_env_f64("CVC_MAX_CACHE_AGE_HOURS", Some("0"), 24.0),
+            (Some(0.0), None)
+        );
+        assert_eq!(
+            parse_non_negative_env_f64("CVC_MAX_CACHE_AGE_HOURS", Some("12.5"), 24.0),
+            (Some(12.5), None)
+        );
+        for bad in ["abc", "-1", "NaN", "inf"] {
+            let (val, warn) =
+                parse_non_negative_env_f64("CVC_MAX_CACHE_AGE_HOURS", Some(bad), 24.0);
+            assert!(val.is_none(), "bad input {bad:?} accepted");
+            let msg = warn.expect("expected warning");
+            assert!(msg.contains("CVC_MAX_CACHE_AGE_HOURS"));
+            assert!(msg.contains(bad));
+        }
     }
 }

@@ -78,7 +78,26 @@ pub(crate) fn render_sync(r: &SyncStatusReport, theme: &Theme) -> String {
     out
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme) -> String {
+    render_status_with_freshness(
+        r,
+        db_path,
+        None,
+        crate::config::DEFAULT_MAX_MARKET_CACHE_AGE_HOURS,
+        crate::config::DEFAULT_MAX_SEC_CACHE_AGE_HOURS,
+        theme,
+    )
+}
+
+pub(crate) fn render_status_with_freshness(
+    r: &SyncStatusReport,
+    db_path: &Path,
+    freshness: Option<&crate::service::WatchlistCacheFreshness>,
+    max_mkt_hours: f64,
+    max_sec_hours: f64,
+    theme: &Theme,
+) -> String {
     let mut out = String::new();
     let finnhub = r.active_optional_sources.contains(&"finnhub");
     let fred = r.active_optional_sources.contains(&"fred");
@@ -107,6 +126,29 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
         ),
         theme,
     );
+    let (ttl_text, ttl_tone) = match freshness {
+        Some(f) if f.tracked_count > 0 && f.is_stale => {
+            let detail = f.stalest_age_hours.map_or_else(
+                || "missing cached data".to_string(),
+                |age| format!("oldest cached data is {age:.1}h old"),
+            );
+            (
+                format!(
+                    "STALE — {detail} (market TTL {max_mkt_hours}h, SEC TTL {max_sec_hours}h); run cvc sync"
+                ),
+                Tone::Warning,
+            )
+        }
+        Some(f) if f.tracked_count > 0 => (
+            format!("Fresh (market TTL {max_mkt_hours}h, SEC TTL {max_sec_hours}h)"),
+            Tone::Positive,
+        ),
+        _ => (
+            format!("Market TTL {max_mkt_hours}h, SEC TTL {max_sec_hours}h"),
+            Tone::Muted,
+        ),
+    };
+    kv_tone(&mut out, "  ", "Cache TTL", &ttl_text, ttl_tone, theme);
     let _ = writeln!(
         out,
         "\n{} {}",

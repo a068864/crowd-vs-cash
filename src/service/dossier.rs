@@ -1663,8 +1663,8 @@ fn evaluate_ticker_freshness(
 ) -> (Option<f64>, Option<f64>, Option<f64>, bool) {
     let market_age = market_ts.map(|ts| age_hours_from_ts(now_ts, ts));
     let sec_age = sec_ts.map(|ts| age_hours_from_ts(now_ts, ts));
-    let market_stale = market_age.is_some_and(|h| h > max_mkt);
-    let sec_stale = sec_age.is_some_and(|h| h > max_sec);
+    let market_stale = market_age.is_some_and(|h| max_mkt <= 0.0 || h > max_mkt);
+    let sec_stale = sec_age.is_some_and(|h| max_sec <= 0.0 || h > max_sec);
     let is_stale = (market_age.is_none() && sec_age.is_none()) || market_stale || sec_stale;
     let effective_age = if is_stale {
         [
@@ -2897,4 +2897,21 @@ fn sort_rows_by_f64(
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => std::cmp::Ordering::Equal,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::evaluate_ticker_freshness;
+
+    #[test]
+    fn zero_ttl_marks_fresh_timestamps_stale() {
+        let now_ts = 1_800_000_000i64;
+        let (_, _, _, is_stale) =
+            evaluate_ticker_freshness(Some(now_ts), Some(now_ts), now_ts, 0.0, 168.0);
+        assert!(is_stale, "0h market TTL must mark cached entries stale");
+
+        let (_, _, _, is_sec_stale) =
+            evaluate_ticker_freshness(Some(now_ts), Some(now_ts), now_ts, 24.0, 0.0);
+        assert!(is_sec_stale, "0h SEC TTL must mark cached entries stale");
+    }
 }

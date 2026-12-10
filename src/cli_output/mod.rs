@@ -53,7 +53,7 @@ use markets::*;
 use publisher::*;
 
 pub(crate) use diff::{render_snapshot_diff_report, render_watchlist_diff};
-pub(crate) use dossier::render_dossier;
+pub(crate) use dossier::render_dossier_with_freshness;
 pub(crate) use link::{
     render_link, render_unlink, render_watch_added, render_watch_removed, render_watchlist,
 };
@@ -63,8 +63,8 @@ pub use publisher::{
     FormattedHeadline, HeadlineInput, format_headlines, format_headlines_from,
     render_watchlist_briefing_html, render_watchlist_briefing_markdown,
 };
-pub(crate) use scan::render_scan;
-pub(crate) use sync::{render_status, render_sync};
+pub(crate) use scan::render_scan_with_freshness;
+pub(crate) use sync::{render_status_with_freshness, render_sync};
 
 fn append_url_line(
     out: &mut String,

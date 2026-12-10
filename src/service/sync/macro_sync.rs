@@ -256,7 +256,7 @@ impl CvcService {
 
         let has_data = max_ts.is_some();
         let cache_age_hours = max_ts.map(|ts| round1(((now_ts - ts).max(0) as f64) / 3600.0));
-        let is_stale = !has_data || cache_age_hours.is_none_or(|h| h > max_mkt);
+        let is_stale = !has_data || max_mkt <= 0.0 || cache_age_hours.is_none_or(|h| h > max_mkt);
         Ok(MacroCacheFreshness {
             has_data,
             cache_age_hours,
