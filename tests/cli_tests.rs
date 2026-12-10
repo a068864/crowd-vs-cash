@@ -692,3 +692,122 @@ fn partial_degradation_with_usable_data_still_exits_zero() {
         String::from_utf8_lossy(&macro_out.stderr)
     );
 }
+
+#[test]
+fn mcp_eof_before_initialize_exits_zero_silently() {
+    let dir = TestDir::new("mcp-eof");
+    init_db(&dir);
+
+    let child = cvc(&dir)
+        .args(["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "expected empty stdout, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn mcp_initialize_and_tools_list_round_trip() {
+    let dir = TestDir::new("mcp-roundtrip");
+    init_db(&dir);
+
+    let mut child = cvc(&dir)
+        .args(["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let reqs = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            "not-json-garbage-line\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            "\n",
+        );
+        stdin.write_all(reqs.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let msgs: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(msgs.len(), 2, "stdout:\n{stdout}");
+    assert_eq!(msgs[0]["id"], 1);
+    assert_eq!(msgs[1]["id"], 2);
+    let tool_names: Vec<&str> = msgs[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "get_dossier",
+        "get_filing_diff",
+        "scan_watchlist",
+        "get_macro_regime",
+        "sync_ticker",
+    ] {
+        assert!(tool_names.contains(&expected), "missing {expected} in {tool_names:?}");
+    }
+}
+
+#[test]
+fn mcp_non_initialize_request_before_handshake_exits_nonzero() {
+    let dir = TestDir::new("mcp-bad-preinit");
+    init_db(&dir);
+
+    let mut child = cvc(&dir)
+        .args(["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#)
+            .unwrap();
+        stdin.write_all(b"\n").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

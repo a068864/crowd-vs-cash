@@ -1345,10 +1345,17 @@ impl ServerHandler for CvcMcpServer {
 
 pub async fn run_stdio_server(service: CvcService) -> crate::error::Result<()> {
     let server = CvcMcpServer::new(service);
-    let running = server
-        .serve(stdio())
-        .await
-        .map_err(|e| crate::error::CvcError::Mcp(e.to_string()))?;
+    let running = match server.serve(stdio()).await {
+        Ok(running) => running,
+        Err(rmcp::service::ServerInitializeError::ConnectionClosed(reason)) => {
+            tracing::debug!(
+                %reason,
+                "MCP stdin closed before initialize handshake; shutting down cleanly"
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(crate::error::CvcError::Mcp(e.to_string())),
+    };
     running
         .waiting()
         .await
