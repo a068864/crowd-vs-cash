@@ -224,6 +224,24 @@ pub(crate) fn opt(v: Option<f64>) -> bool {
     v.is_some_and(|x| x.is_finite())
 }
 
+pub(crate) fn short_period_label(period_end: &str, fiscal_period: &str) -> String {
+    let yr2 = period_end.get(2..4).unwrap_or("");
+    let fp = fiscal_period.trim().to_ascii_uppercase();
+    if fp == "FY" {
+        if yr2.len() == 2 {
+            format!("FY{yr2}")
+        } else {
+            "FY".to_string()
+        }
+    } else if !fp.is_empty() && yr2.len() == 2 {
+        format!("{fp}'{yr2}")
+    } else if !fp.is_empty() {
+        fp
+    } else {
+        period_end.to_string()
+    }
+}
+
 fn edgar_url(cik: Option<&str>, accn: &str) -> String {
     match cik {
         Some(cik) if !cik.is_empty() && !accn.is_empty() => format!(

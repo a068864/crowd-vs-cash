@@ -1,10 +1,11 @@
 use crate::db::repo::SecXbrlQuarterRecord;
 
 use super::super::classifications::{AccrualBand, BeneishZone, DilutionBand};
-use super::super::issuers::{IssuerClass, MetricValue, PeriodBasis, Provenance};
+use super::super::issuers::{IssuerClass, MetricNullReason, MetricValue, PeriodBasis, Provenance};
 use super::super::{round2, round4};
 use super::helpers::{
-    consecutive_fy_pair, fy, provenance, quarterly_rows, sum_4q_field, unavailable_fields,
+    consecutive_fy_pair, fy, provenance, quarterly_rows, short_period_label, sum_4q_field,
+    unavailable_fields,
 };
 use super::types::{
     BeneishComponents, BeneishProfile, DilutionProfile, SbcFcfProfile, SloanProfile,
@@ -169,6 +170,13 @@ pub(crate) fn compute_dilution(
     let cagr_3y = cagr(3).map(round2);
     let cagr_5y = cagr(5).map(round2);
     let headline_cagr_pct = cagr_5y.or(cagr_3y);
+    let headline_horizon_years = if cagr_5y.is_some() {
+        Some(5)
+    } else if cagr_3y.is_some() {
+        Some(3)
+    } else {
+        None
+    };
     let dilution_band = match headline_cagr_pct {
         Some(c) if c >= 5.0 => DilutionBand::ChronicDilution,
         Some(c) if c <= -1.0 => DilutionBand::Shrinking,
@@ -184,6 +192,7 @@ pub(crate) fn compute_dilution(
             split_adjusted,
             headline_cagr_pct,
             dilution_band,
+            headline_horizon_years,
         },
         provenance: fy_rows
             .last()
@@ -253,6 +262,7 @@ pub(crate) fn compute_sloan(
             avg_total_assets_usd: round2(avg_ta),
             ratio_pct: round2(ratio * 100.0),
             band,
+            period_label: Some(short_period_label(&latest.period_end, &latest.fiscal_period)),
         },
         provenance: provenance(latest, &["net_income", "ocf", "total_assets"], cik),
     }
@@ -420,6 +430,9 @@ pub(crate) fn compute_beneish(
         Some(_) => BeneishZone::Clean,
         None => BeneishZone::Incomplete,
     };
+    let null_reason = m_score.is_none().then(|| MetricNullReason::MissingXbrl {
+        missing_inputs: missing.clone(),
+    });
     MetricValue::Computed {
         value: BeneishProfile {
             components,
@@ -430,6 +443,7 @@ pub(crate) fn compute_beneish(
             // reflect restated figures rather than as-originally-reported.
             restated_inputs: t.form.ends_with("/A") || p.form.ends_with("/A"),
             zone,
+            null_reason,
         },
         provenance: provenance(
             t,

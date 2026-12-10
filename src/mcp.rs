@@ -22,7 +22,7 @@ use crate::service::{
 };
 use crate::stats::{
     AcuteSecEventSummary, CompactTable, IssuerClass, MacroCatalystDate, MacroDiffWindow,
-    MacroHistoricalDiff, MacroRegimeSynthesis, MetricValue, SahmLaborDecomposition,
+    MacroHistoricalDiff, MacroRegimeSynthesis, MetricValue, SahmLaborDecomposition, ValueTrapFlag,
     is_fomc_meeting_past, round1, round2,
 };
 
@@ -236,7 +236,7 @@ struct McpValuation {
 struct McpForensics {
     value_trap_gate_active: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    value_trap_signals: Vec<String>,
+    value_trap_signals: Vec<ValueTrapFlag>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     filing_diff_risk_keywords: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -674,14 +674,6 @@ fn enum_snake<T: Serialize>(val: &T) -> String {
         .unwrap_or_default()
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let prefix: String = s.chars().take(max_chars.saturating_sub(3)).collect();
-    format!("{prefix}...")
-}
-
 fn display_venue(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("polymarket") {
@@ -1111,8 +1103,12 @@ impl CvcMcpServer {
                     jaccard_churn: d.jaccard_churn,
                     modal_hardening_count: d.modal_hardening_count,
                     risk_keywords: d.risk_keywords,
-                    excerpt: d.excerpt.map(|s| truncate_chars(&s, 400)),
-                    thesis_drift_excerpt: d.thesis_drift_excerpt.map(|s| truncate_chars(&s, 400)),
+                    excerpt: d
+                        .excerpt
+                        .map(|s| crate::cli_format::truncate_prose_safe(&s, 400)),
+                    thesis_drift_excerpt: d
+                        .thesis_drift_excerpt
+                        .map(|s| crate::cli_format::truncate_prose_safe(&s, 400)),
                 }
             })
             .collect();
@@ -1720,6 +1716,7 @@ fn project_mcp_dossier(
         f_ctx
             .filing_text_diffs
             .iter()
+            .filter(|d| d.is_material)
             .take(2)
             .map(|d| McpFilingDiffPreview {
                 form: d.form.clone(),
@@ -2609,7 +2606,7 @@ mod tests {
             valuation: None,
             forensics: Some(McpForensics {
                 value_trap_gate_active: true,
-                value_trap_signals: vec!["sloan_accruals_high".into()],
+                value_trap_signals: vec![ValueTrapFlag::SloanAccrualsHigh],
                 filing_diff_risk_keywords: vec![],
                 max_filing_jaccard_churn: Some(0.35),
                 ocf_ttm_usd: Some(100.0),

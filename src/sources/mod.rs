@@ -40,9 +40,9 @@ pub(crate) use text::match_html_entity;
 pub use text::{
     HEADLINE_DISPLAY_JACCARD_THRESHOLD, HEADLINE_DISPLAY_MIN_TOKENS,
     MACRO_HEADLINE_JACCARD_THRESHOLD, candidate_matches_query, canonicalize_news_url,
-    clean_snippet, decode_html_entities, deduplicate_headlines, deduplicate_macro_headlines,
-    extract_news_catalyst_queries, headline_matches_ticker, is_duplicate_headline,
-    normalize_headline_tokens, strip_html_tags, token_overlap,
+    clean_prose_excerpt, clean_snippet, decode_html_entities, deduplicate_headlines,
+    deduplicate_macro_headlines, extract_news_catalyst_queries, headline_matches_ticker,
+    is_duplicate_headline, normalize_headline_tokens, strip_html_tags, token_overlap,
 };
 
 pub type DirectLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;

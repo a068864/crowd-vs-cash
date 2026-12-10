@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, Transaction, params};
 
 use crate::db::Db;
@@ -11,6 +13,18 @@ pub(crate) fn upsert_filing_text_diffs_tx(
 ) -> rusqlite::Result<()> {
     if rows.is_empty() {
         return Ok(());
+    }
+    let keys: BTreeSet<(&str, &str, &str)> = rows
+        .iter()
+        .map(|r| (r.symbol.as_str(), r.form.as_str(), r.accession_no.as_str()))
+        .collect();
+    {
+        let mut del_stmt = tx.prepare_cached(
+            "DELETE FROM edgar_filing_text_diffs WHERE symbol = ?1 AND form = ?2 AND accession_no = ?3",
+        )?;
+        for (symbol, form, accession_no) in keys {
+            del_stmt.execute(params![symbol, form, accession_no])?;
+        }
     }
     let mut stmt = tx.prepare_cached(
         r"

@@ -25,7 +25,7 @@ use crate::sources::{
 };
 use crate::stats::{
     AccrualBand, AnalystCrowding, BeneishZone, CompactTable, DataReadiness, DiffSeverity,
-    DilutionBand, EarningsStats, ExpectationsStance, FedDominantOutcome, FinraShortStats,
+    DilutionBand, EarningsStats, FedDominantOutcome, FinraShortStats,
     InsiderRegime, InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats, MetricMove,
     MetricMoveKind, MetricStatus, MetricUnit, MetricValue, PercentileBand, PeriodBasis,
     PredictionMarketsStats, RecentFilingsStats, RetailChatterStats, SecFundamentalsStats,
@@ -777,6 +777,17 @@ fn fmt_compact_usd(value: f64) -> String {
     }
 }
 
+fn fmt_signed_compact_usd(value: f64) -> String {
+    if !value.is_finite() {
+        return MISSING.to_string();
+    }
+    if value > 0.0 {
+        format!("+{}", fmt_compact_usd(value))
+    } else {
+        fmt_compact_usd(value)
+    }
+}
+
 fn fmt_opt_signed_contracts(value: Option<f64>) -> String {
     value.filter(|v| v.is_finite()).map_or_else(
         || MISSING.to_string(),
@@ -863,7 +874,7 @@ mod tests {
             "Sloan accruals high (earnings run ahead of cash flow)"
         );
         assert_eq!(
-            human_flag("shrine_dilution"),
+            human_flag("chronic_dilution"),
             "Chronic share dilution (5y CAGR at least 5%)"
         );
         assert_eq!(
@@ -886,7 +897,7 @@ mod tests {
             "valuation_pe_top_quintile_5y",
             "valuation_pb_top_quintile_5y",
             "valuation_ev_ebitda_top_quintile_5y",
-            "valuation_top_quintile_5y",
+            "chronic_dilution",
         ] {
             assert!(!human_flag(flag).contains('_'));
         }

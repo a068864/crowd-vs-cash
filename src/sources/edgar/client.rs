@@ -21,7 +21,7 @@ use crate::stats::{
 
 use super::filings::{
     extract_8k_one_line_summary, extract_acute_events_from_entries, extract_exhibit_99_1_headline,
-    extract_material_filings_from_entries, find_exhibit_99_1_href, html_to_clean_lines,
+    extract_material_filings_from_entries, find_exhibit_99_1_href, html_to_prose_lines,
     is_priority_8k_item, truncate_utf8_bytes,
 };
 use super::form4::{dedup_form4_transactions, normalize_cik_10, parse_form4_xml_strict};
@@ -603,9 +603,11 @@ pub async fn fetch_filing_text_diffs(
             continue;
         }
         if !force_refresh
-            && existing_diffs
-                .iter()
-                .any(|r| r.form == form && r.accession_no == filings[0].accession_number)
+            && existing_diffs.iter().any(|r| {
+                r.form == form
+                    && r.accession_no == filings[0].accession_number
+                    && r.provenance_json.contains("\"extractor_version\":2")
+            })
         {
             continue;
         }
@@ -778,7 +780,8 @@ async fn fetch_filing_lines(
     Some(FilingText {
         accession_no: entry.accession_number.clone(),
         filing_date: entry.filing_date.clone(),
-        lines: html_to_clean_lines(&html),
+        report_date: entry.report_date.clone(),
+        lines: html_to_prose_lines(&html),
     })
 }
 
@@ -814,6 +817,7 @@ mod ticker_lookup_tests {
         let entry = |date: &str, form: &str| FilingIndexEntry {
             accession_number: "0001-26-000001".to_string(),
             filing_date: date.to_string(),
+            report_date: None,
             acceptance_datetime: None,
             form: form.to_string(),
             primary_document: "form4.xml".to_string(),

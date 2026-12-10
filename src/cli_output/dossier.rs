@@ -211,6 +211,13 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         append_reason(&mut out, v.reason.as_deref(), theme);
     }
 
+    render_sec_fundamentals_and_forensics(
+        &mut out,
+        &d.market_context.sec_fundamentals,
+        &d.fundamental_context,
+        theme,
+    );
+
     let r = &d.market_context.analyst_ratings;
     append_section_header(
         &mut out,
@@ -287,8 +294,6 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         &d.market_context.earnings,
         theme,
     );
-
-    append_sec_fundamentals_section(&mut out, &d.market_context.sec_fundamentals, theme);
 
     let w = &d.attention.wikipedia;
     append_section_header(
@@ -405,6 +410,7 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
     append_insider_stats(&mut out, &d.insiders, theme);
 
     render_prediction_markets(&mut out, &d.prediction_markets, show_urls, theme);
+    render_filing_text_diffs_section(&mut out, &d.fundamental_context.filing_text_diffs, theme);
     render_filings_and_headlines(
         &mut out,
         &d.market_context.recent_filings,
@@ -412,7 +418,6 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         show_urls,
         theme,
     );
-    render_fundamental_context(&mut out, &d.fundamental_context, theme);
     if !d.degraded_sources.is_empty() {
         let _ = writeln!(out, "\n{}", theme.warning("DEGRADED SOURCES"));
         for ds in &d.degraded_sources {
@@ -502,44 +507,462 @@ pub(super) fn append_earnings_section(
     append_reason(out, earnings.reason.as_deref(), theme);
 }
 
-pub(super) fn append_sec_fundamentals_section(
+pub(super) fn render_sec_fundamentals_and_forensics(
     out: &mut String,
-    f: &SecFundamentalsStats,
+    sec: &SecFundamentalsStats,
+    fc: &FundamentalContext,
     theme: &Theme,
 ) {
+    let header_meta = match (
+        sec.as_of.as_deref(),
+        sec.latest_form_type.as_deref(),
+        sec.latest_filed_date.as_deref(),
+    ) {
+        (Some(pe), Some(form), Some(filed)) => Some(format!("{pe} ({form}, filed {filed})")),
+        (Some(pe), Some(form), None) => Some(format!("{pe} ({form})")),
+        (Some(pe), None, _) => Some(pe.to_string()),
+        (None, _, _) => None,
+    };
+    let header_status = (sec.status != MetricStatus::Missing || sec.reason.is_some()).then_some(sec.status);
     append_section_header(
         out,
-        "SEC FUNDAMENTALS",
-        Some(f.status),
-        f.as_of.as_deref(),
+        "SEC FUNDAMENTALS & FORENSICS",
+        header_status,
+        header_meta.as_deref(),
         theme,
     );
-    if f.status == MetricStatus::Missing {
-        append_reason(out, f.reason.as_deref(), theme);
+
+    let issuer_label = match fc.issuer_class {
+        IssuerClass::GeneralCorporate => "General corporate",
+        IssuerClass::BankOrInsurer => "Bank / insurer",
+        IssuerClass::Reit => "REIT",
+    };
+    if fc.forensic_summary.value_trap_gate_active {
+        let gate_text = if fc.forensic_summary.value_trap_signals.is_empty() {
+            format!("{issuer_label} · Value-trap gate ACTIVE")
+        } else {
+            let sigs: Vec<&str> = fc
+                .forensic_summary
+                .value_trap_signals
+                .iter()
+                .map(|s| s.as_str())
+                .collect();
+            format!("{issuer_label} · Value-trap gate ACTIVE ({})", sigs.join(", "))
+        };
+        kv_tone(out, "  ", "Issuer / gate", &gate_text, Tone::Danger, theme);
+    } else if !fc.forensic_summary.archetype_tags.is_empty() {
+        kv_tone(
+            out,
+            "  ",
+            "Issuer / gate",
+            &format!("{issuer_label} · Value-trap gate INACTIVE"),
+            Tone::Positive,
+            theme,
+        );
+    } else {
+        kv_tone(out, "  ", "Issuer / gate", issuer_label, Tone::Muted, theme);
+    }
+
+    if sec.status == MetricStatus::Missing {
+        append_reason(out, sec.reason.as_deref(), theme);
+    } else {
+        let period_label = match sec.latest_fiscal_period.as_deref() {
+            Some("FY") => "Annual (FY)".to_string(),
+            Some(q) => format!("Quarter ({q})"),
+            None => "Latest quarter".to_string(),
+        };
+        let rev_leg = sec.latest_quarterly_revenue_usd.map(|r| {
+            let rev_str = fmt_compact_usd(r);
+            match sec.yoy_revenue_growth_pct.filter(|v| v.is_finite()) {
+                Some(g) => format!("Revenue {rev_str} ({} YoY)", fmt_opt_signed_pct(Some(g))),
+                None => format!("Revenue {rev_str}"),
+            }
+        });
+        let eps_leg = sec
+            .latest_quarterly_eps_diluted_usd
+            .filter(|v| v.is_finite())
+            .map(|e| format!("GAAP EPS {}", fmt_opt_usd(Some(e))));
+        let q_val = join_present(&[rev_leg, eps_leg]);
+        if !q_val.is_empty() {
+            kv(out, "  ", &period_label, &q_val, theme);
+        }
+        append_reason(out, sec.reason.as_deref(), theme);
+    }
+
+    let f = &fc.forensics;
+    match &f.sbc_fcf {
+        MetricValue::Computed { value: v, .. } => {
+            let cf_label = match v.period_basis {
+                PeriodBasis::Ttm4Q => "Cash flow (TTM)",
+                PeriodBasis::LatestFy => "Cash flow (FY)",
+            };
+            let sbc_leg = match v.sbc_pct_ocf {
+                Some(pct) => format!("SBC {pct:.0}% of OCF"),
+                None => "SBC % of OCF: n/a (negative OCF)".to_string(),
+            };
+            let cf_val = format!(
+                "FCF {} → Adj FCF {} · {sbc_leg}",
+                fmt_compact_usd(v.fcf_ttm_usd),
+                fmt_compact_usd(v.sbc_adjusted_fcf_ttm_usd),
+            );
+            let tone = if v.fcf_negative { Tone::Danger } else { Tone::Plain };
+            kv_tone(out, "  ", cf_label, &cf_val, tone, theme);
+        }
+        MetricValue::Unavailable { .. } => {
+            if let Some(reason) = f.sbc_fcf.null_reason(fc.issuer_class) {
+                kv_tone(
+                    out,
+                    "  ",
+                    "Cash flow (TTM)",
+                    &reason.short_label(),
+                    Tone::Muted,
+                    theme,
+                );
+            }
+        }
+        MetricValue::NotApplicable { .. } => {}
+    }
+
+    let dilution_leg = match &f.dilution {
+        MetricValue::Computed { value: v, .. } => {
+            let h = v.headline_horizon_years.unwrap_or(5);
+            match v.headline_cagr_pct {
+                Some(c) => Some(format!(
+                    "Share CAGR ({h}y) {c:+.1}%{}",
+                    if v.split_adjusted { ", split-adj" } else { "" }
+                )),
+                None => Some(format!("Share CAGR ({h}y) missing XBRL")),
+            }
+        }
+        other => other
+            .null_reason(fc.issuer_class)
+            .map(|r| format!("Share CAGR {}", r.short_label())),
+    };
+    let roic_leg = match &f.roic {
+        MetricValue::Computed { value: v, .. } => match v.roic_5y_median_pct {
+            Some(r) => Some(format!("ROIC median (5y) {r:.1}%")),
+            None => Some("ROIC median (5y) missing XBRL".to_string()),
+        },
+        other => other
+            .null_reason(fc.issuer_class)
+            .map(|r| format!("ROIC {}", r.short_label())),
+    };
+    let dil_roic = join_present(&[dilution_leg, roic_leg]);
+    if !dil_roic.is_empty() {
+        let dil_tone = match (&f.dilution, &f.roic) {
+            (MetricValue::Computed { value: d, .. }, _)
+                if d.dilution_band == DilutionBand::ChronicDilution =>
+            {
+                Tone::Danger
+            }
+            (_, MetricValue::Computed { value: r, .. }) if r.is_compounding_moat => Tone::Positive,
+            _ => Tone::Plain,
+        };
+        kv_tone(out, "  ", "Dilution / returns", &dil_roic, dil_tone, theme);
+    }
+
+    let issuer_suppressed_quality = matches!(
+        (&f.piotroski, &f.sloan_accruals, &f.beneish),
+        (
+            MetricValue::NotApplicable { .. },
+            MetricValue::NotApplicable { .. },
+            MetricValue::NotApplicable { .. }
+        )
+    );
+    if issuer_suppressed_quality {
+        let label = crate::stats::MetricNullReason::NotApplicableIssuerClass {
+            issuer_class: fc.issuer_class,
+        }
+        .short_label();
+        kv_tone(out, "  ", "Accounting quality", &label, Tone::Muted, theme);
+    } else {
+        let pio_leg = match &f.piotroski {
+            MetricValue::Computed { value: v, .. } => {
+                if v.available_components == 9 {
+                    Some(format!("Piotroski F {}/9 (FY YoY)", v.score))
+                } else {
+                    Some(format!(
+                        "Piotroski F {}/{} (FY YoY)",
+                        v.score, v.available_components
+                    ))
+                }
+            }
+            other => other
+                .null_reason(fc.issuer_class)
+                .map(|r| format!("Piotroski F {}", r.short_label())),
+        };
+        let sloan_leg = match &f.sloan_accruals {
+            MetricValue::Computed { value: v, .. } => {
+                let p = v.period_label.as_deref().unwrap_or("FY");
+                Some(format!("Sloan accruals {:.1}% ({p})", v.ratio_pct))
+            }
+            other => other
+                .null_reason(fc.issuer_class)
+                .map(|r| format!("Sloan accruals {}", r.short_label())),
+        };
+        let beneish_leg = match &f.beneish {
+            MetricValue::Computed { value: v, .. } => match v.m_score {
+                Some(m) => Some(format!(
+                    "Beneish M {m:.2} (FY YoY){}",
+                    if v.restated_inputs { " [amended]" } else { "" }
+                )),
+                None => {
+                    let reason = v
+                        .null_reason
+                        .as_ref()
+                        .map_or_else(|| "missing XBRL".to_string(), |r| r.short_label());
+                    Some(format!("Beneish M {reason}"))
+                }
+            },
+            other => other
+                .null_reason(fc.issuer_class)
+                .map(|r| format!("Beneish M {}", r.short_label())),
+        };
+        let acct = join_present(&[pio_leg, sloan_leg, beneish_leg]);
+        if !acct.is_empty() {
+            let acct_tone = if matches!(
+                &f.sloan_accruals,
+                MetricValue::Computed { value: v, .. } if v.band == AccrualBand::High
+            ) || matches!(
+                &f.beneish,
+                MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::ManipulationWindow
+            ) {
+                Tone::Danger
+            } else if matches!(
+                &f.piotroski,
+                MetricValue::Computed { value: v, .. } if v.is_weak
+            ) || matches!(
+                &f.sloan_accruals,
+                MetricValue::Computed { value: v, .. } if v.band == AccrualBand::Elevated
+            ) || matches!(
+                &f.beneish,
+                MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::GreyZone
+            ) {
+                Tone::Warning
+            } else {
+                Tone::Plain
+            };
+            kv_tone(out, "  ", "Accounting quality", &acct, acct_tone, theme);
+        }
+    }
+
+    let wc_suppressed = matches!(
+        (&f.working_capital_divergence, &fc.expectations),
+        (
+            MetricValue::NotApplicable { .. },
+            MetricValue::NotApplicable { .. }
+        )
+    );
+    if !wc_suppressed {
+        let wc_leg = match &f.working_capital_divergence {
+            MetricValue::Computed { value: v, .. } => {
+                let basis = v.period_basis.as_deref().unwrap_or("FY YoY");
+                let legs = join_present(&[
+                    Some(format!("AR {:+.1} pp", v.ar_growth_minus_revenue_pp)),
+                    v.inventory_growth_minus_revenue_pp
+                        .map(|g| format!("Inv {g:+.1} pp")),
+                ]);
+                Some(format!("{legs} ({basis})"))
+            }
+            other => other
+                .null_reason(fc.issuer_class)
+                .map(|r| format!("WC {}", r.short_label())),
+        };
+        let exp_leg = match &fc.expectations {
+            MetricValue::Computed { value: v, .. } => match v.expectations_gap_pp {
+                Some(gap_pp) => Some(format!("Implied-realized {gap_pp:+.1} pp (5y)")),
+                None => Some(format!(
+                    "Implied-realized {}",
+                    v.gap_null_reason
+                        .as_ref()
+                        .map_or_else(|| "n/a".to_string(), |r| r.short_label())
+                )),
+            },
+            other => other
+                .null_reason(fc.issuer_class)
+                .map(|r| format!("Implied-realized {}", r.short_label())),
+        };
+        let wc_row = join_present(&[wc_leg, exp_leg]);
+        if !wc_row.is_empty() {
+            let wc_tone = if matches!(
+                &f.working_capital_divergence,
+                MetricValue::Computed { value: v, .. } if v.is_divergent
+            ) {
+                Tone::Warning
+            } else {
+                Tone::Plain
+            };
+            kv_tone(out, "  ", "Working capital", &wc_row, wc_tone, theme);
+        }
+    }
+
+    if let MetricValue::Computed { value: bs, .. } = &f.balance_sheet_delta {
+        let debt_leg = match (
+            bs.gross_debt_prev_usd,
+            bs.gross_debt_curr_usd,
+            bs.gross_debt_delta_usd,
+        ) {
+            (Some(p), Some(c), Some(d)) => {
+                let pct = bs
+                    .gross_debt_delta_pct
+                    .map_or_else(String::new, |x| format!(", {x:+.1}%"));
+                Some(format!(
+                    "Gross debt {} → {} ({}{pct})",
+                    fmt_compact_usd(p),
+                    fmt_compact_usd(c),
+                    fmt_signed_compact_usd(d)
+                ))
+            }
+            _ => None,
+        };
+        let lease_leg = match (
+            bs.operating_lease_prev_usd,
+            bs.operating_lease_curr_usd,
+            bs.operating_lease_delta_usd,
+        ) {
+            (Some(p), Some(c), Some(d)) => {
+                let pct = bs
+                    .operating_lease_delta_pct
+                    .map_or_else(String::new, |x| format!(", {x:+.1}%"));
+                Some(format!(
+                    "Op. leases {} → {} ({}{pct})",
+                    fmt_compact_usd(p),
+                    fmt_compact_usd(c),
+                    fmt_signed_compact_usd(d)
+                ))
+            }
+            _ => None,
+        };
+        let joined = join_present(&[debt_leg, lease_leg]);
+        if !joined.is_empty() {
+            kv(
+                out,
+                "  ",
+                "Balance sheet Δ",
+                &format!("{joined} [{}]", bs.comparison_label),
+                theme,
+            );
+        }
+    }
+
+    if let MetricValue::Computed { value: v, .. } = &fc.capital.refinancing {
+        let tier = capitalize_first(v.tier.as_str());
+        let tone = match v.tier {
+            crate::stats::RefinancingTier::Comfortable => Tone::Positive,
+            crate::stats::RefinancingTier::Elevated => Tone::Warning,
+            crate::stats::RefinancingTier::Stressed => Tone::Danger,
+        };
+        kv_tone(out, "  ", "Refinancing", &tier, tone, theme);
+    }
+    for shock in &fc.forensics.acute_sec_shocks_90d {
+        kv_tone(
+            out,
+            "  ",
+            "Acute SEC shock",
+            &format!("{} ({}) · {}", shock.form, shock.filing_date, shock.label),
+            Tone::Danger,
+            theme,
+        );
+    }
+}
+
+pub(super) fn render_filing_text_diffs_section(
+    out: &mut String,
+    diffs: &[crate::service::FilingTextDiffSummary],
+    theme: &Theme,
+) {
+    if diffs.is_empty() {
         return;
     }
-    if let Some(basis) = f.latest_period_basis_label.as_deref() {
-        kv_present(out, "  ", "Basis", basis.to_string(), theme);
+    let primary = diffs
+        .iter()
+        .filter(|d| matches!(d.form.as_str(), "10-Q" | "10-K"))
+        .max_by(|a, b| a.filing_date.cmp(&b.filing_date))
+        .unwrap_or(&diffs[0]);
+
+    let group: Vec<&crate::service::FilingTextDiffSummary> = diffs
+        .iter()
+        .filter(|d| d.form == primary.form && d.accession_no == primary.accession_no)
+        .collect();
+    let material: Vec<&crate::service::FilingTextDiffSummary> = group
+        .iter()
+        .copied()
+        .filter(|d| {
+            d.is_material
+                && (d.added_paragraphs > 0
+                    || d.removed_paragraphs > 0
+                    || d.has_risk_keywords
+                    || d.modal_hardening_count > 0)
+        })
+        .collect();
+    let suppressed_count = group.len().saturating_sub(material.len());
+
+    let title = match primary.form.as_str() {
+        "10-Q" => "10-Q TEXT DIFFS",
+        "10-K" => "10-K TEXT DIFFS",
+        _ => "FILING TEXT DIFFS",
+    };
+    let baseline = primary
+        .diff_baseline
+        .clone()
+        .unwrap_or_else(|| fmt_timestamp(&primary.filing_date));
+    let counts = if suppressed_count > 0 {
+        format!(
+            "{} · {} material · {} boilerplate/table suppressed",
+            baseline,
+            material.len(),
+            suppressed_count
+        )
+    } else {
+        format!("{} · {} material", baseline, material.len())
+    };
+    append_section_header(out, title, Some(MetricStatus::Ok), Some(&counts), theme);
+
+    if material.is_empty() {
+        append_wrapped_text(
+            out,
+            "  ",
+            "  ",
+            &format!(
+                "No material prose changes detected ({} boilerplate/table/unchanged).",
+                suppressed_count
+            ),
+            theme,
+            Tone::Muted,
+        );
+        return;
     }
-    let rev = f.latest_quarterly_revenue_usd.map(fmt_compact_usd);
-    let eps = f
-        .latest_quarterly_eps_diluted_usd
-        .map(|x| fmt_opt_usd(Some(x)));
-    match (&rev, &eps) {
-        (Some(a), Some(b)) => kv(out, "  ", "Revenue / EPS", &format!("{a} / {b}"), theme),
-        (Some(a), None) => kv(out, "  ", "Revenue / EPS", a, theme),
-        (None, Some(b)) => kv(out, "  ", "Revenue / EPS", b, theme),
-        (None, None) => kv_tone(out, "  ", "Revenue / EPS", MISSING, Tone::Muted, theme),
+
+    for diff in material.into_iter().take(3) {
+        let label = format!("{} {}", diff.form, diff_item_short_label(&diff.item_code));
+        let mut summary = format!(
+            "+{}/-{} paragraphs",
+            diff.added_paragraphs, diff.removed_paragraphs
+        );
+        if diff.modal_hardening_count > 0 {
+            summary.push_str(&format!(
+                " · modal hardening ×{}",
+                diff.modal_hardening_count
+            ));
+        }
+        if let Some(kw) = diff.risk_keywords.as_deref() {
+            summary.push_str(&format!(" [{}]", capitalize_first(kw)));
+        }
+        let tone = if diff.modal_hardening_count > 0 || diff.has_risk_keywords || diff.is_high_churn
+        {
+            Tone::Warning
+        } else {
+            Tone::Plain
+        };
+        kv_tone(out, "  ", &label, &summary, tone, theme);
+        if let Some(drift) = diff
+            .thesis_drift_excerpt
+            .as_deref()
+            .or(diff.excerpt.as_deref())
+        {
+            append_wrapped_text(out, "    ", "    ", drift, theme, Tone::Muted);
+        }
     }
-    kv_tone(
-        out,
-        "  ",
-        "Revenue growth YoY",
-        &fmt_opt_signed_pct(f.yoy_revenue_growth_pct),
-        tone_from_signal(crate::stats::classify_signed_tone(f.yoy_revenue_growth_pct)),
-        theme,
-    );
-    append_reason(out, f.reason.as_deref(), theme);
 }
 
 pub(super) fn append_retail_chatter_section(
@@ -583,204 +1006,7 @@ pub(super) fn append_retail_chatter_section(
     append_reason(out, rc.reason.as_deref(), theme);
 }
 
-pub(super) fn render_fundamental_context(out: &mut String, fc: &FundamentalContext, theme: &Theme) {
-    append_section_header(out, "FUNDAMENTAL FORENSICS", None, None, theme);
-    let issuer_label = match fc.issuer_class {
-        IssuerClass::GeneralCorporate => "General corporate",
-        IssuerClass::BankOrInsurer => "Bank / insurer",
-        IssuerClass::Reit => "REIT",
-    };
-    kv_tone(out, "  ", "Issuer class", issuer_label, Tone::Muted, theme);
-    if fc.forensic_summary.value_trap_gate_active {
-        let val = if fc.forensic_summary.value_trap_signals.is_empty() {
-            "ACTIVE".to_string()
-        } else {
-            format!(
-                "ACTIVE ({})",
-                fc.forensic_summary.value_trap_signals.join(", ")
-            )
-        };
-        kv_tone(out, "  ", "Value-trap gate", &val, Tone::Danger, theme);
-    } else if !fc.forensic_summary.archetype_tags.is_empty() {
-        kv_tone(
-            out,
-            "  ",
-            "Value-trap gate",
-            "Inactive",
-            Tone::Positive,
-            theme,
-        );
-    }
-    let f = &fc.forensics;
-    if let MetricValue::Computed { value: v, .. } = &f.sbc_fcf {
-        let fcf = if v.fcf_negative {
-            theme.danger(&fmt_compact_usd(v.fcf_ttm_usd))
-        } else {
-            fmt_compact_usd(v.fcf_ttm_usd)
-        };
-        kv(
-            out,
-            "  ",
-            "FCF / adj FCF",
-            &format!(
-                "{} {}",
-                fcf,
-                theme.muted(&format!(
-                    "→ {} ({}{})",
-                    fmt_compact_usd(v.sbc_adjusted_fcf_ttm_usd),
-                    match v.sbc_pct_ocf {
-                        Some(pct) => format!("SBC {pct:.0}% of OCF"),
-                        None => "SBC % of OCF: n/a (negative OCF)".to_string(),
-                    },
-                    match v.period_basis {
-                        PeriodBasis::LatestFy => " [FY basis]",
-                        PeriodBasis::Ttm4Q => "",
-                    }
-                ))
-            ),
-            theme,
-        );
-    }
-    if let MetricValue::Computed { value: v, .. } = &f.dilution {
-        let (text, tone) = match v.headline_cagr_pct {
-            Some(c) => (
-                format!(
-                    "{c:.1}%{}",
-                    if v.split_adjusted { " (split-adj)" } else { "" }
-                ),
-                match v.dilution_band {
-                    DilutionBand::Shrinking => Tone::Positive,
-                    DilutionBand::ChronicDilution => Tone::Danger,
-                    DilutionBand::Neutral => Tone::Plain,
-                },
-            ),
-            None => (MISSING.to_string(), Tone::Plain),
-        };
-        kv_tone(out, "  ", "Share CAGR", &text, tone, theme);
-    }
-    if let MetricValue::Computed { value: v, .. } = &f.sloan_accruals {
-        let text = format!("{:.1}%", v.ratio_pct);
-        let tone = match v.band {
-            AccrualBand::High => Tone::Danger,
-            AccrualBand::Elevated => Tone::Warning,
-            AccrualBand::Normal => Tone::Plain,
-        };
-        kv_tone(out, "  ", "Sloan accruals", &text, tone, theme);
-    }
-    if let MetricValue::Computed { value: v, .. } = &f.piotroski {
-        let text = if v.available_components == 9 {
-            v.score.to_string()
-        } else {
-            format!("{}/{}", v.score, v.available_components)
-        };
-        let tone = if v.is_weak {
-            Tone::Warning
-        } else {
-            Tone::Plain
-        };
-        kv_tone(out, "  ", "Piotroski F", &text, tone, theme);
-    }
-    if let MetricValue::Computed { value: v, .. } = &f.beneish {
-        let styled = match (v.m_score, v.zone) {
-            (Some(m), BeneishZone::ManipulationWindow) => theme.danger(&format!("{m:.2}")),
-            (Some(m), BeneishZone::GreyZone) => theme.warning(&format!("{m:.2}")),
-            (Some(m), _) => format!("{m:.2}"),
-            (None, _) => MISSING.to_string(),
-        };
-        let label = if v.restated_inputs {
-            format!("{styled} {}", theme.muted("[amended inputs]"))
-        } else {
-            styled
-        };
-        kv(out, "  ", "Beneish M", &label, theme);
-    }
-    if let MetricValue::Computed { value: v, .. } = &f.working_capital_divergence {
-        let legs = join_present(&[
-            Some(format!("AR {:+.1} pp", v.ar_growth_minus_revenue_pp)),
-            v.inventory_growth_minus_revenue_pp
-                .map(|g| format!("inv {g:+.1} pp")),
-        ]);
-        let tone = if v.is_divergent {
-            Tone::Warning
-        } else {
-            Tone::Plain
-        };
-        kv_tone(out, "  ", "AR / inv vs rev", &legs, tone, theme);
-    }
-    if let MetricValue::Computed { value: v, .. } = &f.roic {
-        let text = fmt_opt_pct(v.roic_5y_median_pct);
-        let tone = if v.is_compounding_moat {
-            Tone::Positive
-        } else {
-            Tone::Plain
-        };
-        kv_tone(out, "  ", "ROIC med 5y", &text, tone, theme);
-    }
-    if let MetricValue::Computed { value: v, .. } = &fc.expectations {
-        let (text, tone) = match (&v.expectations_gap, v.expectations_gap_pp) {
-            (MetricValue::Computed { .. }, Some(gap_pp)) => (
-                format!("{gap_pp:+.1}pp"),
-                match v.stance {
-                    ExpectationsStance::AccelerationPriced => Tone::Warning,
-                    ExpectationsStance::DecelerationPriced | ExpectationsStance::Neutral => {
-                        Tone::Positive
-                    }
-                },
-            ),
-            (MetricValue::NotApplicable { .. }, _) => ("n/a".to_string(), Tone::Plain),
-            _ => (MISSING.to_string(), Tone::Muted),
-        };
-        kv_tone(out, "  ", "Implied-realized", &text, tone, theme);
-    }
-    if let MetricValue::Computed { value: v, .. } = &fc.capital.refinancing {
-        let tier = capitalize_first(v.tier.as_str());
-        let tone = match v.tier {
-            crate::stats::RefinancingTier::Comfortable => Tone::Positive,
-            crate::stats::RefinancingTier::Elevated => Tone::Warning,
-            crate::stats::RefinancingTier::Stressed => Tone::Danger,
-        };
-        kv_tone(out, "  ", "Refinancing", &tier, tone, theme);
-    }
-    for shock in &fc.forensics.acute_sec_shocks_90d {
-        kv_tone(
-            out,
-            "  ",
-            "Acute SEC shock",
-            &format!("{} ({}) · {}", shock.form, shock.filing_date, shock.label),
-            Tone::Danger,
-            theme,
-        );
-    }
-    for diff in fc.filing_text_diffs.iter().take(3) {
-        let label = format!("{} {}", diff.form, diff_item_short_label(&diff.item_code));
-        let mut summary = format!(
-            "+{}/-{} paragraphs",
-            diff.added_paragraphs, diff.removed_paragraphs
-        );
-        if diff.modal_hardening_count > 0 {
-            summary.push_str(&format!(
-                " · modal hardening ×{}",
-                diff.modal_hardening_count
-            ));
-        }
-        if let Some(kw) = diff.risk_keywords.as_deref() {
-            summary.push_str(&format!(" [{}]", capitalize_first(kw)));
-        }
-        let tone = if diff.modal_hardening_count > 0 || diff.has_risk_keywords || diff.is_high_churn
-        {
-            Tone::Warning
-        } else {
-            Tone::Plain
-        };
-        kv_tone(out, "  ", &label, &summary, tone, theme);
-        if let Some(drift) = diff.thesis_drift_excerpt.as_deref() {
-            let _ = writeln!(out, "    {}", theme.muted(drift));
-        }
-    }
-    if let MetricValue::NotApplicable { reason, .. } = &fc.forensics.sbc_fcf {
-        append_reason(out, Some(reason.as_str()), theme);
-    }
-}
+
 
 pub(super) fn human_trap_reason(code: &str) -> &str {
     match code {
@@ -1315,7 +1541,8 @@ mod tests {
 
     #[test]
     fn sec_fundamentals_show_basis_period_end_and_yoy_label() {
-        let f = SecFundamentalsStats {
+        use crate::stats::{CapitalStats, ForensicsStats};
+        let sec = SecFundamentalsStats {
             status: MetricStatus::Ok,
             reason: None,
             as_of: Some("2026-10-25".to_string()),
@@ -1327,13 +1554,42 @@ mod tests {
                 vec![vec![serde_json::json!("Q3")]],
             )),
             latest_period_basis_label: Some("Q3 (single quarter)".to_string()),
+            latest_fiscal_period: Some("Q3".to_string()),
+            latest_form_type: Some("10-Q".to_string()),
+            latest_filed_date: Some("2026-11-04".to_string()),
+        };
+        let fc = FundamentalContext {
+            issuer_class: IssuerClass::GeneralCorporate,
+            forensics: ForensicsStats {
+                issuer_class: IssuerClass::GeneralCorporate,
+                sbc_fcf: MetricValue::unavailable(&["ocf"]),
+                dilution: MetricValue::unavailable(&["diluted_shares"]),
+                sloan_accruals: MetricValue::unavailable(&["current_assets"]),
+                piotroski: MetricValue::unavailable(&["net_income"]),
+                beneish: MetricValue::unavailable(&["revenue"]),
+                working_capital_divergence: MetricValue::unavailable(&["ar"]),
+                roic: MetricValue::unavailable(&["operating_income"]),
+                refinancing_cliff: MetricValue::unavailable(&["short_term_debt"]),
+                balance_sheet_delta: MetricValue::unavailable(&["total_debt"]),
+                acute_sec_shocks_90d: Vec::new(),
+                acute_sec_events_90d: Vec::new(),
+            },
+            expectations: MetricValue::unavailable(&["market_cap"]),
+            capital: CapitalStats {
+                issuer_class: IssuerClass::GeneralCorporate,
+                waterfall_ttm: MetricValue::unavailable(&["ocf"]),
+                waterfall_period_basis: None,
+                buyback_efficiency: MetricValue::unavailable(&["buybacks"]),
+                shareholder_yield: MetricValue::unavailable(&["ocf"]),
+                refinancing: MetricValue::unavailable(&["total_debt"]),
+            },
+            filing_text_diffs: vec![],
+            forensic_summary: Default::default(),
         };
         let mut out = String::new();
-        append_sec_fundamentals_section(&mut out, &f, &Theme::plain());
-        assert!(out.contains("SEC FUNDAMENTALS [OK] · 2026-10-25"));
-        assert!(out.contains("Basis               Q3 (single quarter)"));
-        assert!(out.contains("Revenue / EPS       $1.00B / $0.45"));
-        assert!(out.contains("Revenue growth YoY  +8.0%"));
+        render_sec_fundamentals_and_forensics(&mut out, &sec, &fc, &Theme::plain());
+        assert!(out.contains("SEC FUNDAMENTALS & FORENSICS [OK] · 2026-10-25 (10-Q, filed 2026-11-04)"));
+        assert!(out.contains("Quarter (Q3)        Revenue $1.00B (+8.0% YoY) · GAAP EPS $0.45"));
     }
 
     #[test]
@@ -1365,6 +1621,19 @@ mod tests {
     #[test]
     fn forensics_backs_working_capital_flags_with_figures() {
         use crate::stats::{CapitalStats, ForensicsStats, WorkingCapitalDivergenceProfile};
+        let sec = SecFundamentalsStats {
+            status: MetricStatus::Missing,
+            reason: None,
+            as_of: None,
+            latest_quarterly_revenue_usd: None,
+            latest_quarterly_eps_diluted_usd: None,
+            yoy_revenue_growth_pct: None,
+            recent_periods: None,
+            latest_period_basis_label: None,
+            latest_fiscal_period: None,
+            latest_form_type: None,
+            latest_filed_date: None,
+        };
         let fc = FundamentalContext {
             issuer_class: IssuerClass::GeneralCorporate,
             forensics: ForensicsStats {
@@ -1380,11 +1649,13 @@ mod tests {
                         inventory_growth_minus_revenue_pp: Some(15.2),
                         inventory_growth_minus_cogs_pp: None,
                         is_divergent: true,
+                        period_basis: Some("FY25 YoY".into()),
                     },
                     None,
                 ),
                 roic: MetricValue::unavailable(&["operating_income"]),
                 refinancing_cliff: MetricValue::unavailable(&["short_term_debt"]),
+                balance_sheet_delta: MetricValue::unavailable(&["total_debt"]),
                 acute_sec_shocks_90d: Vec::new(),
                 acute_sec_events_90d: Vec::new(),
             },
@@ -1404,9 +1675,9 @@ mod tests {
             forensic_summary: Default::default(),
         };
         let mut out = String::new();
-        render_fundamental_context(&mut out, &fc, &Theme::plain());
+        render_sec_fundamentals_and_forensics(&mut out, &sec, &fc, &Theme::plain());
         assert!(
-            out.contains("AR / inv vs rev     AR +12.4 pp · inv +15.2 pp"),
+            out.contains("Working capital     AR +12.4 pp · Inv +15.2 pp (FY25 YoY)"),
             "flags are never orphaned: {out}"
         );
     }
@@ -1565,7 +1836,20 @@ mod tests {
             assert!(visible_width(line) <= theme.max_width(), "overflow: {line}");
         }
 
-        use crate::stats::{CapitalStats, ForensicsStats};
+        use crate::stats::{CapitalStats, ForensicsStats, ValueTrapFlag};
+        let sec = SecFundamentalsStats {
+            status: MetricStatus::Missing,
+            reason: None,
+            as_of: None,
+            latest_quarterly_revenue_usd: None,
+            latest_quarterly_eps_diluted_usd: None,
+            yoy_revenue_growth_pct: None,
+            recent_periods: None,
+            latest_period_basis_label: None,
+            latest_fiscal_period: None,
+            latest_form_type: None,
+            latest_filed_date: None,
+        };
         let fc = FundamentalContext {
             issuer_class: IssuerClass::GeneralCorporate,
             forensics: ForensicsStats {
@@ -1578,6 +1862,7 @@ mod tests {
                 working_capital_divergence: MetricValue::unavailable(&["ar"]),
                 roic: MetricValue::unavailable(&["operating_income"]),
                 refinancing_cliff: MetricValue::unavailable(&["short_term_debt"]),
+                balance_sheet_delta: MetricValue::unavailable(&["total_debt"]),
                 acute_sec_shocks_90d: Vec::new(),
                 acute_sec_events_90d: Vec::new(),
             },
@@ -1594,15 +1879,93 @@ mod tests {
             forensic_summary: crate::service::ForensicSummary {
                 archetype_tags: vec!["general_corporate".into()],
                 value_trap_gate_active: true,
-                value_trap_signals: vec!["sloan_accruals_high".into(), "high_sbc_burn".into()],
+                value_trap_signals: vec![ValueTrapFlag::SloanAccrualsHigh, ValueTrapFlag::HighSbcBurn],
                 ..Default::default()
             },
         };
         let mut f_out = String::new();
-        render_fundamental_context(&mut f_out, &fc, &theme);
+        render_sec_fundamentals_and_forensics(&mut f_out, &sec, &fc, &theme);
         assert!(f_out.contains("Value-trap gate"));
         assert!(f_out.contains("ACTIVE (sloan_accruals_high, high_sbc_burn)"));
+        assert!(!f_out.contains("Beneish M —"));
         for line in f_out.lines() {
+            assert!(visible_width(line) <= theme.max_width(), "overflow: {line}");
+        }
+    }
+
+    #[test]
+    fn filing_text_diffs_section_renders_baseline_and_suppresses_noise() {
+        use crate::service::FilingTextDiffSummary;
+        let theme = Theme::plain();
+        let diffs = vec![
+            FilingTextDiffSummary {
+                form: "10-Q".into(),
+                period_key: "2026-11-04".into(),
+                item_code: "liquidity".into(),
+                filing_date: "2026-11-04".into(),
+                accession_no: "0001".into(),
+                prev_accession: Some("0000".into()),
+                added_paragraphs: 2,
+                removed_paragraphs: 1,
+                jaccard_churn: Some(0.5),
+                risk_keywords: None,
+                excerpt: Some("As of September 26, 2026, senior notes totaled $4.75 billion.".into()),
+                extraction_confidence: "full".into(),
+                has_risk_keywords: false,
+                is_high_churn: false,
+                edgar_url: None,
+                modal_hardening_count: 0,
+                priority_score: 50.0,
+                thesis_drift_excerpt: Some(
+                    "As of September 26, 2026, senior notes totaled $4.75 billion.".into(),
+                ),
+                redline_tokens: vec![],
+                period_end: Some("2026-09-26".into()),
+                prev_filing_date: Some("2026-08-05".into()),
+                diff_baseline: Some("Q3'26 vs Q2'26".into()),
+                is_material: true,
+                suppressed_reason: None,
+                raw_added_paragraphs: Some(2),
+                raw_removed_paragraphs: Some(1),
+            },
+            FilingTextDiffSummary {
+                form: "10-Q".into(),
+                period_key: "2026-11-04".into(),
+                item_code: "legal_proceedings".into(),
+                filing_date: "2026-11-04".into(),
+                accession_no: "0001".into(),
+                prev_accession: Some("0000".into()),
+                added_paragraphs: 0,
+                removed_paragraphs: 0,
+                jaccard_churn: Some(0.0),
+                risk_keywords: None,
+                excerpt: None,
+                extraction_confidence: "full".into(),
+                has_risk_keywords: false,
+                is_high_churn: false,
+                edgar_url: None,
+                modal_hardening_count: 0,
+                priority_score: 0.0,
+                thesis_drift_excerpt: None,
+                redline_tokens: vec![],
+                period_end: Some("2026-09-26".into()),
+                prev_filing_date: Some("2026-08-05".into()),
+                diff_baseline: Some("Q3'26 vs Q2'26".into()),
+                is_material: false,
+                suppressed_reason: Some("cross_reference_boilerplate".into()),
+                raw_added_paragraphs: Some(1),
+                raw_removed_paragraphs: Some(1),
+            },
+        ];
+        let mut out = String::new();
+        render_filing_text_diffs_section(&mut out, &diffs, &theme);
+        assert!(
+            out.contains("10-Q TEXT DIFFS [OK] · Q3'26 vs Q2'26 · 1 material · 1 boilerplate/table suppressed"),
+            "{out}"
+        );
+        assert!(out.contains("As of September 26, 2026, senior notes totaled $4.75 billion."));
+        assert!(!out.contains("Legal"));
+        for line in out.lines() {
             assert!(visible_width(line) <= theme.max_width(), "overflow: {line}");
         }
     }

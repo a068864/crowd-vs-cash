@@ -32,14 +32,15 @@ use crate::stats::{
     RetailChatterStats, STORY_CLUSTER_CONTAINMENT_THRESHOLD, STORY_CLUSTER_JACCARD_THRESHOLD,
     STORY_CLUSTER_MIN_TOKENS, STORY_CLUSTER_WINDOW_SECS, SecFundamentalsStats, SnapshotDiff,
     SnapshotDiffReport, SnapshotDiffStatus, SuppressedMetric, TriageBucket, ValuationStats,
-    WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter, classify_contrarian_regime,
-    compute_analyst_rating_stats, compute_capital, compute_earnings_stats,
-    compute_eps_revision_stats, compute_expectations, compute_finra_short_stats, compute_forensics,
-    compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
-    compute_quote_stats, compute_retail_chatter_stats, compute_sec_fundamentals_stats,
+    ValueTrapFlag, WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter,
+    classify_contrarian_regime, compute_analyst_rating_stats, compute_capital,
+    compute_earnings_stats, compute_eps_revision_stats, compute_expectations,
+    compute_finra_short_stats, compute_forensics, compute_insider_stats,
+    compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
+    compute_retail_chatter_stats, compute_sec_fundamentals_stats,
     compute_valuation_stats_for_issuer, compute_wiki_stats, detect_financial_co_movement,
     diff_snapshots, evaluate_empirical_flags, extract_publisher_name, fcf_cagr_5y, fcf_provenance,
-    is_retailer_leases, round1, round2, ttm_fcf_usd, ttm_xbrl_sum,
+    format_diff_baseline, is_retailer_leases, round1, round2, ttm_fcf_usd, ttm_xbrl_sum,
 };
 
 use super::markets::build_cached_link_stats_from_snaps;
@@ -231,28 +232,32 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
         &capital.refinancing,
     );
 
-    let mut trap_signals: Vec<String> = Vec::new();
+    let mut trap_signals: Vec<ValueTrapFlag> = Vec::new();
     let mut hard_trap_gate = false;
     for flag in empirical_flags {
-        match flag.as_str() {
-            "sloan_accruals_high"
-            | "beneish_m_manipulation_window"
-            | "piotroski_weak"
-            | "high_sbc_burn"
-            | "shrine_dilution"
-            | "ar_outpacing_revenue"
-            | "inventory_outpacing_revenue"
-            | "valuation_cheap_falling_estimates"
-            | "buyback_mirage"
-            | "uncovered_payout"
-            | "refinancing_cliff" => {
+        let mapped = match flag.as_str() {
+            "sloan_accruals_high" => Some(ValueTrapFlag::SloanAccrualsHigh),
+            "sloan_accruals_elevated" => Some(ValueTrapFlag::SloanAccrualsElevated),
+            "beneish_m_manipulation_window" => Some(ValueTrapFlag::BeneishMManipulationWindow),
+            "beneish_m_grey_zone" => Some(ValueTrapFlag::BeneishMGreyZone),
+            "piotroski_weak" => Some(ValueTrapFlag::PiotroskiWeak),
+            "high_sbc_burn" => Some(ValueTrapFlag::HighSbcBurn),
+            "chronic_dilution" => Some(ValueTrapFlag::ChronicDilution),
+            "ar_outpacing_revenue" => Some(ValueTrapFlag::ArOutpacingRevenue),
+            "inventory_outpacing_revenue" => Some(ValueTrapFlag::InventoryOutpacingRevenue),
+            "valuation_cheap_falling_estimates" => {
+                Some(ValueTrapFlag::ValuationCheapFallingEstimates)
+            }
+            "buyback_mirage" => Some(ValueTrapFlag::BuybackMirage),
+            "uncovered_payout" => Some(ValueTrapFlag::UncoveredPayout),
+            "refinancing_cliff" => Some(ValueTrapFlag::RefinancingCliff),
+            _ => None,
+        };
+        if let Some(vt) = mapped {
+            if vt.is_hard_gate() {
                 hard_trap_gate = true;
-                trap_signals.push(flag.clone());
             }
-            "sloan_accruals_elevated" | "beneish_m_grey_zone" => {
-                trap_signals.push(flag.clone());
-            }
-            _ => {}
+            trap_signals.push(vt);
         }
     }
 
@@ -261,20 +266,20 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
         && sbc.sbc_adjusted_fcf_ttm_usd <= 0.0
     {
         hard_trap_gate = true;
-        trap_signals.push("sbc_turns_positive_fcf_negative".to_string());
+        trap_signals.push(ValueTrapFlag::SbcTurnsPositiveFcfNegative);
     }
 
     if let Some(refi) = capital.refinancing.as_value()
         && refi.tier == RefinancingTier::Stressed
     {
         hard_trap_gate = true;
-        trap_signals.push("refinancing_stressed".to_string());
+        trap_signals.push(ValueTrapFlag::RefinancingStressed);
     }
 
     let mut kw_set: BTreeSet<String> = BTreeSet::new();
     let mut max_churn: Option<f64> = None;
     let mut high_risk_churn = false;
-    for d in filing_text_diffs {
+    for d in filing_text_diffs.iter().filter(|d| d.is_material) {
         if let Some(churn) = d.jaccard_churn.filter(|v| v.is_finite()) {
             max_churn = Some(max_churn.map_or(churn, |cur| cur.max(churn)));
             if matches!(d.item_code.as_str(), "risk_factors" | "critical_accounting")
@@ -296,10 +301,10 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
     let filing_diff_risk_keywords: Vec<String> = kw_set.into_iter().collect();
     if !filing_diff_risk_keywords.is_empty() {
         hard_trap_gate = true;
-        trap_signals.push("filing_diff_risk_keywords".to_string());
+        trap_signals.push(ValueTrapFlag::FilingDiffRiskKeywords);
     }
     if high_risk_churn {
-        trap_signals.push("filing_high_risk_churn".to_string());
+        trap_signals.push(ValueTrapFlag::FilingHighRiskChurn);
     }
 
     let acute_distress_shocks_90d: Vec<String> = forensics
@@ -309,7 +314,7 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
         .collect();
     if !acute_distress_shocks_90d.is_empty() {
         hard_trap_gate = true;
-        trap_signals.push("sec_acute_distress_shock".to_string());
+        trap_signals.push(ValueTrapFlag::SecAcuteDistressShock);
     }
 
     ForensicSummary {
@@ -369,7 +374,7 @@ fn compute_equity_divergence_context(
             | "beneish_m_grey_zone"
             | "piotroski_weak"
             | "high_sbc_burn"
-            | "shrine_dilution"
+            | "chronic_dilution"
             | "ar_outpacing_revenue"
             | "inventory_outpacing_revenue"
             | "sec_acute_distress_shock"
@@ -796,7 +801,7 @@ impl CvcService {
                 as_of_date: Some(&today_str),
             },
         );
-        let filing_text_diffs: Vec<FilingTextDiffSummary> = diff_rows
+        let mut filing_text_diffs: Vec<FilingTextDiffSummary> = diff_rows
             .into_iter()
             .map(|row| {
                 let mut summary = FilingTextDiffSummary::from(row);
@@ -805,6 +810,7 @@ impl CvcService {
                 summary
             })
             .collect();
+        enrich_diff_baselines(&mut filing_text_diffs, &q_rows);
         let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
             valuation: Some(&valuation),
             forensics: Some(&forensics),
@@ -1317,7 +1323,7 @@ impl CvcService {
             headlines: headlines_table,
         };
 
-        let filing_text_diffs: Vec<FilingTextDiffSummary> = diff_rows
+        let mut filing_text_diffs: Vec<FilingTextDiffSummary> = diff_rows
             .into_iter()
             .map(|row| {
                 let mut summary = FilingTextDiffSummary::from(row);
@@ -1326,6 +1332,7 @@ impl CvcService {
                 summary
             })
             .collect();
+        enrich_diff_baselines(&mut filing_text_diffs, &q_rows);
         let q_slice = &q_rows[..q_rows.len().min(4)];
         let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
             issuer_class: st.issuer_class,
@@ -1357,9 +1364,10 @@ impl CvcService {
         );
         let triage_bucket = if !st.empirical_flags.is_empty()
             || forensic_summary.value_trap_gate_active
-            || filing_text_diffs
-                .iter()
-                .any(|d| d.has_risk_keywords || d.is_high_churn || d.modal_hardening_count > 0)
+            || filing_text_diffs.iter().any(|d| {
+                d.is_material
+                    && (d.has_risk_keywords || d.is_high_churn || d.modal_hardening_count > 0)
+            })
         {
             TriageBucket::ActionReviewRequired
         } else {
@@ -1603,6 +1611,7 @@ impl CvcService {
                     edgar_filing_index_url(ticker.cik.as_deref(), &summary.accession_no);
                 summary
             })
+            .filter(|d| d.is_material)
             .filter(|d| {
                 let Some(ref f) = filter_norm else {
                     return true;
@@ -1953,6 +1962,145 @@ fn load_ticker_diff_records_conn(
     Ok((Some(current_record), previous_record))
 }
 
+fn enrich_diff_baselines(diffs: &mut [FilingTextDiffSummary], q_rows: &[SecXbrlQuarterRecord]) {
+    let find_period_info = |acc: Option<&str>,
+                            filed: Option<&str>,
+                            known_pe: Option<&str>,
+                            form: &str|
+     -> (Option<String>, Option<String>) {
+        let matched: Vec<&SecXbrlQuarterRecord> = if form == "10-Q" {
+            let quarterly = |r: &&SecXbrlQuarterRecord| r.fiscal_period != "FY";
+            let by_acc: Vec<&SecXbrlQuarterRecord> = acc
+                .map(|a| {
+                    q_rows
+                        .iter()
+                        .filter(|r| quarterly(r) && r.accession_no.as_deref() == Some(a))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !by_acc.is_empty() {
+                by_acc
+            } else if let Some(pe) = known_pe {
+                q_rows
+                    .iter()
+                    .filter(|r| quarterly(r) && r.period_end == pe)
+                    .collect()
+            } else if let Some(f) = filed {
+                q_rows
+                    .iter()
+                    .filter(|r| quarterly(r) && r.filed_date.as_deref() == Some(f))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            let annual = |r: &&SecXbrlQuarterRecord| r.form == form || (form == "10-K" && r.fiscal_period == "FY");
+            let by_acc: Vec<&SecXbrlQuarterRecord> = acc
+                .map(|a| {
+                    q_rows
+                        .iter()
+                        .filter(|r| annual(r) && r.accession_no.as_deref() == Some(a))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !by_acc.is_empty() {
+                by_acc
+            } else if let Some(f) = filed {
+                q_rows
+                    .iter()
+                    .filter(|r| annual(r) && r.filed_date.as_deref() == Some(f))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let pe = matched
+            .iter()
+            .map(|r| r.period_end.as_str())
+            .max()
+            .map(str::to_string);
+        let fp = if form == "10-Q" {
+            pe.as_deref().and_then(|target_pe| {
+                let fps: BTreeSet<&str> = matched
+                    .iter()
+                    .filter(|r| {
+                        r.period_end == target_pe
+                            && matches!(r.fiscal_period.as_str(), "Q1" | "Q2" | "Q3")
+                    })
+                    .map(|r| r.fiscal_period.as_str())
+                    .collect();
+                if fps.len() == 1 {
+                    fps.into_iter().next().map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        (pe, fp)
+    };
+
+    for d in diffs.iter_mut() {
+        let (curr_pe, curr_fp) = find_period_info(
+            Some(d.accession_no.as_str()),
+            Some(d.filing_date.as_str()),
+            d.period_end.as_deref(),
+            &d.form,
+        );
+        if d.period_end.is_none() {
+            d.period_end = curr_pe;
+        }
+        if !matches!(d.form.as_str(), "10-Q" | "10-K") {
+            continue;
+        }
+        let (prev_pe, prev_fp) = find_period_info(
+            d.prev_accession.as_deref(),
+            d.prev_filing_date.as_deref(),
+            None,
+            &d.form,
+        );
+        if d.form == "10-Q" {
+            if let (Some(cpe), Some(cfp), Some(ppe), Some(pfp)) = (
+                d.period_end.as_deref(),
+                curr_fp.as_deref(),
+                prev_pe.as_deref(),
+                prev_fp.as_deref(),
+            ) && let (Some(cy), Some(py)) = (cpe.get(2..4), ppe.get(2..4))
+            {
+                d.diff_baseline = Some(format!("{cfp}'{cy} vs {pfp}'{py}"));
+                continue;
+            }
+            if d.period_end.is_some() || prev_pe.is_some() || d.prev_filing_date.is_some() {
+                let prev_filed = d.prev_filing_date.as_deref().unwrap_or("");
+                d.diff_baseline = Some(format_diff_baseline(
+                    &d.form,
+                    d.period_end.as_deref(),
+                    &d.filing_date,
+                    prev_pe.as_deref(),
+                    prev_filed,
+                ));
+            }
+        } else {
+            let needs_baseline = d
+                .diff_baseline
+                .as_deref()
+                .is_none_or(|b| !b.contains("FY"));
+            if needs_baseline && (d.period_end.is_some() || prev_pe.is_some()) {
+                let prev_filed = d.prev_filing_date.as_deref().unwrap_or("");
+                d.diff_baseline = Some(format_diff_baseline(
+                    &d.form,
+                    d.period_end.as_deref(),
+                    &d.filing_date,
+                    prev_pe.as_deref(),
+                    prev_filed,
+                ));
+            }
+        }
+    }
+}
+
 fn select_filing_text_highlights(
     diff_rows: Vec<FilingTextDiffRecord>,
 ) -> Vec<FilingTextDiffSummary> {
@@ -1960,10 +2108,11 @@ fn select_filing_text_highlights(
         .into_iter()
         .map(FilingTextDiffSummary::from)
         .filter(|d| {
-            d.modal_hardening_count > 0
-                || d.has_risk_keywords
-                || d.thesis_drift_excerpt.is_some()
-                || d.priority_score > 0.5
+            d.is_material
+                && (d.modal_hardening_count > 0
+                    || d.has_risk_keywords
+                    || d.thesis_drift_excerpt.is_some()
+                    || d.priority_score > 0.5)
         })
         .collect();
     summaries.sort_by(|a, b| {

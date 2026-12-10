@@ -275,7 +275,12 @@ fn append_dossier_html_card(out: &mut String, d: &TickerDossier) {
         out.push_str("</ul>\n");
     }
 
-    for diff in &d.fundamental_context.filing_text_diffs {
+    for diff in d
+        .fundamental_context
+        .filing_text_diffs
+        .iter()
+        .filter(|diff| diff.is_material)
+    {
         append_redline_html(out, diff);
     }
 
@@ -379,7 +384,12 @@ fn append_dossier_markdown(out: &mut String, d: &TickerDossier) {
             }
         }
     }
-    for diff in &d.fundamental_context.filing_text_diffs {
+    for diff in d
+        .fundamental_context
+        .filing_text_diffs
+        .iter()
+        .filter(|diff| diff.is_material)
+    {
         let _ = write!(
             out,
             "\n> **{} {} ({})** (+{}/-{} paragraphs)",
@@ -563,6 +573,13 @@ mod tests {
                 RedlineToken { kind: RedlineKind::Removed, text: "effective".into() },
                 RedlineToken { kind: RedlineKind::Added, text: "remediated after <alert> review".into() },
             ],
+            period_end: Some("2025-12-31".into()),
+            prev_filing_date: Some("2025-02-15".into()),
+            diff_baseline: Some("FY25 vs FY24".into()),
+            is_material: true,
+            suppressed_reason: None,
+            raw_added_paragraphs: Some(1),
+            raw_removed_paragraphs: Some(1),
         }];
 
         let mut quiet_d = base_dossier("SAFE", "Safe Co").await;

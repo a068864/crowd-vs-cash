@@ -126,27 +126,27 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "bank",
             "33bf33905592fd28d48d1bf19df7dc32ca73a5976384dce1b87ea971086f6a92",
-            "48effe9a355e61f2bd1054011aa7e89963be9c44f7a2e43a46a39083005ab31b",
+            "c7b3f2950ee309211e974880a37ab358f56eff3c8c860075b4ba4e80fa065752",
         ),
         (
             "industrial",
             "7dd56c5a000b41c5f35e583d7d9605cb672e9b0d67f4282c64151ece0141daa7",
-            "755492d845edd4062c94c137cca4ae417e91c4da18777eced3b20b15bfedc1d4",
+            "2e19d6eac96aa52daad54ff4d3b918d699dd5833eae62f0cb93a1478210a6c29",
         ),
         (
             "reit",
             "2c4699e062ffed3a41d378efa5a5d59d30bae7f3aad391f6410196f07b7ad613",
-            "9c42833a6a87f7a02ba806c20a0394c1bacfb18fd728b99d686a7709047b2eff",
+            "420f84c71a7b978383d9529d61f23dd630a173536dfe08465a3658decd84d66e",
         ),
         (
             "retailer_leases",
             "4efd575afa298ba9e5c01973346c5aeb15ed1af384e0e85d2e2b72f8e6a308c3",
-            "882b5e059172e65b191e238e0c128b71996aaa744c4c39a6f1be4de297a9fee0",
+            "bc4b5748b6206105b5a6a2207fa11ff6df69a86d0a062a00ed56601f798f068d",
         ),
         (
             "saas_high_sbc",
             "9ced071b3a919db61abf80e8f0ae4f62a2109dc8c82d7f74528d103d0d0de7ef",
-            "d9a64917766cb5668410a97f3f338f3a7c2b5254b128d4123e746a519f689316",
+            "48549f37d4b9fa5934c55562bbc71c713eb1d3a42a473d8c479f0769c9f63db1",
         ),
     ];
     for ((name, rec_h, for_h), (_, exp_rec, exp_for)) in
@@ -160,12 +160,12 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_TickerDossier",
             hash_json(&serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap()),
-            "f59340b550825451f14f5b38d9241929a6db7ede180ac809691809d5bffca8e4",
+            "052d8bdbb5489ccd6983de23ffd0aefc374c4aa9c814631bf11d0f29c56b64b7",
         ),
         (
             "schema_FundamentalContext",
             hash_json(&serde_json::to_value(schemars::schema_for!(FundamentalContext)).unwrap()),
-            "f9af9a9c740b1dd03bf400a644a865e17dc1d17fbd233b4cd37782b740cdc52c",
+            "2c6c38066454dd379123151e1a58f91519a032ebc5c785de8bd45d95b4a7277b",
         ),
         (
             "schema_WatchlistScanRow",
@@ -175,7 +175,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_SnapshotDiffReport",
             hash_json(&serde_json::to_value(schemars::schema_for!(SnapshotDiffReport)).unwrap()),
-            "b2ec7ea4e818c1cc546caf1e6ea1dbf2ca3b8abbaab57e2d915ab19392c72b96",
+            "183aad811b1fd2acfcba7c6514515f0a88a3546c9af494006d323c8973ce5415",
         ),
         (
             "schema_DossierCompleteness",
@@ -195,7 +195,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_ForensicsStats",
             hash_json(&serde_json::to_value(schemars::schema_for!(ForensicsStats)).unwrap()),
-            "d9ec0f57026d31bbf5d9e46b924d86a25af7f8dc1defc75da0a93cd749f38148",
+            "f3a642e4f71c33c85420e33cdf53c2442e9a7a266af7508a93c31a53e6653d0c",
         ),
     ];
     for (name, actual, exp) in schemas {
@@ -532,7 +532,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_build_ticker_dossier",
         &hash_json(&d1_val),
-        "3e60fc282b6eeda13bffca3cfc29ccfa107451f0dcc6f711f6a4dedc6d33b89c",
+        "183f2fadcc60b6c5c2d959ba88141af930b834f1b256d4e67e974920db85c433",
     );
 
     let forensics_ctx = svc.get_fundamental_forensics("ACME").await.unwrap();
@@ -541,7 +541,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_get_fundamental_forensics",
         &hash_json(&f_val),
-        "c0d553a615d03a5f312f5aee8b1976e25729c60fef4ab558593dcf6f7abfe78b",
+        "f5b293034bbd07c1961a5ac4383d66731f3e2f7477844d939e81b1735c69fba2",
     );
 
     let scan = svc.scan_watchlist("flag_count", 25).await.unwrap();
@@ -573,7 +573,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_get_ticker_diff",
         &hash_json(&td_val),
-        "6481bcefb9ced40473471fb4cb4e80d56fae8708f7f8db65eec6335eec7a3941",
+        "3fc78005ca119a5f48acc858fa38e72e4476cd1f3a8eb7b90c8f8ad0eae0aecb",
     );
 
     let wdiff = svc.get_watchlist_diff(None).await.unwrap();
@@ -582,7 +582,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_get_watchlist_diff",
         &hash_json(&wd_val),
-        "be9936dbefa51d66ef11cc68cf9857531df40e1e6c967ec1cdad828234a342e1",
+        "34d85540940441d70632b4cff2dea13b6026386b445202e61041432fdf4981cb",
     );
 
     let status = svc.sync_and_status(None, true).await.unwrap();

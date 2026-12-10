@@ -18,8 +18,12 @@ mod tests_scores;
 
 use chrono::{Duration, NaiveDate, Utc};
 
+use crate::stats::{IssuerClass, MetricValue};
+
 use accruals::{compute_beneish, compute_dilution, compute_sbc_fcf, compute_sloan};
-use balance_sheet::{compute_piotroski, compute_roic, compute_wc_divergence};
+use balance_sheet::{
+    compute_balance_sheet_delta, compute_piotroski, compute_roic, compute_wc_divergence,
+};
 
 pub(crate) use helpers::{
     consecutive_fy_pair, fy, opt, provenance, quarterly_rows, unavailable_fields,
@@ -27,9 +31,9 @@ pub(crate) use helpers::{
 pub use helpers::{fcf_cagr_5y, fcf_provenance, ttm_fcf_usd};
 pub use refinancing::{RefinancingCliffProfile, RefinancingRateBasis, compute_refinancing_cliff};
 pub use types::{
-    AcuteSecEventSummary, BeneishComponents, BeneishProfile, DilutionProfile, ForensicsInput,
-    ForensicsStats, PiotroskiComponents, PiotroskiProfile, RoicProfile, SbcFcfProfile,
-    SloanProfile, WorkingCapitalDivergenceProfile,
+    AcuteSecEventSummary, BalanceSheetDeltaProfile, BeneishComponents, BeneishProfile,
+    DilutionProfile, ForensicsInput, ForensicsStats, PiotroskiComponents, PiotroskiProfile,
+    RoicProfile, SbcFcfProfile, SloanProfile, WorkingCapitalDivergenceProfile,
 };
 
 #[must_use]
@@ -86,16 +90,30 @@ pub fn compute_forensics(input: ForensicsInput) -> ForensicsStats {
         .cloned()
         .collect();
 
+    let has_interim = input.rows.iter().any(|r| r.fiscal_period != "FY");
+    let beneish = if input.issuer == IssuerClass::GeneralCorporate
+        && consecutive_fy_pair(&fy_rows).is_none()
+        && has_interim
+    {
+        MetricValue::NotApplicable {
+            reason: "Beneish M-Score requires 2 consecutive annual filings (interim-only)"
+                .to_string(),
+        }
+    } else {
+        compute_beneish(&fy_rows, input.issuer, input.cik)
+    };
+
     ForensicsStats {
         issuer_class: input.issuer,
         sbc_fcf: compute_sbc_fcf(&fy_rows, &fq, input.issuer, input.cik),
         dilution: compute_dilution(&fy_rows, input.cik),
         sloan_accruals: compute_sloan(&fy_rows, input.issuer, input.cik),
         piotroski: compute_piotroski(&fy_rows, input.issuer, input.cik),
-        beneish: compute_beneish(&fy_rows, input.issuer, input.cik),
+        beneish,
         working_capital_divergence: compute_wc_divergence(&fy_rows, input.issuer, input.cik),
         roic: compute_roic(&fy_rows, input.issuer, input.cik),
         refinancing_cliff: compute_refinancing_cliff(input),
+        balance_sheet_delta: compute_balance_sheet_delta(input.rows, input.issuer, input.cik),
         acute_sec_shocks_90d,
         acute_sec_events_90d,
     }

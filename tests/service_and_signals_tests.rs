@@ -1572,17 +1572,18 @@ async fn dossier_payload_exposes_completeness_value_trap_gate_ev_components_and_
     assert!(fs.value_trap_gate_active);
     assert!(fs.archetype_tags.contains(&"saas_high_sbc".to_string()));
     assert!(fs.archetype_tags.contains(&"retailer_leases".to_string()));
+    use crowd_vs_cash::stats::ValueTrapFlag;
     assert!(
         fs.value_trap_signals
-            .contains(&"sbc_turns_positive_fcf_negative".to_string())
+            .contains(&ValueTrapFlag::SbcTurnsPositiveFcfNegative)
     );
     assert!(
         fs.value_trap_signals
-            .contains(&"sloan_accruals_high".to_string())
+            .contains(&ValueTrapFlag::SloanAccrualsHigh)
     );
     assert!(
         fs.value_trap_signals
-            .contains(&"filing_diff_risk_keywords".to_string())
+            .contains(&ValueTrapFlag::FilingDiffRiskKeywords)
     );
     assert_eq!(
         fs.filing_diff_risk_keywords,
@@ -1590,6 +1591,13 @@ async fn dossier_payload_exposes_completeness_value_trap_gate_ev_components_and_
     );
     assert_eq!(fs.max_filing_jaccard_churn, Some(0.42));
     assert_eq!(fs.operating_lease_pct_debt, Some(40.0));
+    assert!(
+        serde_json::from_str::<crowd_vs_cash::service::ForensicSummary>(
+            r#"{"value_trap_signals":["shrine_dilution"],"value_trap_gate_active":true}"#,
+        )
+        .is_err(),
+        "ForensicSummary deserialization must reject legacy/unknown gate flag strings"
+    );
     assert!(
         dossier
             .divergence_context
@@ -2087,4 +2095,120 @@ async fn offline_reads_honor_persisted_degraded_sources_and_fred_release_dates()
         assert_eq!(cat.source, "fred", "{ev}");
         assert!(!cat.is_estimated, "{ev}");
     }
+}
+
+#[tokio::test]
+async fn suppressed_high_churn_diff_rows_never_trigger_gate_or_highlights() {
+    use crowd_vs_cash::db::repo::{FilingTextDiffRecord, TickerRecord, TickerSnapshotRecord};
+    use crowd_vs_cash::stats::ValueTrapFlag;
+
+    let (svc, db) = common::svc().await;
+    let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
+    let now_ts = Utc::now().timestamp();
+
+    db.upsert_ticker(&TickerRecord {
+        symbol: "NOIS".into(),
+        name: "Noise Corp".into(),
+        cik: Some("0000123456".into()),
+        wiki_slug: Some("Noise_Corp".into()),
+        added_at: now_ts,
+    })
+    .await
+    .unwrap();
+
+    // Seed a legacy v1 high-churn numeric table row and boilerplate legal cross-ref without risk keywords.
+    db.upsert_filing_text_diffs(&[
+        FilingTextDiffRecord {
+            symbol: "NOIS".into(),
+            form: "10-Q".into(),
+            period_key: "2026-11-04".into(),
+            item_code: "debt_covenants".into(),
+            accession_no: "0001-26-000001".into(),
+            prev_accession: Some("0001-26-000000".into()),
+            filing_date: "2026-11-04".into(),
+            added_paragraphs: 1,
+            removed_paragraphs: 1,
+            jaccard_churn: Some(0.85),
+            risk_keywords: None,
+            excerpt: Some("long-term operating lease liabilities 1,837 625".into()),
+            extraction_confidence: "full".into(),
+            provenance_json: "{}".into(),
+            modal_hardening_count: 0,
+            priority_score: 40.0,
+            thesis_drift_excerpt: Some("long-term operating lease liabilities 1,837 625".into()),
+            updated_at: now_ts,
+        },
+        FilingTextDiffRecord {
+            symbol: "NOIS".into(),
+            form: "10-Q".into(),
+            period_key: "2026-11-04".into(),
+            item_code: "legal_proceedings".into(),
+            accession_no: "0001-26-000001".into(),
+            prev_accession: Some("0001-26-000000".into()),
+            filing_date: "2026-11-04".into(),
+            added_paragraphs: 1,
+            removed_paragraphs: 1,
+            jaccard_churn: Some(0.50),
+            risk_keywords: None,
+            excerpt: Some("For a discussion of our legal proceedings, refer to Note 11 - Commitments and Contingencies (Part I, Item 1 of this Form 10-Q).".into()),
+            extraction_confidence: "full".into(),
+            provenance_json: "{}".into(),
+            modal_hardening_count: 0,
+            priority_score: 25.0,
+            thesis_drift_excerpt: Some("For a discussion of our legal proceedings, refer to Note 11 - Commitments and Contingencies (Part I, Item 1 of this Form 10-Q).".into()),
+            updated_at: now_ts,
+        },
+    ])
+    .await
+    .unwrap();
+
+    // Seed two snapshots so get_ticker_diff returns Ready.
+    db.upsert_snapshot(&TickerSnapshotRecord {
+        id: 0,
+        symbol: "NOIS".into(),
+        snapshot_date: "2026-12-01".into(),
+        captured_at: "2026-12-01T00:00:00Z".into(),
+        schema_version: 1,
+        active_flags_json: "[]".into(),
+        metrics_json: r#"{"prediction_probabilities":{}}"#.into(),
+        fingerprint: "prev".into(),
+    })
+    .await
+    .unwrap();
+    db.upsert_snapshot(&TickerSnapshotRecord {
+        id: 0,
+        symbol: "NOIS".into(),
+        snapshot_date: today.clone(),
+        captured_at: format!("{today}T00:00:00Z"),
+        schema_version: 1,
+        active_flags_json: "[]".into(),
+        metrics_json: r#"{"prediction_probabilities":{}}"#.into(),
+        fingerprint: "curr".into(),
+    })
+    .await
+    .unwrap();
+
+    let ctx = svc.get_fundamental_forensics("NOIS").await.unwrap();
+    assert!(
+        ctx.filing_text_diffs.iter().all(|d| !d.is_material),
+        "all legacy table/cross-ref rows must be marked non-material: {:?}",
+        ctx.filing_text_diffs
+    );
+    assert!(
+        !ctx.forensic_summary
+            .value_trap_signals
+            .contains(&ValueTrapFlag::FilingHighRiskChurn),
+        "suppressed rows must never emit FilingHighRiskChurn"
+    );
+    assert_eq!(ctx.forensic_summary.max_filing_jaccard_churn, None);
+
+    let diff_rep = svc.get_ticker_diff("NOIS", None).await.unwrap();
+    assert!(
+        diff_rep.filing_text_highlights.is_empty(),
+        "suppressed rows must not leak into snapshot diff highlights: {:?}",
+        diff_rep.filing_text_highlights
+    );
+
+    let (_, cached_diffs, _, total) = svc.read_cached_filing_diffs("NOIS", None, 10).await.unwrap().unwrap();
+    assert!(cached_diffs.is_empty() && total == 0);
 }

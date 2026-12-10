@@ -198,6 +198,79 @@ impl<T> MetricValue<T> {
     pub fn is_computed(&self) -> bool {
         matches!(self, Self::Computed { .. })
     }
+
+    /// Typed explanation when a metric is `NotApplicable` or `Unavailable`.
+    #[must_use]
+    pub fn null_reason(&self, issuer: IssuerClass) -> Option<MetricNullReason> {
+        match self {
+            Self::Computed { .. } => None,
+            Self::NotApplicable { reason } => {
+                let low = reason.to_ascii_lowercase();
+                if low.contains("interim") {
+                    Some(MetricNullReason::NotApplicableInterim)
+                } else if low.contains("not positive") || low.contains("negative") {
+                    Some(MetricNullReason::NotApplicableNegativeBase {
+                        detail: reason.clone(),
+                    })
+                } else {
+                    Some(MetricNullReason::NotApplicableIssuerClass {
+                        issuer_class: issuer,
+                    })
+                }
+            }
+            Self::Unavailable { missing_inputs } => Some(MetricNullReason::MissingXbrl {
+                missing_inputs: missing_inputs.clone(),
+            }),
+        }
+    }
+}
+
+/// Typed reason explaining why a fundamental or forensic metric is absent instead of a bare dash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[schemars(
+    description = "Typed reason why a metric is unavailable or inapplicable (issuer class, interim-only history, negative base, or missing XBRL inputs)."
+)]
+pub enum MetricNullReason {
+    /// Metric does not apply to this issuer classification (e.g. banks or REITs).
+    NotApplicableIssuerClass {
+        #[schemars(description = "Issuer classification for which the metric is inapplicable.")]
+        issuer_class: IssuerClass,
+    },
+    /// Metric requires annual history and cannot be computed from interim-only filings.
+    NotApplicableInterim,
+    /// Metric denominator or base value is zero or negative.
+    NotApplicableNegativeBase {
+        #[schemars(description = "Human-readable explanation of the non-positive base or denominator.")]
+        detail: String,
+    },
+    /// One or more required XBRL concepts were missing from EDGAR filings.
+    MissingXbrl {
+        #[schemars(description = "SEC XBRL taxonomy concepts or internal inputs missing from the filing set.")]
+        missing_inputs: Vec<String>,
+    },
+}
+
+impl MetricNullReason {
+    #[must_use]
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::NotApplicableIssuerClass { issuer_class } => match issuer_class {
+                IssuerClass::BankOrInsurer => "n/a (bank / insurer)".to_string(),
+                IssuerClass::Reit => "n/a (REIT)".to_string(),
+                IssuerClass::GeneralCorporate => "n/a (issuer class)".to_string(),
+            },
+            Self::NotApplicableInterim => "n/a (interim)".to_string(),
+            Self::NotApplicableNegativeBase { detail } => format!("n/a ({detail})"),
+            Self::MissingXbrl { missing_inputs } => {
+                if missing_inputs.is_empty() {
+                    "missing XBRL".to_string()
+                } else {
+                    format!("missing XBRL ({})", missing_inputs.join(", "))
+                }
+            }
+        }
+    }
 }
 /// Period basis of TTM-labeled metrics: summed trailing four quarters, or the
 /// latest annual FY row the code falls back to when the quarterly window is

@@ -150,11 +150,13 @@ fn run_hot_path_benchmarks() {
     let prev_ft = FilingText {
         accession_no: "0001-25-000001".into(),
         filing_date: "2025-02-15".into(),
+        report_date: None,
         lines: html_to_clean_lines(&html_prev),
     };
     let curr_ft = FilingText {
         accession_no: "0001-26-000001".into(),
         filing_date: "2026-02-15".into(),
+        report_date: None,
         lines: html_to_clean_lines(&html_curr),
     };
     bench_sync("b2_compute_filing_text_diffs", || {

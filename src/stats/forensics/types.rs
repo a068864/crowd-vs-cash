@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::repo::{SecAcuteEventKind, SecAcuteEventRecord, SecXbrlQuarterRecord};
 
 use super::super::classifications::{AccrualBand, BeneishZone, DilutionBand};
-use super::super::issuers::{IssuerClass, MetricValue, PeriodBasis};
+use super::super::issuers::{IssuerClass, MetricNullReason, MetricValue, PeriodBasis};
 use super::refinancing::RefinancingCliffProfile;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -61,6 +61,11 @@ pub struct ForensicsStats {
         description = "Near-term debt rollover stress test and RefinancingCliff classification."
     )]
     pub refinancing_cliff: MetricValue<RefinancingCliffProfile>,
+    #[serde(default = "default_unavailable_bs_delta")]
+    #[schemars(
+        description = "Structured XBRL gross debt and operating-lease balance delta versus prior fiscal year-end (or prior-year period)."
+    )]
+    pub balance_sheet_delta: MetricValue<BalanceSheetDeltaProfile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(
         description = "Active 90-day governance, accounting, and default shocks (8-K Items 4.01, 4.02, 2.04, NT 10-K/Q)."
@@ -139,6 +144,9 @@ pub struct DilutionProfile {
     #[serde(default)]
     #[schemars(description = "Pre-classified dilution trajectory band.")]
     pub dilution_band: DilutionBand,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Horizon in years (5 or 3) backing headline_cagr_pct.")]
+    pub headline_horizon_years: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -160,6 +168,9 @@ pub struct SloanProfile {
     #[serde(default)]
     #[schemars(description = "Pre-classified Sloan accrual band.")]
     pub band: AccrualBand,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Explicit fiscal period label (e.g. FY25) for the Sloan accrual calculation.")]
+    pub period_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
@@ -256,6 +267,9 @@ pub struct BeneishProfile {
     #[serde(default)]
     #[schemars(description = "Pre-classified Beneish M-Score manipulation zone.")]
     pub zone: BeneishZone,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Typed null reason when m_score is absent.")]
+    pub null_reason: Option<MetricNullReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -272,6 +286,54 @@ pub struct WorkingCapitalDivergenceProfile {
     #[serde(default)]
     #[schemars(description = "True when AR or inventory growth outpaces revenue by >= 10 pp.")]
     pub is_divergent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Explicit comparison period basis (e.g. FY25 YoY).")]
+    pub period_basis: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Structured XBRL gross debt and ASC 842 operating lease balance changes vs. prior FY-end or YoY baseline."
+)]
+pub struct BalanceSheetDeltaProfile {
+    #[schemars(description = "ISO period-end date (YYYY-MM-DD) of the latest balance sheet snapshot.")]
+    pub current_period_end: String,
+    #[schemars(description = "Short period label of the latest balance sheet snapshot (e.g. Q3'26, FY25).")]
+    pub current_period_label: String,
+    #[schemars(description = "ISO period-end date (YYYY-MM-DD) of the comparison baseline snapshot.")]
+    pub baseline_period_end: String,
+    #[schemars(description = "Short period label of the comparison baseline snapshot (e.g. FY25).")]
+    pub baseline_period_label: String,
+    #[schemars(description = "Human-readable comparison window label (e.g. Q3'26 vs FY25).")]
+    pub comparison_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Latest total debt principal / carrying debt balance (USD).")]
+    pub gross_debt_curr_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Baseline period total debt balance (USD).")]
+    pub gross_debt_prev_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Signed change in gross debt vs. baseline (USD).")]
+    pub gross_debt_delta_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Percentage change in gross debt vs. baseline (%).")]
+    pub gross_debt_delta_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Latest ASC 842 operating lease liability balance (USD).")]
+    pub operating_lease_curr_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Baseline period ASC 842 operating lease liability balance (USD).")]
+    pub operating_lease_prev_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Signed change in operating lease liability vs. baseline (USD).")]
+    pub operating_lease_delta_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Percentage change in operating lease liability vs. baseline (%).")]
+    pub operating_lease_delta_pct: Option<f64>,
+}
+
+fn default_unavailable_bs_delta() -> MetricValue<BalanceSheetDeltaProfile> {
+    MetricValue::unavailable(&["total_debt_usd", "operating_lease_liability_usd"])
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

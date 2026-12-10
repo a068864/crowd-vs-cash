@@ -4,9 +4,12 @@ use crate::db::repo::SecXbrlQuarterRecord;
 
 use super::super::issuers::{IssuerClass, MetricValue};
 use super::super::{median, round2};
-use super::helpers::{consecutive_fy_pair, fy, provenance, unavailable_fields};
+use super::helpers::{
+    consecutive_fy_pair, fy, provenance, short_period_label, unavailable_fields,
+};
 use super::types::{
-    PiotroskiComponents, PiotroskiProfile, RoicProfile, WorkingCapitalDivergenceProfile,
+    BalanceSheetDeltaProfile, PiotroskiComponents, PiotroskiProfile, RoicProfile,
+    WorkingCapitalDivergenceProfile,
 };
 
 /// NOPAT proxy: operating income * (1 - 21% US statutory tax rate) for positive EBIT.
@@ -229,6 +232,10 @@ pub(crate) fn compute_wc_divergence(
             inventory_growth_minus_revenue_pp: inv_rev_spread,
             inventory_growth_minus_cogs_pp: inv_cogs_spread,
             is_divergent,
+            period_basis: Some(format!(
+                "{} YoY",
+                short_period_label(&t.period_end, &t.fiscal_period)
+            )),
         },
         provenance: provenance(
             t,
@@ -360,5 +367,107 @@ pub(crate) fn compute_roic(
                 cik,
             )
         }),
+    }
+}
+
+pub(crate) fn compute_balance_sheet_delta(
+    rows: &[SecXbrlQuarterRecord],
+    issuer: IssuerClass,
+    cik: Option<&str>,
+) -> MetricValue<BalanceSheetDeltaProfile> {
+    if issuer == IssuerClass::BankOrInsurer {
+        return MetricValue::not_applicable(issuer, "balance sheet debt/lease delta");
+    }
+    let has_bs_item = |r: &SecXbrlQuarterRecord| {
+        r.total_debt_usd.is_some_and(f64::is_finite)
+            || r.operating_lease_liability_usd.is_some_and(f64::is_finite)
+    };
+    let mut candidates: Vec<&SecXbrlQuarterRecord> =
+        rows.iter().filter(|r| has_bs_item(r)).collect();
+    candidates.sort_by(|a, b| {
+        b.period_end
+            .cmp(&a.period_end)
+            .then_with(|| (a.fiscal_period == "FY").cmp(&(b.fiscal_period == "FY")))
+            .then_with(|| a.fiscal_period.cmp(&b.fiscal_period))
+    });
+    let Some(&curr) = candidates.first() else {
+        return unavailable_fields(&["total_debt", "operating_lease_liability"]);
+    };
+
+    let mut fy_candidates: Vec<&SecXbrlQuarterRecord> = candidates
+        .iter()
+        .copied()
+        .filter(|r| r.fiscal_period == "FY" && r.period_end < curr.period_end)
+        .collect();
+    fy_candidates.sort_by(|a, b| b.period_end.cmp(&a.period_end));
+
+    let baseline = if matches!(curr.fiscal_period.as_str(), "FY" | "Q4") {
+        fy_candidates.first().copied()
+    } else {
+        fy_candidates.first().copied().or_else(|| {
+            let curr_date = NaiveDate::parse_from_str(&curr.period_end, "%Y-%m-%d").ok()?;
+            candidates.iter().copied().find(|r| {
+                r.period_end < curr.period_end
+                    && r.fiscal_period == curr.fiscal_period
+                    && NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d")
+                        .is_ok_and(|d| (330..=400).contains(&(curr_date - d).num_days()))
+            })
+        })
+    };
+    let Some(prev) = baseline else {
+        return unavailable_fields(&["total_debt", "operating_lease_liability"]);
+    };
+
+    let calc_pair = |c: Option<f64>, p: Option<f64>| -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+        match (
+            c.filter(|v| v.is_finite()),
+            p.filter(|v| v.is_finite()),
+        ) {
+            (Some(cv), Some(pv)) => {
+                let delta = round2(cv - pv);
+                let pct = (pv.abs() > 1.0).then(|| round2(((cv - pv) / pv) * 100.0));
+                (Some(round2(cv)), Some(round2(pv)), Some(delta), pct)
+            }
+            _ => (None, None, None, None),
+        }
+    };
+
+    let (gross_debt_curr_usd, gross_debt_prev_usd, gross_debt_delta_usd, gross_debt_delta_pct) =
+        calc_pair(curr.total_debt_usd, prev.total_debt_usd);
+    let (
+        operating_lease_curr_usd,
+        operating_lease_prev_usd,
+        operating_lease_delta_usd,
+        operating_lease_delta_pct,
+    ) = calc_pair(
+        curr.operating_lease_liability_usd,
+        prev.operating_lease_liability_usd,
+    );
+
+    if gross_debt_delta_usd.is_none() && operating_lease_delta_usd.is_none() {
+        return unavailable_fields(&["total_debt", "operating_lease_liability"]);
+    }
+
+    let current_period_label = short_period_label(&curr.period_end, &curr.fiscal_period);
+    let baseline_period_label = short_period_label(&prev.period_end, &prev.fiscal_period);
+    let comparison_label = format!("{current_period_label} vs {baseline_period_label}");
+
+    MetricValue::Computed {
+        value: BalanceSheetDeltaProfile {
+            current_period_end: curr.period_end.clone(),
+            current_period_label,
+            baseline_period_end: prev.period_end.clone(),
+            baseline_period_label,
+            comparison_label,
+            gross_debt_curr_usd,
+            gross_debt_prev_usd,
+            gross_debt_delta_usd,
+            gross_debt_delta_pct,
+            operating_lease_curr_usd,
+            operating_lease_prev_usd,
+            operating_lease_delta_usd,
+            operating_lease_delta_pct,
+        },
+        provenance: provenance(curr, &["total_debt", "operating_lease_liability"], cik),
     }
 }

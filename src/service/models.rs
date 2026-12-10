@@ -8,6 +8,7 @@ use crate::db::repo::{FilingTextDiffRecord, MacroSeriesObservationRecord, Ticker
 use crate::error::SourceErrorRecord;
 use crate::sources::fred::FredSeriesSpec;
 use crate::sources::polymarket::PredictionMarketCandidate;
+use crate::sources::decode_html_entities;
 use crate::stats::{
     AnalystCrowding, AnalystRatingStats, CapitalStats, CftcCotStats, CompactTable,
     ContrarianRegime, ContrarianRegimeAssessment, CopperGoldMetric, CrossVenueMacroMarket,
@@ -17,8 +18,9 @@ use crate::stats::{
     MacroNewsVelocityStats, MacroRegimeSynthesis, MarketQuoteStats, MetricStatus, MetricValue,
     NewsVelocityStats, PercentileBand, PredictionMarketsStats, RecentFilingsStats, RedlineKind,
     RedlineToken, RetailChatterStats, SecFundamentalsStats, SignalTone, SnapshotDiff,
-    SuppressedMetric, TriageBucket, ValuationStats, WikiStats, YieldCurveState,
-    classify_fred_level_band, classify_percentile_band, classify_signed_tone, empirical_percentile,
+    SuppressedMetric, TriageBucket, ValuationStats, ValueTrapFlag, WikiStats, YieldCurveState,
+    classify_diff_excerpt_noise, classify_fred_level_band, classify_percentile_band,
+    classify_signed_tone, empirical_percentile, format_diff_baseline,
     parse_redline_tokens_from_provenance, round4,
 };
 
@@ -317,7 +319,7 @@ pub struct ForensicSummary {
     #[schemars(
         description = "Active factual value-trap signals across forensics, SBC/FCF divergence, refinancing stress, and filing-diff risk keywords."
     )]
-    pub value_trap_signals: Vec<String>,
+    pub value_trap_signals: Vec<ValueTrapFlag>,
     #[schemars(
         description = "True when any hard value-trap gate is active (accounting aggression, severe SBC/dilution burn, stressed refinancing, SBC turning positive FCF negative, or critical filing-diff risk keywords)."
     )]
@@ -490,13 +492,85 @@ pub struct FilingTextDiffSummary {
         description = "Word-level contract-style redline tokens highlighting additions and removals."
     )]
     pub redline_tokens: Vec<RedlineToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "ISO period-end date (YYYY-MM-DD) of the filing when available.")]
+    pub period_end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "ISO filing date (YYYY-MM-DD) of the prior baseline filing.")]
+    pub prev_filing_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Human-readable comparison baseline (e.g. Q3'26 vs Q2'26).")]
+    pub diff_baseline: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "True when genuine substantive prose changes remain after filtering tables and boilerplate cross-references."
+    )]
+    pub is_material: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Reason a non-material diff row was suppressed (table_row, cross_reference_boilerplate, toc_or_artifact, no_material_change).")]
+    pub suppressed_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Unfiltered added paragraph count prior to diff hygiene.")]
+    pub raw_added_paragraphs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Unfiltered removed paragraph count prior to diff hygiene.")]
+    pub raw_removed_paragraphs: Option<i64>,
 }
 
 impl From<FilingTextDiffRecord> for FilingTextDiffSummary {
     fn from(r: FilingTextDiffRecord) -> Self {
+        let prov_val = serde_json::from_str::<serde_json::Value>(&r.provenance_json).ok();
+        let extractor_version = prov_val
+            .as_ref()
+            .and_then(|v| v.get("extractor_version"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let period_end = prov_val
+            .as_ref()
+            .and_then(|v| v.get("report_date"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let prev_period_end = prov_val
+            .as_ref()
+            .and_then(|v| v.get("prev_report_date"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let prev_filing_date = prov_val
+            .as_ref()
+            .and_then(|v| v.get("prev_filed_date"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let raw_added_paragraphs = prov_val
+            .as_ref()
+            .and_then(|v| v.get("raw_added_paragraphs"))
+            .and_then(serde_json::Value::as_i64);
+        let raw_removed_paragraphs = prov_val
+            .as_ref()
+            .and_then(|v| v.get("raw_removed_paragraphs"))
+            .and_then(serde_json::Value::as_i64);
+        let diff_baseline = prov_val
+            .as_ref()
+            .and_then(|v| v.get("diff_baseline"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                prev_filing_date.as_deref().map(|pf| {
+                    format_diff_baseline(
+                        &r.form,
+                        period_end.as_deref(),
+                        &r.filing_date,
+                        prev_period_end.as_deref(),
+                        pf,
+                    )
+                })
+            });
+
+        let clean_excerpt = r.excerpt.map(|s| decode_html_entities(&s));
+        let clean_drift = r.thesis_drift_excerpt.map(|s| decode_html_entities(&s));
+
         let mut redline_tokens = parse_redline_tokens_from_provenance(&r.provenance_json);
         if redline_tokens.is_empty()
-            && let Some(ex) = r.excerpt.as_deref()
+            && let Some(ex) = clean_excerpt.as_deref()
             && !ex.trim().is_empty()
         {
             redline_tokens.push(RedlineToken {
@@ -508,8 +582,46 @@ impl From<FilingTextDiffRecord> for FilingTextDiffSummary {
             .risk_keywords
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-        let is_high_churn = matches!(r.item_code.as_str(), "risk_factors" | "critical_accounting")
+        let mut is_high_churn = matches!(r.item_code.as_str(), "risk_factors" | "critical_accounting")
             && r.jaccard_churn.is_some_and(|c| c.is_finite() && c >= 0.35);
+
+        let (is_material, suppressed_reason) = if extractor_version >= 2 {
+            let mat = prov_val
+                .as_ref()
+                .and_then(|v| v.get("is_material"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(
+                    r.added_paragraphs > 0
+                        || r.removed_paragraphs > 0
+                        || has_risk_keywords
+                        || r.modal_hardening_count > 0,
+                );
+            if mat {
+                (true, None)
+            } else {
+                is_high_churn = false;
+                (false, Some("no_material_change".to_string()))
+            }
+        } else if r.added_paragraphs == 0
+            && r.removed_paragraphs == 0
+            && !has_risk_keywords
+            && r.modal_hardening_count == 0
+        {
+            is_high_churn = false;
+            (false, Some("no_material_change".to_string()))
+        } else if let Some(noise_reason) = clean_drift
+            .as_deref()
+            .or(clean_excerpt.as_deref())
+            .and_then(classify_diff_excerpt_noise)
+            && !has_risk_keywords
+            && r.modal_hardening_count == 0
+        {
+            is_high_churn = false;
+            (false, Some(noise_reason.to_string()))
+        } else {
+            (true, None)
+        };
+
         Self {
             form: r.form,
             period_key: r.period_key,
@@ -521,15 +633,22 @@ impl From<FilingTextDiffRecord> for FilingTextDiffSummary {
             removed_paragraphs: r.removed_paragraphs,
             jaccard_churn: r.jaccard_churn,
             risk_keywords: r.risk_keywords,
-            excerpt: r.excerpt,
+            excerpt: clean_excerpt,
             extraction_confidence: r.extraction_confidence,
             has_risk_keywords,
             is_high_churn,
             edgar_url: None,
             modal_hardening_count: r.modal_hardening_count,
             priority_score: r.priority_score,
-            thesis_drift_excerpt: r.thesis_drift_excerpt,
+            thesis_drift_excerpt: clean_drift,
             redline_tokens,
+            period_end,
+            prev_filing_date,
+            diff_baseline,
+            is_material,
+            suppressed_reason,
+            raw_added_paragraphs,
+            raw_removed_paragraphs,
         }
     }
 }

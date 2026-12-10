@@ -12,7 +12,7 @@ pub use client::{
 };
 pub use filings::{
     extract_8k_one_line_summary, extract_exhibit_99_1_headline, find_exhibit_99_1_href,
-    html_to_clean_lines, is_priority_8k_item, parse_submissions_acute_events,
+    html_to_clean_lines, html_to_prose_lines, is_priority_8k_item, parse_submissions_acute_events,
     parse_submissions_material_filings,
 };
 pub use form4::{
@@ -63,6 +63,8 @@ struct OverflowFilingFile {
 struct RecentFilings {
     accession_number: Vec<String>,
     filing_date: Vec<String>,
+    #[serde(default)]
+    report_date: Vec<String>,
     #[serde(default)]
     acceptance_date_time: Vec<String>,
     form: Vec<String>,
@@ -147,6 +149,7 @@ impl<'de> Deserialize<'de> for RawItemList {
 struct FilingIndexEntry {
     accession_number: String,
     filing_date: String,
+    report_date: Option<String>,
     acceptance_datetime: Option<String>,
     form: String,
     primary_document: String,
@@ -176,6 +179,12 @@ fn flatten_recent_filings(recent: &RecentFilings) -> Vec<FilingIndexEntry> {
         out.push(FilingIndexEntry {
             accession_number: recent.accession_number[i].trim().to_string(),
             filing_date: recent.filing_date[i].trim().to_string(),
+            report_date: recent
+                .report_date
+                .get(i)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             acceptance_datetime: recent
                 .acceptance_date_time
                 .get(i)

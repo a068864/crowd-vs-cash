@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cli_format::truncate_words;
+use crate::cli_format::{truncate_prose_safe, truncate_words};
 
 pub const HEADLINE_DISPLAY_JACCARD_THRESHOLD: f64 = 0.85;
 pub const HEADLINE_DISPLAY_MIN_TOKENS: usize = 3;
@@ -54,7 +54,36 @@ pub(crate) fn match_html_entity(s: &str) -> Option<(usize, char)> {
             return Some((pat.len(), ch));
         }
     }
+    if let Some(after_hash) = s.strip_prefix("&#")
+        && let Some(semi) = after_hash.find(';')
+        && (1..=8).contains(&semi)
+    {
+        let body = &after_hash[..semi];
+        let code = if let Some(hex) = body.strip_prefix('x').or_else(|| body.strip_prefix('X')) {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            body.parse::<u32>().ok()
+        };
+        if let Some(cp) = code
+            && let Some(ch) = decode_numeric_entity_char(cp)
+        {
+            return Some((2 + semi + 1, ch));
+        }
+    }
     None
+}
+
+fn decode_numeric_entity_char(cp: u32) -> Option<char> {
+    let ch = match cp {
+        0x00A0 | 0x2000..=0x200B | 0x202F | 0x205F | 0x3000 => ' ',
+        0x2013 | 0x2014 => '-',
+        0x2018 | 0x2019 => '\'',
+        0x201C | 0x201D => '"',
+        0x2022 | 0x25AA | 0x25CF => ' ',
+        0..=0x1F | 0x7F..=0x9F => return None,
+        _ => char::from_u32(cp)?,
+    };
+    Some(ch)
 }
 
 #[must_use]
@@ -83,8 +112,7 @@ pub fn strip_html_tags(raw: &str) -> String {
     out
 }
 
-#[must_use]
-pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
+fn clean_plain_text(raw: &str) -> String {
     let stage1 = strip_html_tags(raw);
     let stage2 = if stage1.contains('&') {
         let decoded = decode_html_entities(&stage1);
@@ -122,8 +150,17 @@ pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
             cleaned.push_str(tok);
         }
     }
+    cleaned
+}
 
-    truncate_words(&cleaned, max_chars)
+#[must_use]
+pub fn clean_snippet(raw: &str, max_chars: usize) -> String {
+    truncate_words(&clean_plain_text(raw), max_chars)
+}
+
+#[must_use]
+pub fn clean_prose_excerpt(raw: &str, max_chars: usize) -> String {
+    truncate_prose_safe(&clean_plain_text(raw), max_chars)
 }
 
 /// Strips `[Publisher] `, trailing ` - Publisher`, and optional wire prefixes,

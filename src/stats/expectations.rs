@@ -8,7 +8,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ExpectationsStance, IssuerClass, MetricValue, Provenance, bisect_monotone, round2, round4,
+    ExpectationsStance, IssuerClass, MetricNullReason, MetricValue, Provenance, bisect_monotone,
+    round2, round4,
 };
 
 /// Terminal-value assumption for the DCF tail.
@@ -185,6 +186,9 @@ pub struct ExpectationsStats {
         description = "Pre-classified reverse-DCF expectations stance vs historical growth."
     )]
     pub stance: ExpectationsStance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Typed reason when expectations_gap_pp is unavailable.")]
+    pub gap_null_reason: Option<MetricNullReason>,
 }
 
 const HURDLE_RATES: [f64; 2] = [0.10, 0.12];
@@ -294,6 +298,15 @@ pub fn compute_expectations(
                 Some(v) if v > 0.0 => ExpectationsStance::AccelerationPriced,
                 Some(v) if v < 0.0 => ExpectationsStance::DecelerationPriced,
                 _ => ExpectationsStance::Neutral,
+            },
+            gap_null_reason: match (base_implied, historical_clean) {
+                (Some(_), Some(_)) => None,
+                (Some(_), None) => Some(MetricNullReason::NotApplicableNegativeBase {
+                    detail: "missing 5y positive FCF history".to_string(),
+                }),
+                (None, _) => Some(MetricNullReason::NotApplicableNegativeBase {
+                    detail: "implied FCF growth out of solver bounds".to_string(),
+                }),
             },
         },
         provenance,

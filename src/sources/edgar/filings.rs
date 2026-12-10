@@ -207,6 +207,116 @@ pub(super) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
 /// converts block HTML tags to newlines, decodes entities, and returns clean plain text paragraphs.
 #[must_use]
 pub fn html_to_clean_lines(html: &str) -> Vec<String> {
+    html_to_lines_inner(html, false)
+}
+
+/// Like `html_to_clean_lines`, but excludes HTML `<table>` data/financial/TOC blocks from
+/// 10-K/10-Q/DEF 14A prose extraction while preserving genuine non-nested prose bullet cells.
+#[must_use]
+pub fn html_to_prose_lines(html: &str) -> Vec<String> {
+    html_to_lines_inner(html, true)
+}
+
+fn find_balanced_table_end(html_after_open_lt: &str) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    let mut pos = 0usize;
+    while let Some(rel) = html_after_open_lt[pos..].find('<') {
+        let lt = pos + rel;
+        let rest = &html_after_open_lt[lt + 1..];
+        let rest_bytes = rest.as_bytes();
+        if rest_bytes.len() >= 6
+            && rest_bytes[..6].eq_ignore_ascii_case(b"/table")
+            && (rest_bytes.len() == 6
+                || rest_bytes[6].is_ascii_whitespace()
+                || rest_bytes[6] == b'>')
+        {
+            depth -= 1;
+            let gt = rest.find('>')?;
+            let after_close = lt + 1 + gt + 1;
+            if depth == 0 {
+                return Some((lt, after_close));
+            }
+            pos = after_close;
+            continue;
+        }
+        if rest_bytes.len() >= 5
+            && rest_bytes[..5].eq_ignore_ascii_case(b"table")
+            && (rest_bytes.len() == 5
+                || rest_bytes[5].is_ascii_whitespace()
+                || rest_bytes[5] == b'>')
+        {
+            depth += 1;
+        }
+        pos = lt + 1;
+    }
+    None
+}
+
+fn is_prose_layout_table_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.chars().count() < 80 {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() < 12 {
+        return false;
+    }
+    let alpha_words = tokens
+        .iter()
+        .filter(|t| t.chars().any(|c| c.is_ascii_alphabetic()))
+        .count();
+    let numeric_tokens = tokens
+        .iter()
+        .filter(|t| {
+            let s = t.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '.' | '$' | '%' | ';'));
+            !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+        })
+        .count();
+    if numeric_tokens >= 3 && alpha_words < 10 {
+        return false;
+    }
+    // Reject trailing TOC page numbers like "... 28"
+    if tokens.last().is_some_and(|last| {
+        !last.is_empty()
+            && last.len() <= 4
+            && last.chars().all(|c| c.is_ascii_digit())
+    }) && !trimmed.ends_with('.')
+    {
+        return false;
+    }
+    alpha_words * 2 >= tokens.len()
+}
+
+fn extract_prose_from_table(table_inner: &str, out: &mut Vec<String>) {
+    // Any table with explicit headers (`<th`) or nested tables is treated as structured data.
+    let low = table_inner.to_ascii_lowercase();
+    if low.contains("<th") || low.contains("<table") {
+        return;
+    }
+    let table_lines = html_to_lines_inner(table_inner, false);
+    if table_lines.is_empty() {
+        return;
+    }
+    let numeric_line_count = table_lines
+        .iter()
+        .filter(|l| {
+            let trimmed = l.trim();
+            !trimmed.is_empty()
+                && trimmed.chars().filter(|c| c.is_ascii_digit()).count()
+                    >= trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count()
+        })
+        .count();
+    if numeric_line_count * 3 >= table_lines.len().max(1) {
+        return;
+    }
+    for line in table_lines {
+        if is_prose_layout_table_line(&line) {
+            out.push(line);
+        }
+    }
+}
+
+fn html_to_lines_inner(html: &str, skip_tables: bool) -> Vec<String> {
     const SKIP_BLOCKS: &[&str] = &["head", "title", "script", "style", "ix:header", "ix:hidden"];
     let mut lines: Vec<String> = Vec::new();
     let mut cur_line = String::with_capacity(256);
@@ -261,6 +371,16 @@ pub fn html_to_clean_lines(html: &str) -> Vec<String> {
         {
             pending_space = !cur_line.is_empty();
             rest = after_close;
+            continue;
+        }
+
+        if skip_tables
+            && match_skip_block_tag(after_lt, &["table"]).is_some()
+            && let Some((inner_end, table_end)) = find_balanced_table_end(after_tag)
+        {
+            flush_line(&mut lines, &mut cur_line, &mut pending_space);
+            extract_prose_from_table(&after_tag[..inner_end], &mut lines);
+            rest = &after_tag[table_end..];
             continue;
         }
 
@@ -636,5 +756,15 @@ mod tests {
         assert!(!stripped.contains("more()"));
         assert!(stripped.contains("<header>Keep header</header>"));
         assert!(stripped.contains("<p>Body</p>"));
+    }
+
+    #[test]
+    fn html_to_prose_lines_handles_utf8_whitespace_closing_and_nested_tables() {
+        let html = "<html><body>\
+            <table><tr><td><abcd\u{2014}123</td><td><table><tr><td>Inner</td></tr></table></td></tr></table   >\
+            <p>Substantive liquidity prose after the table.</p>\
+            </body></html>";
+        let lines = html_to_prose_lines(html);
+        assert_eq!(lines, vec!["Substantive liquidity prose after the table."]);
     }
 }

@@ -364,6 +364,36 @@ async fn filing_text_diffs_upsert_overwrites_on_pk_and_cascade_deletes() {
     assert_eq!(rows[0].added_paragraphs, 5);
     assert_eq!(rows[0].jaccard_churn, Some(0.75));
 
+    // Re-upserting the same accession with a subset of sections removes stale sections.
+    let mut debt_row = row("0003", 1);
+    debt_row.form = "10-Q".into();
+    debt_row.period_key = "2026-11-04".into();
+    debt_row.item_code = "debt_covenants".into();
+    let mut liq_row = debt_row.clone();
+    liq_row.item_code = "liquidity".into();
+    db.upsert_filing_text_diffs(&[debt_row, liq_row.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        db.list_filing_text_diffs("ACME", 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.accession_no == "0003")
+            .count(),
+        2
+    );
+    db.upsert_filing_text_diffs(&[liq_row]).await.unwrap();
+    let v2_rows: Vec<_> = db
+        .list_filing_text_diffs("ACME", 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.accession_no == "0003")
+        .collect();
+    assert_eq!(v2_rows.len(), 1);
+    assert_eq!(v2_rows[0].item_code, "liquidity");
+
     // FK cascade: deleting the ticker removes its diff rows.
     assert!(db.delete_ticker("ACME").await.unwrap());
     assert!(

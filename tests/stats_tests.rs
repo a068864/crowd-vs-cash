@@ -3698,35 +3698,31 @@ fn empirical_flags_doc_parity_is_exact() {
     let flags_src =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/stats/flags.rs"))
             .expect("flags.rs");
+    let eval_start = flags_src
+        .find("pub fn evaluate_empirical_flags(")
+        .expect("evaluate_empirical_flags start");
+    let eval_end = flags_src
+        .find("pub fn describe_flag(")
+        .expect("describe_flag start");
+    let eval_src = &flags_src[eval_start..eval_end];
+    assert!(
+        !eval_src.contains("flags.push(\""),
+        "evaluate_empirical_flags must push via typed EmpiricalFlag variants, not raw strings"
+    );
+
     let mut emitted: BTreeSet<String> = BTreeSet::new();
-    for line in flags_src.lines() {
-        let mut rest = line;
-        while let Some(i) = rest.find("flags.push(\"") {
-            let after = &rest[i + "flags.push(\"".len()..];
-            if let Some(j) = after.find('"') {
-                emitted.insert(after[..j].to_string());
-            }
-            rest = &rest[i + 1..];
-        }
-    }
-    for name in [
-        "valuation_pe_bottom_quintile_5y",
-        "valuation_pe_top_quintile_5y",
-        "valuation_pb_bottom_quintile_5y",
-        "valuation_pb_top_quintile_5y",
-        "valuation_ev_ebitda_bottom_quintile_5y",
-        "valuation_ev_ebitda_top_quintile_5y",
-    ] {
+    for flag in crowd_vs_cash::stats::EmpiricalFlag::ALL {
+        let variant_ref = format!("EmpiricalFlag::{flag:?}");
         assert!(
-            flags_src.contains(&format!("\"{name}\"")),
-            "quintile flag {name} missing from flags.rs"
+            eval_src.contains(&variant_ref),
+            "variant `{variant_ref}` is not emitted in evaluate_empirical_flags"
         );
-        emitted.insert(name.to_string());
+        emitted.insert(flag.as_str().to_string());
     }
     assert_eq!(
         emitted.len(),
         39,
-        "emitted flag count changed ({}); update describe_flag and this expectation",
+        "EmpiricalFlag count changed ({}); update describe_flag and this expectation",
         emitted.len()
     );
 
@@ -5781,7 +5777,10 @@ fn golden_saas_high_sbc_flags_burn_and_dilution() {
         ..EmpiricalFlagInputs::default()
     });
     assert!(flags.contains(&"high_sbc_burn".to_string()), "{flags:?}");
-    assert!(flags.contains(&"shrine_dilution".to_string()), "{flags:?}");
+    assert!(
+        flags.contains(&"chronic_dilution".to_string()),
+        "{flags:?}"
+    );
     assert!(
         !flags.contains(&"sloan_accruals_high".to_string()),
         "{flags:?}"
@@ -7024,6 +7023,7 @@ fn filing_diff_modal_hardening_ranks_above_boilerplate_rollforward() {
     let prev = FilingText {
         accession_no: "0001-24-000001".to_string(),
         filing_date: "2024-02-20".to_string(),
+        report_date: None,
         lines: vec![
             "ITEM 1A. RISK FACTORS".to_string(),
             "Customer demand fluctuations may adversely affect our operating liquidity and store cash flows in future quarters.".to_string(),
@@ -7037,6 +7037,7 @@ fn filing_diff_modal_hardening_ranks_above_boilerplate_rollforward() {
     let curr = FilingText {
         accession_no: "0001-25-000001".to_string(),
         filing_date: "2025-02-20".to_string(),
+        report_date: None,
         lines: vec![
             "ITEM 1A. RISK FACTORS".to_string(),
             "Customer demand fluctuations have adversely affected our operating liquidity and caused a covenant default event.".to_string(),
@@ -7089,6 +7090,7 @@ fn filing_diff_preserves_may_modal_and_ranks_maturity_pull_forward() {
     let prev = FilingText {
         accession_no: "0001-24-000001".to_string(),
         filing_date: "2024-02-20".to_string(),
+        report_date: None,
         lines: vec![
             "DEBT AND CREDIT FACILITIES".to_string(),
             "Our $500 million senior credit facility matures in December 2028 with a 4.5x leverage cap.".to_string(),
@@ -7098,6 +7100,7 @@ fn filing_diff_preserves_may_modal_and_ranks_maturity_pull_forward() {
     let curr = FilingText {
         accession_no: "0001-25-000001".to_string(),
         filing_date: "2025-02-20".to_string(),
+        report_date: None,
         lines: vec![
             "DEBT AND CREDIT FACILITIES".to_string(),
             "Our $500 million senior credit facility matures in June 2026 with a 4.5x leverage cap.".to_string(),
@@ -7120,7 +7123,7 @@ fn filing_diff_preserves_may_modal_and_ranks_maturity_pull_forward() {
         debt_row
             .thesis_drift_excerpt
             .as_deref()
-            .is_some_and(|e| e.contains("matures in june 2026")),
+            .is_some_and(|e| e.contains("matures in June 2026")),
         "{:?}",
         debt_row.thesis_drift_excerpt
     );
@@ -7296,6 +7299,7 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
                 ocf_usd: if deteriorating { 10.0 } else { 90.0 },
                 avg_total_assets_usd: 400.0,
                 ratio_pct: if deteriorating { 15.0 } else { -2.5 },
+                period_label: Some("FY".to_string()),
                 band: Default::default(),
             },
             None,
@@ -7325,6 +7329,7 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
             None,
         ),
         refinancing_cliff: MetricValue::unavailable(&["debt"]),
+        balance_sheet_delta: MetricValue::unavailable(&["total_debt"]),
         acute_sec_shocks_90d: Vec::new(),
         acute_sec_events_90d: Vec::new(),
     };

@@ -296,6 +296,9 @@ fn high_sbc_burn_fires_when_sbc_materially_drives_a_cash_burn() {
         refinancing_cliff: MetricValue::Unavailable {
             missing_inputs: Vec::new(),
         },
+        balance_sheet_delta: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
         acute_sec_shocks_90d: Vec::new(),
         acute_sec_events_90d: Vec::new(),
     };
@@ -388,6 +391,9 @@ fn piotroski_weak_requires_completeness_or_a_hopeless_best_case() {
         refinancing_cliff: MetricValue::Unavailable {
             missing_inputs: Vec::new(),
         },
+        balance_sheet_delta: MetricValue::Unavailable {
+            missing_inputs: Vec::new(),
+        },
         acute_sec_shocks_90d: Vec::new(),
         acute_sec_events_90d: Vec::new(),
     };
@@ -450,5 +456,55 @@ fn piotroski_weak_requires_completeness_or_a_hopeless_best_case() {
     assert!(
         flags_of(&hopeless).contains(&"piotroski_weak".to_string()),
         "best case 3/9 is still weak and must fire"
+    );
+}
+
+#[test]
+fn balance_sheet_delta_computes_debt_and_lease_deltas_and_suppresses_banks() {
+    use crate::stats::MetricNullReason;
+
+    let mut fy25 = rec("2025-12-27", "FY");
+    fy25.form = "10-K".into();
+    fy25.total_debt_usd = Some(4_096_000_000.0);
+    fy25.operating_lease_liability_usd = Some(784_000_000.0);
+
+    let mut q3_26 = rec("2026-09-26", "Q3");
+    q3_26.form = "10-Q".into();
+    q3_26.total_debt_usd = Some(7_079_000_000.0);
+    q3_26.operating_lease_liability_usd = Some(2_132_000_000.0);
+
+    let stats = compute_forensics(ForensicsInput {
+        rows: &[fy25.clone(), q3_26.clone()],
+        issuer: IssuerClass::GeneralCorporate,
+        cik: None,
+        ..Default::default()
+    });
+    let bs = stats.balance_sheet_delta.as_value().expect("bs delta computed");
+    assert_eq!(bs.comparison_label, "Q3'26 vs FY25");
+    assert_eq!(bs.gross_debt_delta_usd, Some(2_983_000_000.0));
+    assert_eq!(bs.operating_lease_delta_usd, Some(1_348_000_000.0));
+
+    // Interim-only filing yields typed NotApplicableInterim for Beneish M.
+    assert_eq!(
+        stats.beneish.null_reason(IssuerClass::GeneralCorporate),
+        Some(MetricNullReason::NotApplicableInterim)
+    );
+
+    // Banks suppress balance sheet debt/lease deltas as NotApplicableIssuerClass.
+    let bank_stats = compute_forensics(ForensicsInput {
+        rows: &[fy25, q3_26],
+        issuer: IssuerClass::BankOrInsurer,
+        cik: None,
+        ..Default::default()
+    });
+    assert!(matches!(
+        bank_stats.balance_sheet_delta,
+        MetricValue::NotApplicable { .. }
+    ));
+    assert_eq!(
+        bank_stats.balance_sheet_delta.null_reason(IssuerClass::BankOrInsurer),
+        Some(MetricNullReason::NotApplicableIssuerClass {
+            issuer_class: IssuerClass::BankOrInsurer
+        })
     );
 }

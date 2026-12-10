@@ -89,6 +89,121 @@ pub fn truncate_words(text: &str, max_chars: usize) -> String {
 }
 
 /// Display-shortened identifier: `…` plus the last 6 characters.
+fn is_scale_or_unit_token(tok: &str) -> bool {
+    let clean = tok
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '%')
+        .to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "%" | "percent"
+            | "percentage"
+            | "billion"
+            | "million"
+            | "thousand"
+            | "trillion"
+            | "bps"
+            | "basis"
+            | "points"
+            | "pp"
+            | "shares"
+            | "share"
+            | "days"
+            | "months"
+            | "years"
+            | "x"
+    )
+}
+
+fn is_dangling_connector(tok: &str) -> bool {
+    let clean = tok
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "of" | "to"
+            | "by"
+            | "at"
+            | "for"
+            | "in"
+            | "with"
+            | "an"
+            | "a"
+            | "the"
+            | "and"
+            | "or"
+            | "as"
+            | "from"
+            | "per"
+            | "was"
+            | "were"
+    )
+}
+
+/// Truncates prose excerpts on token/clause boundaries, never clipping mid-number
+/// or splitting a numeric literal (`$4.75`) from its adjacent unit (`billion`, `million`, `%`, `bps`).
+#[must_use]
+pub fn truncate_prose_safe(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let joined_len: usize =
+        tokens.iter().map(|t| t.chars().count()).sum::<usize>() + tokens.len() - 1;
+    if joined_len <= max_chars {
+        return tokens.join(" ");
+    }
+
+    let limit = max_chars.saturating_sub(1);
+    let mut kept_end = 0usize;
+    let mut cur_len = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        let tok_len = tok.chars().count();
+        let next_len = if idx == 0 {
+            tok_len
+        } else {
+            cur_len + 1 + tok_len
+        };
+        if next_len > limit {
+            break;
+        }
+        cur_len = next_len;
+        kept_end = idx + 1;
+    }
+
+    if kept_end == 0 {
+        return truncate_words(&tokens.join(" "), max_chars);
+    }
+
+    // Never separate a number from its adjacent scale/unit token (`$4.75` | `billion`).
+    if kept_end < tokens.len()
+        && is_scale_or_unit_token(tokens[kept_end])
+        && kept_end > 1
+        && tokens[kept_end - 1].chars().any(|c| c.is_ascii_digit())
+    {
+        kept_end -= 1;
+    }
+    // Also back off dangling currency prefix or connector words when safe.
+    while kept_end > 1
+        && (tokens[kept_end - 1] == "$" || is_dangling_connector(tokens[kept_end - 1]))
+    {
+        kept_end -= 1;
+    }
+
+    let mut out = tokens[..kept_end].join(" ");
+    out = out
+        .trim_end_matches([',', ';', ':', '-', '\u{2014}', '\u{2013}'])
+        .trim_end()
+        .to_string();
+    if out.is_empty() {
+        truncate_words(&tokens.join(" "), max_chars)
+    } else {
+        format!("{out}\u{2026}")
+    }
+}
+
 #[must_use]
 pub fn id_tail(id: &str) -> String {
     let chars: Vec<char> = id.chars().collect();
@@ -158,6 +273,28 @@ pub fn fmt_market_ref_resolved(raw: &str, titles: &BTreeMap<String, String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_prose_safe_never_splits_numbers_or_units() {
+        let sample = "As of September 26, 2026, our debt was $7.1 billion with senior notes of $4.75 billion";
+        let clipped = truncate_prose_safe(sample, 80);
+        assert!(
+            !clipped.ends_with("$4.75\u{2026}") && !clipped.ends_with("of\u{2026}"),
+            "must never split $4.75 from billion or leave dangling 'of': {clipped}"
+        );
+        let fits_unit = truncate_prose_safe(sample, sample.chars().count());
+        assert_eq!(fits_unit, sample);
+        let keeps_pair = truncate_prose_safe("$4.75 billion senior notes issued in Q3", 20);
+        assert!(
+            keeps_pair.starts_with("$4.75 billion"),
+            "number + unit should stay intact when both fit: {keeps_pair}"
+        );
+        let drops_pair = truncate_prose_safe("Issued senior notes totaling $4.75 billion", 34);
+        assert!(
+            !drops_pair.contains("$4.75"),
+            "if unit does not fit, number must also be dropped: {drops_pair}"
+        );
+    }
 
     #[test]
     fn sanitize_market_title_strips_markdown_and_outcome_suffixes() {

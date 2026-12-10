@@ -5,13 +5,13 @@
 //! via `html_to_clean_lines`, then feed them here. Rows are persisted into
 //! `edgar_filing_text_diffs` by the sync service.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::db::repo::FilingTextDiffRecord;
-use crate::sources::{clean_snippet, edgar};
+use crate::sources::{clean_prose_excerpt, decode_html_entities, edgar};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -343,6 +343,12 @@ pub struct SectionDiff {
     pub priority_score: f64,
     /// Word-level redline tokens pairing the closest removed & added paragraphs.
     pub redline_tokens: Vec<RedlineToken>,
+    /// Unfiltered added paragraph count before table/cross-ref/artifact suppression.
+    pub raw_added_paragraphs: usize,
+    /// Unfiltered removed paragraph count before table/cross-ref/artifact suppression.
+    pub raw_removed_paragraphs: usize,
+    /// Count of noise/boilerplate/table paragraphs suppressed across prev + curr.
+    pub suppressed_paragraphs: usize,
 }
 
 #[must_use]
@@ -357,8 +363,82 @@ pub fn section_priority_weight(item_code: &str) -> f64 {
     }
 }
 
-fn is_boilerplate_or_artifact(p: &str) -> bool {
-    let trimmed = p.trim().to_ascii_lowercase();
+fn is_bare_numeric_token(tok: &str) -> bool {
+    let s = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '.' | '$' | '%' | ';' | ':' | '-' | '—' | '–'));
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+}
+
+/// Detects stripped HTML/XBRL financial table rows (e.g. `long-term operating lease liabilities 1,837 625`
+/// or `$ 14,184 $ 14,264 $ 14,309`) while preserving genuine prose containing currency scales (`$7.1 billion`).
+#[must_use]
+pub fn is_numeric_table_row(p: &str) -> bool {
+    let decoded = decode_html_entities(p);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let tokens: Vec<&str> = low.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let alpha_words = tokens
+        .iter()
+        .filter(|t| t.chars().any(|c| c.is_ascii_alphabetic()))
+        .count();
+    let numeric_tokens = tokens
+        .iter()
+        .filter(|t| is_bare_numeric_token(t))
+        .count();
+
+    // Pure numeric/currency line (e.g. "$ 14,184 $ 14,264" or "389,488")
+    if alpha_words == 0 && numeric_tokens >= 1 {
+        return true;
+    }
+
+    let has_prose_scale = tokens.iter().any(|t| {
+        matches!(
+            t.trim_matches(|c: char| !c.is_ascii_alphabetic()),
+            "billion" | "million" | "thousand" | "trillion" | "percent"
+        )
+    });
+    if has_prose_scale && alpha_words >= 8 && trimmed.ends_with('.') {
+        return false;
+    }
+
+    // Count trailing numeric/parenthetical-accounting tokens at end of line
+    let mut trailing_numeric = 0usize;
+    for tok in tokens.iter().rev() {
+        if *tok == "$" || *tok == "(" || *tok == ")" || *tok == "-" || *tok == "—" {
+            continue;
+        }
+        if is_bare_numeric_token(tok) {
+            trailing_numeric += 1;
+        } else {
+            break;
+        }
+    }
+    if trailing_numeric >= 2 && !trimmed.ends_with('.') {
+        return true;
+    }
+    if trailing_numeric >= 2 && alpha_words < 10 {
+        return true;
+    }
+
+    // High numeric density without sentence structure
+    if numeric_tokens >= 2 && numeric_tokens * 3 >= tokens.len() && alpha_words < 10 {
+        return true;
+    }
+
+    false
+}
+
+/// Detects table-of-contents lines, page headers/footers, and short structural markers.
+#[must_use]
+pub fn is_toc_or_page_artifact(p: &str) -> bool {
+    let decoded = decode_html_entities(p);
+    let trimmed = decoded.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
         return true;
     }
@@ -373,7 +453,133 @@ fn is_boilerplate_or_artifact(p: &str) -> bool {
     {
         return true;
     }
+    if trimmed.len() <= 140
+        && (trimmed.contains("proxy statement") && trimmed.contains('|'))
+    {
+        return true;
+    }
+    // TOC entry ending with bare page number (no sentence-ending period)
+    if trimmed.len() <= 160 && !trimmed.ends_with('.') {
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.len() >= 3
+            && tokens.last().is_some_and(|last| {
+                (1..=4).contains(&last.len()) && last.chars().all(|c| c.is_ascii_digit())
+            })
+            && tokens[..tokens.len() - 1]
+                .iter()
+                .all(|t| t.chars().any(|c| c.is_ascii_alphabetic()) || matches!(*t, "&" | "-" | "and" | "of"))
+        {
+            return true;
+        }
+    }
     false
+}
+
+/// Detects boilerplate cross-reference paragraphs (e.g. `For a discussion of our legal proceedings,
+/// refer to Note 11 - Commitments and Contingencies...`) that carry no new claims, dollar figures, or risk terms.
+#[must_use]
+pub fn is_cross_reference_boilerplate(p: &str) -> bool {
+    let decoded = decode_html_entities(p);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || trimmed.len() > 380 {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains('$')
+        || low.contains('%')
+        || low.contains("million")
+        || low.contains("billion")
+        || low.contains("thousand")
+        || low.contains("trillion")
+        || RISK_KEYWORDS.iter().any(|kw| low.contains(*kw))
+    {
+        return false;
+    }
+    let has_xref_verb = [
+        "refer to note",
+        "refer to item",
+        "see note",
+        "see item",
+        "contained in note",
+        "included in note",
+        "set forth in note",
+        "described in note",
+        "discussed in note",
+        "disclosed in note",
+        "for a discussion of",
+        "for additional information",
+        "incorporated by reference",
+        "incorporated herein by reference",
+        "carefully consider the factors discussed",
+        "no material changes from the risk factors",
+        "there have been no material changes",
+    ]
+    .iter()
+    .any(|cue| low.contains(*cue));
+    if !has_xref_verb {
+        return false;
+    }
+    [
+        "note ",
+        "notes to condensed consolidated",
+        "notes to consolidated",
+        "notes to financial statements",
+        "item ",
+        "part i",
+        "part ii",
+        "form 10-k",
+        "form 10-q",
+    ]
+    .iter()
+    .any(|ptr| low.contains(*ptr))
+}
+
+/// Classifies a diff paragraph or legacy excerpt as noisy boilerplate/table/artifact if applicable.
+#[must_use]
+pub fn classify_diff_excerpt_noise(p: &str) -> Option<&'static str> {
+    if is_toc_or_page_artifact(p) {
+        Some("toc_or_artifact")
+    } else if is_numeric_table_row(p) {
+        Some("table_row")
+    } else if is_cross_reference_boilerplate(p) {
+        Some("cross_reference_boilerplate")
+    } else {
+        None
+    }
+}
+
+/// Collapses whitespace, lowercases, and normalizes footnote numbers (`Note 10` -> `note <n>`)
+/// so routine footnote renumbering produces zero diff churn.
+#[must_use]
+pub fn normalize_paragraph_for_diff(p: &str) -> String {
+    let decoded = decode_html_entities(p);
+    let words: Vec<&str> = decoded.split_whitespace().collect();
+    let mut out = String::with_capacity(decoded.len());
+    let mut prev_was_note = false;
+    for word in words {
+        let low = word.to_lowercase();
+        let token = if prev_was_note {
+            let trimmed_num =
+                low.trim_end_matches(['.', ',', ';', ':', ')', ']']);
+            if !trimmed_num.is_empty() && trimmed_num.chars().all(|c| c.is_ascii_digit()) {
+                let suffix = &low[trimmed_num.len()..];
+                format!("<n>{suffix}")
+            } else {
+                low.clone()
+            }
+        } else {
+            low.clone()
+        };
+        prev_was_note = matches!(
+            low.trim_matches(|c: char| !c.is_ascii_alphanumeric()),
+            "note" | "notes"
+        );
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&token);
+    }
+    out
 }
 
 /// Replaces calendar years, fiscal-year labels, and quarter labels with placeholders so pure
@@ -608,6 +814,18 @@ fn has_numeric_threshold_change(prev: &str, curr: &str) -> bool {
     non_date_numeric_tokens(prev, maturity_ctx) != non_date_numeric_tokens(curr, maturity_ctx)
 }
 
+fn collapse_whitespace_keep_case(p: &str) -> String {
+    let decoded = decode_html_entities(p);
+    let mut out = String::with_capacity(decoded.len());
+    for word in decoded.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
 fn normalize_paragraph(p: &str) -> String {
     let mut out = String::with_capacity(p.len());
     for word in p.split_whitespace() {
@@ -623,34 +841,104 @@ fn normalize_paragraph(p: &str) -> String {
     out
 }
 
-fn truncate_utf8(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
+/// Formats a human-readable comparison baseline label (`2026-09-26 vs 2026-06-27` or `FY25 vs FY24`).
+/// For `10-Q`, avoids mapping calendar months to quarters (non-calendar fiscal years are resolved from XBRL).
+#[must_use]
+pub fn format_diff_baseline(
+    form: &str,
+    curr_report_date: Option<&str>,
+    curr_filing_date: &str,
+    prev_report_date: Option<&str>,
+    prev_filing_date: &str,
+) -> String {
+    let tag = |report_date: Option<&str>, filing_date: &str| -> String {
+        if form == "10-Q" {
+            return report_date
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(filing_date)
+                .to_string();
+        }
+        if form == "10-K" {
+            if let Some(rd) = report_date
+                && let Some(yr2) = rd.get(2..4)
+            {
+                return format!("FY{yr2}");
+            }
+            return filing_date.to_string();
+        }
+        if form == "DEF 14A"
+            && let Some(yr4) = filing_date.get(..4)
+        {
+            return yr4.to_string();
+        }
+        filing_date.to_string()
+    };
+    format!(
+        "{} vs {}",
+        tag(curr_report_date, curr_filing_date),
+        tag(prev_report_date, prev_filing_date)
+    )
 }
 
 /// Diffs one section between the previous and current filing text.
 #[must_use]
 pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -> SectionDiff {
-    let prev_set: BTreeSet<String> = prev.iter().map(|p| normalize_paragraph(p)).collect();
-    let curr_set: BTreeSet<String> = curr.iter().map(|p| normalize_paragraph(p)).collect();
-    let added: Vec<&String> = curr_set.difference(&prev_set).collect();
-    let removed: Vec<&String> = prev_set.difference(&curr_set).collect();
+    let raw_prev_set: BTreeSet<String> = prev.iter().map(|p| normalize_paragraph(p)).collect();
+    let raw_curr_set: BTreeSet<String> = curr.iter().map(|p| normalize_paragraph(p)).collect();
+    let raw_added_paragraphs = raw_curr_set.difference(&raw_prev_set).count();
+    let raw_removed_paragraphs = raw_prev_set.difference(&raw_curr_set).count();
+
+    let mut prev_map: BTreeMap<String, String> = BTreeMap::new();
+    for p in prev {
+        if classify_diff_excerpt_noise(p).is_some() {
+            continue;
+        }
+        let key = normalize_paragraph_for_diff(p);
+        if !key.is_empty() {
+            prev_map
+                .entry(key)
+                .or_insert_with(|| collapse_whitespace_keep_case(p));
+        }
+    }
+    let mut curr_map: BTreeMap<String, String> = BTreeMap::new();
+    for p in curr {
+        if classify_diff_excerpt_noise(p).is_some() {
+            continue;
+        }
+        let key = normalize_paragraph_for_diff(p);
+        if !key.is_empty() {
+            curr_map
+                .entry(key)
+                .or_insert_with(|| collapse_whitespace_keep_case(p));
+        }
+    }
+
+    let added: Vec<(&String, &String)> = curr_map
+        .iter()
+        .filter(|(k, _)| !prev_map.contains_key(*k))
+        .collect();
+    let removed: Vec<(&String, &String)> = prev_map
+        .iter()
+        .filter(|(k, _)| !curr_map.contains_key(*k))
+        .collect();
     let removed_count = removed.len();
-    let union = curr_set.union(&prev_set).count();
+    let inter_count = curr_map
+        .keys()
+        .filter(|k| prev_map.contains_key(*k))
+        .count();
+    let union = curr_map.len() + prev_map.len() - inter_count;
     let churn = if union == 0 {
         0.0
     } else {
-        1.0 - (curr_set.intersection(&prev_set).count() as f64) / (union as f64)
+        1.0 - (inter_count as f64) / (union as f64)
     };
+    let suppressed_paragraphs = raw_added_paragraphs.saturating_sub(added.len())
+        + raw_removed_paragraphs.saturating_sub(removed_count);
+
     let risk_keywords: Vec<&'static str> = RISK_KEYWORDS
         .iter()
-        .filter(|kw| added.iter().any(|p| p.contains(*kw)))
+        .filter(|kw| added.iter().any(|(k, _)| k.contains(*kw)))
         .copied()
         .collect();
 
@@ -663,64 +951,67 @@ pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -
     ];
 
     let section_wt = section_priority_weight(item_code);
-    let prev_indexed: Vec<(&str, Vec<String>, String)> = removed
+    let prev_indexed: Vec<(&str, &str, Vec<String>, String)> = removed
         .iter()
-        .map(|p| {
+        .map(|(k, orig)| {
             (
-                p.as_str(),
-                sorted_unique_tokens(p),
-                strip_date_rollforwards(p),
+                k.as_str(),
+                orig.as_str(),
+                sorted_unique_tokens(k),
+                strip_date_rollforwards(k),
             )
         })
         .collect();
 
     let mut modal_hardening_count = 0usize;
+    // (score, original_curr, optional original_prev)
     let mut best_candidate: Option<(f64, &str, Option<&str>)> = None;
 
-    for a in &added {
-        if is_boilerplate_or_artifact(a) {
-            let score = 0.05;
-            if best_candidate.is_none_or(|(best_s, _, _)| score > best_s) {
-                best_candidate = Some((score, a.as_str(), None));
-            }
-            continue;
-        }
-        let a_tokens = sorted_unique_tokens(a);
-        let a_stripped = strip_date_rollforwards(a);
+    for (a_norm, a_orig) in &added {
+        let a_tokens = sorted_unique_tokens(a_norm);
+        let a_stripped = strip_date_rollforwards(a_norm);
         let matched = prev_indexed
             .iter()
-            .map(|(r, r_tokens, r_stripped)| {
-                (sorted_token_jaccard(&a_tokens, r_tokens), *r, r_stripped)
+            .map(|(r_norm, r_orig, r_tokens, r_stripped)| {
+                (
+                    sorted_token_jaccard(&a_tokens, r_tokens),
+                    *r_norm,
+                    *r_orig,
+                    r_stripped,
+                )
             })
-            .max_by(|(sa, _, _), (sb, _, _)| sa.total_cmp(sb));
+            .max_by(|(sa, _, _, _), (sb, _, _, _)| sa.total_cmp(sb));
 
         let maturity_ctx =
-            item_code == "debt_covenants" || has_maturity_or_deadline_context(a.as_str());
-        let (overlap, matched_prev, pure_date_rollforward) = match matched {
-            Some((ov, r, r_stripped)) if ov >= 0.25 => (
+            item_code == "debt_covenants" || has_maturity_or_deadline_context(a_norm.as_str());
+        let (overlap, matched_prev_norm, matched_prev_orig, pure_date_rollforward) = match matched {
+            Some((ov, r_norm, r_orig, r_stripped)) if ov >= 0.25 => (
                 ov,
-                Some(r),
-                !maturity_ctx && !has_maturity_or_deadline_context(r) && r_stripped == &a_stripped,
+                Some(r_norm),
+                Some(r_orig),
+                !maturity_ctx
+                    && !has_maturity_or_deadline_context(r_norm)
+                    && r_stripped == &a_stripped,
             ),
-            _ => (0.0, None, false),
+            _ => (0.0, None, None, false),
         };
 
         let score = if pure_date_rollforward {
             0.05
         } else {
             let modal_hardened =
-                matched_prev.is_some_and(|r| detect_modal_hardening(r, a.as_str()));
+                matched_prev_norm.is_some_and(|r| detect_modal_hardening(r, a_norm.as_str()));
             if modal_hardened {
                 modal_hardening_count += 1;
             }
             let numeric_changed =
-                matched_prev.is_some_and(|r| has_numeric_threshold_change(r, a.as_str()));
-            let kw_hits = RISK_KEYWORDS.iter().filter(|kw| a.contains(**kw)).count()
+                matched_prev_norm.is_some_and(|r| has_numeric_threshold_change(r, a_norm.as_str()));
+            let kw_hits = RISK_KEYWORDS.iter().filter(|kw| a_norm.contains(**kw)).count()
                 + THESIS_DRIFT_TERMS
                     .iter()
-                    .filter(|kw| a.contains(**kw))
+                    .filter(|kw| a_norm.contains(**kw))
                     .count();
-            let is_new_risk = overlap < 0.25 && a.len() >= 40;
+            let is_new_risk = overlap < 0.25 && a_norm.len() >= 40;
             let raw_signal = 1.0
                 + if modal_hardened { 50.0 } else { 0.0 }
                 + (kw_hits as f64) * 30.0
@@ -730,34 +1021,37 @@ pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -
         };
 
         if best_candidate.is_none_or(|(best_s, _, _)| score > best_s) {
-            best_candidate = Some((score, a.as_str(), matched_prev));
+            best_candidate = Some((score, a_orig.as_str(), matched_prev_orig));
         }
     }
 
-    let thesis_drift_excerpt = best_candidate.and_then(|(score, a, _)| {
+    const EXCERPT_MAX_CHARS: usize = 280;
+    let thesis_drift_excerpt = best_candidate.and_then(|(score, a_orig, _)| {
         if score <= 0.5 {
             return None;
         }
-        let snippet = clean_snippet(a, 240);
-        (!snippet.is_empty()).then(|| truncate_utf8(&snippet, 240))
+        let snippet = clean_prose_excerpt(a_orig, EXCERPT_MAX_CHARS);
+        (!snippet.is_empty()).then_some(snippet)
     });
     let excerpt = thesis_drift_excerpt.clone().or_else(|| {
-        added.iter().find_map(|p| {
-            let snippet = clean_snippet(p, 240);
-            (!snippet.is_empty()).then(|| truncate_utf8(&snippet, 240))
+        added.iter().find_map(|(_, p_orig)| {
+            let snippet = clean_prose_excerpt(p_orig, EXCERPT_MAX_CHARS);
+            (!snippet.is_empty()).then_some(snippet)
         })
     });
+    let added_orig: Vec<&String> = added.iter().map(|(_, orig)| *orig).collect();
+    let removed_orig: Vec<&String> = removed.iter().map(|(_, orig)| *orig).collect();
     let redline_tokens = match best_candidate {
-        Some((score, a, Some(r))) if score > 0.5 => {
-            let ca = clean_snippet(a, 320);
-            let cr = clean_snippet(r, 320);
+        Some((score, a_orig, Some(r_orig))) if score > 0.5 => {
+            let ca = clean_prose_excerpt(a_orig, 320);
+            let cr = clean_prose_excerpt(r_orig, 320);
             if !ca.is_empty() && !cr.is_empty() {
                 compute_redline_tokens(&cr, &ca)
             } else {
-                pick_best_redline(&removed, &added)
+                pick_best_redline(&removed_orig, &added_orig)
             }
         }
-        _ => pick_best_redline(&removed, &added),
+        _ => pick_best_redline(&removed_orig, &added_orig),
     };
     let top_score = best_candidate.map_or(0.0, |(s, _, _)| s);
     let priority_score = if added.is_empty() && removed_count == 0 {
@@ -779,18 +1073,21 @@ pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -
         modal_hardening_count,
         priority_score,
         redline_tokens,
+        raw_added_paragraphs,
+        raw_removed_paragraphs,
+        suppressed_paragraphs,
     }
 }
 
 fn pick_best_redline(removed: &[&String], added: &[&String]) -> Vec<RedlineToken> {
     let clean_r: Vec<String> = removed
         .iter()
-        .map(|p| clean_snippet(p, 320))
+        .map(|p| clean_prose_excerpt(p, 320))
         .filter(|s| !s.is_empty())
         .collect();
     let clean_a: Vec<String> = added
         .iter()
-        .map(|p| clean_snippet(p, 320))
+        .map(|p| clean_prose_excerpt(p, 320))
         .filter(|s| !s.is_empty())
         .collect();
     match (clean_r.first(), clean_a.first()) {
@@ -821,7 +1118,8 @@ fn pick_best_redline(removed: &[&String], added: &[&String]) -> Vec<RedlineToken
 pub struct FilingText {
     pub accession_no: String,
     pub filing_date: String,
-    /// Clean text lines from `html_to_clean_lines`.
+    pub report_date: Option<String>,
+    /// Clean text lines from `html_to_prose_lines`.
     pub lines: Vec<String>,
 }
 
@@ -847,6 +1145,13 @@ pub fn compute_filing_text_diffs(
             |y| format!("FY{y}"),
         )
     };
+    let diff_baseline = format_diff_baseline(
+        form,
+        current.report_date.as_deref(),
+        &current.filing_date,
+        previous.report_date.as_deref(),
+        &previous.filing_date,
+    );
     let now = chrono::Utc::now().timestamp();
     let mut rows = Vec::new();
     for spec in specs {
@@ -859,14 +1164,26 @@ pub fn compute_filing_text_diffs(
         let (prev_body, prev_truncated) = prev_extracted.unwrap_or((Vec::new(), false));
         let diff = diff_section(spec.item_code, &prev_body, &curr_body);
         let truncated_head = curr_truncated || prev_truncated;
+        let is_material = diff.added_paragraphs > 0
+            || diff.removed_paragraphs > 0
+            || (!prior_missing && !diff.risk_keywords.is_empty())
+            || diff.modal_hardening_count > 0;
         let provenance = serde_json::json!({
+            "extractor_version": 2,
             "accession_no": current.accession_no,
             "prev_accession_no": previous.accession_no,
             "form": form,
             "filed_date": current.filing_date,
             "prev_filed_date": previous.filing_date,
+            "report_date": current.report_date,
+            "prev_report_date": previous.report_date,
+            "diff_baseline": diff_baseline,
             "lines_examined_curr": curr_body.len(),
             "lines_examined_prev": prev_body.len(),
+            "raw_added_paragraphs": diff.raw_added_paragraphs,
+            "raw_removed_paragraphs": diff.raw_removed_paragraphs,
+            "suppressed_noise_paragraphs": diff.suppressed_paragraphs,
+            "is_material": is_material,
             "truncated_head": truncated_head,
             "prior_missing": prior_missing,
             "modal_hardening_count": diff.modal_hardening_count,
@@ -1019,6 +1336,7 @@ mod tests {
         let prev = FilingText {
             accession_no: "0001".into(),
             filing_date: "2024-02-15".into(),
+            report_date: Some("2023-12-31".into()),
             lines: lines(&[
                 "Item 1A. Risk Factors",
                 "Old risk paragraph about supply chain constraints and tariffs.",
@@ -1027,6 +1345,7 @@ mod tests {
         let curr = FilingText {
             accession_no: "0002".into(),
             filing_date: "2025-02-15".into(),
+            report_date: Some("2024-12-31".into()),
             lines: lines(&[
                 "Item 1A. Risk Factors",
                 "New risk paragraph discussing a cybersecurity incident last quarter.",
@@ -1100,11 +1419,13 @@ mod tests {
         let prev = FilingText {
             accession_no: "prev".into(),
             filing_date: "2025-02-01".into(),
+            report_date: None,
             lines: prev_lines,
         };
         let curr = FilingText {
             accession_no: "curr".into(),
             filing_date: "2026-02-01".into(),
+            report_date: None,
             lines: curr_lines,
         };
         let rows = compute_filing_text_diffs(
@@ -1142,11 +1463,13 @@ mod tests {
         let prev = FilingText {
             accession_no: "prev".into(),
             filing_date: "2025-02-01".into(),
+            report_date: None,
             lines: lines.clone(),
         };
         let curr = FilingText {
             accession_no: "curr".into(),
             filing_date: "2026-02-01".into(),
+            report_date: None,
             lines,
         };
         let rows = compute_filing_text_diffs(
@@ -1158,5 +1481,70 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].extraction_confidence, "truncated_head");
+    }
+
+    #[test]
+    fn note_renumbering_and_legal_cross_reference_produce_zero_churn() {
+        let prev = lines(&[
+            "For a discussion of our legal proceedings, refer to Note 10 - Commitments and Contingencies of the notes to condensed consolidated financial statements (Part I, Item 1 of this Form 10-Q).",
+        ]);
+        let curr = lines(&[
+            "For a discussion of our legal proceedings, refer to Note 11 - Commitments and Contingencies of the notes to condensed consolidated financial statements (Part I, Item 1 of this Form 10-Q).",
+        ]);
+        let d = diff_section("legal_proceedings", &prev, &curr);
+        assert_eq!(d.added_paragraphs, 0);
+        assert_eq!(d.removed_paragraphs, 0);
+        assert_eq!(d.jaccard_churn, 0.0);
+        assert!(d.excerpt.is_none());
+
+        // Even substantive paragraphs mentioning Note 10 -> Note 11 produce zero churn.
+        let sub_prev = lines(&[
+            "As disclosed in Note 10, our senior credit facility carries a $500 million liquidity covenant.",
+        ]);
+        let sub_curr = lines(&[
+            "As disclosed in Note 11, our senior credit facility carries a $500 million liquidity covenant.",
+        ]);
+        let d2 = diff_section("debt_covenants", &sub_prev, &sub_curr);
+        assert_eq!(d2.added_paragraphs, 0);
+        assert_eq!(d2.removed_paragraphs, 0);
+        assert_eq!(d2.jaccard_churn, 0.0);
+    }
+
+    #[test]
+    fn html_tables_and_numeric_table_rows_excluded_while_prose_keeps_casing() {
+        let html_prev = r#"
+            <html><body>
+            <p>Item 2. Management's Discussion and Analysis</p>
+            <p>Liquidity and Capital Resources</p>
+            <p>As of December 27, 2025, our aggregate principal debt was $3.3 billion.</p>
+            <table><tr><th>Line</th><th>2025</th><th>2024</th></tr><tr><td>Long-term operating lease liabilities</td><td>625</td><td>510</td></tr></table>
+            </body></html>
+        "#;
+        let html_curr = r#"
+            <html><body>
+            <p>Item 2. Management's Discussion and Analysis</p>
+            <p>Liquidity and Capital Resources</p>
+            <p>As of September 26, 2026, the aggregate principal amount of our debt was $7.1 billion, compared to $3.3 billion as of December 27, 2025, reflecting our issuance of senior notes in four tranches with an aggregate principal amount of $4.75 billion.</p>
+            <table><tr><th>Line</th><th>2026</th><th>2025</th></tr><tr><td>Long-term operating lease liabilities</td><td>1,837</td><td>625</td></tr></table>
+            </body></html>
+        "#;
+        let prev_lines = edgar::html_to_prose_lines(html_prev);
+        let curr_lines = edgar::html_to_prose_lines(html_curr);
+        assert!(!curr_lines.iter().any(|l| l.contains("1,837")));
+
+        // Even if pre-stripped numeric table rows arrive directly, diff_section drops them.
+        let mut curr_with_raw_table = curr_lines;
+        curr_with_raw_table.push("long-term operating lease liabilities 1,837 625".to_string());
+        curr_with_raw_table.push("$ 14,184 $ 14,264 $ 14,309 $ 14,380".to_string());
+
+        let d = diff_section("liquidity", &prev_lines, &curr_with_raw_table);
+        assert_eq!(d.added_paragraphs, 1, "only substantive prose should count");
+        let excerpt = d.thesis_drift_excerpt.as_deref().unwrap();
+        assert!(
+            excerpt.starts_with("As of September 26, 2026"),
+            "original casing must be preserved: {excerpt}"
+        );
+        assert!(excerpt.contains("$4.75 billion"), "{excerpt}");
+        assert!(!excerpt.contains("1,837"));
     }
 }

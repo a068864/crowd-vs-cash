@@ -12,6 +12,197 @@ use super::{
     RetailChatterStats, SignalTone, ValuationStats, WikiSpikeContext, WikiStats,
 };
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[schemars(description = "Exhaustive typed empirical flag emitted by deterministic distribution checks.")]
+pub enum EmpiricalFlag {
+    WikiAttentionSpike,
+    FinraShortTopDecile,
+    FinraShortBottomDecile,
+    InsiderClusterBuying,
+    InsiderHeavySelling,
+    InsiderExerciseFinancedSelling,
+    OddsSharpMove,
+    AnalystCrowdedBuy,
+    AnalystCrowdedSellOrHold,
+    NewsVolumeSpike,
+    NewsNarrativeSpikeNoCatalyst,
+    RetailChatterSpike,
+    ValuationPeBottomQuintile5y,
+    ValuationPeTopQuintile5y,
+    ValuationPbBottomQuintile5y,
+    ValuationPbTopQuintile5y,
+    ValuationEvEbitdaBottomQuintile5y,
+    ValuationEvEbitdaTopQuintile5y,
+    ValuationDislocationPositiveRevisions,
+    ValuationCheapFallingEstimates,
+    ValuationRichFallingEstimates,
+    SloanAccrualsHigh,
+    SloanAccrualsElevated,
+    BeneishMManipulationWindow,
+    BeneishMGreyZone,
+    PiotroskiWeak,
+    HighSbcBurn,
+    ChronicDilution,
+    ArOutpacingRevenue,
+    InventoryOutpacingRevenue,
+    CompoundingMoat,
+    BuybackMirage,
+    UncoveredPayout,
+    RefinancingCliff,
+    SecAcuteDistressShock,
+    SecDebtObligationEvent,
+    Form144SupplyCluster,
+    ContrarianNeglect,
+    CrowdedValueTrap,
+}
+
+impl EmpiricalFlag {
+    pub const ALL: &'static [Self] = &[
+        Self::WikiAttentionSpike,
+        Self::FinraShortTopDecile,
+        Self::FinraShortBottomDecile,
+        Self::InsiderClusterBuying,
+        Self::InsiderHeavySelling,
+        Self::InsiderExerciseFinancedSelling,
+        Self::OddsSharpMove,
+        Self::AnalystCrowdedBuy,
+        Self::AnalystCrowdedSellOrHold,
+        Self::NewsVolumeSpike,
+        Self::NewsNarrativeSpikeNoCatalyst,
+        Self::RetailChatterSpike,
+        Self::ValuationPeBottomQuintile5y,
+        Self::ValuationPeTopQuintile5y,
+        Self::ValuationPbBottomQuintile5y,
+        Self::ValuationPbTopQuintile5y,
+        Self::ValuationEvEbitdaBottomQuintile5y,
+        Self::ValuationEvEbitdaTopQuintile5y,
+        Self::ValuationDislocationPositiveRevisions,
+        Self::ValuationCheapFallingEstimates,
+        Self::ValuationRichFallingEstimates,
+        Self::SloanAccrualsHigh,
+        Self::SloanAccrualsElevated,
+        Self::BeneishMManipulationWindow,
+        Self::BeneishMGreyZone,
+        Self::PiotroskiWeak,
+        Self::HighSbcBurn,
+        Self::ChronicDilution,
+        Self::ArOutpacingRevenue,
+        Self::InventoryOutpacingRevenue,
+        Self::CompoundingMoat,
+        Self::BuybackMirage,
+        Self::UncoveredPayout,
+        Self::RefinancingCliff,
+        Self::SecAcuteDistressShock,
+        Self::SecDebtObligationEvent,
+        Self::Form144SupplyCluster,
+        Self::ContrarianNeglect,
+        Self::CrowdedValueTrap,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WikiAttentionSpike => "wiki_attention_spike",
+            Self::FinraShortTopDecile => "finra_short_top_decile",
+            Self::FinraShortBottomDecile => "finra_short_bottom_decile",
+            Self::InsiderClusterBuying => "insider_cluster_buying",
+            Self::InsiderHeavySelling => "insider_heavy_selling",
+            Self::InsiderExerciseFinancedSelling => "insider_exercise_financed_selling",
+            Self::OddsSharpMove => "odds_sharp_move",
+            Self::AnalystCrowdedBuy => "analyst_crowded_buy",
+            Self::AnalystCrowdedSellOrHold => "analyst_crowded_sell_or_hold",
+            Self::NewsVolumeSpike => "news_volume_spike",
+            Self::NewsNarrativeSpikeNoCatalyst => "news_narrative_spike_no_catalyst",
+            Self::RetailChatterSpike => "retail_chatter_spike",
+            Self::ValuationPeBottomQuintile5y => "valuation_pe_bottom_quintile_5y",
+            Self::ValuationPeTopQuintile5y => "valuation_pe_top_quintile_5y",
+            Self::ValuationPbBottomQuintile5y => "valuation_pb_bottom_quintile_5y",
+            Self::ValuationPbTopQuintile5y => "valuation_pb_top_quintile_5y",
+            Self::ValuationEvEbitdaBottomQuintile5y => "valuation_ev_ebitda_bottom_quintile_5y",
+            Self::ValuationEvEbitdaTopQuintile5y => "valuation_ev_ebitda_top_quintile_5y",
+            Self::ValuationDislocationPositiveRevisions => "valuation_dislocation_positive_revisions",
+            Self::ValuationCheapFallingEstimates => "valuation_cheap_falling_estimates",
+            Self::ValuationRichFallingEstimates => "valuation_rich_falling_estimates",
+            Self::SloanAccrualsHigh => "sloan_accruals_high",
+            Self::SloanAccrualsElevated => "sloan_accruals_elevated",
+            Self::BeneishMManipulationWindow => "beneish_m_manipulation_window",
+            Self::BeneishMGreyZone => "beneish_m_grey_zone",
+            Self::PiotroskiWeak => "piotroski_weak",
+            Self::HighSbcBurn => "high_sbc_burn",
+            Self::ChronicDilution => "chronic_dilution",
+            Self::ArOutpacingRevenue => "ar_outpacing_revenue",
+            Self::InventoryOutpacingRevenue => "inventory_outpacing_revenue",
+            Self::CompoundingMoat => "compounding_moat",
+            Self::BuybackMirage => "buyback_mirage",
+            Self::UncoveredPayout => "uncovered_payout",
+            Self::RefinancingCliff => "refinancing_cliff",
+            Self::SecAcuteDistressShock => "sec_acute_distress_shock",
+            Self::SecDebtObligationEvent => "sec_debt_obligation_event",
+            Self::Form144SupplyCluster => "form_144_supply_cluster",
+            Self::ContrarianNeglect => "contrarian_neglect",
+            Self::CrowdedValueTrap => "crowded_value_trap",
+        }
+    }
+}
+
+impl std::fmt::Display for EmpiricalFlag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for EmpiricalFlag {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "wiki_attention_spike" => Ok(Self::WikiAttentionSpike),
+            "finra_short_top_decile" => Ok(Self::FinraShortTopDecile),
+            "finra_short_bottom_decile" => Ok(Self::FinraShortBottomDecile),
+            "insider_cluster_buying" => Ok(Self::InsiderClusterBuying),
+            "insider_heavy_selling" => Ok(Self::InsiderHeavySelling),
+            "insider_exercise_financed_selling" => Ok(Self::InsiderExerciseFinancedSelling),
+            "odds_sharp_move" => Ok(Self::OddsSharpMove),
+            "analyst_crowded_buy" => Ok(Self::AnalystCrowdedBuy),
+            "analyst_crowded_sell_or_hold" => Ok(Self::AnalystCrowdedSellOrHold),
+            "news_volume_spike" => Ok(Self::NewsVolumeSpike),
+            "news_narrative_spike_no_catalyst" => Ok(Self::NewsNarrativeSpikeNoCatalyst),
+            "retail_chatter_spike" => Ok(Self::RetailChatterSpike),
+            "valuation_pe_bottom_quintile_5y" => Ok(Self::ValuationPeBottomQuintile5y),
+            "valuation_pe_top_quintile_5y" => Ok(Self::ValuationPeTopQuintile5y),
+            "valuation_pb_bottom_quintile_5y" => Ok(Self::ValuationPbBottomQuintile5y),
+            "valuation_pb_top_quintile_5y" => Ok(Self::ValuationPbTopQuintile5y),
+            "valuation_ev_ebitda_bottom_quintile_5y" => Ok(Self::ValuationEvEbitdaBottomQuintile5y),
+            "valuation_ev_ebitda_top_quintile_5y" => Ok(Self::ValuationEvEbitdaTopQuintile5y),
+            "valuation_dislocation_positive_revisions" => Ok(Self::ValuationDislocationPositiveRevisions),
+            "valuation_cheap_falling_estimates" => Ok(Self::ValuationCheapFallingEstimates),
+            "valuation_rich_falling_estimates" => Ok(Self::ValuationRichFallingEstimates),
+            "sloan_accruals_high" => Ok(Self::SloanAccrualsHigh),
+            "sloan_accruals_elevated" => Ok(Self::SloanAccrualsElevated),
+            "beneish_m_manipulation_window" => Ok(Self::BeneishMManipulationWindow),
+            "beneish_m_grey_zone" => Ok(Self::BeneishMGreyZone),
+            "piotroski_weak" => Ok(Self::PiotroskiWeak),
+            "high_sbc_burn" => Ok(Self::HighSbcBurn),
+            "chronic_dilution" => Ok(Self::ChronicDilution),
+            "ar_outpacing_revenue" => Ok(Self::ArOutpacingRevenue),
+            "inventory_outpacing_revenue" => Ok(Self::InventoryOutpacingRevenue),
+            "compounding_moat" => Ok(Self::CompoundingMoat),
+            "buyback_mirage" => Ok(Self::BuybackMirage),
+            "uncovered_payout" => Ok(Self::UncoveredPayout),
+            "refinancing_cliff" => Ok(Self::RefinancingCliff),
+            "sec_acute_distress_shock" => Ok(Self::SecAcuteDistressShock),
+            "sec_debt_obligation_event" => Ok(Self::SecDebtObligationEvent),
+            "form_144_supply_cluster" => Ok(Self::Form144SupplyCluster),
+            "contrarian_neglect" => Ok(Self::ContrarianNeglect),
+            "crowded_value_trap" => Ok(Self::CrowdedValueTrap),
+            other => Err(format!("unknown empirical flag '{other}'")),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EmpiricalFlagInputs<'a> {
     pub wiki: Option<&'a WikiStats>,
@@ -324,6 +515,7 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
 #[must_use]
 pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String> {
     let mut flags = Vec::new();
+    let mut push = |flag: EmpiricalFlag| flags.push(flag.as_str().to_string());
 
     if let Some(wiki) = inputs.wiki
         && wiki.status == MetricStatus::Ok
@@ -336,7 +528,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
             )
         );
         if !suppressed && is_wiki_spiking(wiki) {
-            flags.push("wiki_attention_spike".to_string());
+            push(EmpiricalFlag::WikiAttentionSpike);
         }
     }
 
@@ -345,9 +537,9 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         && let Some(p) = finra.percentile_90d
     {
         if p >= 90.0 {
-            flags.push("finra_short_top_decile".to_string());
+            push(EmpiricalFlag::FinraShortTopDecile);
         } else if p <= 10.0 {
-            flags.push("finra_short_bottom_decile".to_string());
+            push(EmpiricalFlag::FinraShortBottomDecile);
         }
     }
 
@@ -355,7 +547,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         && insiders.status == MetricStatus::Ok
     {
         if insiders.discretionary_buys.distinct_insiders >= 2 {
-            flags.push("insider_cluster_buying".to_string());
+            push(EmpiricalFlag::InsiderClusterBuying);
         }
         // Discretionary sales that mostly re-finance option exercises are noise, not conviction.
         let exercise_financed = insiders
@@ -367,7 +559,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
                     && financed / insiders.other_sells.total_usd >= 0.5
             });
         if exercise_financed {
-            flags.push("insider_exercise_financed_selling".to_string());
+            push(EmpiricalFlag::InsiderExerciseFinancedSelling);
         }
         // Suppress heavy selling when the 30-day window closed long before
         // the reference date or when sales are majority exercise-financed noise.
@@ -386,7 +578,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
             && !stale_window
             && !exercise_financed
         {
-            flags.push("insider_heavy_selling".to_string());
+            push(EmpiricalFlag::InsiderHeavySelling);
         }
     }
 
@@ -395,7 +587,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         && let Some(d) = prediction_markets.max_abs_delta_7d_pp
         && d >= 10.0
     {
-        flags.push("odds_sharp_move".to_string());
+        push(EmpiricalFlag::OddsSharpMove);
     }
 
     if let Some(r) = inputs.analyst_ratings
@@ -403,9 +595,9 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         && let Some(buy_pct) = r.buy_pct
     {
         if buy_pct >= ANALYST_CROWDED_BUY_PCT {
-            flags.push("analyst_crowded_buy".to_string());
+            push(EmpiricalFlag::AnalystCrowdedBuy);
         } else if buy_pct <= ANALYST_CROWDED_SELL_HOLD_PCT {
-            flags.push("analyst_crowded_sell_or_hold".to_string());
+            push(EmpiricalFlag::AnalystCrowdedSellOrHold);
         }
     }
 
@@ -418,9 +610,9 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         let z = news_vel.log_mad_z.unwrap_or(0.0); // zero-fill: 0 z never fires
         let pois = news_vel.poisson_tail_p.unwrap_or(1.0); // zero-fill: tail 1.0 = no surprise
         if clusters >= 4 && pubs >= 2 && pctl >= 95.0 && (z >= 2.5 || pois <= 0.005) {
-            flags.push("news_volume_spike".to_string());
+            push(EmpiricalFlag::NewsVolumeSpike);
             if news_vel.catalyst_share_pct.unwrap_or(100.0) < 40.0 {
-                flags.push("news_narrative_spike_no_catalyst".to_string());
+                push(EmpiricalFlag::NewsNarrativeSpikeNoCatalyst);
             }
         }
     }
@@ -437,7 +629,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
             _ => false,
         };
         if pctl_spike || rank_surge {
-            flags.push("retail_chatter_spike".to_string());
+            push(EmpiricalFlag::RetailChatterSpike);
         }
     }
 
@@ -452,28 +644,28 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         for (pctl, bottom_flag, top_flag) in [
             (
                 val.pe_ttm_5y_pctl,
-                "valuation_pe_bottom_quintile_5y",
-                "valuation_pe_top_quintile_5y",
+                EmpiricalFlag::ValuationPeBottomQuintile5y,
+                EmpiricalFlag::ValuationPeTopQuintile5y,
             ),
             (
                 val.pb_5y_pctl,
-                "valuation_pb_bottom_quintile_5y",
-                "valuation_pb_top_quintile_5y",
+                EmpiricalFlag::ValuationPbBottomQuintile5y,
+                EmpiricalFlag::ValuationPbTopQuintile5y,
             ),
             (
                 val.ev_ebitda_5y_pctl,
-                "valuation_ev_ebitda_bottom_quintile_5y",
-                "valuation_ev_ebitda_top_quintile_5y",
+                EmpiricalFlag::ValuationEvEbitdaBottomQuintile5y,
+                EmpiricalFlag::ValuationEvEbitdaTopQuintile5y,
             ),
         ] {
             if let Some(p) = pctl {
                 if p <= 20.0 {
                     cheap_multiple = true;
-                    flags.push(bottom_flag.to_string());
+                    push(bottom_flag);
                 }
                 if p >= 80.0 {
                     rich_multiple = true;
-                    flags.push(top_flag.to_string());
+                    push(top_flag);
                 }
             }
         }
@@ -487,12 +679,12 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
                 && (rev.rev_30d_pct.is_some_and(|r| r <= -3.0)
                     || rev.rev_90d_pct.is_some_and(|r| r <= -5.0));
             if cheap_multiple && rising {
-                flags.push("valuation_dislocation_positive_revisions".to_string());
+                push(EmpiricalFlag::ValuationDislocationPositiveRevisions);
             } else if cheap_multiple && falling {
-                flags.push("valuation_cheap_falling_estimates".to_string());
+                push(EmpiricalFlag::ValuationCheapFallingEstimates);
             }
             if rich_multiple && falling {
-                flags.push("valuation_rich_falling_estimates".to_string());
+                push(EmpiricalFlag::ValuationRichFallingEstimates);
             }
         }
     }
@@ -500,24 +692,24 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
     if let Some(f) = inputs.forensics {
         if let MetricValue::Computed { value: ref v, .. } = f.sloan_accruals {
             if v.ratio >= 0.10 {
-                flags.push("sloan_accruals_high".to_string());
+                push(EmpiricalFlag::SloanAccrualsHigh);
             } else if v.ratio >= 0.05 {
-                flags.push("sloan_accruals_elevated".to_string());
+                push(EmpiricalFlag::SloanAccrualsElevated);
             }
         }
         if let MetricValue::Computed { value: ref v, .. } = f.beneish
             && let Some(m) = v.m_score
         {
             if m > -1.49 {
-                flags.push("beneish_m_manipulation_window".to_string());
+                push(EmpiricalFlag::BeneishMManipulationWindow);
             } else if m > -1.78 {
-                flags.push("beneish_m_grey_zone".to_string());
+                push(EmpiricalFlag::BeneishMGreyZone);
             }
         }
         if let MetricValue::Computed { value: ref v, .. } = f.piotroski
             && is_piotroski_weak(v)
         {
-            flags.push("piotroski_weak".to_string());
+            push(EmpiricalFlag::PiotroskiWeak);
         }
         if let MetricValue::Computed { value: ref v, .. } = f.sbc_fcf
             && (v.sbc_pct_ocf.is_some_and(|pct| pct >= 50.0)
@@ -527,32 +719,32 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
                     // Cash-burning issuer: SBC >= 50% of the burn magnitude.
                     && v.sbc_ttm_usd >= 0.5 * v.ocf_ttm_usd.abs()))
         {
-            flags.push("high_sbc_burn".to_string());
+            push(EmpiricalFlag::HighSbcBurn);
         }
         if let MetricValue::Computed { value: ref v, .. } = f.dilution
             && v.diluted_share_cagr_5y_pct.is_some_and(|c| c >= 5.0)
         {
-            flags.push("shrine_dilution".to_string());
+            push(EmpiricalFlag::ChronicDilution);
         }
         if let MetricValue::Computed { value: ref v, .. } = f.working_capital_divergence {
             if v.ar_growth_minus_revenue_pp >= 10.0 {
-                flags.push("ar_outpacing_revenue".to_string());
+                push(EmpiricalFlag::ArOutpacingRevenue);
             }
             if v.inventory_growth_minus_revenue_pp
                 .is_some_and(|g| g >= 10.0)
             {
-                flags.push("inventory_outpacing_revenue".to_string());
+                push(EmpiricalFlag::InventoryOutpacingRevenue);
             }
         }
         if let MetricValue::Computed { value: ref v, .. } = f.roic
             && v.roic_5y_median_pct.is_some_and(|r| r >= 15.0)
         {
-            flags.push("compounding_moat".to_string());
+            push(EmpiricalFlag::CompoundingMoat);
         }
         if let MetricValue::Computed { value: ref v, .. } = f.refinancing_cliff
             && v.refinancing_cliff
         {
-            flags.push("refinancing_cliff".to_string());
+            push(EmpiricalFlag::RefinancingCliff);
         }
     }
 
@@ -560,10 +752,10 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         && let MetricValue::Computed { value: ref sy, .. } = cap.shareholder_yield
     {
         if sy.buyback_mirage {
-            flags.push("buyback_mirage".to_string());
+            push(EmpiricalFlag::BuybackMirage);
         }
         if sy.uncovered_payout {
-            flags.push("uncovered_payout".to_string());
+            push(EmpiricalFlag::UncoveredPayout);
         }
     }
 
@@ -574,19 +766,19 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         let (has_distress, has_debt_obligation, form_144_count) =
             summarize_acute_events_90d(events, as_of_date);
         if has_distress {
-            flags.push("sec_acute_distress_shock".to_string());
+            push(EmpiricalFlag::SecAcuteDistressShock);
         }
         if has_debt_obligation {
-            flags.push("sec_debt_obligation_event".to_string());
+            push(EmpiricalFlag::SecDebtObligationEvent);
         }
         if form_144_count >= 2 {
-            flags.push("form_144_supply_cluster".to_string());
+            push(EmpiricalFlag::Form144SupplyCluster);
         }
     }
 
     match classify_contrarian_regime(inputs).regime {
-        Some(ContrarianRegime::ContrarianNeglect) => flags.push("contrarian_neglect".to_string()),
-        Some(ContrarianRegime::CrowdedValueTrap) => flags.push("crowded_value_trap".to_string()),
+        Some(ContrarianRegime::ContrarianNeglect) => push(EmpiricalFlag::ContrarianNeglect),
+        Some(ContrarianRegime::CrowdedValueTrap) => push(EmpiricalFlag::CrowdedValueTrap),
         None => {}
     }
 
@@ -712,18 +904,6 @@ pub fn describe_flag(code: &str) -> FlagDescriptor {
             plain_english: "EV/EBITDA sits in the most expensive quintile of its 5-year history.",
             tone: SignalTone::Danger,
         },
-        "valuation_bottom_quintile_5y" => FlagDescriptor {
-            code: "valuation_bottom_quintile_5y",
-            label: "Valuation in bottom 20% of 5-year history",
-            plain_english: "Core valuation multiple sits in the cheapest quintile of 5-year history.",
-            tone: SignalTone::Positive,
-        },
-        "valuation_top_quintile_5y" => FlagDescriptor {
-            code: "valuation_top_quintile_5y",
-            label: "Valuation in top 20% of 5-year history",
-            plain_english: "Core valuation multiple sits in the richest quintile of 5-year history.",
-            tone: SignalTone::Danger,
-        },
         "valuation_dislocation_positive_revisions" => FlagDescriptor {
             code: "valuation_dislocation_positive_revisions",
             label: "Low valuation with positive revisions",
@@ -778,8 +958,8 @@ pub fn describe_flag(code: &str) -> FlagDescriptor {
             plain_english: "Stock-based compensation consumes >=50% of operating cash flow or >=15% of revenue, masking true cash earnings.",
             tone: SignalTone::Danger,
         },
-        "shrine_dilution" => FlagDescriptor {
-            code: "shrine_dilution",
+        "chronic_dilution" => FlagDescriptor {
+            code: "chronic_dilution",
             label: "Chronic share dilution (5y CAGR at least 5%)",
             plain_english: "Diluted share count expanded at >=5% annualized over 5 years, persistently eroding per-share ownership.",
             tone: SignalTone::Danger,

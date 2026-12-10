@@ -188,6 +188,15 @@ pub struct SecFundamentalsStats {
         description = "Human-readable reporting period basis of the latest SEC fundamentals row."
     )]
     pub latest_period_basis_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Fiscal period of the latest SEC fundamentals row (e.g. Q3, FY).")]
+    pub latest_fiscal_period: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "SEC form type of the latest fundamentals row (e.g. 10-Q, 10-K).")]
+    pub latest_form_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "ISO filing date (YYYY-MM-DD) of the latest fundamentals row.")]
+    pub latest_filed_date: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -530,6 +539,9 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
             yoy_revenue_growth_pct: None,
             recent_periods: None,
             latest_period_basis_label: None,
+            latest_fiscal_period: None,
+            latest_form_type: None,
+            latest_filed_date: None,
         };
     }
 
@@ -604,6 +616,10 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
     let latest_period_basis_label = latest_q
         .map(|q| format!("{} (single quarter)", q.fiscal_period))
         .or_else(|| annual.first().map(|_| "FY (annual)".to_string()));
+    let latest_row = latest_q.or_else(|| annual.first().copied());
+    let latest_fiscal_period = latest_row.map(|r| r.fiscal_period.clone());
+    let latest_form_type = latest_row.map(|r| r.form.clone());
+    let latest_filed_date = latest_row.and_then(|r| r.filed_date.clone());
 
     SecFundamentalsStats {
         status: MetricStatus::Ok,
@@ -614,5 +630,8 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
         yoy_revenue_growth_pct,
         recent_periods,
         latest_period_basis_label,
+        latest_fiscal_period,
+        latest_form_type,
+        latest_filed_date,
     }
 }
