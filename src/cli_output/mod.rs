@@ -243,6 +243,29 @@ fn append_data_status(
     }
 }
 
+fn append_confidence_cap(
+    out: &mut String,
+    confidence_cap: &str,
+    cap_reasons: &[String],
+    theme: &Theme,
+) {
+    if confidence_cap.is_empty() {
+        return;
+    }
+    let tone = match confidence_cap {
+        "low" => Tone::Danger,
+        "moderate" => Tone::Warning,
+        _ => Tone::Positive,
+    };
+    let cap_upper = confidence_cap.to_ascii_uppercase();
+    let msg = if cap_reasons.is_empty() {
+        format!("Confidence cap: {cap_upper}")
+    } else {
+        format!("Confidence cap: {cap_upper} — {}", cap_reasons.join("; "))
+    };
+    append_wrapped_text(out, "", "  ", &msg, theme, tone);
+}
+
 fn append_source_errors(out: &mut String, errors: &[SourceErrorRecord], theme: &Theme) {
     if errors.is_empty() {
         return;

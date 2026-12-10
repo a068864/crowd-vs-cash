@@ -1,6 +1,6 @@
 # Macro Historical Thresholds & `level_band` Reference
 
-Every `fred_macro` row now carries a deterministic `level_band` computed in `src/stats/macro_metrics.rs:classify_fred_level_band`. Always pair **absolute level (`level_band`) + 52w percentile + 4w/13w delta** so 52w percentiles never masquerade as historical distress.
+Fourteen thresholded `fred_series` rows (13 series rules in `src/stats/macro_metrics.rs:classify_fred_level_band`: `SAHMREALTIME`, `ICSA`, `CCSA`, `BAMLH0A0HYM2`, `BAMLC0A0CM`, `DERIVED_HY_IG_SPREAD`, `NFCI`, `DFII10`, `T10Y2Y`/`T10Y3M`, `T5YIFR`, `DERIVED_SOFR_IORB_BPS`, `VIXCLS`, `DERIVED_VIX_VIX3M_RATIO`) carry a deterministic `level_band`; raw/plumbing series (`SOFR`, `IORB`, `VIX3M`, `WALCL`, `RRPONTSYD`, `WTREGEN`, `DERIVED_NET_LIQUIDITY`, and daily Treasury) omit `level_band` and surface liquidity state via `plumbing_summary.{rrp_buffer_depleted, net_liquidity_4w_band, tga_cadence}`. Always pair **absolute level (`level_band`) + 52w percentile (`pctl_52w`) + 4w/13w delta** so 52w percentiles never masquerade as historical distress.
 
 ## 1. Labor & Recession (Ground Truth)
 
@@ -26,7 +26,7 @@ Every `fred_macro` row now carries a deterministic `level_band` computed in `src
 | **`DFII10`** (`%`) | `< 0.50%` (`accommodative`) | `0.50% – 2.00%` (`neutral`) | `> 2.00%` (`restrictive`), `> 2.50%` (`very_restrictive`) | High real yields tighten conditions and pressure long-duration assets. |
 | **`T10Y2Y` / `T10Y3M`** (`%`) | `< 0.00%` (`inverted`) | `0.00% – 0.50%` (`flat`), `0.50% – 1.00%` (`normal`) | `> 1.00%` (`steep`) | Pair with 4w `yield_curve_states` (`bull_steepening`, `bear_flattening`, etc.). Inversions can persist 12–24m without recession. |
 | **`T5YIFR`** (`%`) | `< 2.00%` (`disinflationary`) | `2.00% – 2.60%` (`anchored`) | `> 2.60%` (`unanchored_upside`) | Falling `T5YIFR` + hawkish Fed odds signals over-tightening fear. |
-| **`DERIVED_SOFR_IORB_BPS`** (`bps`) | `<= 0` (`abundant`) | `1 – 9.9` (`normal`) | `>= 10` (`funding_pressure`) | Repo/reserve tightness around tax dates or TGA builds. |
+| **`DERIVED_SOFR_IORB_BPS`** (`bps`) | `<= 0` (`abundant`) | `> 0.0 to < 10.0` (`normal`) | `>= 10` (`funding_pressure`) | Repo/reserve tightness around tax dates or TGA builds. |
 
 ## 4. Liquidity Plumbing & Volatility / Positioning
 
@@ -34,6 +34,6 @@ Every `fred_macro` row now carries a deterministic `level_band` computed in `src
 | :--- | :--- | :--- | :--- | :--- |
 | **`DERIVED_NET_LIQUIDITY`** (`USD bn`) | Expanding 4w/13w | Flat | Drain `<= -$150B` 4w | `WALCL - WTREGEN - RRPONTSYD`. When `RRPONTSYD < $100B`, `TREASURY_DAILY_TGA` builds hit bank reserves directly. |
 | **`VIXCLS`** (`index`) | `< 15` (`complacent`) | `15 – 20` (`neutral`) | `> 20` (`elevated`), `> 30` (`panic`) | Zero-key Cboe CSV (FRED fallback). Compare vs. `1170E1` VIX COT. |
-| **`DERIVED_VIX_VIX3M_RATIO`** (`ratio`) | `< 0.85` (`steep_contango`) | `0.85 – 0.99` (`normal_contango`) | `>= 1.00` (`backwardation`) | `>= 1.00` triggers acute near-term stress flag. |
-| **`cftc_macro_cot`** (`percentile_52w`) | `>= 90th` (crowded long) | `11th – 89th` | `<= 10th` (washed-out / short) | Honor `cot_structural_caveats`: discount UST 10Y/2Y basis-trade splits. |
-| **`copper_gold`** (`positioning_spread_pp`) | `>= +10 pp` (`growth_favored`) | `-10 to +10 pp` (`balanced`) | `<= -10 pp` (`fear_favored`) | Also triggers on `>=70th` vs. `<=30th` 52w percentile splits. |
+| **`DERIVED_VIX_VIX3M_RATIO`** (`ratio`) | `< 0.85` (`steep_contango`) | `0.85 to < 1.00` (`normal_contango`) | `>= 1.00` (`backwardation`) | `>= 1.00` triggers acute near-term stress flag. |
+| **`cot_positioning`** (`pctl_52w`; CLI `cftc_macro_cot`) | `>= 90th` (crowded long) | `11th – 89th` | `<= 10th` (washed-out / short) | Honor `cot_structural_caveats`: discount UST 10Y/2Y basis-trade splits. |
+| **`copper_gold`** (`positioning_spread_pp`) | `>= +10 pp` (`growth_favored`) | `-10 to +10 pp` (`balanced`, or when both triggers fire simultaneously) | `<= -10 pp` (`fear_favored`) | Also triggers on `>=70th` vs. `<=30th` 52w percentile splits. |

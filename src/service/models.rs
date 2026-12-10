@@ -1047,6 +1047,11 @@ pub struct MacroDataCompleteness {
     pub degraded_feeds: Vec<String>,
     #[serde(default)]
     #[schemars(
+        description = "True when FRED real-economy series (core labor or core credit/curve) are populated; false when only market-priced VIX/COT/odds exist."
+    )]
+    pub real_economy_data_available: bool,
+    #[serde(default)]
+    #[schemars(
         description = "True when section or compact view filtering cleared non-selected arrays."
     )]
     pub view_filtered: bool,

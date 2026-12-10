@@ -9,7 +9,10 @@ use crowd_vs_cash::db::repo::{
     InsiderTxRecord, MacroSeriesObservationRecord, MarketQuoteRecord, SecXbrlQuarterRecord,
     TextEvidenceRecord, TickerRecord, WikiSpikeAuditRecord,
 };
-use crowd_vs_cash::service::{UNTRUSTED_TEXT_BOUNDARY, normalize_symbol, summarize_fred_series};
+use crowd_vs_cash::service::{
+    MACRO_RELEASES_CACHE_KEY, MacroRegimeOptions, UNTRUSTED_TEXT_BOUNDARY, normalize_symbol,
+    summarize_fred_series,
+};
 use crowd_vs_cash::sources::fred;
 use crowd_vs_cash::stats::{
     EmpiricalFlagInputs, EpsRevisionStats, MetricStatus, NewsVelocityStats, RetailChatterStats,
@@ -1818,4 +1821,270 @@ async fn fault_isolation_degrades_non_core_crowd_without_aborting_edgar_persiste
     );
 
     server.abort();
+}
+
+#[tokio::test]
+async fn fred_unconfigured_with_vix_and_cot_caps_confidence_at_low() {
+    use crowd_vs_cash::db::repo::CftcCotRecord;
+    use crowd_vs_cash::mcp::invoke_get_macro_regime_for_test;
+
+    let db = common::db().await;
+    let config = AppConfig {
+        fred_api_key: None,
+        ..AppConfig::default()
+    };
+    let svc = common::svc_with_config(config, db.clone());
+    let now = Utc::now();
+    let today = now.date_naive();
+    let now_ts = now.timestamp();
+
+    db.upsert_macro_series_observations(&[
+        MacroSeriesObservationRecord {
+            series_id: "VIXCLS".into(),
+            observation_date: today.format("%Y-%m-%d").to_string(),
+            value: 17.5,
+            fetched_at: now_ts,
+        },
+        MacroSeriesObservationRecord {
+            series_id: "VIX3M".into(),
+            observation_date: today.format("%Y-%m-%d").to_string(),
+            value: 19.2,
+            fetched_at: now_ts,
+        },
+    ])
+    .await
+    .unwrap();
+
+    db.upsert_cftc_cot_reports(&[CftcCotRecord {
+        contract_code: "13874A".into(),
+        report_date: (today - Duration::days(3)).format("%Y-%m-%d").to_string(),
+        market_name: "E-MINI S&P 500".into(),
+        open_interest: 2_000_000.0,
+        noncomm_long: 400_000.0,
+        noncomm_short: 350_000.0,
+        noncomm_net: 50_000.0,
+        comm_long: None,
+        comm_short: None,
+        updated_at: now_ts,
+        ..Default::default()
+    }])
+    .await
+    .unwrap();
+
+    let report = svc
+        .read_cached_macro_regime(MacroRegimeOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.data_completeness.confidence_cap, "low");
+    assert!(!report.data_completeness.real_economy_data_available);
+    assert!(
+        report
+            .data_completeness
+            .cap_reasons
+            .iter()
+            .any(|r| r.contains("FRED_API_KEY"))
+    );
+
+    let mcp_res = invoke_get_macro_regime_for_test(svc, Some("summary"), None, Some(true)).await;
+    assert_eq!(mcp_res.is_error, Some(false));
+    let mcp_val: serde_json::Value =
+        serde_json::from_str(&mcp_res.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(mcp_val["confidence_cap"], "low");
+    assert_eq!(mcp_val["real_economy_data_available"], false);
+}
+
+#[tokio::test]
+async fn offline_reads_honor_persisted_degraded_sources_and_fred_release_dates() {
+    use crowd_vs_cash::db::repo::CftcCotRecord;
+
+    let db = common::db().await;
+    let config = AppConfig {
+        finnhub_api_key: Some("test-fh".into()),
+        fred_api_key: Some("test-fred".into()),
+        ..AppConfig::default()
+    };
+    let svc = common::svc_with_config(config, db.clone());
+    let now = Utc::now();
+    let today = now.date_naive();
+    let now_ts = now.timestamp();
+
+    let rec = TickerRecord {
+        symbol: "OFFL".into(),
+        name: "Offline Corp".into(),
+        cik: Some("0000123456".into()),
+        wiki_slug: Some("Offline_Corp".into()),
+        added_at: now_ts,
+    };
+    db.upsert_ticker(&rec).await.unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "OFFL".into(),
+        source: "finnhub".into(),
+        price: 50.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_company_valuation(&CompanyValuationRecord {
+        symbol: "OFFL".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: Some("Machinery".into()),
+        market_cap_usd: Some(5_000_000_000.0),
+        shares_outstanding: Some(100_000_000.0),
+        pe_ttm: Some(15.0),
+        forward_pe: Some(14.0),
+        pb_annual: Some(2.5),
+        equity_p_fcf_ttm: Some(18.0),
+        ev_to_ebitda_ttm: Some(10.0),
+        operating_margin_ttm_pct: Some(15.0),
+        week_52_high: Some(60.0),
+        week_52_low: Some(40.0),
+        series_json: None,
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_sec_xbrl_quarters(&[SecXbrlQuarterRecord {
+        symbol: "OFFL".into(),
+        period_end: "2026-09-30".into(),
+        fiscal_period: "Q3".into(),
+        form: "10-Q".into(),
+        revenue_usd: Some(500_000_000.0),
+        ocf_usd: Some(80_000_000.0),
+        capex_usd: Some(15_000_000.0),
+        net_income_usd: Some(60_000_000.0),
+        total_assets_usd: Some(1_000_000_000.0),
+        equity_usd: Some(500_000_000.0),
+        diluted_shares: Some(100_000_000.0),
+        updated_at: now_ts,
+        ..Default::default()
+    }])
+    .await
+    .unwrap();
+    let finra: Vec<_> = (0..25)
+        .map(|i| {
+            (
+                "OFFL".into(),
+                (today - Duration::days(25 - i))
+                    .format("%Y-%m-%d")
+                    .to_string(),
+                450.0,
+                1000.0,
+                0.45,
+            )
+        })
+        .collect();
+    db.upsert_finra_short_rows(&finra).await.unwrap();
+
+    // Persist 3 ticker-scoped failures in source_sync_health.
+    db.with_conn(|conn| {
+        for src in ["apewisdom", "google_news", "yahoo"] {
+            conn.execute(
+                "INSERT INTO source_sync_health (
+                     scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail
+                 ) VALUES ('OFFL', ?1, NULL, '2026-12-10T00:00:00Z', 'timeout', 'timed out')",
+                rusqlite::params![src],
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let (dossier, _, _) = svc.read_cached_ticker_dossier("OFFL").await.unwrap().unwrap();
+    assert_eq!(dossier.data_completeness.confidence_cap, "low");
+    assert_eq!(dossier.degraded_sources.len(), 3);
+    assert!(
+        dossier
+            .data_completeness
+            .cap_reasons
+            .iter()
+            .any(|r| r.contains("persisted degraded sources")),
+        "cap_reasons: {:?}",
+        dossier.data_completeness.cap_reasons
+    );
+
+    // Seed core real-economy macro series + 3 persisted macro failures + cached FRED release dates.
+    db.upsert_macro_series_observations(&[
+        MacroSeriesObservationRecord {
+            series_id: "BAMLH0A0HYM2".into(),
+            observation_date: today.format("%Y-%m-%d").to_string(),
+            value: 3.10,
+            fetched_at: now_ts,
+        },
+        MacroSeriesObservationRecord {
+            series_id: "ICSA".into(),
+            observation_date: today.format("%Y-%m-%d").to_string(),
+            value: 215_000.0,
+            fetched_at: now_ts,
+        },
+    ])
+    .await
+    .unwrap();
+    db.upsert_cftc_cot_reports(&[CftcCotRecord {
+        contract_code: "13874A".into(),
+        report_date: (today - Duration::days(3)).format("%Y-%m-%d").to_string(),
+        market_name: "E-MINI S&P 500".into(),
+        open_interest: 2_000_000.0,
+        noncomm_long: 400_000.0,
+        noncomm_short: 350_000.0,
+        noncomm_net: 50_000.0,
+        comm_long: None,
+        comm_short: None,
+        updated_at: now_ts,
+        ..Default::default()
+    }])
+    .await
+    .unwrap();
+
+    let cpi_dt = (today + Duration::days(5)).format("%Y-%m-%d").to_string();
+    let nfp_dt = (today + Duration::days(9)).format("%Y-%m-%d").to_string();
+    let pce_dt = (today + Duration::days(14)).format("%Y-%m-%d").to_string();
+    let releases_json = serde_json::json!({
+        "CPI": cpi_dt,
+        "NFP": nfp_dt,
+        "PCE": pce_dt,
+    })
+    .to_string();
+    db.cache_put(MACRO_RELEASES_CACHE_KEY, &releases_json, 86_400)
+        .await
+        .unwrap();
+
+    let macro_scope = "__MACRO__".to_string();
+    db.with_conn(move |conn| {
+        for src in ["fred", "treasury", "cftc_cot"] {
+            conn.execute(
+                "INSERT INTO source_sync_health (
+                     scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail
+                 ) VALUES (?1, ?2, NULL, '2026-12-10T00:00:00Z', 'upstream_http_error', 'http 503')",
+                rusqlite::params![macro_scope, src],
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let macro_rep = svc
+        .read_cached_macro_regime(MacroRegimeOptions::default())
+        .await
+        .unwrap();
+    assert!(macro_rep.data_completeness.real_economy_data_available);
+    assert_eq!(macro_rep.data_completeness.confidence_cap, "low");
+    for ev in ["CPI", "NFP", "PCE"] {
+        let cat = macro_rep
+            .upcoming_catalysts
+            .iter()
+            .find(|c| c.event == ev)
+            .unwrap_or_else(|| panic!("missing catalyst {ev}"));
+        assert_eq!(cat.source, "fred", "{ev}");
+        assert!(!cat.is_estimated, "{ev}");
+    }
 }

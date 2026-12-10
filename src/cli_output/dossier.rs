@@ -24,6 +24,12 @@ pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) 
         d.data_completeness.identity_unresolved,
         theme,
     );
+    append_confidence_cap(
+        &mut out,
+        &d.data_completeness.confidence_cap,
+        &d.data_completeness.cap_reasons,
+        theme,
+    );
     let _ = writeln!(out, "{}", theme.divider(78));
 
     let _ = writeln!(
@@ -585,6 +591,26 @@ pub(super) fn render_fundamental_context(out: &mut String, fc: &FundamentalConte
         IssuerClass::Reit => "REIT",
     };
     kv_tone(out, "  ", "Issuer class", issuer_label, Tone::Muted, theme);
+    if fc.forensic_summary.value_trap_gate_active {
+        let val = if fc.forensic_summary.value_trap_signals.is_empty() {
+            "ACTIVE".to_string()
+        } else {
+            format!(
+                "ACTIVE ({})",
+                fc.forensic_summary.value_trap_signals.join(", ")
+            )
+        };
+        kv_tone(out, "  ", "Value-trap gate", &val, Tone::Danger, theme);
+    } else if !fc.forensic_summary.archetype_tags.is_empty() {
+        kv_tone(
+            out,
+            "  ",
+            "Value-trap gate",
+            "Inactive",
+            Tone::Positive,
+            theme,
+        );
+    }
     let f = &fc.forensics;
     if let MetricValue::Computed { value: v, .. } = &f.sbc_fcf {
         let fcf = if v.fcf_negative {
@@ -1518,5 +1544,66 @@ mod tests {
         );
         assert!(out.contains("Data status: PARTIAL — 2 unavailable, 1 check source"));
         assert!(out.contains("No source confirmed this symbol; verify the ticker and wiki slug."));
+    }
+
+    #[test]
+    fn confidence_cap_and_value_trap_gate_render_within_width() {
+        let mut out = String::new();
+        let theme = Theme::plain();
+        append_confidence_cap(
+            &mut out,
+            "low",
+            &[
+                "valuation is missing".into(),
+                "3 persisted degraded sources (apewisdom:timeout, finnhub:timeout, google_news:timeout)".into(),
+            ],
+            &theme,
+        );
+        assert!(out.contains("Confidence cap: LOW"));
+        assert!(out.contains("valuation is missing"));
+        for line in out.lines() {
+            assert!(visible_width(line) <= theme.max_width(), "overflow: {line}");
+        }
+
+        use crate::stats::{CapitalStats, ForensicsStats};
+        let fc = FundamentalContext {
+            issuer_class: IssuerClass::GeneralCorporate,
+            forensics: ForensicsStats {
+                issuer_class: IssuerClass::GeneralCorporate,
+                sbc_fcf: MetricValue::unavailable(&["ocf"]),
+                dilution: MetricValue::unavailable(&["diluted_shares"]),
+                sloan_accruals: MetricValue::unavailable(&["current_assets"]),
+                piotroski: MetricValue::unavailable(&["net_income"]),
+                beneish: MetricValue::unavailable(&["revenue"]),
+                working_capital_divergence: MetricValue::unavailable(&["ar"]),
+                roic: MetricValue::unavailable(&["operating_income"]),
+                refinancing_cliff: MetricValue::unavailable(&["short_term_debt"]),
+                acute_sec_shocks_90d: Vec::new(),
+                acute_sec_events_90d: Vec::new(),
+            },
+            expectations: MetricValue::unavailable(&["market_cap"]),
+            capital: CapitalStats {
+                issuer_class: IssuerClass::GeneralCorporate,
+                waterfall_ttm: MetricValue::unavailable(&["ocf"]),
+                waterfall_period_basis: None,
+                buyback_efficiency: MetricValue::unavailable(&["buybacks"]),
+                shareholder_yield: MetricValue::unavailable(&["ocf"]),
+                refinancing: MetricValue::unavailable(&["total_debt"]),
+            },
+            filing_text_diffs: vec![],
+            forensic_summary: crate::service::ForensicSummary {
+                archetype_tags: vec!["general_corporate".into()],
+                value_trap_gate_active: true,
+                value_trap_signals: vec!["sloan_accruals_high".into(), "high_sbc_burn".into()],
+                ..Default::default()
+            },
+        };
+        let mut f_out = String::new();
+        render_fundamental_context(&mut f_out, &fc, &theme);
+        assert!(f_out.contains("Value-trap gate"));
+        assert!(f_out.contains("ACTIVE (sloan_accruals_high, high_sbc_burn)"));
+        for line in f_out.lines() {
+            assert!(visible_width(line) <= theme.max_width(), "overflow: {line}");
+        }
     }
 }

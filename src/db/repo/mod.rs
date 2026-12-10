@@ -39,7 +39,7 @@ pub(crate) use snapshots::{
 };
 pub(crate) use sync_health::{
     list_degraded_sources_conn, list_degraded_sources_for_all_symbols_conn,
-    record_source_failure_conn, record_source_success_conn,
+    list_macro_degraded_sources_conn, record_source_failure_conn, record_source_success_conn,
 };
 pub(crate) use tickers::{
     clear_wiki_history_tx, get_daily_metrics_conn, get_issuer_class_conn,

@@ -30,6 +30,12 @@ pub(crate) fn render_macro_with_options(
         false,
         theme,
     );
+    append_confidence_cap(
+        &mut out,
+        &r.data_completeness.confidence_cap,
+        &r.data_completeness.cap_reasons,
+        theme,
+    );
     let _ = writeln!(out, "{}", theme.divider(108));
 
     // Regime & Divergence Synthesis Banner (always shown right below Data status)
@@ -57,6 +63,37 @@ pub(crate) fn render_macro_with_options(
                 }
             }
         }
+    }
+
+    if let Some(diag) = &r.macro_diagnostics {
+        let _ = writeln!(out, "\n{}", theme.header("MACRO DIAGNOSTICS"));
+        let labor_tone = match diag.labor_decomposition.status.as_str() {
+            "sahm_active_layoff_confirmed" => Tone::Danger,
+            "sahm_active_unconfirmed_by_layoffs"
+            | "low_hire_low_fire_freeze"
+            | "cooling_watch" => Tone::Warning,
+            "benign_expansion" => Tone::Positive,
+            _ => Tone::Muted,
+        };
+        kv_tone(
+            &mut out,
+            "  ",
+            "Labor decomposition",
+            &diag.labor_decomposition.status,
+            labor_tone,
+            theme,
+        );
+        if let Some(confounder) = &diag.labor_decomposition.mechanical_rule_confounder {
+            append_wrapped_text(&mut out, "    ", "    ", confounder, theme, Tone::Warning);
+        }
+        let tx_summary = format!(
+            "rates={} · credit={} · labor={} · pricing={}",
+            diag.transmission_chain.policy_and_rates.state,
+            diag.transmission_chain.credit_and_plumbing.state,
+            diag.transmission_chain.labor_demand.state,
+            diag.transmission_chain.market_pricing_vs_data.state,
+        );
+        kv(&mut out, "  ", "Transmission states", &tx_summary, theme);
     }
 
     // Historical Diff block when --diff 7d|30d was requested
@@ -603,6 +640,26 @@ pub(super) fn append_fred_table_header<'a>(
     ind_w
 }
 
+fn tone_from_level_band(band: &str) -> Tone {
+    match band {
+        "recession_trigger_active"
+        | "stressed"
+        | "distress"
+        | "very_restrictive"
+        | "restrictive"
+        | "inverted"
+        | "unanchored_upside"
+        | "funding_pressure"
+        | "panic"
+        | "elevated"
+        | "backwardation" => Tone::Danger,
+        "watch_cooling" | "tighter_than_avg" | "flat" => Tone::Warning,
+        "benign" | "tight" | "loose" | "accommodative" | "abundant" | "complacent"
+        | "steep_contango" => Tone::Positive,
+        _ => Tone::Muted,
+    }
+}
+
 pub(super) fn append_fred_series_row(
     out: &mut String,
     series: &FredSeriesSummary,
@@ -626,6 +683,14 @@ pub(super) fn append_fred_series_row(
             (pctl.as_str(), tone_from_macro_band(series.percentile_band)),
         ];
         append_table_row(out, "  ", &fred_cols(ind_w), &cells, 2, theme);
+        if let Some(band) = series.level_band.as_deref() {
+            let line = format!(
+                "{} {}",
+                theme.muted("Level band:"),
+                theme.paint(tone_from_level_band(band), band)
+            );
+            let _ = writeln!(out, "{}", theme.detail_line(4, &line));
+        }
     } else {
         append_wrapped_text(out, "  ", "  ", &label, theme, Tone::Symbol);
         let line = format!(
@@ -636,6 +701,14 @@ pub(super) fn append_fred_series_row(
             theme.paint(tone_from_macro_band(series.percentile_band), &pctl)
         );
         let _ = writeln!(out, "{}", theme.detail_line(2, &line));
+        if let Some(band) = series.level_band.as_deref() {
+            let band_line = format!(
+                "{} {}",
+                theme.muted("Level band:"),
+                theme.paint(tone_from_level_band(band), band)
+            );
+            let _ = writeln!(out, "{}", theme.detail_line(2, &band_line));
+        }
     }
 }
 
@@ -1306,5 +1379,96 @@ mod tests {
             !headlines_section.lines().any(|l| l.trim() == "—"),
             "dangling dash after velocity note: {headlines_section}"
         );
+    }
+
+    #[test]
+    fn macro_renders_confidence_cap_diagnostics_and_level_band_within_width() {
+        use crate::service::MacroDataCompleteness;
+        use crate::stats::{
+            MacroDiagnostics, MacroTransmissionChain, SahmLaborDecomposition, TransmissionLink,
+        };
+
+        let report = MacroRegimeReport {
+            as_of_utc: "2026-12-10T12:00:00Z".into(),
+            data_completeness: MacroDataCompleteness {
+                confidence_cap: "moderate".into(),
+                cap_reasons: vec!["treasury_daily_missing".into()],
+                ..Default::default()
+            },
+            macro_diagnostics: Some(MacroDiagnostics {
+                labor_decomposition: SahmLaborDecomposition {
+                    status: "sahm_active_unconfirmed_by_layoffs".into(),
+                    mechanical_rule_confounder: Some(
+                        "Sahm Rule active without layoff confirmation".into(),
+                    ),
+                    ..Default::default()
+                },
+                transmission_chain: MacroTransmissionChain {
+                    policy_and_rates: TransmissionLink {
+                        state: "inverted_and_restrictive".into(),
+                        ..Default::default()
+                    },
+                    credit_and_plumbing: TransmissionLink {
+                        state: "benign".into(),
+                        ..Default::default()
+                    },
+                    labor_demand: TransmissionLink {
+                        state: "cooling".into(),
+                        ..Default::default()
+                    },
+                    market_pricing_vs_data: TransmissionLink {
+                        state: "aligned".into(),
+                        ..Default::default()
+                    },
+                },
+                cot_structural_caveats: vec![],
+                expired_or_stale_contracts: vec![],
+            }),
+            synthesis: Default::default(),
+            implied_fed_path: vec![],
+            cross_venue_markets: vec![],
+            polymarket_macro: vec![],
+            kalshi_macro: vec![],
+            cftc_macro_cot: vec![],
+            fred_macro: vec![FredSeriesSummary {
+                series_id: "NFCI".into(),
+                label: "Chicago Fed NFCI".into(),
+                category: "Financial Conditions".into(),
+                unit: "index".into(),
+                observation_date: "2026-12-06".into(),
+                latest_value: -0.35,
+                change_4w: Some(-0.04),
+                change_13w: None,
+                percentile_52w: Some(40.0),
+                level_band: Some("loose".into()),
+                ..Default::default()
+            }],
+            treasury_daily: vec![],
+            yield_curve_states: vec![],
+            copper_gold: None,
+            macro_news_velocity: None,
+            historical_diff: None,
+            upcoming_catalysts: vec![],
+            trust_boundary: String::new(),
+            macro_headlines: vec![],
+            source_errors: vec![],
+            optional_enhancers_inactive: vec![],
+        };
+        let theme = Theme::plain();
+        let rendered = render_macro_with_options(&report, false, None, false, &theme);
+        assert!(rendered.contains("Confidence cap: MODERATE — treasury_daily_missing"));
+        assert!(rendered.contains("MACRO DIAGNOSTICS"));
+        assert!(rendered.contains("sahm_active_unconfirmed_by_layoffs"));
+        assert!(rendered.contains("rates=inverted_and_restrictive"));
+        assert!(rendered.contains("Level band: loose"));
+        for line in rendered.lines() {
+            assert!(
+                visible_width(line) <= theme.max_width(),
+                "macro overflow ({}): {line}",
+                visible_width(line)
+            );
+        }
+        assert_eq!(tone_from_level_band("normal_contango"), Tone::Muted);
+        assert_eq!(tone_from_level_band("backwardation"), Tone::Danger);
     }
 }

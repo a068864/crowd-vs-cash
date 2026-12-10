@@ -79,7 +79,8 @@ pub use macro_metrics::{
     build_upcoming_macro_catalysts, classify_fred_level_band, compute_copper_gold_metric,
     compute_hy_ig_spread_series, compute_macro_diagnostics, compute_macro_historical_diff,
     compute_net_liquidity_series, compute_sofr_iorb_spread_series, compute_vix_vix3m_ratio_series,
-    compute_yield_curve_states, fomc_decision_date_for_month, is_us_federal_holiday,
+    compute_yield_curve_states, fomc_decision_date_for_month, is_fomc_meeting_past,
+    is_us_federal_holiday,
 };
 pub use markets::{
     CrossVenueMacroMarket, ImpliedFedMeetingPath, LinkedMarketStats, PredictionMarketsStats,

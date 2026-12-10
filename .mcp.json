@@ -1,6 +1,7 @@
 {
   "mcpServers": {
     "crowd-vs-cash": {
+      "type": "stdio",
       "command": "cvc",
       "args": ["mcp"],
       "env": {

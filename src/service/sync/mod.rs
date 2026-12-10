@@ -16,6 +16,7 @@ use super::{CvcService, SyncStatusReport, normalize_symbol};
 
 pub use circuit::SourceCircuitBreaker;
 pub(crate) use circuit::SourceClass;
+pub use macro_sync::MACRO_RELEASES_CACHE_KEY;
 
 pub(super) fn normalize_unique_symbols(list: Vec<String>) -> Result<Vec<String>> {
     let mut seen = HashSet::new();

@@ -117,7 +117,7 @@ pub fn compute_sofr_iorb_spread_series(
 }
 
 /// Computes the VIX / VIX3M volatility term-structure ratio (`VIXCLS / VIX3M`).
-/// Values >= 1.00 indicate backwardation (acute near-term stress); < 0.90 indicates normal contango.
+/// Values >= 1.00 indicate backwardation (acute near-term stress); 0.85..1.00 indicates normal contango; < 0.85 indicates steep contango.
 #[must_use]
 pub fn compute_vix_vix3m_ratio_series(
     vix: &[MacroSeriesObservationRecord],
@@ -698,6 +698,56 @@ pub fn fomc_decision_date_for_month(year: i32, month: u32) -> Option<NaiveDate> 
         .iter()
         .find(|&&(y, m, _)| y == year && m == month)
         .and_then(|&(y, m, d)| NaiveDate::from_ymd_opt(y, m, d))
+}
+
+/// Returns true when an FOMC meeting label (`"YYYY-MM"` or `"Mon YYYY"`) precedes `today`
+/// (or shares `today`'s month after that month's scheduled FOMC decision day).
+#[must_use]
+pub fn is_fomc_meeting_past(meeting: &str, today: NaiveDate) -> bool {
+    let trimmed = meeting.trim();
+    let ym = if let Some((y_s, m_s)) = trimmed.split_once('-')
+        && let (Ok(y), Ok(m)) = (y_s.parse::<i32>(), m_s.parse::<u32>())
+        && (1..=12).contains(&m)
+    {
+        Some((y, m))
+    } else {
+        let mut parts = trimmed.split_whitespace();
+        match (parts.next(), parts.next()) {
+            (Some(mon_s), Some(y_s)) if parts.next().is_none() => {
+                let y = y_s.parse::<i32>().ok();
+                let m = match mon_s.to_ascii_lowercase().as_str() {
+                    "jan" | "january" => Some(1),
+                    "feb" | "february" => Some(2),
+                    "mar" | "march" => Some(3),
+                    "apr" | "april" => Some(4),
+                    "may" => Some(5),
+                    "jun" | "june" => Some(6),
+                    "jul" | "july" => Some(7),
+                    "aug" | "august" => Some(8),
+                    "sep" | "september" => Some(9),
+                    "oct" | "october" => Some(10),
+                    "nov" | "november" => Some(11),
+                    "dec" | "december" => Some(12),
+                    _ => None,
+                };
+                y.zip(m)
+            }
+            _ => None,
+        }
+    };
+    let Some((y, m)) = ym else {
+        return false;
+    };
+    let cur_ym = (today.year(), today.month());
+    if (y, m) < cur_ym {
+        return true;
+    }
+    if (y, m) == cur_ym
+        && let Some(decision_date) = fomc_decision_date_for_month(y, m)
+    {
+        return decision_date < today;
+    }
+    false
 }
 
 #[expect(
@@ -1307,10 +1357,7 @@ pub fn compute_macro_diagnostics(
             }
         }
         for f in fed_path {
-            if let Some((y_str, m_str)) = f.meeting.split_once('-')
-                && let (Ok(y), Ok(mo)) = (y_str.parse::<i32>(), m_str.parse::<u32>())
-                && (y < today.year() || (y == today.year() && mo < today.month()))
-            {
+            if is_fomc_meeting_past(&f.meeting, today) {
                 expired_or_stale_contracts.push(format!(
                     "expired implied_fed_path meeting '{}' (before {})",
                     f.meeting, today
@@ -1492,5 +1539,51 @@ mod tests {
         assert_eq!(diag.cot_structural_caveats.len(), 1);
         assert!(diag.cot_structural_caveats[0].contains("cash-futures basis"));
         assert_eq!(diag.expired_or_stale_contracts.len(), 1);
+    }
+
+    #[test]
+    fn macro_diagnostics_flags_mon_yyyy_and_same_month_post_decision_fomc_meetings() {
+        use super::{ImpliedFedMeetingPath, compute_macro_diagnostics};
+        use chrono::NaiveDate;
+
+        let mk_meeting = |meeting: &str| ImpliedFedMeetingPath {
+            meeting: meeting.to_string(),
+            cut_prob_pct: 10.0,
+            hold_prob_pct: 90.0,
+            hike_prob_pct: 0.0,
+            contract_count: 2,
+            venues: vec!["polymarket".into()],
+            dominant_outcome: crate::stats::FedDominantOutcome::Hold,
+        };
+        let fed_path = vec![mk_meeting("Jun 2025"), mk_meeting("Dec 2026")];
+
+        // On 2026-12-08 (day before Dec 9, 2026 FOMC), only Jun 2025 is expired.
+        let before_dec = compute_macro_diagnostics(
+            &[],
+            &[],
+            &fed_path,
+            &[],
+            &[],
+            NaiveDate::from_ymd_opt(2026, 12, 8),
+        );
+        assert_eq!(before_dec.expired_or_stale_contracts.len(), 1);
+        assert!(before_dec.expired_or_stale_contracts[0].contains("Jun 2025"));
+
+        // On 2026-12-18 (after Dec 9, 2026 FOMC), both Jun 2025 and Dec 2026 are expired.
+        let after_dec = compute_macro_diagnostics(
+            &[],
+            &[],
+            &fed_path,
+            &[],
+            &[],
+            NaiveDate::from_ymd_opt(2026, 12, 18),
+        );
+        assert_eq!(after_dec.expired_or_stale_contracts.len(), 2);
+        assert!(
+            after_dec
+                .expired_or_stale_contracts
+                .iter()
+                .any(|s| s.contains("Dec 2026"))
+        );
     }
 }

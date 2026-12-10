@@ -106,8 +106,7 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
         return PredictionMarketsStats {
             status: MetricStatus::Missing,
             reason: Some(
-                "no prediction markets linked; call search_prediction_markets + link_prediction_market"
-                    .to_string(),
+                "no prediction markets linked; run cvc search-markets and cvc link".to_string(),
             ),
             as_of: None,
             linked_count: 0,

@@ -387,6 +387,7 @@ fn compute_dossier_completeness(
     st: &ComputedTickerState,
     narrative: &NarrativeDimension,
     errors: &[SourceErrorRecord],
+    degraded_sources: &[DegradedSource],
     finnhub_configured: bool,
     fred_configured: bool,
 ) -> DossierCompleteness {
@@ -530,6 +531,16 @@ fn compute_dossier_completeness(
         );
     }
 
+    let extra_degraded: Vec<&DegradedSource> = degraded_sources
+        .iter()
+        .filter(|d| {
+            !errors
+                .iter()
+                .any(|e| e.source.split(':').next().unwrap_or(&e.source) == d.source_name)
+        })
+        .collect();
+    let total_faults = errors.len() + extra_degraded.len();
+
     let mut cap_reasons = Vec::new();
     let mut low = false;
     if matches!(
@@ -553,9 +564,27 @@ fn compute_dossier_completeness(
         cap_reasons
             .push("both insiders and short_volume positioning feeds are missing".to_string());
     }
-    if errors.len() >= 3 {
+    if total_faults >= 3 {
         low = true;
-        cap_reasons.push(format!("{} upstream source errors", errors.len()));
+        if errors.is_empty() {
+            let names = extra_degraded
+                .iter()
+                .map(|d| format!("{}:{}", d.source_name, d.failure_kind.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            cap_reasons.push(format!(
+                "{} persisted degraded sources ({names})",
+                extra_degraded.len()
+            ));
+        } else if extra_degraded.is_empty() {
+            cap_reasons.push(format!("{} upstream source errors", errors.len()));
+        } else {
+            cap_reasons.push(format!(
+                "{} upstream source errors + {} persisted degraded sources",
+                errors.len(),
+                extra_degraded.len()
+            ));
+        }
     }
 
     let mut moderate = false;
@@ -577,6 +606,18 @@ fn compute_dossier_completeness(
         if !errors.is_empty() {
             moderate = true;
             cap_reasons.push(format!("{} upstream source error(s)", errors.len()));
+        }
+        if !extra_degraded.is_empty() {
+            moderate = true;
+            let names = extra_degraded
+                .iter()
+                .map(|d| format!("{}:{}", d.source_name, d.failure_kind.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            cap_reasons.push(format!(
+                "{} degraded source(s) ({names})",
+                extra_degraded.len()
+            ));
         }
         if !finnhub_configured {
             moderate = true;
@@ -606,12 +647,16 @@ fn compute_dossier_completeness(
     }
     let identity_unresolved = st.wiki.status == MetricStatus::Suspect
         && st.sec_fundamentals.status == MetricStatus::Missing;
-    let readiness =
-        if missing_count == 0 && thin_count == 0 && suspect_count == 0 && errors.is_empty() {
-            DataReadiness::Ready
-        } else {
-            DataReadiness::Partial
-        };
+    let readiness = if missing_count == 0
+        && thin_count == 0
+        && suspect_count == 0
+        && errors.is_empty()
+        && degraded_sources.is_empty()
+    {
+        DataReadiness::Ready
+    } else {
+        DataReadiness::Partial
+    };
 
     DossierCompleteness {
         confidence_cap,
@@ -1292,10 +1337,17 @@ impl CvcService {
             empirical_flags: &st.empirical_flags,
             filing_text_diffs: &filing_text_diffs,
         });
+        let sym_degraded = ticker.symbol.clone();
+        let degraded_sources = self
+            .db
+            .with_conn(move |conn| list_degraded_sources_conn(conn, Some(&sym_degraded)))
+            .await?;
+
         let data_completeness = compute_dossier_completeness(
             &st,
             &narrative,
             &errors,
+            &degraded_sources,
             self.config.finnhub_api_key.is_some(),
             self.config.fred_api_key.is_some(),
         );
@@ -1321,12 +1373,6 @@ impl CvcService {
             filing_text_diffs,
             forensic_summary,
         };
-
-        let sym_degraded = ticker.symbol.clone();
-        let degraded_sources = self
-            .db
-            .with_conn(move |conn| list_degraded_sources_conn(conn, Some(&sym_degraded)))
-            .await?;
 
         Ok(TickerDossier {
             schema: TICKER_DOSSIER_SCHEMA.to_string(),

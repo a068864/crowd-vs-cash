@@ -6,8 +6,9 @@ use futures::future::join_all;
 use crate::config::MACRO_REGIME_SYMBOL;
 use crate::db::repo::{
     CftcCotRecord, MacroSeriesObservationRecord, TextEvidenceRecord, TickerRecord,
-    get_cftc_cot_reports_conn, get_macro_series_observations_conn, query_text_evidence_conn,
-    upsert_cftc_cot_reports_tx, upsert_macro_series_observations_tx,
+    get_cftc_cot_reports_conn, get_macro_series_observations_conn,
+    list_macro_degraded_sources_conn, query_text_evidence_conn, upsert_cftc_cot_reports_tx,
+    upsert_macro_series_observations_tx,
 };
 use crate::error::{Result, SourceErrorRecord};
 use crate::sources::polymarket::PredictionMarketCandidate;
@@ -25,13 +26,15 @@ use crate::stats::{
 };
 
 use super::super::{
-    CvcService, EvidenceItem, FredSeriesSummary, MacroCacheFreshness, MacroRegimeOptions,
-    MacroRegimeReport, UNTRUSTED_TEXT_BOUNDARY, filter_macro_market_candidates,
+    CvcService, DegradedSource, EvidenceItem, FredSeriesSummary, MacroCacheFreshness,
+    MacroRegimeOptions, MacroRegimeReport, UNTRUSTED_TEXT_BOUNDARY, filter_macro_market_candidates,
     rank_and_dedupe_candidates, summarize_fred_series,
 };
 
 const MACRO_ODDS_CACHE_KEY: &str = "macro:odds_snapshot";
 const MACRO_ODDS_SNAPSHOT_TTL_SECS: i64 = 7 * 86_400;
+pub const MACRO_RELEASES_CACHE_KEY: &str = "macro:fred_release_dates";
+const MACRO_RELEASES_SNAPSHOT_TTL_SECS: i64 = 30 * 86_400;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct MacroOddsSnapshot {
@@ -191,12 +194,21 @@ impl CvcService {
             .macro_headlines_and_velocity(macro_symbol, now_ts)
             .await?;
 
-        let mut fred_release_dates: BTreeMap<String, NaiveDate> = BTreeMap::new();
+        let mut fred_release_dates = self.load_cached_fred_release_dates().await?;
+        let mut has_fresh_releases = false;
         for (event, res) in fetches.releases {
             if let Ok(Some(dt)) = res {
                 fred_release_dates.insert(event.to_string(), dt);
+                has_fresh_releases = true;
             }
         }
+        if has_fresh_releases {
+            self.save_cached_fred_release_dates(&fred_release_dates).await;
+        }
+        let persisted_degraded = self
+            .db
+            .with_conn(|conn| list_macro_degraded_sources_conn(conn))
+            .await?;
 
         let report = self.assemble_macro_report(MacroReportInputs {
             now,
@@ -215,6 +227,7 @@ impl CvcService {
             macro_headlines,
             fred_release_dates,
             errors,
+            persisted_degraded,
         });
         Ok(report)
     }
@@ -262,57 +275,66 @@ impl CvcService {
         let since = (today - Duration::days(400)).format("%Y-%m-%d").to_string();
         let want_histories = options.diff.is_some();
 
-        let (mut fred_macro, mut series_cache, treasury_daily, cftc_macro_cot, cot_histories) =
-            self.db
-                .with_conn(move |conn| {
-                    let mut series_cache: HashMap<String, Vec<MacroSeriesObservationRecord>> =
-                        HashMap::new();
-                    let mut fred_macro = Vec::new();
-                    for spec in fred::MACRO_FRED_SERIES {
-                        let rows = get_macro_series_observations_conn(conn, spec.id, &since)?;
-                        if let Some(summary) = summarize_fred_series(spec, &rows) {
-                            fred_macro.push(summary);
-                        }
-                        if !rows.is_empty() {
-                            series_cache.insert(spec.id.to_string(), rows);
+        let (
+            mut fred_macro,
+            mut series_cache,
+            treasury_daily,
+            cftc_macro_cot,
+            cot_histories,
+            persisted_degraded,
+        ) = self
+            .db
+            .with_conn(move |conn| {
+                let mut series_cache: HashMap<String, Vec<MacroSeriesObservationRecord>> =
+                    HashMap::new();
+                let mut fred_macro = Vec::new();
+                for spec in fred::MACRO_FRED_SERIES {
+                    let rows = get_macro_series_observations_conn(conn, spec.id, &since)?;
+                    if let Some(summary) = summarize_fred_series(spec, &rows) {
+                        fred_macro.push(summary);
+                    }
+                    if !rows.is_empty() {
+                        series_cache.insert(spec.id.to_string(), rows);
+                    }
+                }
+
+                let mut treasury_daily = Vec::new();
+                for spec in [
+                    treasury::TREASURY_DAILY_TGA_SPEC,
+                    treasury::TREASURY_PUBLIC_DEBT_SPEC,
+                ] {
+                    let rows = get_macro_series_observations_conn(conn, spec.id, &since)?;
+                    if let Some(summary) = summarize_fred_series(&spec, &rows) {
+                        treasury_daily.push(summary);
+                    }
+                    if !rows.is_empty() {
+                        series_cache.insert(spec.id.to_string(), rows);
+                    }
+                }
+
+                let mut cftc_macro_cot = Vec::new();
+                let mut cot_histories = Vec::new();
+                for &(code, name) in cftc::MACRO_COT_CONTRACTS {
+                    let rows = get_cftc_cot_reports_conn(conn, code, 52)?;
+                    if !rows.is_empty() {
+                        cftc_macro_cot.push(compute_cftc_cot_stats(&rows, code, name));
+                        if want_histories {
+                            cot_histories.push((code, name, rows));
                         }
                     }
+                }
+                let persisted_degraded = list_macro_degraded_sources_conn(conn)?;
 
-                    let mut treasury_daily = Vec::new();
-                    for spec in [
-                        treasury::TREASURY_DAILY_TGA_SPEC,
-                        treasury::TREASURY_PUBLIC_DEBT_SPEC,
-                    ] {
-                        let rows = get_macro_series_observations_conn(conn, spec.id, &since)?;
-                        if let Some(summary) = summarize_fred_series(&spec, &rows) {
-                            treasury_daily.push(summary);
-                        }
-                        if !rows.is_empty() {
-                            series_cache.insert(spec.id.to_string(), rows);
-                        }
-                    }
-
-                    let mut cftc_macro_cot = Vec::new();
-                    let mut cot_histories = Vec::new();
-                    for &(code, name) in cftc::MACRO_COT_CONTRACTS {
-                        let rows = get_cftc_cot_reports_conn(conn, code, 52)?;
-                        if !rows.is_empty() {
-                            cftc_macro_cot.push(compute_cftc_cot_stats(&rows, code, name));
-                            if want_histories {
-                                cot_histories.push((code, name, rows));
-                            }
-                        }
-                    }
-
-                    Ok((
-                        fred_macro,
-                        series_cache,
-                        treasury_daily,
-                        cftc_macro_cot,
-                        cot_histories,
-                    ))
-                })
-                .await?;
+                Ok((
+                    fred_macro,
+                    series_cache,
+                    treasury_daily,
+                    cftc_macro_cot,
+                    cot_histories,
+                    persisted_degraded,
+                ))
+            })
+            .await?;
 
         let (derived_specs, _) = summarize_derived_fred_from_cache(&mut series_cache);
         fred_macro.extend(derived_specs);
@@ -339,6 +361,7 @@ impl CvcService {
         let (macro_news_velocity, macro_headlines) = self
             .macro_headlines_and_velocity(MACRO_REGIME_SYMBOL, now_ts)
             .await?;
+        let fred_release_dates = self.load_cached_fred_release_dates().await?;
 
         let report = self.assemble_macro_report(MacroReportInputs {
             now,
@@ -355,8 +378,9 @@ impl CvcService {
             series_cache,
             macro_news_velocity,
             macro_headlines,
-            fred_release_dates: BTreeMap::new(),
+            fred_release_dates,
             errors: Vec::new(),
+            persisted_degraded,
         });
         Ok(report)
     }
@@ -426,6 +450,7 @@ impl CvcService {
             &inputs.implied_fed_path,
             inputs.macro_news_velocity.as_ref(),
             &inputs.errors,
+            &inputs.persisted_degraded,
             self.config.fred_api_key.is_some(),
             inputs.today,
         );
@@ -923,6 +948,41 @@ impl CvcService {
         }
         (summaries, errors, series_cache)
     }
+
+    pub(super) async fn load_cached_fred_release_dates(
+        &self,
+    ) -> Result<BTreeMap<String, NaiveDate>> {
+        let Some(hit) = self.db.cache_get(MACRO_RELEASES_CACHE_KEY, true).await? else {
+            return Ok(BTreeMap::new());
+        };
+        let Ok(raw_map) = serde_json::from_str::<BTreeMap<String, String>>(&hit.body_text) else {
+            return Ok(BTreeMap::new());
+        };
+        let mut out = BTreeMap::new();
+        for (k, v) in raw_map {
+            if let Ok(dt) = NaiveDate::parse_from_str(v.trim(), "%Y-%m-%d") {
+                out.insert(k, dt);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) async fn save_cached_fred_release_dates(&self, dates: &BTreeMap<String, NaiveDate>) {
+        let serialized: BTreeMap<&str, String> = dates
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.format("%Y-%m-%d").to_string()))
+            .collect();
+        if let Ok(releases_json) = serde_json::to_string(&serialized) {
+            let _ = self
+                .db
+                .cache_put(
+                    MACRO_RELEASES_CACHE_KEY,
+                    &releases_json,
+                    MACRO_RELEASES_SNAPSHOT_TTL_SECS,
+                )
+                .await;
+        }
+    }
 }
 
 struct MacroReportInputs<'a> {
@@ -942,6 +1002,7 @@ struct MacroReportInputs<'a> {
     macro_headlines: Vec<EvidenceItem>,
     fred_release_dates: BTreeMap<String, NaiveDate>,
     errors: Vec<SourceErrorRecord>,
+    persisted_degraded: Vec<DegradedSource>,
 }
 
 fn summarize_derived_fred_from_cache(

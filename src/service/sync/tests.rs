@@ -381,3 +381,53 @@ fn normalize_unique_symbols_dedups_preserving_order() {
     .unwrap();
     assert_eq!(out, vec!["NVDA", "AAPL", "MSFT"]);
 }
+
+#[tokio::test]
+async fn fred_release_dates_cache_roundtrips_and_merges_partial_updates() {
+    use chrono::NaiveDate;
+    use std::collections::BTreeMap;
+
+    let db = Db::open_in_memory().await.unwrap();
+    let cfg = AppConfig::default();
+    let svc = CvcService::from_parts(cfg.clone(), db, SourceClients::new(&cfg).unwrap());
+
+    let mut initial = BTreeMap::new();
+    initial.insert(
+        "CPI".to_string(),
+        NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+    );
+    initial.insert(
+        "NFP".to_string(),
+        NaiveDate::from_ymd_opt(2027, 1, 8).unwrap(),
+    );
+    svc.save_cached_fred_release_dates(&initial).await;
+
+    let loaded = svc.load_cached_fred_release_dates().await.unwrap();
+    assert_eq!(loaded, initial);
+
+    // Partial update overwrites CPI and adds PCE without wiping NFP.
+    let mut merged = loaded;
+    merged.insert(
+        "CPI".to_string(),
+        NaiveDate::from_ymd_opt(2027, 1, 13).unwrap(),
+    );
+    merged.insert(
+        "PCE".to_string(),
+        NaiveDate::from_ymd_opt(2027, 1, 29).unwrap(),
+    );
+    svc.save_cached_fred_release_dates(&merged).await;
+
+    let reloaded = svc.load_cached_fred_release_dates().await.unwrap();
+    assert_eq!(
+        reloaded.get("NFP").copied(),
+        NaiveDate::from_ymd_opt(2027, 1, 8)
+    );
+    assert_eq!(
+        reloaded.get("CPI").copied(),
+        NaiveDate::from_ymd_opt(2027, 1, 13)
+    );
+    assert_eq!(
+        reloaded.get("PCE").copied(),
+        NaiveDate::from_ymd_opt(2027, 1, 29)
+    );
+}

@@ -185,7 +185,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_MacroDataCompleteness",
             hash_json(&serde_json::to_value(schemars::schema_for!(MacroDataCompleteness)).unwrap()),
-            "fa0673302f87685b0a539604533c65900c00e745a9ea47b3e3ca059947f351ce",
+            "fc86346b47ced4f99b56ca35aaec8ab772b9d5da4b1fef1b61a1c9947d9b715d",
         ),
         (
             "schema_MacroDiagnostics",
@@ -532,7 +532,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_build_ticker_dossier",
         &hash_json(&d1_val),
-        "1f6b9ec054575d87ea14478724a1666d18bf95d512836012c580dd77cac91185",
+        "3e60fc282b6eeda13bffca3cfc29ccfa107451f0dcc6f711f6a4dedc6d33b89c",
     );
 
     let forensics_ctx = svc.get_fundamental_forensics("ACME").await.unwrap();
