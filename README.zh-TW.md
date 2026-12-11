@@ -96,11 +96,10 @@ WIKI_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
 
 ```powershell
 cvc status              # 檢查本機環境與金鑰狀態
-cvc add NVDA AAPL MSFT  # 把關注的股票加入自選股
+cvc watch add NVDA      # 把關注的股票加入自選股
 cvc sync                # 一次性抓取 SEC 財報、部位與總經資料
 cvc analyze NVDA        # 檢視輝達完整會計排雷與預期檔案
 cvc scan --diff         # 依觸發警報數量替自選股排序，並查看近期異動
-cvc briefing            # 產生自選股異動 + 美國總經狀態晨間簡報
 cvc macro               # 查看降息/衰退賠率、CFTC 期貨部位與淨流動性
 ```
 
@@ -124,7 +123,7 @@ cvc macro               # 查看降息/衰退賠率、CFTC 期貨部位與淨流
 
 所有指令預設輸出排版清楚的純文字表格與摘要；需要串接腳本處理時，加上 `--json` 即可輸出結構化 JSON。
 
-### 常用指令總覽（15 個指令）
+### 常用指令總覽（11 個指令）
 
 | 指令 | 用途 |
 |---|---|
@@ -132,11 +131,7 @@ cvc macro               # 查看降息/衰退賠率、CFTC 期貨部位與淨流
 | `cvc analyze <SYMBOL>` | 個股深度檔案：會計排雷、逆向 DCF、內部人買賣、放空熱度、輿論與逆向狀態 |
 | `cvc scan` | 依警報數、內部人買進、放空分位、本益比（P/E）或自由現金流殖利率篩選自選股 |
 | `cvc diff <SYMBOL>` | 離線對比個股最新快照與歷史日期的差異 |
-| `cvc briefing` | 一頁彙整自選股重要異動與目前美國總經背景的晨間簡報 |
 | `cvc macro` | 美國總經看板：Polymarket/Kalshi 賠率、CFTC 期貨部位、財政部殖利率與 FRED 序列 |
-| `cvc add <SYMBOL>` | 新增股票到自選股（`cvc watch add` 的快捷指令） |
-| `cvc remove <SYMBOL>` | 從自選股移除股票及其本機歷史（`cvc watch remove` 的快捷指令） |
-| `cvc list` | 列出所有追蹤中的自選股（`cvc watch list` 的快捷指令） |
 | `cvc watch <add\|remove\|list>` | 完整自選股管理指令群 |
 | `cvc search-markets <QUERY>` | 依關鍵字、成交量、價差或 24h 波動搜尋 Polymarket 與 Kalshi 即時合約 |
 | `cvc link <SYMBOL> <CONTRACT_ID>` | 將某個預測市場合約綁定到指定股票檔案中 |
@@ -186,13 +181,6 @@ cvc diff NVDA
 cvc diff NVDA --since 30d
 ```
 
-#### `cvc briefing`
-產出一份適合盤前閱讀的彙整簡報，把自選股中的市場狀態切換、新觸發的會計排雷或經營層買賣訊號、突發 SEC 申報、預測市場大幅波動與當日美國總經背景整合在一起。
-
-```bash
-cvc briefing
-```
-
 #### `cvc macro`
 把 Polymarket 與 Kalshi 上的總經真金白銀賠率，跟 CFTC 交易員持倉報告（COT）投機淨部位（淨合約數、佔未平倉比例、4 週變化、52 週百分位及 ≥15 個百分點的分歧警報）、美國財政部 ACM 殖利率、總經新聞與狀態標記並排呈現。設定 `FRED_API_KEY` 後，還會納入涵蓋利率、信用利差、通膨、薩姆規則就業拆解、NFCI 金融狀況與聯準會淨流動性在內的 28 項經濟序列。
 
@@ -212,17 +200,17 @@ cvc macro --diff 7d --section fred
 
 ### 自選股與預測市場
 
-#### `cvc add`、`cvc remove`、`cvc list`（或 `cvc watch <add|remove|list>`）
+#### `cvc watch <add|remove|list>`
 管理你的本機自選股清單。
 
-* `cvc add <SYMBOL> [--wiki-slug <SLUG>]` — 新增股票。如果公司名稱在維基百科有重名歧義（如 Apple），可用 `--wiki-slug Apple_Inc.` 手動鎖定詞條。
-* `cvc remove <SYMBOL> [--yes]` — 移除股票並清空其本機歷史快取（`--yes` 略過確認提示）。
-* `cvc list` — 列出所有已追蹤代號及其對應的 SEC CIK 與維基百科詞條。
+* `cvc watch add <SYMBOL> [--wiki-slug <SLUG>]` — 新增股票。如果公司名稱在維基百科有重名歧義（如 Apple），可用 `--wiki-slug Apple_Inc.` 手動鎖定詞條。
+* `cvc watch remove <SYMBOL> [--yes]` — 移除股票並清空其本機歷史快取（`--yes` 略過確認提示）。
+* `cvc watch list` — 列出所有已追蹤代號及其對應的 SEC CIK 與維基百科詞條。
 
 ```bash
-cvc add AAPL --wiki-slug Apple_Inc.
-cvc list
-cvc remove AAPL --yes
+cvc watch add AAPL --wiki-slug Apple_Inc.
+cvc watch list
+cvc watch remove AAPL --yes
 ```
 
 #### `cvc search-markets <QUERY>`
@@ -242,7 +230,7 @@ cvc search-markets "Fed rate cut" --sort price-change-24h --min-volume-24h 5000 
 ```
 
 #### `cvc link <SYMBOL> <CONTRACT_ID>` 與 `cvc unlink <SYMBOL> <CONTRACT_ID>`
-把某個預測市場合約釘在股票上，之後每次執行 `cvc analyze`、`cvc sync` 或 `cvc briefing` 都會自動追蹤它的賠率變化。
+把某個預測市場合約釘在股票上，之後每次執行 `cvc analyze` 或 `cvc sync` 都會自動追蹤它的賠率變化。
 
 * `--relation <RELATION>`（用於 `link`） — 標記該合約 `YES` 結果對該股屬於 `bullish`（看多）、`bearish`（看空）還是 `macro`（總經關聯，預設）。
 
@@ -252,7 +240,7 @@ cvc unlink NVDA <CONTRACT_ID>
 ```
 
 #### `cvc sync [SYMBOLS...]` 與 `cvc status`
-* `cvc sync [SYMBOLS...]` — 批次更新整份自選股與總經背景（或僅更新指定股票），並儲存當日快照供後續 `diff` 對比。非常適合設為每日開盤前的排程任務。*（提示：同步未追蹤的代號會順便將其加入自選股；如果只是臨時看一眼，用完執行 `cvc remove <SYMBOL>` 即可。）*
+* `cvc sync [SYMBOLS...]` — 批次更新整份自選股與總經背景（或僅更新指定股票），並儲存當日快照供後續 `diff` 對比。非常適合設為每日開盤前的排程任務。*（提示：同步未追蹤的代號會順便將其加入自選股；如果只是臨時看一眼，用完執行 `cvc watch remove <SYMBOL>` 即可。）*
 * `cvc status` — 純離線自我檢查，檢視資料庫位置、自選股數量、各資料來源最近一次成功同步時間及已啟用的 API 金鑰。
 
 ---

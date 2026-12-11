@@ -96,11 +96,10 @@ WIKI_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
 
 ```powershell
 cvc status              # Verify your setup and API keys
-cvc add NVDA AAPL MSFT  # Add tickers to your watchlist
+cvc watch add NVDA      # Add a ticker to your watchlist
 cvc sync                # Pull SEC filings, positioning, and macro data
 cvc analyze NVDA        # Read the full forensic & positioning dossier
 cvc scan --diff         # Rank your watchlist by active red/green flags and recent shifts
-cvc briefing            # Get a morning summary of watchlist moves + macro regime
 cvc macro               # Check Fed/recession odds, CFTC futures, and net liquidity
 ```
 
@@ -124,7 +123,7 @@ The installer automatically wires up **Antigravity**. For other assistants:
 
 All commands print clean terminal tables and summaries by default; pass `--json` to any command for structured JSON.
 
-### Everyday Workflow Overview (15 Commands)
+### Everyday Workflow Overview (11 Commands)
 
 | Command | Purpose |
 |---|---|
@@ -132,11 +131,7 @@ All commands print clean terminal tables and summaries by default; pass `--json`
 | `cvc analyze <SYMBOL>` | Full stock dossier: forensics, reverse DCF, insiders, short flow, crowd heat, and regime |
 | `cvc scan` | Rank watchlist stocks by active flags, insider buying, short activity, P/E, or FCF yield |
 | `cvc diff <SYMBOL>` | Compare a stock's latest snapshot against a prior date offline |
-| `cvc briefing` | Consolidated morning briefing across your watchlist and the US macro backdrop |
 | `cvc macro` | US macro dashboard: Polymarket/Kalshi odds, CFTC COT futures, Treasury & FRED series |
-| `cvc add <SYMBOL>` | Add a ticker to your watchlist (shortcut for `cvc watch add`) |
-| `cvc remove <SYMBOL>` | Remove a ticker and its cached history (shortcut for `cvc watch remove`) |
-| `cvc list` | List tracked watchlist tickers (shortcut for `cvc watch list`) |
 | `cvc watch <add\|remove\|list>` | Full watchlist management command group |
 | `cvc search-markets <QUERY>` | Search live Polymarket and Kalshi contracts by topic, volume, spread, or 24h move |
 | `cvc link <SYMBOL> <CONTRACT_ID>` | Pin a Polymarket or Kalshi contract to a stock's dossier |
@@ -186,13 +181,6 @@ cvc diff NVDA
 cvc diff NVDA --since 30d
 ```
 
-#### `cvc briefing`
-Generates a single-screen morning briefing combining notable watchlist regime shifts, fresh forensic or insider flags, acute SEC filings, and prediction-market swings with the current US macro read.
-
-```bash
-cvc briefing
-```
-
 #### `cvc macro`
 Lines up real-money Polymarket and Kalshi macro odds alongside CFTC Commitment of Traders (COT) speculative futures positioning (net contracts, % of open interest, 4-week delta, 52-week percentile, and ≥15 pp split alerts), US Treasury ACM yields, macro headlines, and regime flags. With `FRED_API_KEY` set, adds 28 economic series across rates, credit spreads, inflation, Sahm Rule labor trends, NFCI financial conditions, and net liquidity.
 
@@ -212,17 +200,17 @@ cvc macro --diff 7d --section fred
 
 ### Watchlist & Prediction Markets
 
-#### `cvc add`, `cvc remove`, `cvc list` (or `cvc watch <add|remove|list>`)
+#### `cvc watch <add|remove|list>`
 Manage the stocks you track.
 
-* `cvc add <SYMBOL> [--wiki-slug <SLUG>]` — Track a stock. Pass `--wiki-slug` if a company's name collides with a common word on Wikipedia (e.g., `--wiki-slug Apple_Inc.`).
-* `cvc remove <SYMBOL> [--yes]` — Remove a stock and purge its cached history (`--yes` skips the confirmation prompt).
-* `cvc list` — Show all tracked tickers with their resolved SEC CIK and Wikipedia page.
+* `cvc watch add <SYMBOL> [--wiki-slug <SLUG>]` — Track a stock. Pass `--wiki-slug` if a company's name collides with a common word on Wikipedia (e.g., `--wiki-slug Apple_Inc.`).
+* `cvc watch remove <SYMBOL> [--yes]` — Remove a stock and purge its cached history (`--yes` skips the confirmation prompt).
+* `cvc watch list` — Show all tracked tickers with their resolved SEC CIK and Wikipedia page.
 
 ```bash
-cvc add AAPL --wiki-slug Apple_Inc.
-cvc list
-cvc remove AAPL --yes
+cvc watch add AAPL --wiki-slug Apple_Inc.
+cvc watch list
+cvc watch remove AAPL --yes
 ```
 
 #### `cvc search-markets <QUERY>`
@@ -242,7 +230,7 @@ cvc search-markets "Fed rate cut" --sort price-change-24h --min-volume-24h 5000 
 ```
 
 #### `cvc link <SYMBOL> <CONTRACT_ID>` & `cvc unlink <SYMBOL> <CONTRACT_ID>`
-Attach a prediction-market contract to a stock so its odds track automatically inside `cvc analyze`, `cvc sync`, and `cvc briefing`.
+Attach a prediction-market contract to a stock so its odds track automatically inside `cvc analyze` and `cvc sync`.
 
 * `--relation <RELATION>` (on `link`) — Tag whether a `YES` outcome is `bullish`, `bearish`, or `macro` (default) for the stock.
 
@@ -252,7 +240,7 @@ cvc unlink NVDA <CONTRACT_ID>
 ```
 
 #### `cvc sync [SYMBOLS...]` & `cvc status`
-* `cvc sync [SYMBOLS...]` — Refreshes your entire watchlist and macro backdrop (or just the tickers you list) and records today's snapshot for future `diff` comparisons. Ideal for a daily scheduled task before market open. *(Tip: syncing an untracked ticker adds it to your watchlist; run `cvc remove <SYMBOL>` afterwards if you only wanted a one-off look.)*
+* `cvc sync [SYMBOLS...]` — Refreshes your entire watchlist and macro backdrop (or just the tickers you list) and records today's snapshot for future `diff` comparisons. Ideal for a daily scheduled task before market open. *(Tip: syncing an untracked ticker adds it to your watchlist; run `cvc watch remove <SYMBOL>` afterwards if you only wanted a one-off look.)*
 * `cvc status` — Offline health check showing your data file location, tracked ticker count, last successful sync per data source, and active API keys.
 
 ---
