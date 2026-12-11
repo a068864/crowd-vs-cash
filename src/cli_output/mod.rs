@@ -6,8 +6,9 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::Value;
 
 use crate::cli_format::{
-    capitalize_first, fmt_cot_market_name, fmt_filing_type, fmt_market_ref_resolved, join_present,
-    plural, sanitize_market_title,
+    capitalize_first, fmt_cot_market_name, fmt_f64_commas, fmt_filing_type, fmt_i64,
+    fmt_market_ref_resolved, fmt_pctl, fmt_signed_f64_commas, join_present, plural, round_f64_i64,
+    sanitize_market_title,
 };
 use crate::cli_style::{
     Theme, Tone, truncate_display_width, visible_width, wrap_plain_text, wrap_styled_items,
@@ -629,33 +630,6 @@ fn fmt_opt_i64(value: Option<i64>) -> String {
     value.map_or_else(|| MISSING.to_string(), fmt_i64)
 }
 
-fn push_int_commas(out: &mut String, digits: &str) {
-    for (i, ch) in digits.bytes().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch as char);
-    }
-}
-
-fn fmt_i64(value: i64) -> String {
-    let digits = value.unsigned_abs().to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(value < 0));
-    if value < 0 {
-        out.push('-');
-    }
-    push_int_commas(&mut out, &digits);
-    out
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "intentional saturating round to i64 for display formatting"
-)]
-fn round_f64_i64(value: f64) -> i64 {
-    value.round() as i64
-}
-
 fn fmt_opt_count_f64(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
@@ -694,44 +668,6 @@ fn fmt_signed_i64(value: i64) -> String {
     }
 }
 
-fn fmt_f64_commas(value: f64, decimals: usize) -> String {
-    if !value.is_finite() {
-        return MISSING.to_string();
-    }
-    let formatted = format!("{:.decimals$}", value.abs());
-    let (int_part, frac_part) = formatted
-        .split_once('.')
-        .map_or((formatted.as_str(), None), |(i, f)| (i, Some(f)));
-    let mut out = String::with_capacity(formatted.len() + int_part.len() / 3 + 1);
-    if value < 0.0 {
-        out.push('-');
-    }
-    push_int_commas(&mut out, int_part);
-    if let Some(frac) = frac_part {
-        out.push('.');
-        out.push_str(frac);
-    }
-    out
-}
-
-fn fmt_signed_f64_commas(value: f64, decimals: usize) -> String {
-    if !value.is_finite() {
-        return MISSING.to_string();
-    }
-    let rounded_zero = format!("{:.decimals$}", value.abs())
-        .chars()
-        .all(|c| c == '0' || c == '.');
-    if rounded_zero {
-        return fmt_f64_commas(0.0, decimals);
-    }
-    let base = fmt_f64_commas(value.abs(), decimals);
-    if value > 0.0 {
-        format!("+{base}")
-    } else {
-        format!("-{base}")
-    }
-}
-
 fn fmt_opt_probability(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
@@ -760,24 +696,6 @@ fn fmt_pctl_bar(value: Option<f64>) -> String {
         "░".repeat(empty),
         clamped
     )
-}
-
-fn fmt_pctl(value: f64) -> String {
-    if !value.is_finite() {
-        return MISSING.to_string();
-    }
-    let rounded = round_f64_i64(value.clamp(0.0, 100.0));
-    let suffix = if (11..=13).contains(&(rounded % 100)) {
-        "th"
-    } else {
-        match rounded % 10 {
-            1 => "st",
-            2 => "nd",
-            3 => "rd",
-            _ => "th",
-        }
-    };
-    format!("{rounded}{suffix} percentile")
 }
 
 fn fmt_opt_ratio(value: Option<f64>) -> String {

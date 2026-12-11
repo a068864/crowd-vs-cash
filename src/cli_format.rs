@@ -226,6 +226,103 @@ pub(crate) fn id_tail(id: &str) -> String {
     format!("…{}", chars[start..].iter().collect::<String>())
 }
 
+fn push_int_commas(out: &mut String, digits: &str) {
+    for (i, ch) in digits.bytes().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch as char);
+    }
+}
+
+#[must_use]
+pub(crate) fn fmt_i64(value: i64) -> String {
+    let digits = value.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(value < 0));
+    if value < 0 {
+        out.push('-');
+    }
+    push_int_commas(&mut out, &digits);
+    out
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "intentional saturating round to i64 for display formatting"
+)]
+#[must_use]
+pub(crate) fn round_f64_i64(value: f64) -> i64 {
+    value.round() as i64
+}
+
+#[must_use]
+pub(crate) fn fmt_f64_commas(value: f64, decimals: usize) -> String {
+    if !value.is_finite() {
+        return DASH.to_string();
+    }
+    let formatted = format!("{:.decimals$}", value.abs());
+    let (int_part, frac_part) = formatted
+        .split_once('.')
+        .map_or((formatted.as_str(), None), |(i, f)| (i, Some(f)));
+    let mut out = String::with_capacity(formatted.len() + int_part.len() / 3 + 1);
+    if value < 0.0 {
+        out.push('-');
+    }
+    push_int_commas(&mut out, int_part);
+    if let Some(frac) = frac_part {
+        out.push('.');
+        out.push_str(frac);
+    }
+    out
+}
+
+#[must_use]
+pub(crate) fn fmt_signed_f64_commas(value: f64, decimals: usize) -> String {
+    if !value.is_finite() {
+        return DASH.to_string();
+    }
+    let rounded_zero = format!("{:.decimals$}", value.abs())
+        .chars()
+        .all(|c| c == '0' || c == '.');
+    if rounded_zero {
+        return fmt_f64_commas(0.0, decimals);
+    }
+    let base = fmt_f64_commas(value.abs(), decimals);
+    if value > 0.0 {
+        format!("+{base}")
+    } else {
+        format!("-{base}")
+    }
+}
+
+fn fmt_pctl_with_unit(value: f64, unit: &str) -> String {
+    if !value.is_finite() {
+        return DASH.to_string();
+    }
+    let rounded = round_f64_i64(value.clamp(0.0, 100.0));
+    let suffix = if (11..=13).contains(&(rounded % 100)) {
+        "th"
+    } else {
+        match rounded % 10 {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        }
+    };
+    format!("{rounded}{suffix} {unit}")
+}
+
+#[must_use]
+pub(crate) fn fmt_pctl(value: f64) -> String {
+    fmt_pctl_with_unit(value, "percentile")
+}
+
+#[must_use]
+pub(crate) fn fmt_pctl_short(value: f64) -> String {
+    fmt_pctl_with_unit(value, "pctl")
+}
+
 /// Signed number with zero sign-normalization: `fmt_signed_f64(0.004, 2)` is
 /// `"0.00"`, never `"+0.00"` or `"-0.00"`.
 #[must_use]

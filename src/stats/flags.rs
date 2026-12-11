@@ -1320,9 +1320,8 @@ pub fn evaluate_macro_regime_synthesis_as_of(
                 .iter()
                 .any(|s| matches!(s.theme.as_str(), "Recession" | "Rate Hike"))
     });
-    let recession_odds_high = markets
-        .iter()
-        .any(|m| m.category == "Recession" && m.consensus_prob_pct >= 30.0);
+    let recession_odds_high = super::select_diagnostic_recession_market(markets, as_of)
+        .is_some_and(|m| m.consensus_prob_pct >= 30.0);
     let low_claims = find_fred("ICSA").is_some_and(|s| s.percentile_52w.is_some_and(|p| p <= 35.0));
     let calm_sahm = find_fred("SAHMREALTIME").is_some_and(|s| s.latest_value < 0.35);
 
@@ -1933,5 +1932,111 @@ mod tests {
             };
             assert_eq!(classify_contrarian_regime(&inputs).regime, None);
         }
+    }
+
+    #[test]
+    fn macro_synthesis_ignores_expired_recession_contracts() {
+        use crate::service::FredSeriesSummary;
+        use crate::stats::CrossVenueMacroMarket;
+        use chrono::NaiveDate;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 11);
+        let fred = vec![
+            FredSeriesSummary {
+                series_id: "SAHMREALTIME".into(),
+                label: "Sahm Rule".into(),
+                category: "Recession".into(),
+                unit: "pp".into(),
+                observation_date: "2026-11-01".into(),
+                latest_value: -0.03,
+                ..Default::default()
+            },
+            FredSeriesSummary {
+                series_id: "ICSA".into(),
+                label: "Initial Jobless Claims".into(),
+                category: "Labor".into(),
+                unit: "persons".into(),
+                observation_date: "2026-12-05".into(),
+                latest_value: 193_000.0,
+                percentile_52w: Some(10.0),
+                ..Default::default()
+            },
+        ];
+        let expired = CrossVenueMacroMarket {
+            category: "Recession".into(),
+            title: "Stale 2025 recession?".into(),
+            consensus_prob_pct: 90.0,
+            spread_pp: None,
+            polymarket_prob_pct: Some(90.0),
+            kalshi_prob_pct: None,
+            total_volume_usd: Some(5_000_000.0),
+            end_date: Some("2026-06-30".into()),
+            venues: vec!["polymarket".into()],
+            urls: vec![],
+            is_wide_spread: false,
+        };
+        let active_low = CrossVenueMacroMarket {
+            category: "Recession".into(),
+            title: "Will there be a recession in 2027?".into(),
+            consensus_prob_pct: 20.0,
+            spread_pp: None,
+            polymarket_prob_pct: None,
+            kalshi_prob_pct: Some(20.0),
+            total_volume_usd: Some(200_000.0),
+            end_date: Some("2028-01-31".into()),
+            venues: vec!["kalshi".into()],
+            urls: vec![],
+            is_wide_spread: false,
+        };
+        let synth_low = evaluate_macro_regime_synthesis_as_of(
+            &fred,
+            &[],
+            &[expired.clone(), active_low],
+            None,
+            &[],
+            &[],
+            None,
+            today,
+        );
+        assert!(
+            !synth_low
+                .divergence_flags
+                .iter()
+                .any(|f| f.contains("Narrative vs. labor")),
+            "expired 2025 contract should not trigger Narrative vs. labor: {:?}",
+            synth_low.divergence_flags
+        );
+
+        let active_high = CrossVenueMacroMarket {
+            category: "Recession".into(),
+            title: "Will there be a recession in 2027?".into(),
+            consensus_prob_pct: 35.0,
+            spread_pp: None,
+            polymarket_prob_pct: None,
+            kalshi_prob_pct: Some(35.0),
+            total_volume_usd: Some(200_000.0),
+            end_date: Some("2028-01-31".into()),
+            venues: vec!["kalshi".into()],
+            urls: vec![],
+            is_wide_spread: false,
+        };
+        let synth_high = evaluate_macro_regime_synthesis_as_of(
+            &fred,
+            &[],
+            &[expired, active_high],
+            None,
+            &[],
+            &[],
+            None,
+            today,
+        );
+        assert!(
+            synth_high
+                .divergence_flags
+                .iter()
+                .any(|f| f.contains("Narrative vs. labor")),
+            "active 2027 contract >=30% should trigger Narrative vs. labor: {:?}",
+            synth_high.divergence_flags
+        );
     }
 }

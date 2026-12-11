@@ -84,6 +84,9 @@ pub use macro_metrics::{
     compute_yield_curve_states, fomc_decision_date_for_month, fred_level_band_anchors,
     is_fomc_meeting_past, is_us_federal_holiday,
 };
+pub(crate) use macro_metrics::{
+    MARKET_PRICING_UNAVAILABLE_SUMMARY, select_diagnostic_recession_market,
+};
 pub use markets::{
     CrossVenueMacroMarket, ImpliedFedMeetingPath, LinkedMarketStats, PredictionMarketsStats,
     compute_implied_fed_path, compute_implied_fed_path_as_of, compute_prediction_markets_stats,

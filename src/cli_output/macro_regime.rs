@@ -66,34 +66,7 @@ pub(crate) fn render_macro_with_options(
     }
 
     if let Some(diag) = &r.macro_diagnostics {
-        let _ = writeln!(out, "\n{}", theme.header("MACRO DIAGNOSTICS"));
-        let labor_tone = match diag.labor_decomposition.status.as_str() {
-            "sahm_active_layoff_confirmed" => Tone::Danger,
-            "sahm_active_unconfirmed_by_layoffs" | "low_hire_low_fire_freeze" | "cooling_watch" => {
-                Tone::Warning
-            }
-            "benign_expansion" => Tone::Positive,
-            _ => Tone::Muted,
-        };
-        kv_tone(
-            &mut out,
-            "  ",
-            "Labor decomposition",
-            &diag.labor_decomposition.status,
-            labor_tone,
-            theme,
-        );
-        if let Some(confounder) = &diag.labor_decomposition.mechanical_rule_confounder {
-            append_wrapped_text(&mut out, "    ", "    ", confounder, theme, Tone::Warning);
-        }
-        let tx_summary = format!(
-            "rates={} · credit={} · labor={} · pricing={}",
-            diag.transmission_chain.policy_and_rates.state,
-            diag.transmission_chain.credit_and_plumbing.state,
-            diag.transmission_chain.labor_demand.state,
-            diag.transmission_chain.market_pricing_vs_data.state,
-        );
-        kv(&mut out, "  ", "Transmission states", &tx_summary, theme);
+        append_macro_diagnostics(&mut out, diag, theme);
     }
 
     // Historical Diff block when --diff 7d|30d was requested
@@ -850,6 +823,183 @@ pub(super) fn append_catalysts_footer(
     }
 }
 
+fn human_transmission_state(state: &str) -> (String, Tone) {
+    match state {
+        "inverted_and_restrictive" => ("Inverted & restrictive".to_string(), Tone::Danger),
+        "inverted" => ("Inverted".to_string(), Tone::Danger),
+        "restrictive" => ("Restrictive".to_string(), Tone::Warning),
+        "stressed" => ("Stressed".to_string(), Tone::Danger),
+        "tightening" => ("Tightening".to_string(), Tone::Warning),
+        "cooling" => ("Cooling".to_string(), Tone::Warning),
+        "divergent" => ("Divergent".to_string(), Tone::Danger),
+        "benign" => ("Benign".to_string(), Tone::Positive),
+        "aligned" => ("Aligned".to_string(), Tone::Positive),
+        "neutral" => ("Neutral".to_string(), Tone::Plain),
+        "unavailable" => ("Unavailable".to_string(), Tone::Muted),
+        other => (capitalize_first(&other.replace('_', " ")), Tone::Muted),
+    }
+}
+
+fn human_labor_status(status: &str) -> (String, Tone) {
+    match status {
+        "benign_expansion" => ("Benign expansion".to_string(), Tone::Positive),
+        "cooling_watch" => ("Cooling watch".to_string(), Tone::Warning),
+        "low_hire_low_fire_freeze" => ("Low-hire, low-fire freeze".to_string(), Tone::Warning),
+        "sahm_active_unconfirmed_by_layoffs" => (
+            "Sahm active (unconfirmed by layoffs)".to_string(),
+            Tone::Warning,
+        ),
+        "sahm_active_layoff_confirmed" => {
+            ("Sahm active (layoff-confirmed)".to_string(), Tone::Danger)
+        }
+        "unavailable" => ("Unavailable".to_string(), Tone::Muted),
+        other => (capitalize_first(&other.replace('_', " ")), Tone::Muted),
+    }
+}
+
+fn render_diagnostic_row(
+    out: &mut String,
+    label: &str,
+    status_label: &str,
+    tone: Tone,
+    metrics: &str,
+    theme: &Theme,
+) {
+    if matches!(tone, Tone::Muted) {
+        let full = if metrics.is_empty() {
+            status_label.to_string()
+        } else {
+            format!("{status_label} — {metrics}")
+        };
+        kv_tone(out, "  ", label, &full, Tone::Muted, theme);
+        return;
+    }
+
+    let styled_status = if theme.is_colored() {
+        status_label
+            .split_whitespace()
+            .map(|w| theme.paint(tone, w))
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        status_label.to_string()
+    };
+    let value = if metrics.is_empty() {
+        styled_status
+    } else {
+        format!("{styled_status} — {metrics}")
+    };
+    kv(out, "  ", label, &value, theme);
+}
+
+fn append_macro_diagnostics(
+    out: &mut String,
+    diag: &crate::stats::MacroDiagnostics,
+    theme: &Theme,
+) {
+    let diag_sub = "— factual transmission checks, not a forecast";
+    if visible_width("MACRO DIAGNOSTICS") + 1 + visible_width(diag_sub) <= theme.max_width() {
+        let _ = writeln!(
+            out,
+            "\n{} {}",
+            theme.header("MACRO DIAGNOSTICS"),
+            theme.muted(diag_sub)
+        );
+    } else {
+        let _ = writeln!(out, "\n{}", theme.header("MACRO DIAGNOSTICS"));
+        append_wrapped_text(out, "  ", "  ", diag_sub, theme, Tone::Muted);
+    }
+
+    // 1. Policy & rates
+    let rates_link = &diag.transmission_chain.policy_and_rates;
+    let (rates_label, rates_tone) = human_transmission_state(&rates_link.state);
+    let rates_metrics = if rates_link.state == "unavailable" {
+        ""
+    } else {
+        rates_link.summary.as_str()
+    };
+    render_diagnostic_row(
+        out,
+        "Policy & rates",
+        &rates_label,
+        rates_tone,
+        rates_metrics,
+        theme,
+    );
+
+    // 2. Credit & plumbing
+    let credit_link = &diag.transmission_chain.credit_and_plumbing;
+    let (credit_label, credit_tone) = human_transmission_state(&credit_link.state);
+    let credit_metrics = if credit_link.state == "unavailable" {
+        ""
+    } else {
+        credit_link.summary.as_str()
+    };
+    render_diagnostic_row(
+        out,
+        "Credit & plumbing",
+        &credit_label,
+        credit_tone,
+        credit_metrics,
+        theme,
+    );
+
+    // 3. Labor demand (unifies Gate 1 Sahm decomposition + Gate 2 labor leg)
+    let labor = &diag.labor_decomposition;
+    let (labor_label, labor_tone) = human_labor_status(&labor.status);
+    let labor_metrics = if labor.status == "unavailable" {
+        ""
+    } else {
+        diag.transmission_chain.labor_demand.summary.as_str()
+    };
+    render_diagnostic_row(
+        out,
+        "Labor demand",
+        &labor_label,
+        labor_tone,
+        labor_metrics,
+        theme,
+    );
+    if let Some(confounder) = &labor.mechanical_rule_confounder {
+        append_detail_wrapped(out, confounder, Tone::Warning, theme);
+    }
+
+    // 4. Market pricing
+    let pricing_link = &diag.transmission_chain.market_pricing_vs_data;
+    let (pricing_label, pricing_tone) = human_transmission_state(&pricing_link.state);
+    let primary_metrics = (pricing_link.summary
+        != crate::stats::MARKET_PRICING_UNAVAILABLE_SUMMARY
+        && !pricing_link.summary.is_empty())
+    .then(|| pricing_link.summary.clone());
+    let labor_state = diag.transmission_chain.labor_demand.state.as_str();
+    let qualifier = (matches!(pricing_link.state.as_str(), "aligned" | "divergent")
+        && labor_state != "unavailable")
+        .then(|| format!("vs. {labor_state} labor"));
+    let pricing_metrics = join_present(&[primary_metrics, qualifier]);
+    render_diagnostic_row(
+        out,
+        "Market pricing",
+        &pricing_label,
+        pricing_tone,
+        &pricing_metrics,
+        theme,
+    );
+
+    for caveat in &diag.cot_structural_caveats {
+        kv_tone(out, "  ", "COT caveat", caveat, Tone::Warning, theme);
+    }
+    for stale in &diag.expired_or_stale_contracts {
+        kv_tone(
+            out,
+            "  ",
+            "Stale contract",
+            &capitalize_first(stale),
+            Tone::Warning,
+            theme,
+        );
+    }
+}
+
 /// Renders `Key: value` banner strings as an aligned KV block.
 pub(super) fn append_macro_banner(out: &mut String, lines: &[String], theme: &Theme) {
     let key_w = lines
@@ -1502,6 +1652,11 @@ mod tests {
             macro_diagnostics: Some(MacroDiagnostics {
                 labor_decomposition: SahmLaborDecomposition {
                     status: "sahm_active_unconfirmed_by_layoffs".into(),
+                    sahm_realtime_pp: Some(0.56),
+                    icsa_latest: Some(212_000.0),
+                    icsa_pctl_52w: Some(47.0),
+                    ccsa_latest: Some(1_810_000.0),
+                    ccsa_pctl_52w: Some(60.0),
                     mechanical_rule_confounder: Some(
                         "Sahm Rule active without layoff confirmation".into(),
                     ),
@@ -1510,15 +1665,18 @@ mod tests {
                 transmission_chain: MacroTransmissionChain {
                     policy_and_rates: TransmissionLink {
                         state: "inverted_and_restrictive".into(),
-                        ..Default::default()
+                        summary: "10Y real 2.15%".into(),
+                        series_used: vec![],
                     },
                     credit_and_plumbing: TransmissionLink {
                         state: "benign".into(),
-                        ..Default::default()
+                        summary: "NFCI -0.35".into(),
+                        series_used: vec![],
                     },
                     labor_demand: TransmissionLink {
                         state: "cooling".into(),
-                        ..Default::default()
+                        summary: "Sahm 0.56 pp · ICSA 212,000 (47th pctl) · CCSA 1,810,000 (60th pctl)".into(),
+                        series_used: vec![],
                     },
                     market_pricing_vs_data: TransmissionLink {
                         state: "aligned".into(),
@@ -1534,19 +1692,302 @@ mod tests {
             polymarket_macro: vec![],
             kalshi_macro: vec![],
             cftc_macro_cot: vec![],
-            fred_macro: vec![FredSeriesSummary {
+            fred_macro: vec![
+                FredSeriesSummary {
+                    series_id: "DFII10".into(),
+                    label: "10Y TIPS Real Yield".into(),
+                    category: "Rates & Credit".into(),
+                    unit: "%".into(),
+                    observation_date: "2026-12-09".into(),
+                    latest_value: 2.15,
+                    change_4w: Some(0.05),
+                    percentile_52w: Some(88.0),
+                    level_band: Some("restrictive".into()),
+                    ..Default::default()
+                },
+                FredSeriesSummary {
+                    series_id: "NFCI".into(),
+                    label: "Chicago Fed NFCI".into(),
+                    category: "Financial Conditions".into(),
+                    unit: "index".into(),
+                    observation_date: "2026-12-06".into(),
+                    latest_value: -0.35,
+                    change_4w: Some(-0.04),
+                    change_13w: None,
+                    percentile_52w: Some(40.0),
+                    level_band: Some("loose".into()),
+                    ..Default::default()
+                },
+            ],
+            treasury_daily: vec![],
+            yield_curve_states: vec![],
+            copper_gold: None,
+            macro_news_velocity: None,
+            historical_diff: None,
+            upcoming_catalysts: vec![],
+            trust_boundary: String::new(),
+            macro_headlines: vec![],
+            source_errors: vec![],
+            optional_enhancers_inactive: vec![],
+        };
+        let strip_ansi = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len());
+            let mut chars = s.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\x1b' && chars.peek() == Some(&'[') {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                out.push(c);
+            }
+            out
+        };
+        for theme in [
+            Theme::plain(),
+            Theme::plain().with_max_width(80),
+            Theme::colored(),
+        ] {
+            let rendered = render_macro_with_options(&report, false, None, false, &theme);
+            let stripped = strip_ansi(&rendered);
+            let flat = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(flat.contains("Confidence cap: MODERATE — treasury_daily_missing"));
+            assert!(stripped.contains("MACRO DIAGNOSTICS"));
+            assert!(stripped.contains("Policy & rates"));
+            assert!(flat.contains("Inverted & restrictive"));
+            assert!(stripped.contains("Credit & plumbing"));
+            assert!(stripped.contains("Benign"));
+            assert!(stripped.contains("Labor demand"));
+            assert!(flat.contains("Sahm active (unconfirmed by layoffs)"));
+            assert!(stripped.contains("Market pricing"));
+            assert!(stripped.contains("Aligned"));
+            assert!(flat.contains("10Y real 2.15%"));
+            assert!(flat.contains("NFCI -0.35"));
+            assert!(flat.contains("Sahm 0.56 pp"));
+            assert!(flat.contains("ICSA 212,000"));
+            assert!(!stripped.contains("sahm_active_unconfirmed_by_layoffs"));
+            assert!(!stripped.contains("rates="));
+            assert!(!stripped.contains("pricing="));
+            assert!(flat.contains("Level band:"));
+            for line in rendered.lines() {
+                assert!(
+                    visible_width(line) <= theme.max_width(),
+                    "macro overflow (width={}, max={}): {line}",
+                    visible_width(line),
+                    theme.max_width()
+                );
+            }
+        }
+        for theme in [
+            Theme::plain().with_max_width(40),
+            Theme::colored().with_max_width(40),
+        ] {
+            let compact = render_macro_with_options(&report, false, None, true, &theme);
+            let stripped = strip_ansi(&compact);
+            let flat = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(flat.contains("MACRO DIAGNOSTICS"));
+            assert!(flat.contains("Inverted & restrictive"));
+            assert!(flat.contains("Sahm active (unconfirmed by layoffs)"));
+            for line in compact.lines() {
+                assert!(
+                    visible_width(line) <= theme.max_width(),
+                    "compact macro overflow (width={}, max={}): {line}",
+                    visible_width(line),
+                    theme.max_width()
+                );
+            }
+        }
+        assert_eq!(tone_from_level_band("normal_contango"), Tone::Muted);
+        assert_eq!(tone_from_level_band("backwardation"), Tone::Danger);
+    }
+
+    #[test]
+    fn macro_diagnostics_renders_supporting_metrics_caveats_and_unavailable_states() {
+        use crate::stats::{
+            CrossVenueMacroMarket, ImpliedFedMeetingPath, MacroDiagnostics, MacroTransmissionChain,
+            SahmLaborDecomposition, TransmissionLink, compute_macro_diagnostics,
+        };
+
+        let fred = vec![
+            FredSeriesSummary {
+                series_id: "DFII10".into(),
+                label: "10Y TIPS Real Yield".into(),
+                category: "Rates & Credit".into(),
+                unit: "%".into(),
+                observation_date: "2026-12-09".into(),
+                latest_value: 2.81,
+                ..Default::default()
+            },
+            FredSeriesSummary {
+                series_id: "T10Y2Y".into(),
+                label: "10Y-2Y Treasury Spread".into(),
+                category: "Rates & Credit".into(),
+                unit: "%".into(),
+                observation_date: "2026-12-10".into(),
+                latest_value: 0.15,
+                ..Default::default()
+            },
+            FredSeriesSummary {
+                series_id: "T10Y3M".into(),
+                label: "10Y-3M Treasury Spread".into(),
+                category: "Rates & Credit".into(),
+                unit: "%".into(),
+                observation_date: "2026-12-10".into(),
+                latest_value: 0.57,
+                ..Default::default()
+            },
+            FredSeriesSummary {
+                series_id: "T5YIFR".into(),
+                label: "5Y5Y Inflation Expectations".into(),
+                category: "Inflation".into(),
+                unit: "%".into(),
+                observation_date: "2026-12-10".into(),
+                latest_value: 2.12,
+                ..Default::default()
+            },
+            FredSeriesSummary {
+                series_id: "BAMLH0A0HYM2".into(),
+                label: "US High Yield OAS".into(),
+                category: "Rates & Credit".into(),
+                unit: "%".into(),
+                observation_date: "2026-12-09".into(),
+                latest_value: 3.65,
+                ..Default::default()
+            },
+            FredSeriesSummary {
                 series_id: "NFCI".into(),
                 label: "Chicago Fed NFCI".into(),
                 category: "Financial Conditions".into(),
                 unit: "index".into(),
-                observation_date: "2026-12-06".into(),
-                latest_value: -0.35,
-                change_4w: Some(-0.04),
-                change_13w: None,
-                percentile_52w: Some(40.0),
-                level_band: Some("loose".into()),
+                observation_date: "2026-12-04".into(),
+                latest_value: -0.42,
                 ..Default::default()
-            }],
+            },
+            FredSeriesSummary {
+                series_id: "DERIVED_SOFR_IORB_BPS".into(),
+                label: "SOFR-IORB Spread".into(),
+                category: "Rates & Credit".into(),
+                unit: "bps".into(),
+                observation_date: "2026-12-09".into(),
+                latest_value: 1.0,
+                ..Default::default()
+            },
+            FredSeriesSummary {
+                series_id: "DERIVED_NET_LIQUIDITY".into(),
+                label: "US Net Liquidity".into(),
+                category: "Liquidity".into(),
+                unit: "USD bn".into(),
+                observation_date: "2026-12-09".into(),
+                latest_value: 5875.31,
+                change_4w: Some(30.96),
+                ..Default::default()
+            },
+            FredSeriesSummary {
+                series_id: "SAHMREALTIME".into(),
+                label: "Sahm Rule".into(),
+                category: "Recession".into(),
+                unit: "pp".into(),
+                observation_date: "2026-11-01".into(),
+                latest_value: -0.03,
+                ..Default::default()
+            },
+            FredSeriesSummary {
+                series_id: "ICSA".into(),
+                label: "Initial Jobless Claims".into(),
+                category: "Labor".into(),
+                unit: "persons".into(),
+                observation_date: "2026-12-05".into(),
+                latest_value: 193_000.0,
+                percentile_52w: Some(10.38),
+                ..Default::default()
+            },
+            FredSeriesSummary {
+                series_id: "CCSA".into(),
+                label: "Continued Jobless Claims".into(),
+                category: "Labor".into(),
+                unit: "persons".into(),
+                observation_date: "2026-11-28".into(),
+                latest_value: 1_661_000.0,
+                percentile_52w: Some(0.94),
+                ..Default::default()
+            },
+        ];
+        let fed_path = vec![ImpliedFedMeetingPath {
+            meeting: "Jan 2027".into(),
+            cut_prob_pct: 10.0,
+            hold_prob_pct: 23.5,
+            hike_prob_pct: 66.5,
+            contract_count: 1,
+            venues: vec!["polymarket".into()],
+            dominant_outcome: FedDominantOutcome::Hike,
+        }];
+        let markets = vec![
+            CrossVenueMacroMarket {
+                category: "Recession".into(),
+                title: "US recession by end of 2026?".into(),
+                consensus_prob_pct: 1.69,
+                spread_pp: Some(0.55),
+                polymarket_prob_pct: Some(2.1),
+                kalshi_prob_pct: Some(1.5),
+                total_volume_usd: Some(5_000_000.0),
+                end_date: Some("2027-01-31".into()),
+                venues: vec!["polymarket".into(), "kalshi".into()],
+                urls: vec![],
+                is_wide_spread: false,
+            },
+            CrossVenueMacroMarket {
+                category: "Recession".into(),
+                title: "Will there be a recession in 2027? (Yes)".into(),
+                consensus_prob_pct: 30.5,
+                spread_pp: None,
+                polymarket_prob_pct: None,
+                kalshi_prob_pct: Some(30.5),
+                total_volume_usd: Some(200_000.0),
+                end_date: Some("2028-01-31".into()),
+                venues: vec!["kalshi".into()],
+                urls: vec![],
+                is_wide_spread: false,
+            },
+            CrossVenueMacroMarket {
+                category: "Recession".into(),
+                title: "Stale 2025 recession?".into(),
+                consensus_prob_pct: 90.0,
+                spread_pp: None,
+                polymarket_prob_pct: Some(90.0),
+                kalshi_prob_pct: None,
+                total_volume_usd: Some(1_000_000.0),
+                end_date: Some("2026-06-30".into()),
+                venues: vec!["polymarket".into()],
+                urls: vec![],
+                is_wide_spread: false,
+            },
+        ];
+        let mut diag = compute_macro_diagnostics(
+            &fred,
+            &[],
+            &fed_path,
+            &markets,
+            &[],
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 11),
+        );
+        diag.cot_structural_caveats.push(
+            "UST 10Y NOTE (043602) fast/slow split (-79.2 pp) is structurally confounded by Treasury cash-futures basis trades".into(),
+        );
+        let mut report = MacroRegimeReport {
+            as_of_utc: "2026-12-11T07:02:06Z".into(),
+            data_completeness: Default::default(),
+            macro_diagnostics: Some(diag),
+            synthesis: Default::default(),
+            implied_fed_path: fed_path,
+            cross_venue_markets: markets,
+            polymarket_macro: vec![],
+            kalshi_macro: vec![],
+            cftc_macro_cot: vec![],
+            fred_macro: fred,
             treasury_daily: vec![],
             yield_curve_states: vec![],
             copper_gold: None,
@@ -1559,20 +2000,198 @@ mod tests {
             optional_enhancers_inactive: vec![],
         };
         let theme = Theme::plain();
-        let rendered = render_macro_with_options(&report, false, None, false, &theme);
-        assert!(rendered.contains("Confidence cap: MODERATE — treasury_daily_missing"));
-        assert!(rendered.contains("MACRO DIAGNOSTICS"));
-        assert!(rendered.contains("sahm_active_unconfirmed_by_layoffs"));
-        assert!(rendered.contains("rates=inverted_and_restrictive"));
-        assert!(rendered.contains("Level band: loose"));
-        for line in rendered.lines() {
+        for filtered in [false, true] {
+            if filtered {
+                report.apply_view_filter(None, true);
+            }
+            let rendered = render_macro_with_options(&report, false, None, true, &theme);
+            let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(
-                visible_width(line) <= theme.max_width(),
-                "macro overflow ({}): {line}",
-                visible_width(line)
+                rendered
+                    .contains("MACRO DIAGNOSTICS — factual transmission checks, not a forecast")
+            );
+            assert!(rendered.contains(
+                "Restrictive — 10Y real 2.81% · 2s10s +0.15% · 3m10s +0.57% · 5y5y infl 2.12%"
+            ));
+            assert!(rendered.contains(
+                "Tightening — HY OAS 3.65% · NFCI -0.42 · SOFR-IORB +1.0 bps · Net liq 5,875.3 bn (4w +31.0)"
+            ));
+            assert!(rendered.contains(
+                "Benign expansion — Sahm -0.03 pp · ICSA 193,000 (10th pctl) · CCSA 1,661,000 (1st pctl)"
+            ));
+            assert!(rendered.contains(
+                "Aligned — Recession odds 30.5% (\"Will there be a recession in 2027?\")"
+            ));
+            assert!(!rendered.contains("1.69%"));
+            assert!(!rendered.contains("BAMLH0A0HYM2="));
+            assert!(!rendered.contains("T10Y2Y="));
+            assert!(!rendered.contains("DERIVED_"));
+            assert!(flat.contains("Next FOMC Jan 2027: Cut 10% / Hold 24% / Hike 66%"));
+            assert!(flat.contains("vs. benign labor"));
+            assert!(rendered.contains("COT caveat"));
+            assert!(rendered.contains("Stale contract"));
+        }
+
+        // Unavailable-data rendering: clean muted Unavailable with no dangling separator.
+        let unavail_report = MacroRegimeReport {
+            as_of_utc: "2026-12-11T07:02:06Z".into(),
+            data_completeness: Default::default(),
+            macro_diagnostics: Some(MacroDiagnostics {
+                labor_decomposition: SahmLaborDecomposition {
+                    status: "unavailable".into(),
+                    ..Default::default()
+                },
+                transmission_chain: MacroTransmissionChain {
+                    policy_and_rates: TransmissionLink {
+                        state: "unavailable".into(),
+                        summary: "FRED rate/curve series unavailable".into(),
+                        series_used: vec![],
+                    },
+                    credit_and_plumbing: TransmissionLink {
+                        state: "unavailable".into(),
+                        summary: "FRED credit/plumbing series unavailable".into(),
+                        series_used: vec![],
+                    },
+                    labor_demand: TransmissionLink {
+                        state: "unavailable".into(),
+                        summary: "FRED labor series unavailable".into(),
+                        series_used: vec![],
+                    },
+                    market_pricing_vs_data: TransmissionLink {
+                        state: "unavailable".into(),
+                        summary: "Prediction-market macro pricing unavailable".into(),
+                        series_used: vec![],
+                    },
+                },
+                cot_structural_caveats: vec![],
+                expired_or_stale_contracts: vec![],
+            }),
+            synthesis: Default::default(),
+            implied_fed_path: vec![],
+            cross_venue_markets: vec![],
+            polymarket_macro: vec![],
+            kalshi_macro: vec![],
+            cftc_macro_cot: vec![],
+            fred_macro: vec![],
+            treasury_daily: vec![],
+            yield_curve_states: vec![],
+            copper_gold: None,
+            macro_news_velocity: None,
+            historical_diff: None,
+            upcoming_catalysts: vec![],
+            trust_boundary: String::new(),
+            macro_headlines: vec![],
+            source_errors: vec![],
+            optional_enhancers_inactive: vec![],
+        };
+        let unavail_rendered =
+            render_macro_with_options(&unavail_report, false, None, true, &theme);
+        assert!(unavail_rendered.contains("Policy & rates      Unavailable\n"));
+        assert!(unavail_rendered.contains("Credit & plumbing   Unavailable\n"));
+        assert!(unavail_rendered.contains("Labor demand        Unavailable\n"));
+        assert!(unavail_rendered.contains("Market pricing      Unavailable\n"));
+        assert!(!unavail_rendered.contains("Unavailable —"));
+        assert!(!unavail_rendered.contains("Aligned"));
+    }
+
+    #[test]
+    fn macro_diagnostics_partial_unavailable_pricing_matches_in_full_and_compact() {
+        use crate::stats::{ImpliedFedMeetingPath, compute_macro_diagnostics};
+
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 11);
+        let fed_path = vec![ImpliedFedMeetingPath {
+            meeting: "Jan 2027".into(),
+            cut_prob_pct: 10.0,
+            hold_prob_pct: 80.0,
+            hike_prob_pct: 10.0,
+            contract_count: 1,
+            venues: vec!["polymarket".into()],
+            dominant_outcome: FedDominantOutcome::Hold,
+        }];
+        let theme = Theme::plain();
+
+        // Case 1: No FRED (default zero-key) + FOMC odds, no active recession contract.
+        let diag_no_fred = compute_macro_diagnostics(&[], &[], &fed_path, &[], &[], today);
+        let mut no_fred_report = MacroRegimeReport {
+            as_of_utc: "2026-12-11T07:02:06Z".into(),
+            data_completeness: Default::default(),
+            macro_diagnostics: Some(diag_no_fred),
+            synthesis: Default::default(),
+            implied_fed_path: fed_path.clone(),
+            cross_venue_markets: vec![],
+            polymarket_macro: vec![],
+            kalshi_macro: vec![],
+            cftc_macro_cot: vec![],
+            fred_macro: vec![],
+            treasury_daily: vec![],
+            yield_curve_states: vec![],
+            copper_gold: None,
+            macro_news_velocity: None,
+            historical_diff: None,
+            upcoming_catalysts: vec![],
+            trust_boundary: String::new(),
+            macro_headlines: vec![],
+            source_errors: vec![],
+            optional_enhancers_inactive: vec![],
+        };
+        let full_no_fred = render_macro_with_options(&no_fred_report, false, None, false, &theme);
+        no_fred_report.apply_view_filter(None, true);
+        let compact_no_fred =
+            render_macro_with_options(&no_fred_report, false, None, true, &theme);
+        for rendered in [&full_no_fred, &compact_no_fred] {
+            let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.contains("Unavailable — Next FOMC Jan 2027: Cut 10% / Hold 80% / Hike 10% · hard labor data unavailable"),
+                "expected hard labor data unavailable in rendered output: {rendered}"
+            );
+            assert!(
+                !flat.contains("no active recession contract"),
+                "unexpected 'no active recession contract' when labor data is unavailable: {rendered}"
             );
         }
-        assert_eq!(tone_from_level_band("normal_contango"), Tone::Muted);
-        assert_eq!(tone_from_level_band("backwardation"), Tone::Danger);
+
+        // Case 2: FRED labor present + FOMC odds, no active recession contract.
+        let fred_labor = vec![FredSeriesSummary {
+            series_id: "ICSA".into(),
+            label: "Initial Jobless Claims".into(),
+            category: "Labor".into(),
+            unit: "persons".into(),
+            observation_date: "2026-12-10".into(),
+            latest_value: 193_000.0,
+            ..Default::default()
+        }];
+        let diag_no_rec = compute_macro_diagnostics(&fred_labor, &[], &fed_path, &[], &[], today);
+        let mut no_rec_report = MacroRegimeReport {
+            as_of_utc: "2026-12-11T07:02:06Z".into(),
+            data_completeness: Default::default(),
+            macro_diagnostics: Some(diag_no_rec),
+            synthesis: Default::default(),
+            implied_fed_path: fed_path,
+            cross_venue_markets: vec![],
+            polymarket_macro: vec![],
+            kalshi_macro: vec![],
+            cftc_macro_cot: vec![],
+            fred_macro: fred_labor,
+            treasury_daily: vec![],
+            yield_curve_states: vec![],
+            copper_gold: None,
+            macro_news_velocity: None,
+            historical_diff: None,
+            upcoming_catalysts: vec![],
+            trust_boundary: String::new(),
+            macro_headlines: vec![],
+            source_errors: vec![],
+            optional_enhancers_inactive: vec![],
+        };
+        let full_no_rec = render_macro_with_options(&no_rec_report, false, None, false, &theme);
+        no_rec_report.apply_view_filter(None, true);
+        let compact_no_rec = render_macro_with_options(&no_rec_report, false, None, true, &theme);
+        for rendered in [&full_no_rec, &compact_no_rec] {
+            let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.contains("Unavailable — Next FOMC Jan 2027: Cut 10% / Hold 80% / Hike 10% · no active recession contract"),
+                "expected 'no active recession contract' in rendered output: {rendered}"
+            );
+        }
     }
 }

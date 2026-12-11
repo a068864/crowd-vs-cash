@@ -4,6 +4,10 @@ use chrono::{Datelike, Duration, NaiveDate, Weekday};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::cli_format::{
+    fmt_f64_commas, fmt_i64, fmt_pctl_short, fmt_signed_f64, fmt_signed_f64_commas, join_present,
+    round_f64_i64, sanitize_market_title,
+};
 use crate::db::repo::{CftcCotRecord, MacroSeriesObservationRecord};
 use crate::service::FredSeriesSummary;
 use crate::sources::fred::FredSeriesSpec;
@@ -1125,6 +1129,145 @@ pub struct MacroDiagnostics {
     pub expired_or_stale_contracts: Vec<String>,
 }
 
+/// Minimum remaining days until `end_date` for a recession contract to be preferred
+/// as forward-looking when longer-horizon active contracts exist.
+const RECESSION_FORWARD_MIN_DAYS: i64 = 90;
+/// Cross-venue recession probability (%) considered elevated when hard labor data is calm.
+const RECESSION_ODDS_HIGH_CALM_PCT: f64 = 35.0;
+/// Cross-venue recession probability (%) considered complacent when layoffs confirm cooling.
+const RECESSION_ODDS_LOW_CONFIRMED_PCT: f64 = 20.0;
+/// Cross-venue recession probability (%) considered complacent when Sahm Rule (>= 0.50 pp) is active.
+const RECESSION_ODDS_LOW_SAHM_PCT: f64 = 25.0;
+/// Placeholder summary when no prediction-market data is available for diagnostics.
+pub(crate) const MARKET_PRICING_UNAVAILABLE_SUMMARY: &str =
+    "Prediction-market macro pricing unavailable";
+
+fn parse_iso_date_prefix(raw: Option<&str>) -> Option<NaiveDate> {
+    raw.and_then(|s| s.get(..10))
+        .and_then(|prefix| NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok())
+}
+
+fn compare_market_priority(
+    a: &CrossVenueMacroMarket,
+    b: &CrossVenueMacroMarket,
+) -> std::cmp::Ordering {
+    match (a.total_volume_usd, b.total_volume_usd) {
+        (Some(va), Some(vb)) => va.total_cmp(&vb),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+    .then_with(|| a.venues.len().cmp(&b.venues.len()))
+    .then_with(|| b.title.cmp(&a.title))
+}
+
+/// Selects the active cross-venue recession contract for diagnostic comparison,
+/// excluding expired contracts and preferring forward-horizon markets (>= 90 days out)
+/// over near-settled calendar-year contracts.
+#[must_use]
+pub(crate) fn select_diagnostic_recession_market(
+    markets: &[CrossVenueMacroMarket],
+    as_of_date: Option<NaiveDate>,
+) -> Option<&CrossVenueMacroMarket> {
+    let active: Vec<&CrossVenueMacroMarket> = markets
+        .iter()
+        .filter(|m| {
+            m.category.eq_ignore_ascii_case("Recession")
+                && as_of_date.is_none_or(|today| {
+                    parse_iso_date_prefix(m.end_date.as_deref()).is_none_or(|end| end >= today)
+                })
+        })
+        .collect();
+    if let Some(today) = as_of_date
+        && let Some(forward) = active
+            .iter()
+            .copied()
+            .filter(|m| {
+                parse_iso_date_prefix(m.end_date.as_deref())
+                    .is_some_and(|end| (end - today).num_days() >= RECESSION_FORWARD_MIN_DAYS)
+            })
+            .max_by(|a, b| compare_market_priority(a, b))
+    {
+        return Some(forward);
+    }
+    active
+        .into_iter()
+        .max_by(|a, b| compare_market_priority(a, b))
+}
+
+/// Selects the first non-expired FOMC meeting from the implied Fed path.
+#[must_use]
+fn select_diagnostic_fed_meeting(
+    fed_path: &[ImpliedFedMeetingPath],
+    as_of_date: Option<NaiveDate>,
+) -> Option<&ImpliedFedMeetingPath> {
+    fed_path
+        .iter()
+        .find(|f| as_of_date.is_none_or(|today| !is_fomc_meeting_past(&f.meeting, today)))
+}
+
+/// Formats the plain-English policy & rates supporting metrics from FRED series.
+#[must_use]
+fn format_diagnostic_rates_summary(fred: &[FredSeriesSummary]) -> String {
+    let find = |id: &str| {
+        fred.iter()
+            .find(|s| s.series_id == id && s.latest_value.is_finite())
+    };
+    join_present(&[
+        find("DFII10").map(|s| format!("10Y real {:.2}%", s.latest_value)),
+        find("T10Y2Y").map(|s| format!("2s10s {}%", fmt_signed_f64_commas(s.latest_value, 2))),
+        find("T10Y3M").map(|s| format!("3m10s {}%", fmt_signed_f64_commas(s.latest_value, 2))),
+        find("T5YIFR").map(|s| format!("5y5y infl {:.2}%", s.latest_value)),
+    ])
+}
+
+/// Formats the plain-English credit & plumbing supporting metrics from FRED series.
+#[must_use]
+fn format_diagnostic_credit_summary(fred: &[FredSeriesSummary]) -> String {
+    let find = |id: &str| {
+        fred.iter()
+            .find(|s| s.series_id == id && s.latest_value.is_finite())
+    };
+    join_present(&[
+        find("BAMLH0A0HYM2").map(|s| format!("HY OAS {:.2}%", s.latest_value)),
+        find("NFCI").map(|s| format!("NFCI {}", fmt_signed_f64(s.latest_value, 2))),
+        find("DERIVED_SOFR_IORB_BPS")
+            .map(|s| format!("SOFR-IORB {} bps", fmt_signed_f64_commas(s.latest_value, 1))),
+        find("DERIVED_NET_LIQUIDITY").map(|s| {
+            let base = format!("Net liq {} bn", fmt_f64_commas(s.latest_value, 1));
+            match s.change_4w.filter(|v| v.is_finite()) {
+                Some(chg) => format!("{base} (4w {})", fmt_signed_f64_commas(chg, 1)),
+                None => base,
+            }
+        }),
+    ])
+}
+
+/// Formats the plain-English labor supporting metrics from a [`SahmLaborDecomposition`].
+#[must_use]
+fn format_diagnostic_labor_summary(labor: &SahmLaborDecomposition) -> String {
+    join_present(&[
+        labor
+            .sahm_realtime_pp
+            .filter(|v| v.is_finite())
+            .map(|v| format!("Sahm {} pp", fmt_signed_f64(v, 2))),
+        labor.icsa_latest.filter(|v| v.is_finite()).map(|v| {
+            let pctl = labor
+                .icsa_pctl_52w
+                .filter(|p| p.is_finite())
+                .map_or_else(String::new, |p| format!(" ({})", fmt_pctl_short(p)));
+            format!("ICSA {}{pctl}", fmt_i64(round_f64_i64(v)))
+        }),
+        labor.ccsa_latest.filter(|v| v.is_finite()).map(|v| {
+            let pctl = labor
+                .ccsa_pctl_52w
+                .filter(|p| p.is_finite())
+                .map_or_else(String::new, |p| format!(" ({})", fmt_pctl_short(p)));
+            format!("CCSA {}{pctl}", fmt_i64(round_f64_i64(v)))
+        }),
+    ])
+}
+
 /// Computes deterministic Sahm labor decomposition, 4-stage causal transmission chain,
 /// COT basis-trade confounders, and stale/expired prediction-market flags.
 #[must_use]
@@ -1201,10 +1344,8 @@ pub fn compute_macro_diagnostics(
     let dfii10 = find("DFII10");
     let t5yifr = find("T5YIFR");
     let mut rates_used = Vec::new();
-    let mut rates_parts = Vec::new();
     for s in [t10y2y, t10y3m, dfii10, t5yifr].into_iter().flatten() {
         rates_used.push(s.series_id.clone());
-        rates_parts.push(format!("{}={:.2}%", s.series_id, s.latest_value));
     }
     let any_inverted = curve_states.iter().any(|c| c.inverted)
         || t10y2y.is_some_and(|s| s.latest_value < 0.0)
@@ -1221,12 +1362,13 @@ pub fn compute_macro_diagnostics(
     } else {
         "neutral"
     };
+    let rates_summary = format_diagnostic_rates_summary(fred);
     let policy_and_rates = TransmissionLink {
         state: rates_state.to_string(),
-        summary: if rates_parts.is_empty() {
+        summary: if rates_summary.is_empty() {
             "FRED rate/curve series unavailable".to_string()
         } else {
-            rates_parts.join(", ")
+            rates_summary
         },
         series_used: rates_used,
     };
@@ -1236,10 +1378,8 @@ pub fn compute_macro_diagnostics(
     let sofr_iorb = find("DERIVED_SOFR_IORB_BPS");
     let net_liq = find("DERIVED_NET_LIQUIDITY");
     let mut credit_used = Vec::new();
-    let mut credit_parts = Vec::new();
     for s in [hy, nfci, sofr_iorb, net_liq].into_iter().flatten() {
         credit_used.push(s.series_id.clone());
-        credit_parts.push(format!("{}={:.2} {}", s.series_id, s.latest_value, s.unit));
     }
     let credit_stressed =
         hy.is_some_and(|s| s.latest_value > 5.0) || nfci.is_some_and(|s| s.latest_value > 0.50);
@@ -1258,21 +1398,20 @@ pub fn compute_macro_diagnostics(
     } else {
         "benign"
     };
+    let credit_summary = format_diagnostic_credit_summary(fred);
     let credit_and_plumbing = TransmissionLink {
         state: credit_state.to_string(),
-        summary: if credit_parts.is_empty() {
+        summary: if credit_summary.is_empty() {
             "FRED credit/plumbing series unavailable".to_string()
         } else {
-            credit_parts.join(", ")
+            credit_summary
         },
         series_used: credit_used,
     };
 
     let mut labor_used = Vec::new();
-    let mut labor_parts = Vec::new();
     for s in [sahm, icsa, ccsa].into_iter().flatten() {
         labor_used.push(s.series_id.clone());
-        labor_parts.push(format!("{}={:.2} {}", s.series_id, s.latest_value, s.unit));
     }
     let labor_link_state = match labor_status.as_str() {
         "unavailable" => "unavailable",
@@ -1282,42 +1421,36 @@ pub fn compute_macro_diagnostics(
         }
         _ => "benign",
     };
+    let labor_summary = format_diagnostic_labor_summary(&labor_decomposition);
     let labor_demand = TransmissionLink {
         state: labor_link_state.to_string(),
-        summary: if labor_parts.is_empty() {
+        summary: if labor_summary.is_empty() {
             "FRED labor series unavailable".to_string()
         } else {
-            format!("{} ({labor_status})", labor_parts.join(", "))
+            labor_summary
         },
         series_used: labor_used,
     };
 
-    let rec_odds = markets
-        .iter()
-        .filter(|m| m.category.eq_ignore_ascii_case("Recession"))
-        .max_by(|a, b| match (a.total_volume_usd, b.total_volume_usd) {
-            (Some(va), Some(vb)) => va.total_cmp(&vb),
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (None, None) => std::cmp::Ordering::Equal,
-        });
+    let rec_odds = select_diagnostic_recession_market(markets, as_of_date);
     let mut mkt_parts = Vec::new();
     if let Some(rm) = rec_odds {
         mkt_parts.push(format!(
-            "Recession odds={:.1}% ({})",
-            rm.consensus_prob_pct, rm.title
+            "Recession odds {:.1}% (\"{}\")",
+            rm.consensus_prob_pct,
+            sanitize_market_title(&rm.title)
         ));
     }
-    if let Some(next_fomc) = fed_path.first() {
+    if let Some(next_fomc) = select_diagnostic_fed_meeting(fed_path, as_of_date) {
         mkt_parts.push(format!(
-            "Next FOMC {}: Cut {:.0}%/Hold {:.0}%/Hike {:.0}%",
+            "Next FOMC {}: Cut {:.0}% / Hold {:.0}% / Hike {:.0}%",
             next_fomc.meeting,
             next_fomc.cut_prob_pct,
             next_fomc.hold_prob_pct,
             next_fomc.hike_prob_pct
         ));
     }
-    let mkt_state = if mkt_parts.is_empty() {
+    let mkt_state = if mkt_parts.is_empty() || labor_status == "unavailable" {
         "unavailable"
     } else if let Some(rm) = rec_odds {
         let hard_recession = labor_status == "sahm_active_layoff_confirmed";
@@ -1325,24 +1458,30 @@ pub fn compute_macro_diagnostics(
             labor_status.as_str(),
             "benign_expansion" | "sahm_active_unconfirmed_by_layoffs"
         );
-        if (rm.consensus_prob_pct >= 35.0 && hard_calm)
-            || (rm.consensus_prob_pct <= 20.0 && hard_recession)
-            || (sahm_val.is_some_and(|v| v >= 0.50) && rm.consensus_prob_pct <= 25.0)
+        if (rm.consensus_prob_pct >= RECESSION_ODDS_HIGH_CALM_PCT && hard_calm)
+            || (rm.consensus_prob_pct <= RECESSION_ODDS_LOW_CONFIRMED_PCT && hard_recession)
+            || (sahm_val.is_some_and(|v| v >= 0.50)
+                && rm.consensus_prob_pct <= RECESSION_ODDS_LOW_SAHM_PCT)
         {
             "divergent"
         } else {
             "aligned"
         }
     } else {
-        "aligned"
+        "unavailable"
+    };
+    let mkt_summary = if mkt_parts.is_empty() {
+        MARKET_PRICING_UNAVAILABLE_SUMMARY.to_string()
+    } else if labor_status == "unavailable" {
+        format!("{} · hard labor data unavailable", mkt_parts.join(" · "))
+    } else if rec_odds.is_none() {
+        format!("{} · no active recession contract", mkt_parts.join(" · "))
+    } else {
+        mkt_parts.join(" · ")
     };
     let market_pricing_vs_data = TransmissionLink {
         state: mkt_state.to_string(),
-        summary: if mkt_parts.is_empty() {
-            "Prediction-market macro pricing unavailable".to_string()
-        } else {
-            mkt_parts.join("; ")
-        },
+        summary: mkt_summary,
         series_used: Vec::new(),
     };
 
@@ -1365,14 +1504,12 @@ pub fn compute_macro_diagnostics(
     let mut expired_or_stale_contracts = Vec::new();
     if let Some(today) = as_of_date {
         for m in markets {
-            if let Some(raw_end) = m.end_date.as_deref()
-                && let Some(date_prefix) = raw_end.get(..10)
-                && let Ok(end_dt) = NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d")
+            if let Some(end_dt) = parse_iso_date_prefix(m.end_date.as_deref())
                 && end_dt < today
             {
                 expired_or_stale_contracts.push(format!(
-                    "expired cross-venue contract '{}' (end_date {} < as_of {})",
-                    m.title, date_prefix, today
+                    "expired cross-venue contract '{}' (end_date {end_dt} < as_of {today})",
+                    m.title
                 ));
             }
         }
@@ -1605,5 +1742,238 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("Dec 2026"))
         );
+    }
+
+    #[test]
+    fn market_pricing_prefers_forward_recession_contract_over_near_settled_and_skips_expired() {
+        use super::compute_macro_diagnostics;
+        use crate::service::FredSeriesSummary;
+        use crate::stats::{CrossVenueMacroMarket, ImpliedFedMeetingPath};
+        use chrono::NaiveDate;
+
+        let mk_fred = |id: &str, val: f64| FredSeriesSummary {
+            series_id: id.into(),
+            label: id.into(),
+            category: "Labor".into(),
+            unit: "persons".into(),
+            observation_date: "2026-12-10".into(),
+            latest_value: val,
+            ..Default::default()
+        };
+        let fred = vec![
+            mk_fred("SAHMREALTIME", -0.03),
+            mk_fred("ICSA", 193_000.0),
+            mk_fred("CCSA", 1_661_000.0),
+        ];
+        let fed_path = vec![
+            ImpliedFedMeetingPath {
+                meeting: "Dec 2026".into(),
+                cut_prob_pct: 5.0,
+                hold_prob_pct: 95.0,
+                hike_prob_pct: 0.0,
+                contract_count: 1,
+                venues: vec!["polymarket".into()],
+                dominant_outcome: crate::stats::FedDominantOutcome::Hold,
+            },
+            ImpliedFedMeetingPath {
+                meeting: "Jan 2027".into(),
+                cut_prob_pct: 10.0,
+                hold_prob_pct: 23.5,
+                hike_prob_pct: 66.5,
+                contract_count: 1,
+                venues: vec!["polymarket".into()],
+                dominant_outcome: crate::stats::FedDominantOutcome::Hike,
+            },
+        ];
+        let markets = vec![
+            CrossVenueMacroMarket {
+                category: "Recession".into(),
+                title: "Expired 2025 recession?".into(),
+                consensus_prob_pct: 99.0,
+                spread_pp: None,
+                polymarket_prob_pct: Some(99.0),
+                kalshi_prob_pct: None,
+                total_volume_usd: Some(50_000_000.0),
+                end_date: Some("2026-01-31".into()),
+                venues: vec!["polymarket".into()],
+                urls: vec![],
+                is_wide_spread: false,
+            },
+            CrossVenueMacroMarket {
+                category: "Recession".into(),
+                title: "US recession by end of 2026?".into(),
+                consensus_prob_pct: 1.69,
+                spread_pp: Some(0.55),
+                polymarket_prob_pct: Some(2.1),
+                kalshi_prob_pct: Some(1.5),
+                total_volume_usd: Some(5_000_000.0),
+                end_date: Some("2027-01-31".into()),
+                venues: vec!["polymarket".into(), "kalshi".into()],
+                urls: vec![],
+                is_wide_spread: false,
+            },
+            CrossVenueMacroMarket {
+                category: "Recession".into(),
+                title: "Will there be a recession in 2027? (Yes)".into(),
+                consensus_prob_pct: 30.5,
+                spread_pp: None,
+                polymarket_prob_pct: None,
+                kalshi_prob_pct: Some(30.5),
+                total_volume_usd: Some(200_000.0),
+                end_date: Some("2028-01-31".into()),
+                venues: vec!["kalshi".into()],
+                urls: vec![],
+                is_wide_spread: false,
+            },
+        ];
+
+        let diag = compute_macro_diagnostics(
+            &fred,
+            &[],
+            &fed_path,
+            &markets,
+            &[],
+            NaiveDate::from_ymd_opt(2026, 12, 11),
+        );
+        let summary = &diag.transmission_chain.market_pricing_vs_data.summary;
+        assert!(
+            summary.contains("30.5%") && summary.contains("recession in 2027"),
+            "expected forward 2027 recession contract over near-settled 2026/expired 2025: {summary}"
+        );
+        assert!(
+            !summary.contains("1.69%") && !summary.contains("99.0%"),
+            "near-settled and expired contracts should not be selected: {summary}"
+        );
+        assert!(
+            summary.contains("Next FOMC Jan 2027"),
+            "expired Dec 2026 meeting should be skipped: {summary}"
+        );
+        assert_eq!(
+            diag.transmission_chain.market_pricing_vs_data.state,
+            "aligned"
+        );
+    }
+
+    #[test]
+    fn market_pricing_is_unavailable_without_hard_labor_data_or_recession_contract() {
+        use super::compute_macro_diagnostics;
+        use crate::service::FredSeriesSummary;
+        use crate::stats::{CrossVenueMacroMarket, ImpliedFedMeetingPath};
+        use chrono::NaiveDate;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 11);
+        let markets = vec![CrossVenueMacroMarket {
+            category: "Recession".into(),
+            title: "Will there be a recession in 2027? (Yes)".into(),
+            consensus_prob_pct: 30.5,
+            spread_pp: None,
+            polymarket_prob_pct: None,
+            kalshi_prob_pct: Some(30.5),
+            total_volume_usd: Some(200_000.0),
+            end_date: Some("2028-01-31".into()),
+            venues: vec!["kalshi".into()],
+            urls: vec![],
+            is_wide_spread: false,
+        }];
+        let no_labor = compute_macro_diagnostics(&[], &[], &[], &markets, &[], today);
+        assert_eq!(no_labor.labor_decomposition.status, "unavailable");
+        assert_eq!(
+            no_labor.transmission_chain.market_pricing_vs_data.state,
+            "unavailable"
+        );
+        assert!(
+            no_labor
+                .transmission_chain
+                .market_pricing_vs_data
+                .summary
+                .contains("hard labor data unavailable"),
+            "unexpected summary: {}",
+            no_labor.transmission_chain.market_pricing_vs_data.summary
+        );
+
+        let fred_labor = vec![FredSeriesSummary {
+            series_id: "ICSA".into(),
+            label: "ICSA".into(),
+            category: "Labor".into(),
+            unit: "persons".into(),
+            observation_date: "2026-12-10".into(),
+            latest_value: 193_000.0,
+            ..Default::default()
+        }];
+        let fed_only = vec![ImpliedFedMeetingPath {
+            meeting: "Jan 2027".into(),
+            cut_prob_pct: 10.0,
+            hold_prob_pct: 80.0,
+            hike_prob_pct: 10.0,
+            contract_count: 1,
+            venues: vec!["polymarket".into()],
+            dominant_outcome: crate::stats::FedDominantOutcome::Hold,
+        }];
+        let no_recession_market =
+            compute_macro_diagnostics(&fred_labor, &[], &fed_only, &[], &[], today);
+        assert_eq!(
+            no_recession_market
+                .transmission_chain
+                .market_pricing_vs_data
+                .state,
+            "unavailable"
+        );
+        assert!(
+            no_recession_market
+                .transmission_chain
+                .market_pricing_vs_data
+                .summary
+                .contains("no active recession contract"),
+            "unexpected summary: {}",
+            no_recession_market
+                .transmission_chain
+                .market_pricing_vs_data
+                .summary
+        );
+    }
+
+    #[test]
+    fn recession_selection_prefers_dated_forward_contract_over_undated_and_falls_back_when_only_undated() {
+        use super::select_diagnostic_recession_market;
+        use crate::stats::CrossVenueMacroMarket;
+        use chrono::NaiveDate;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 11);
+        let undated = CrossVenueMacroMarket {
+            category: "Recession".into(),
+            title: "Undated recession?".into(),
+            consensus_prob_pct: 40.0,
+            spread_pp: None,
+            polymarket_prob_pct: Some(40.0),
+            kalshi_prob_pct: None,
+            total_volume_usd: Some(5_000_000.0),
+            end_date: None,
+            venues: vec!["polymarket".into()],
+            urls: vec![],
+            is_wide_spread: false,
+        };
+        let dated_forward = CrossVenueMacroMarket {
+            category: "Recession".into(),
+            title: "Will there be a recession in 2027?".into(),
+            consensus_prob_pct: 30.5,
+            spread_pp: None,
+            polymarket_prob_pct: None,
+            kalshi_prob_pct: Some(30.5),
+            total_volume_usd: Some(200_000.0),
+            end_date: Some("2028-01-31".into()),
+            venues: vec!["kalshi".into()],
+            urls: vec![],
+            is_wide_spread: false,
+        };
+
+        let mixed = vec![undated.clone(), dated_forward];
+        let picked_mixed = select_diagnostic_recession_market(&mixed, today)
+            .expect("expected a selected recession market");
+        assert_eq!(picked_mixed.title, "Will there be a recession in 2027?");
+
+        let only_undated = vec![undated];
+        let picked_fallback = select_diagnostic_recession_market(&only_undated, today)
+            .expect("expected fallback to undated recession market");
+        assert_eq!(picked_fallback.title, "Undated recession?");
     }
 }
