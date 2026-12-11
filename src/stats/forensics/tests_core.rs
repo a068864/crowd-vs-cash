@@ -191,6 +191,62 @@ fn split_jump_restricts_cagr_window() {
 }
 
 #[test]
+fn split_jump_detects_small_integer_ratios() {
+    use super::is_unadjusted_split_jump;
+    // Sub-2x forward splits and >0.5x reverse splits must be detected.
+    for (curr, prev) in [
+        (150.0, 100.0),  // 3-for-2
+        (125.0, 100.0),  // 5-for-4
+        (133.33, 100.0), // 4-for-3 (rounded filing counts)
+        (142.86, 100.0), // 10-for-7
+        (100.0, 150.0),  // 2-for-3 reverse
+        (200.0, 100.0),  // 2-for-1 (legacy extreme)
+        (50.0, 100.0),   // 1-for-2 reverse (legacy extreme)
+    ] {
+        assert!(
+            is_unadjusted_split_jump(curr, prev),
+            "expected split jump for {curr}/{prev}"
+        );
+    }
+    // Organic growth and non-rational jumps must not be treated as splits.
+    for (curr, prev) in [
+        (100.0, 100.0), // unchanged
+        (108.0, 100.0), // 8% organic dilution
+        (110.0, 100.0), // 10% organic (11/10 outside small-integer range)
+        (190.0, 100.0), // 1.9x non-rational
+    ] {
+        assert!(
+            !is_unadjusted_split_jump(curr, prev),
+            "expected no split jump for {curr}/{prev}"
+        );
+    }
+}
+
+#[test]
+fn three_for_two_split_restricts_cagr_window() {
+    let mut rows: Vec<SecXbrlQuarterRecord> = Vec::new();
+    for (pe, sh) in [
+        ("2020-12-31", 1000.0),
+        ("2021-12-31", 1500.0), // 3-for-2 split
+        ("2022-12-31", 1515.0),
+        ("2023-12-31", 1530.0),
+        ("2024-12-31", 1545.0),
+        ("2025-12-31", 1560.0),
+    ] {
+        let mut r = rec(pe, "FY");
+        r.diluted_shares = Some(sh);
+        rows.push(r);
+    }
+    let stats = compute_dilution(&rows.iter().collect::<Vec<_>>(), None);
+    let v = stats.as_value().unwrap();
+    assert!(v.split_adjusted);
+    assert!(v.net_share_change_5y_pct.is_none());
+    let ratio: f64 = 1560.0 / 1515.0;
+    let c3 = v.diluted_share_cagr_3y_pct.unwrap();
+    assert!((c3 - (ratio.powf(1.0 / 3.0) - 1.0) * 100.0).abs() < 1e-2);
+}
+
+#[test]
 fn sbc_fcf_annual_fallback_rejects_zero_ocf_and_quarterly_keeps_edgar_url() {
     let mut zero_ocf = rec("2025-12-31", "FY");
     zero_ocf.ocf_usd = Some(0.0);

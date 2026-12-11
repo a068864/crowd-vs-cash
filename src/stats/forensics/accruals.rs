@@ -122,8 +122,8 @@ pub(crate) fn compute_dilution(
     if counts.len() < 3 {
         return unavailable_fields(&["diluted_shares"]);
     }
-    // Split handling: a >=2x jump between consecutive annual counts means an unadjusted
-    // split boundary; restrict CAGR windows to the consistent post-jump tail.
+    // Split handling: a split-like ratio jump between consecutive annual counts means an
+    // unadjusted split boundary; restrict CAGR windows to the consistent post-jump tail.
     let mut split_adjusted = false;
     let mut base = 0usize;
     for i in 1..counts.len() {

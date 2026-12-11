@@ -387,10 +387,29 @@ pub(crate) fn provenance(
     Provenance::merge(&parts)
 }
 
-/// True when consecutive share counts jump by >= 2x or drop by <= 0.5x,
-/// indicating an unadjusted split or reverse-split boundary.
+/// True when consecutive share counts jump by a split-like ratio: any >= 2x /
+/// <= 0.5x extreme, or a clean small-integer ratio p/q (p, q in 1..=10, e.g.
+/// 3-for-2, 5-for-4, 2-for-3 reverse) within 0.5%, indicating an unadjusted
+/// split or reverse-split boundary. Organic dilution landing exactly on a
+/// small ratio (e.g. 25% = 5/4) is indistinguishable without price history;
+/// fail closed by treating it as a split boundary.
 pub(crate) fn is_unadjusted_split_jump(curr: f64, prev: f64) -> bool {
-    curr >= prev * 2.0 || curr <= prev / 2.0
+    if curr >= prev * 2.0 || curr <= prev / 2.0 {
+        return true;
+    }
+    if !(curr.is_finite() && prev.is_finite() && prev > 0.0 && curr > 0.0) {
+        return false;
+    }
+    let ratio = curr / prev;
+    (2..=10u32).any(|p| {
+        (1..=10u32).any(|q| {
+            if p == q {
+                return false;
+            }
+            let target = f64::from(p) / f64::from(q);
+            (ratio - target).abs() <= target * 0.005
+        })
+    })
 }
 
 pub(crate) fn sum_4q_field(

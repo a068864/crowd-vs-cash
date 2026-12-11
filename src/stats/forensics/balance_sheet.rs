@@ -81,7 +81,7 @@ pub(crate) fn compute_piotroski(
     };
     let no_dilution = match (t.diluted_shares, p.diluted_shares) {
         (Some(a), Some(b)) if a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0 => {
-            // Unadjusted >=2x or <=0.5x split jump makes YoY share comparison invalid.
+            // Unadjusted split-like ratio jump makes YoY share comparison invalid.
             if is_unadjusted_split_jump(a, b) {
                 None
             } else {

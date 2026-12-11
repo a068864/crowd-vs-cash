@@ -820,7 +820,9 @@ mod tests {
         assert_eq!(eff.efficiency_pct, 66.67);
 
         let mut diluting = rows.clone();
-        diluting[3].diluted_shares = Some(1500.0);
+        // +30% (13/10) is organic dilution, not a small-integer split ratio;
+        // a 1.5x jump would now be treated as a split boundary and suppress the mirage.
+        diluting[3].diluted_shares = Some(1300.0);
         let d = compute_capital(CapitalInput {
             quote: Some(&quote),
             rows: &diluting,
