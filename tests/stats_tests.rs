@@ -7787,10 +7787,10 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
         other_sells_tone: None,
         signal_regime: InsiderRegime::NetBuying,
         discretionary_cluster_buy_30d: Some(DiscretionaryClusterBuy30d {
-            distinct_insiders: 1,
+            distinct_insiders: 2,
             c_suite_insiders: 1,
-            officer_insiders: 0,
-            tx_count: 1,
+            officer_insiders: 1,
+            tx_count: 2,
             total_usd: 100_000.0,
             role_weighted_usd: 300_000.0,
             median_stake_increase_pct: Some(10.0),

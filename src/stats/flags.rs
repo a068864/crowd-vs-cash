@@ -534,8 +534,10 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
         .insiders
         .filter(|i| i.status == MetricStatus::Ok)
         .is_some_and(|i| {
-            i.other_sells.tx_count >= 2
+            // Mirror the InsiderHeavySelling flag guards: >=3 sales, fresh window.
+            i.other_sells.tx_count >= 3
                 && i.discretionary_buys.tx_count == 0
+                && !selling_window_stale(i.net_30d_window_end.as_deref(), inputs.as_of)
                 && !is_exercise_financed_selling(i)
         });
     if discretionary_selling || has_form_144_cluster {
@@ -561,7 +563,7 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
             .filter(|i| i.status == MetricStatus::Ok)
             .and_then(|i| i.discretionary_cluster_buy_30d.as_ref())
             .is_some_and(|c| {
-                c.distinct_insiders >= 1
+                c.distinct_insiders >= 2
                     && is_optional_date_fresh(c.window_end.as_deref(), as_of_date, 30)
             });
         let mut reasons = vec![
@@ -585,6 +587,18 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
     } else {
         ContrarianRegimeAssessment::default()
     }
+}
+
+/// The 30-day selling window is stale when it closed >14 days before the reference date.
+fn selling_window_stale(window_end: Option<&str>, as_of: Option<&str>) -> bool {
+    window_end
+        .zip(as_of)
+        .and_then(|(end, as_of)| {
+            let end = NaiveDate::parse_from_str(end, "%Y-%m-%d").ok()?;
+            let as_of = NaiveDate::parse_from_str(as_of, "%Y-%m-%d").ok()?;
+            Some((as_of - end).num_days() > 14)
+        })
+        .unwrap_or(false)
 }
 
 #[must_use]
@@ -633,16 +647,8 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
         }
         // Suppress heavy selling when the 30-day window closed long before
         // the reference date or when sales are majority exercise-financed noise.
-        let stale_window = insiders
-            .net_30d_window_end
-            .as_deref()
-            .zip(inputs.as_of)
-            .and_then(|(end, as_of)| {
-                let end = NaiveDate::parse_from_str(end, "%Y-%m-%d").ok()?;
-                let as_of = NaiveDate::parse_from_str(as_of, "%Y-%m-%d").ok()?;
-                Some((as_of - end).num_days() > 14)
-            })
-            .unwrap_or(false);
+        let stale_window =
+            selling_window_stale(insiders.net_30d_window_end.as_deref(), inputs.as_of);
         if insiders.other_sells.tx_count >= 3
             && insiders.discretionary_buys.tx_count == 0
             && !stale_window
@@ -1707,6 +1713,161 @@ mod tests {
     }
 
     #[test]
+    fn regime_selling_leg_mirrors_heavy_selling_guards_and_cluster_floor() {
+        use crate::stats::{compute_insider_stats, DiscretionaryClusterBuy30d};
+
+        let compressed_val = ValuationStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-10".into()),
+            sources: vec!["finnhub".into()],
+            confidence_flag: None,
+            market_cap_usd: None,
+            enterprise_value_usd: None,
+            pe_ttm: Some(10.0),
+            pe_ttm_5y_median: Some(20.0),
+            pe_ttm_5y_pctl: Some(12.0),
+            forward_pe: None,
+            pb: None,
+            pb_5y_median: None,
+            pb_5y_pctl: None,
+            ev_ebitda: None,
+            ev_ebitda_5y_median: None,
+            ev_ebitda_5y_pctl: None,
+            fcf_yield_pct: None,
+            operating_margin_ttm_pct: None,
+            net_cash_pct_mcap: None,
+            gross_buyback_yield_pct: None,
+            net_diluted_share_chg_yoy_pct: None,
+            week_52_high_usd: None,
+            week_52_low_usd: None,
+            ev_components: None,
+            fcf_yield_basis: None,
+            suppressed_multiples: Vec::new(),
+            pe_5y_band: None,
+            pb_5y_band: None,
+            ev_ebitda_5y_band: None,
+            fcf_yield_tone: None,
+            buyback_yield_tone: None,
+        };
+        let muted_chatter = RetailChatterStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-10".into()),
+            source: Some("apewisdom".into()),
+            sample_days: 30,
+            rank: None,
+            rank_24h_ago: None,
+            mentions_24h: Some(0),
+            mentions_24h_ago: None,
+            upvotes_24h: None,
+            percentile_90d: Some(15.0),
+            mentions_log_mad_z: None,
+            percentile_band: None,
+            mentions_24h_ratio: None,
+        };
+        let elevated_chatter = RetailChatterStats {
+            rank: Some(5),
+            mentions_24h: Some(50),
+            percentile_90d: Some(92.0),
+            ..muted_chatter.clone()
+        };
+        let rows = vec![
+            fy_row("2024-12-31", 90.0, 120.0, 1000.0, 950.0),
+            fy_row("2025-12-31", 100.0, 130.0, 1000.0, 1000.0),
+        ];
+        let clean = crate::stats::compute_forensics(ForensicsInput {
+            rows: &rows,
+            issuer: IssuerClass::GeneralCorporate,
+            cik: None,
+            ..Default::default()
+        });
+
+        let mut sells = compute_insider_stats(&[], true, 0);
+        sells.status = MetricStatus::Ok;
+        sells.other_sells.distinct_insiders = 2;
+        sells.net_30d_window_end = Some("2026-12-01".into());
+
+        // Two sales are below the InsiderHeavySelling floor: no disconfirmation leg.
+        sells.other_sells.tx_count = 2;
+        let res = classify_contrarian_regime(&EmpiricalFlagInputs {
+            valuation: Some(&compressed_val),
+            forensics: Some(&clean),
+            retail_chatter: Some(&elevated_chatter),
+            insiders: Some(&sells),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        });
+        assert_eq!(res.regime, None, "2 sales must not feed CrowdedValueTrap");
+
+        // Three fresh-window sales mirror the flag and feed the trap.
+        sells.other_sells.tx_count = 3;
+        let res = classify_contrarian_regime(&EmpiricalFlagInputs {
+            valuation: Some(&compressed_val),
+            forensics: Some(&clean),
+            retail_chatter: Some(&elevated_chatter),
+            insiders: Some(&sells),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        });
+        assert_eq!(res.regime, Some(ContrarianRegime::CrowdedValueTrap));
+        assert!(res
+            .reasons
+            .contains(&"discretionary_insider_selling_or_144_supply".to_string()));
+
+        // A stale 30d window (>14d before as_of) suppresses the leg, as in the flag.
+        sells.net_30d_window_end = Some("2026-11-01".into());
+        let res = classify_contrarian_regime(&EmpiricalFlagInputs {
+            valuation: Some(&compressed_val),
+            forensics: Some(&clean),
+            retail_chatter: Some(&elevated_chatter),
+            insiders: Some(&sells),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        });
+        assert_eq!(res.regime, None, "stale selling window must not feed the trap");
+
+        // Single-insider 30d buy cluster must not elevate ContrarianNeglect.
+        let mut buys = compute_insider_stats(&[], true, 0);
+        buys.status = MetricStatus::Ok;
+        buys.discretionary_cluster_buy_30d = Some(DiscretionaryClusterBuy30d {
+            distinct_insiders: 1,
+            c_suite_insiders: 1,
+            officer_insiders: 0,
+            tx_count: 1,
+            total_usd: 50_000.0,
+            role_weighted_usd: 150_000.0,
+            median_stake_increase_pct: None,
+            window_start: Some("2026-11-11".into()),
+            window_end: Some("2026-12-01".into()),
+        });
+        let res = classify_contrarian_regime(&EmpiricalFlagInputs {
+            valuation: Some(&compressed_val),
+            forensics: Some(&clean),
+            retail_chatter: Some(&muted_chatter),
+            insiders: Some(&buys),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        });
+        assert_eq!(res.regime, Some(ContrarianRegime::ContrarianNeglect));
+        assert_eq!(
+            res.conviction_tier,
+            Some(ContrarianConvictionTier::Standard),
+            "single-insider cluster must not reach Elevated (flag floor is >=2)"
+        );
+        buys.discretionary_cluster_buy_30d.as_mut().unwrap().distinct_insiders = 2;
+        let res = classify_contrarian_regime(&EmpiricalFlagInputs {
+            valuation: Some(&compressed_val),
+            forensics: Some(&clean),
+            retail_chatter: Some(&muted_chatter),
+            insiders: Some(&buys),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        });
+        assert_eq!(res.conviction_tier, Some(ContrarianConvictionTier::Elevated));
+    }
+
+    #[test]
     fn forensics_intact_rejects_roic_only_incomplete_beneish_and_trap_disqualifiers() {
         use super::super::{
             BeneishComponents, BeneishProfile, BeneishZone, DilutionBand, DilutionProfile,
@@ -2268,10 +2429,10 @@ mod tests {
         insiders_missing_window_end.status = MetricStatus::Ok;
         insiders_missing_window_end.discretionary_cluster_buy_30d =
             Some(DiscretionaryClusterBuy30d {
-                distinct_insiders: 1,
+                distinct_insiders: 2,
                 c_suite_insiders: 1,
-                officer_insiders: 0,
-                tx_count: 1,
+                officer_insiders: 1,
+                tx_count: 2,
                 total_usd: 50_000.0,
                 role_weighted_usd: 150_000.0,
                 median_stake_increase_pct: None,
