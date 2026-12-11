@@ -401,6 +401,25 @@ fn compute_equity_divergence_context(
     ctx
 }
 
+/// Single triage predicate shared by the watchlist scan and the full dossier.
+fn triage_bucket_for(
+    empirical_flags: &[String],
+    value_trap_gate_active: bool,
+    filing_text_diffs: &[FilingTextDiffSummary],
+) -> TriageBucket {
+    if !empirical_flags.is_empty()
+        || value_trap_gate_active
+        || filing_text_diffs.iter().any(|d| {
+            d.is_material
+                && (d.has_risk_keywords || d.is_high_churn || d.modal_hardening_count > 0)
+        })
+    {
+        TriageBucket::ActionReviewRequired
+    } else {
+        TriageBucket::QuietThesisIntact
+    }
+}
+
 fn compute_dossier_completeness(
     st: &ComputedTickerState,
     narrative: &NarrativeDimension,
@@ -973,7 +992,7 @@ impl CvcService {
             }
         }
         let mut rows = Vec::with_capacity(per_ticker.len());
-        for (t, inputs) in per_ticker {
+        for (t, mut inputs) in per_ticker {
             let linked_market_rows = inputs
                 .links
                 .iter()
@@ -993,7 +1012,8 @@ impl CvcService {
                 }
             }
             degraded_sources.sort_by(|a, b| a.source_name.cmp(&b.source_name));
-            let (st, _, _) = assemble_ticker_state(
+            let diff_rows = std::mem::take(&mut inputs.diff_rows);
+            let (st, q_rows, _) = assemble_ticker_state(
                 &t,
                 inputs,
                 &shared,
@@ -1011,11 +1031,23 @@ impl CvcService {
             let finra_short_percentile_band = st.short_volume.percentile_band;
             let insider_regime = st.insiders.signal_regime;
             let acute_shock_count_90d = st.forensics.acute_sec_shocks_90d.len();
-            let triage_bucket = if !st.empirical_flags.is_empty() {
-                TriageBucket::ActionReviewRequired
-            } else {
-                TriageBucket::QuietThesisIntact
-            };
+            let filing_text_diffs =
+                build_filing_text_diff_summaries(diff_rows, t.cik.as_deref(), &q_rows);
+            let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
+                issuer_class: st.issuer_class,
+                valuation: &st.valuation,
+                forensics: &st.forensics,
+                expectations: &st.expectations,
+                capital: &st.capital,
+                xbrl_rows: &q_rows[..q_rows.len().min(4)],
+                empirical_flags: &st.empirical_flags,
+                filing_text_diffs: &filing_text_diffs,
+            });
+            let triage_bucket = triage_bucket_for(
+                &st.empirical_flags,
+                forensic_summary.value_trap_gate_active,
+                &filing_text_diffs,
+            );
             rows.push(WatchlistScanRow {
                 symbol: t.symbol,
                 name: t.name,
@@ -1358,16 +1390,11 @@ impl CvcService {
             &st.empirical_flags,
             Some(st.contrarian_regime.clone()),
         );
-        let triage_bucket = if !st.empirical_flags.is_empty()
-            || forensic_summary.value_trap_gate_active
-            || filing_text_diffs.iter().any(|d| {
-                d.is_material
-                    && (d.has_risk_keywords || d.is_high_churn || d.modal_hardening_count > 0)
-            }) {
-            TriageBucket::ActionReviewRequired
-        } else {
-            TriageBucket::QuietThesisIntact
-        };
+        let triage_bucket = triage_bucket_for(
+            &st.empirical_flags,
+            forensic_summary.value_trap_gate_active,
+            &filing_text_diffs,
+        );
         let fundamental_context = FundamentalContext {
             issuer_class: st.issuer_class,
             forensics: st.forensics,
@@ -2286,14 +2313,13 @@ fn load_ticker_inputs_conn(
     };
     let chatter_rows = get_retail_chatter_daily_conn(conn, &ticker.symbol, since_date)?;
     let acute_events = list_sec_acute_events_conn(conn, &ticker.symbol, insider_since_date, 200)?;
-    let (raw_headlines, diff_rows) = if include_dossier_extras {
-        (
-            query_text_evidence_conn(conn, &ticker.symbol, news_sources, None, 48)?,
-            list_filing_text_diffs_conn(conn, &ticker.symbol, 16)?,
-        )
+    let raw_headlines = if include_dossier_extras {
+        query_text_evidence_conn(conn, &ticker.symbol, news_sources, None, 48)?
     } else {
-        (Vec::new(), Vec::new())
+        Vec::new()
     };
+    // Filing diffs are a cheap local read; triage needs them in scan and dossier alike.
+    let diff_rows = list_filing_text_diffs_conn(conn, &ticker.symbol, 16)?;
     Ok(TickerDbInputs {
         daily,
         wiki_audit,
@@ -2951,6 +2977,53 @@ fn sort_rows_by_f64(
 mod tests {
     use super::{evaluate_ticker_freshness, is_crowd_telemetry_degraded};
     use crate::service::{DegradedSource, SourceFailureKind, UpstreamSource};
+
+    #[test]
+    fn triage_predicate_covers_flags_gate_and_material_filing_diffs() {
+        use super::triage_bucket_for;
+        use crate::service::FilingTextDiffSummary;
+        use crate::stats::TriageBucket;
+
+        let diff: FilingTextDiffSummary = serde_json::from_value(serde_json::json!({
+            "form": "10-K",
+            "period_key": "FY2025",
+            "item_code": "risk_factors",
+            "filing_date": "2026-02-01",
+            "accession_no": "0000000000-26-000001",
+            "added_paragraphs": 3,
+            "removed_paragraphs": 1,
+            "extraction_confidence": "full",
+            "is_material": true,
+            "has_risk_keywords": true
+        }))
+        .unwrap();
+        let mut non_material = diff.clone();
+        non_material.is_material = false;
+
+        assert_eq!(
+            triage_bucket_for(&[], false, &[]),
+            TriageBucket::QuietThesisIntact
+        );
+        assert_eq!(
+            triage_bucket_for(&["chronic_dilution".into()], false, &[]),
+            TriageBucket::ActionReviewRequired
+        );
+        assert_eq!(
+            triage_bucket_for(&[], true, &[]),
+            TriageBucket::ActionReviewRequired,
+            "value-trap gate must force review even without flags"
+        );
+        assert_eq!(
+            triage_bucket_for(&[], false, std::slice::from_ref(&diff)),
+            TriageBucket::ActionReviewRequired,
+            "material risk-keyword diff must force review even without flags"
+        );
+        assert_eq!(
+            triage_bucket_for(&[], false, std::slice::from_ref(&non_material)),
+            TriageBucket::QuietThesisIntact,
+            "non-material diffs must not force review"
+        );
+    }
 
     #[test]
     fn equity_divergence_context_buckets_every_empirical_flag() {
