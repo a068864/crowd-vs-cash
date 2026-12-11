@@ -496,7 +496,9 @@ pub fn compute_valuation_stats_for_issuer(
                 .and_then(|v| v.finnhub_industry.as_deref())
                 .is_some_and(|ind| {
                     let l = ind.to_lowercase();
-                    l.contains("bank") || l.contains("insurance") || l.contains("financial")
+                    // Bare "financial" also matches fintech/financial-data services
+                    // (SIC GeneralCorporate); only bank/insurance labels suppress.
+                    l.contains("bank") || l.contains("insurance")
                 }));
     let is_reit = issuer_class == super::IssuerClass::Reit
         || (issuer_class == super::IssuerClass::GeneralCorporate

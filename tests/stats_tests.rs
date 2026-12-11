@@ -3762,6 +3762,41 @@ fn financial_sector_label_excludes_ev_ebitda_and_says_so_in_reason() {
 }
 
 #[test]
+fn fintech_industry_label_does_not_suppress_valuation_multiples() {
+    // A "Financial Technology" label is not a bank/insurer: SIC-classified
+    // GeneralCorporate issuers must keep EV/EBITDA and FCF yield.
+    let val_cache = CompanyValuationRecord {
+        symbol: "FINT".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: Some("Financial Technology".into()),
+        market_cap_usd: Some(5_000_000_000.0),
+        shares_outstanding: Some(100_000_000.0),
+        pe_ttm: Some(10.0),
+        forward_pe: None,
+        pb_annual: Some(1.0),
+        equity_p_fcf_ttm: Some(20.0),
+        ev_to_ebitda_ttm: Some(19.0),
+        operating_margin_ttm_pct: None,
+        week_52_high: None,
+        week_52_low: None,
+        series_json: None,
+        updated_at: 1_796_300_000,
+    };
+    let stats = compute_valuation_stats(None, Some(&val_cache), &[]);
+    assert_eq!(stats.ev_ebitda, Some(19.0));
+    assert_eq!(stats.fcf_yield_pct, Some(5.0));
+    assert!(
+        !stats
+            .suppressed_multiples
+            .iter()
+            .any(|s| s.reason.contains("financial/REIT sector excluded")),
+        "fintech must not be sector-suppressed: {:?}",
+        stats.suppressed_multiples
+    );
+}
+
+#[test]
 fn empirical_flags_doc_parity_is_exact() {
     use std::collections::BTreeSet;
     let flags_src =
