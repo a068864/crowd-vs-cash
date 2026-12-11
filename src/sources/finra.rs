@@ -85,9 +85,9 @@ fn easter_sunday(year: i32) -> Option<NaiveDate> {
     let k = c % 4;
     let l = (32 + 2 * e + 2 * i - h - k) % 7;
     let m = (a + 11 * h + 22 * l) / 451;
-    let month = (h + l - 7 * m + 114) / 31;
-    let day = (h + l - 7 * m + 114) % 31 + 1;
-    NaiveDate::from_ymd_opt(year, month as u32, day as u32)
+    let month = u32::try_from((h + l - 7 * m + 114) / 31).ok()?;
+    let day = u32::try_from((h + l - 7 * m + 114) % 31 + 1).ok()?;
+    NaiveDate::from_ymd_opt(year, month, day)
 }
 
 /// Computes the latest trading date expected after FINRA's conservative 19:00 US/Eastern cutoff.
@@ -133,7 +133,7 @@ pub async fn fetch_finra_short_volume(
         if matches!(day.weekday(), Weekday::Sat | Weekday::Sun) || is_us_market_holiday(day) {
             continue;
         }
-        trading_days.push((offset as usize, day));
+        trading_days.push((usize::try_from(offset).unwrap_or(usize::MAX), day));
     }
 
     let (mut batch, mut net_err_count, mut last_err_msg) = fetch_finra_prefix(

@@ -14,7 +14,7 @@ use crate::error::Result;
 
 use super::{CvcService, SyncStatusReport, normalize_symbol};
 
-pub use circuit::SourceCircuitBreaker;
+pub(crate) use circuit::SourceCircuitBreaker;
 pub(crate) use circuit::SourceClass;
 pub use macro_sync::MACRO_RELEASES_CACHE_KEY;
 

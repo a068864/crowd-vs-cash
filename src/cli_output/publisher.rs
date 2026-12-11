@@ -585,7 +585,8 @@ mod tests {
         let mut quiet_d = base_dossier("SAFE", "Safe Co").await;
         quiet_d.triage_bucket = TriageBucket::QuietThesisIntact;
 
-        let html = render_watchlist_briefing_html(&[action_d.clone(), quiet_d.clone()]);
+        let dossiers = vec![action_d, quiet_d];
+        let html = render_watchlist_briefing_html(&dossiers);
         assert!(!html.contains("<script"));
         assert!(!html.contains("http://"));
         assert!(html.contains("@media print"));
@@ -598,7 +599,7 @@ mod tests {
         assert!(html.contains("https://www.sec.gov/Archives/edgar/data/320193/000032019326000001/0000320193-26-000001-index.htm"));
         assert!(html.contains("apewisdom (upstream_http_error"));
 
-        let md = render_watchlist_briefing_markdown(&[action_d, quiet_d]);
+        let md = render_watchlist_briefing_markdown(&dossiers);
         assert!(md.contains("## Action / Review Required (1)"));
         assert!(md.contains("## Quiet — Thesis Intact (1)"));
         assert!(md.contains("~~effective~~ **+remediated"));

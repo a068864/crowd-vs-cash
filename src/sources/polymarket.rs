@@ -27,6 +27,10 @@ pub const MACRO_MIN_VOLUME_USD: f64 = 10_000.0;
 pub const MACRO_MAX_EXPIRY_DAYS: u32 = 548;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat market-signals DTO preserving existing serialized schema"
+)]
 pub struct MarketSignals {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub implied_probability: Option<f64>,

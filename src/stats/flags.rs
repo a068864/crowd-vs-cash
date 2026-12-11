@@ -241,7 +241,7 @@ pub const COT_SPLIT_MIN_DIV_PP: f64 = 15.0;
 pub const COT_MAX_AGE_DAYS: i64 = 21;
 /// Maximum observation age (calendar days) for crowd attention feeds (`apewisdom`, `wikipedia`)
 /// to count as fresh muted coverage for `ContrarianNeglect` (absorbs weekends and 1–2 day Wiki lag).
-pub const CROWD_TELEMETRY_MAX_AGE_DAYS: i64 = 7;
+pub(super) const CROWD_TELEMETRY_MAX_AGE_DAYS: i64 = 7;
 
 /// Cadence-aware freshness cutoff (calendar days) for FRED / Cboe / Treasury macro series.
 /// Accounts for FRED dating monthly releases to the 1st of the reference month (`SAHMREALTIME`)
@@ -290,7 +290,7 @@ pub fn is_wiki_spiking(wiki: &WikiStats) -> bool {
 }
 
 #[must_use]
-pub fn is_piotroski_weak(v: &super::PiotroskiProfile) -> bool {
+pub(super) fn is_piotroski_weak(v: &super::PiotroskiProfile) -> bool {
     v.score <= 3 && (v.available_components == 9 || v.score + (9 - v.available_components) <= 3)
 }
 
@@ -1104,6 +1104,10 @@ fn fmt_ordinal(value: f64) -> String {
     } else {
         0.0
     };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to 0.0..=100.0 so rounded value always fits in i64"
+    )]
     let rounded = clamped.round() as i64;
     let abs = rounded.abs();
     let suffix = if (11..=13).contains(&(abs % 100)) {
@@ -1128,6 +1132,10 @@ fn fmt_flag_value(value: f64, unit: &str) -> String {
         if !(i64::MIN as f64..9_223_372_036_854_775_808.0).contains(&rounded) {
             return format!("n/a {unit}");
         }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "value is explicitly range-checked within i64 bounds"
+        )]
         let n = rounded as i64;
         let digits = n.unsigned_abs().to_string();
         let mut out = String::new();

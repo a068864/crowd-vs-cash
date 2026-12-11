@@ -8,7 +8,7 @@ use crate::service::{FilingTextDiffSummary, TickerSnapshot};
 use super::MetricUnit;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DiffThresholds {
+pub(super) struct DiffThresholds {
     pub valuation_relative_pct: f64,
     pub insider_net_30d_usd_delta: f64,
     pub z_score_delta: f64,
@@ -143,7 +143,7 @@ pub fn diff_snapshots(previous: &TickerSnapshot, current: &TickerSnapshot) -> Sn
 }
 
 #[must_use]
-pub fn diff_snapshots_with_thresholds(
+pub(super) fn diff_snapshots_with_thresholds(
     previous: &TickerSnapshot,
     current: &TickerSnapshot,
     thresholds: DiffThresholds,
@@ -325,7 +325,7 @@ fn push_relative_move(
         Some(values) => values,
         None => return,
     };
-    if previous == current || previous.abs() <= 1e-9 {
+    if (current - previous) == 0.0 || previous.abs() <= 1e-9 {
         return;
     }
     let delta = current - previous;

@@ -77,7 +77,7 @@ pub struct FinraShortStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(description = "Corporate governance role tier for Form 4 insider conviction weighting.")]
-pub enum InsiderRoleTier {
+pub(super) enum InsiderRoleTier {
     CSuite,
     Officer,
     Director,
@@ -88,7 +88,7 @@ pub enum InsiderRoleTier {
 
 impl InsiderRoleTier {
     #[must_use]
-    pub const fn weight(self) -> f64 {
+    pub(super) const fn weight(self) -> f64 {
         match self {
             Self::CSuite => 3.0,
             Self::Officer => 2.0,
@@ -99,7 +99,7 @@ impl InsiderRoleTier {
 }
 
 #[must_use]
-pub fn classify_insider_role(
+pub(super) fn classify_insider_role(
     is_officer: bool,
     is_corporate_insider: bool,
     is_ten_pct_owner: bool,
@@ -1089,7 +1089,7 @@ fn summarize_exercise_financed_sells(corp_txs: &[&InsiderTxRecord]) -> f64 {
 }
 
 #[must_use]
-pub fn compute_stake_change_pct(t: &InsiderTxRecord) -> Option<f64> {
+pub(super) fn compute_stake_change_pct(t: &InsiderTxRecord) -> Option<f64> {
     let post = t.post_tx_shares.filter(|v| v.is_finite() && *v >= 0.0)?;
     if !t.shares.is_finite() || t.shares <= 0.0 {
         return None;

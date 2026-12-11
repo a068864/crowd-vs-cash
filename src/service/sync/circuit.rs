@@ -27,7 +27,7 @@ struct CircuitEntry {
 }
 
 #[derive(Debug, Default)]
-pub struct SourceCircuitBreaker {
+pub(crate) struct SourceCircuitBreaker {
     state: Mutex<HashMap<String, CircuitEntry>>,
 }
 
@@ -57,13 +57,13 @@ impl SourceCircuitBreaker {
         })
     }
 
-    pub fn record_success(&self, source_name: &str) {
+    pub(crate) fn record_success(&self, source_name: &str) {
         if let Ok(mut guard) = self.state.lock() {
             guard.remove(source_name);
         }
     }
 
-    pub fn record_failure(&self, source_name: &str) -> u32 {
+    pub(crate) fn record_failure(&self, source_name: &str) -> u32 {
         self.record_failure_at(source_name, std::time::Instant::now())
     }
 

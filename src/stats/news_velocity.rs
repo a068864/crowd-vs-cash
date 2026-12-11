@@ -353,7 +353,9 @@ pub fn compute_news_velocity_stats(
     } else {
         earliest_ts
     };
-    let observed_span_days = ((now_ts - effective_earliest_ts).max(0) / 86_400) as usize + 1;
+    let observed_span_days = usize::try_from((now_ts - effective_earliest_ts).max(0) / 86_400)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
     let sample_days = observed_span_days.min(90);
 
     // Non-overlapping 72h blocks aligned to now; the current block is excluded from baseline.
@@ -826,7 +828,12 @@ fn upper_trimmed_mean(values: &[f64], trim_frac: f64) -> f64 {
         return 0.0;
     }
     clean.sort_by(f64::total_cmp);
-    let drop_top = ((clean.len() as f64) * trim_frac).floor() as usize;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "trim fraction is clamped to 0.0..=1.0 so product is bounded in 0..=clean.len()"
+    )]
+    let drop_top = ((clean.len() as f64) * trim_frac.clamp(0.0, 1.0)).floor() as usize;
     let keep = clean.len().saturating_sub(drop_top).max(1);
     clean[..keep].iter().sum::<f64>() / keep as f64
 }
@@ -1042,7 +1049,9 @@ pub fn compute_macro_news_velocity(
     }
 
     let earliest_ts = clusters.first().map_or(now_ts, |c| c.0);
-    let sample_days = (((now_ts - earliest_ts).max(0)) / 86_400 + 1) as usize;
+    let sample_days = usize::try_from((now_ts - earliest_ts).max(0) / 86_400)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
     let recent_cutoff = now_ts - 3 * 86_400;
     let baseline_start = recent_cutoff - 30 * 86_400;
     let baseline_days = (((recent_cutoff - earliest_ts.max(baseline_start)).max(0)) as f64

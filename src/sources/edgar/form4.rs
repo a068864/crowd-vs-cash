@@ -464,6 +464,14 @@ fn classify_footnote_10b5_1(text: &str) -> Footnote10b51 {
 /// owner CIK — owner identity keeps distinct insiders from collapsing.
 type IndirectDedupKey = (String, String, i64, i64, String, Option<String>);
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "intentional saturating round to i64 for Form 4 deduplication keys"
+)]
+fn rounded_key_i64(value: f64) -> i64 {
+    value.round() as i64
+}
+
 #[must_use]
 pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxRecord> {
     if txs.len() <= 1 {
@@ -519,14 +527,14 @@ pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxR
             owner_key.clone(),
             tx.trade_date.clone(),
             tx.tx_code.clone(),
-            tx.shares.round() as i64,
+            rounded_key_i64(tx.shares),
             tx.ownership_type.clone(),
         );
         let price_key = (
             owner_key.clone(),
             tx.trade_date.clone(),
             tx.tx_code.clone(),
-            (tx.price * 10_000.0).round() as i64,
+            rounded_key_i64(tx.price * 10_000.0),
             tx.ownership_type.clone(),
         );
         let base_key = (
@@ -617,8 +625,8 @@ pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxR
             let ikey = (
                 tx.trade_date.clone(),
                 tx.tx_code.clone(),
-                tx.shares.round() as i64,
-                (tx.price * 10_000.0).round() as i64,
+                rounded_key_i64(tx.shares),
+                rounded_key_i64(tx.price * 10_000.0),
                 norm_nature,
                 tx.rpt_owner_cik.clone(),
             );

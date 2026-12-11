@@ -648,10 +648,18 @@ fn fmt_i64(value: i64) -> String {
     out
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "intentional saturating round to i64 for display formatting"
+)]
+fn round_f64_i64(value: f64) -> i64 {
+    value.round() as i64
+}
+
 fn fmt_opt_count_f64(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
-        .map_or_else(|| MISSING.to_string(), |v| fmt_i64(v.round() as i64))
+        .map_or_else(|| MISSING.to_string(), |v| fmt_i64(round_f64_i64(v)))
 }
 
 fn fmt_opt_pct(value: Option<f64>) -> String {
@@ -739,6 +747,11 @@ fn fmt_pctl_bar(value: Option<f64>) -> String {
         return MISSING.to_string();
     };
     let clamped = p.clamp(0.0, 100.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 0.0..=100.0 so bar count is bounded in 0..=10"
+    )]
     let filled = ((clamped / 10.0).round() as usize).min(10);
     let empty = 10 - filled;
     format!(
@@ -753,7 +766,7 @@ fn fmt_pctl(value: f64) -> String {
     if !value.is_finite() {
         return MISSING.to_string();
     }
-    let rounded = value.clamp(0.0, 100.0).round() as i64;
+    let rounded = round_f64_i64(value.clamp(0.0, 100.0));
     let suffix = if (11..=13).contains(&(rounded % 100)) {
         "th"
     } else {
@@ -823,7 +836,7 @@ fn fmt_compact_usd(value: f64) -> String {
     } else if abs >= 1_000.0 {
         (1_000.0, "K")
     } else {
-        let rounded = value.round() as i64;
+        let rounded = round_f64_i64(value);
         return if rounded < 0 {
             format!("-${}", fmt_i64(-rounded))
         } else {
@@ -852,7 +865,7 @@ fn fmt_signed_compact_usd(value: f64) -> String {
 fn fmt_opt_signed_contracts(value: Option<f64>) -> String {
     value.filter(|v| v.is_finite()).map_or_else(
         || MISSING.to_string(),
-        |v| format!("{} contracts", fmt_signed_i64(v.round() as i64)),
+        |v| format!("{} contracts", fmt_signed_i64(round_f64_i64(v))),
     )
 }
 

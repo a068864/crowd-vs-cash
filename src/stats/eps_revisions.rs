@@ -100,7 +100,8 @@ pub fn compute_eps_revision_stats(
     };
 
     let earliest_date = deduped.first().map_or(latest_date, |(d, _)| *d);
-    let span_days = (latest_date - earliest_date).num_days().max(0) as usize;
+    let span_days =
+        usize::try_from((latest_date - earliest_date).num_days().max(0)).unwrap_or(usize::MAX);
 
     let find_prior = |days_ago: i64| -> Option<&EpsEstimateSnapshotRecord> {
         let target = latest_date - Duration::days(days_ago);

@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use std::collections::BTreeMap;
 
 use chrono::{Duration, Months, NaiveDate, TimeZone, Utc};
@@ -2807,7 +2805,7 @@ fn retail_chatter_zero_day_fill_unbiases_percentile_and_clears_stale_spikes() {
     assert!(flags_spike.contains(&"retail_chatter_spike".to_string()));
 
     // Next day (day 31): ApeWisdom synced globally, ORCL dropped out of top-200
-    let mut sync_dates_31 = sync_dates_30.clone();
+    let mut sync_dates_31 = sync_dates_30;
     let day31 = (base_date + chrono::Duration::days(30))
         .format("%Y-%m-%d")
         .to_string();
@@ -4735,7 +4733,7 @@ fn news_velocity_nulls_ratio_on_cold_start_and_truncated_provider_baselines() {
                     "[Bloomberg] Nvidia {} {} in {}",
                     verbs[j],
                     topics[j],
-                    subjects[(j + day_offset as usize) % subjects.len()]
+                    subjects[(j + usize::try_from(day_offset).unwrap()) % subjects.len()]
                 ),
                 url: None,
             });
@@ -6029,7 +6027,10 @@ fn wiki_slug_near_zero_message_states_hypothesis_without_pageview_stats() {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture builder mirrors XBRL row columns"
+)]
 fn audit_xbrl_row(
     period_end: &str,
     fiscal_period: &str,
@@ -6212,7 +6213,7 @@ fn audit_piotroski_debt_leverage_and_beneish_nan_depi_gmi_guards() {
         "Piotroski F_ΔLEVER must track financial debt leverage (250->150), not operating liabilities"
     );
 
-    let mut corrupt = curr.clone();
+    let mut corrupt = curr;
     corrupt.cogs_usd = Some(1_200.0);
     corrupt.da_usd = Some(-300.0);
     corrupt.net_income_usd = Some(f64::NAN);

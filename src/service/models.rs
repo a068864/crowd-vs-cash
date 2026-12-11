@@ -687,7 +687,7 @@ pub struct FundamentalContext {
     pub forensic_summary: ForensicSummary,
 }
 
-pub const TICKER_SNAPSHOT_SCHEMA_VERSION: i64 = 1;
+pub(super) const TICKER_SNAPSHOT_SCHEMA_VERSION: i64 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SnapshotMetrics {

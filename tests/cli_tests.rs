@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
@@ -74,7 +72,10 @@ fn make_writable(path: &Path) {
 fn make_writable(path: &Path) {
     if let Ok(metadata) = fs::metadata(path) {
         let mut permissions = metadata.permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "test cleanup restores write permission on Windows"
+        )]
         permissions.set_readonly(false);
         let _ = fs::set_permissions(path, permissions);
     }

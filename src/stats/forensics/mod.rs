@@ -37,7 +37,7 @@ pub use types::{
 };
 
 #[must_use]
-pub fn compute_forensics(input: ForensicsInput) -> ForensicsStats {
+pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
     let mut fy_rows = input
         .rows
         .iter()

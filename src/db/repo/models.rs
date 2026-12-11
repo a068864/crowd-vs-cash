@@ -395,6 +395,10 @@ pub struct MarketQuoteRecord {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat DB/JSON DTO preserving Form 4 line boolean flags"
+)]
 pub struct InsiderTxRecord {
     pub accession_no: String,
     pub line_idx: i64,
@@ -506,6 +510,10 @@ pub struct RetailChatterRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat DB/JSON DTO preserving Wikipedia spike audit flags"
+)]
 pub struct WikiSpikeAuditRecord {
     pub symbol: String,
     pub slug: String,

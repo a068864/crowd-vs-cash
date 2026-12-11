@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 /// The single missing-value representation for every human-readable slot.
-pub const DASH: &str = "—";
+pub(crate) const DASH: &str = "—";
 
 pub(crate) fn display_venue(venue: &str) -> &str {
     let trimmed = venue.trim();
@@ -22,7 +22,7 @@ pub(crate) fn display_venue(venue: &str) -> &str {
 /// Joins only the present parts with ` · `, dropping absent legs entirely so
 /// output never contains dangling `· —` or `· Not reported` tokens.
 #[must_use]
-pub fn join_present(parts: &[Option<String>]) -> String {
+pub(crate) fn join_present(parts: &[Option<String>]) -> String {
     parts
         .iter()
         .flatten()
@@ -34,7 +34,7 @@ pub fn join_present(parts: &[Option<String>]) -> String {
 
 /// `1 company` / `3 companies` — never a hardcoded plural on a count.
 #[must_use]
-pub fn plural(n: usize, one: &str, many: &str) -> String {
+pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
     } else {
@@ -44,17 +44,21 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// Capitalizes the first letter of a note/reason fragment.
 #[must_use]
-pub fn capitalize_first(text: &str) -> String {
+pub(crate) fn capitalize_first(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        Some(first) => {
+            let mut out: String = first.to_uppercase().collect();
+            out.push_str(chars.as_str());
+            out
+        }
         None => String::new(),
     }
 }
 
 /// Formal filing-type names — raw slugs never reach stdout.
 #[must_use]
-pub fn fmt_filing_type(event: &str) -> String {
+pub(crate) fn fmt_filing_type(event: &str) -> String {
     match event {
         "form4" | "form_4" => "SEC Form 4".to_string(),
         "form8k" | "8k" => "SEC Form 8-K".to_string(),
@@ -68,7 +72,7 @@ pub fn fmt_filing_type(event: &str) -> String {
 /// Human-readable prediction-market reference: venue name plus a shortened
 /// contract id (full ids are 40+ characters of screen noise).
 #[must_use]
-pub fn fmt_market_ref(raw: &str) -> String {
+pub(crate) fn fmt_market_ref(raw: &str) -> String {
     let (venue, id) = match raw.split_once(':') {
         Some((venue, rest)) => (venue, rest),
         None => ("", raw),
@@ -85,7 +89,7 @@ pub fn fmt_market_ref(raw: &str) -> String {
 /// Truncates at a word boundary, never slicing mid-word before the ellipsis:
 /// `truncate_words("Board of Directors", 16)` is `"Board of…"`, not
 /// `"Board of Director…"`.
-pub fn truncate_words(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_words(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -153,7 +157,7 @@ fn is_dangling_connector(tok: &str) -> bool {
 /// Truncates prose excerpts on token/clause boundaries, never clipping mid-number
 /// or splitting a numeric literal (`$4.75`) from its adjacent unit (`billion`, `million`, `%`, `bps`).
 #[must_use]
-pub fn truncate_prose_safe(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_prose_safe(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -216,7 +220,7 @@ pub fn truncate_prose_safe(text: &str, max_chars: usize) -> String {
 }
 
 #[must_use]
-pub fn id_tail(id: &str) -> String {
+pub(crate) fn id_tail(id: &str) -> String {
     let chars: Vec<char> = id.chars().collect();
     let start = chars.len().saturating_sub(6);
     format!("…{}", chars[start..].iter().collect::<String>())
@@ -225,11 +229,11 @@ pub fn id_tail(id: &str) -> String {
 /// Signed number with zero sign-normalization: `fmt_signed_f64(0.004, 2)` is
 /// `"0.00"`, never `"+0.00"` or `"-0.00"`.
 #[must_use]
-pub fn fmt_signed_f64(value: f64, decimals: usize) -> String {
+pub(crate) fn fmt_signed_f64(value: f64, decimals: usize) -> String {
     if !value.is_finite() {
         return "—".to_string();
     }
-    let scale = 10f64.powi(decimals as i32);
+    let scale = 10f64.powi(i32::try_from(decimals).unwrap_or(i32::MAX));
     let rounded = (value * scale).round() / scale;
     if rounded == 0.0 {
         format!("{:.*}", decimals, 0.0)
@@ -241,7 +245,7 @@ pub fn fmt_signed_f64(value: f64, decimals: usize) -> String {
 /// Strips upstream Markdown markers and noisy venue outcome suffixes from
 /// prediction-market titles at render time; `--json` keeps raw titles.
 #[must_use]
-pub fn sanitize_market_title(title: &str) -> String {
+pub(crate) fn sanitize_market_title(title: &str) -> String {
     let mut text = title.replace("**", "").trim().to_string();
     while let Some(open) = text.rfind('(').filter(|_| text.ends_with(')')) {
         let inner = &text[open + 1..text.len() - 1];
@@ -260,7 +264,7 @@ pub fn sanitize_market_title(title: &str) -> String {
 /// Cleans raw CFTC contract market labels for display; raw names stay in
 /// `--json` and the COT `Code` column keeps the raw contract code.
 #[must_use]
-pub fn fmt_cot_market_name(raw: &str) -> String {
+pub(crate) fn fmt_cot_market_name(raw: &str) -> String {
     match raw {
         "E-MINI S&P 500" => "E-Mini S&P 500".to_string(),
         "COPPER- #1" => "Copper".to_string(),
@@ -274,7 +278,7 @@ pub fn fmt_cot_market_name(raw: &str) -> String {
 /// (keys are the raw `venue:external_id` metric keys). Falls back to the
 /// shortened-id form when the title is unknown.
 #[must_use]
-pub fn fmt_market_ref_resolved(raw: &str, titles: &BTreeMap<String, String>) -> String {
+pub(crate) fn fmt_market_ref_resolved(raw: &str, titles: &BTreeMap<String, String>) -> String {
     match titles.get(raw) {
         Some(title) if !title.trim().is_empty() => title.trim().to_string(),
         _ => fmt_market_ref(raw),

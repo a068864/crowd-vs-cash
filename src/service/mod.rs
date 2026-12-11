@@ -31,12 +31,12 @@ pub use sync::MACRO_RELEASES_CACHE_KEY;
 
 use crate::sources::{SourceClients, edgar, wikipedia};
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CvcService {
     pub config: AppConfig,
     pub db: Db,
     pub clients: SourceClients,
-    pub circuit_breaker: Arc<SourceCircuitBreaker>,
+    pub(crate) circuit_breaker: Arc<SourceCircuitBreaker>,
 }
 
 impl CvcService {

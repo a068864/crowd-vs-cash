@@ -196,7 +196,7 @@ pub fn compute_prediction_markets_stats(markets: &[LinkedMarketStats]) -> Predic
 }
 
 #[must_use]
-pub fn effective_liquidity_usd(m: &LinkedMarketStats) -> Option<f64> {
+pub(super) fn effective_liquidity_usd(m: &LinkedMarketStats) -> Option<f64> {
     [m.liquidity_usd, m.open_interest_usd, m.volume_usd]
         .into_iter()
         .flatten()
@@ -205,7 +205,7 @@ pub fn effective_liquidity_usd(m: &LinkedMarketStats) -> Option<f64> {
 }
 
 #[must_use]
-pub fn passes_liquidity_gate(m: &LinkedMarketStats) -> bool {
+pub(super) fn passes_liquidity_gate(m: &LinkedMarketStats) -> bool {
     m.yes_prob_pct
         .is_some_and(|p| p.is_finite() && (0.0..=100.0).contains(&p))
         && effective_liquidity_usd(m)
@@ -428,6 +428,10 @@ fn round_shares_to_100_pct(shares: [f64; 3]) -> [f64; 3] {
         return [0.0, 0.0, 0.0];
     }
     let scaled: [f64; 3] = shares.map(|s| (s.max(0.0) / sum) * 10_000.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "normalized shares are scaled into 0.0..=10_000.0"
+    )]
     let mut bp: [i64; 3] = scaled.map(|v| v.floor() as i64);
     let mut rem = 10_000_i64 - (bp[0] + bp[1] + bp[2]);
     let mut order: Vec<usize> = (0..3).filter(|&i| scaled[i] > 0.0).collect();

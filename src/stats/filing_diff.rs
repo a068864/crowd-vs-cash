@@ -33,7 +33,7 @@ pub struct RedlineToken {
 
 /// Computes merged word-level LCS redline tokens between `removed` and `added` text.
 #[must_use]
-pub fn compute_redline_tokens(removed: &str, added: &str) -> Vec<RedlineToken> {
+pub(super) fn compute_redline_tokens(removed: &str, added: &str) -> Vec<RedlineToken> {
     const MAX_WORDS: usize = 80;
     let a: Vec<&str> = removed.split_whitespace().take(MAX_WORDS).collect();
     let b: Vec<&str> = added.split_whitespace().take(MAX_WORDS).collect();
@@ -227,7 +227,7 @@ pub const PROXY_SECTIONS: &[SectionSpec] = &[
 ];
 
 /// Red-flag vocabulary scanned in newly added paragraphs (case-insensitive).
-pub const RISK_KEYWORDS: &[&str] = &[
+pub(super) const RISK_KEYWORDS: &[&str] = &[
     "going concern",
     "material weakness",
     "restatement",
@@ -276,7 +276,7 @@ const SECTION_LINE_CAP: usize = 4_000;
 /// paragraph; TOC entries produce empty bodies and the search continues past
 /// them. On success returns `(substantive lines, truncated)`.
 #[must_use]
-pub fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<(Vec<String>, bool)> {
+pub(super) fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<(Vec<String>, bool)> {
     let mut start = 0usize;
     while start < lines.len() {
         let rel = lines[start..].iter().position(|l| {
@@ -325,7 +325,7 @@ pub fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<(Vec<Stri
 
 /// Paragraph-level `YoY` diff summary between two filings of the same form.
 #[derive(Debug, Clone, Serialize)]
-pub struct SectionDiff {
+pub(super) struct SectionDiff {
     pub item_code: &'static str,
     pub added_paragraphs: usize,
     pub removed_paragraphs: usize,
@@ -352,7 +352,7 @@ pub struct SectionDiff {
 }
 
 #[must_use]
-pub fn section_priority_weight(item_code: &str) -> f64 {
+pub(super) fn section_priority_weight(item_code: &str) -> f64 {
     match item_code {
         "risk_factors" => 3.0,
         "liquidity" | "debt_covenants" => 2.8,
@@ -378,7 +378,7 @@ fn is_bare_numeric_token(tok: &str) -> bool {
 /// Detects stripped HTML/XBRL financial table rows (e.g. `long-term operating lease liabilities 1,837 625`
 /// or `$ 14,184 $ 14,264 $ 14,309`) while preserving genuine prose containing currency scales (`$7.1 billion`).
 #[must_use]
-pub fn is_numeric_table_row(p: &str) -> bool {
+pub(super) fn is_numeric_table_row(p: &str) -> bool {
     let decoded = decode_html_entities(p);
     let trimmed = decoded.trim();
     if trimmed.is_empty() {
@@ -440,7 +440,7 @@ pub fn is_numeric_table_row(p: &str) -> bool {
 
 /// Detects table-of-contents lines, page headers/footers, and short structural markers.
 #[must_use]
-pub fn is_toc_or_page_artifact(p: &str) -> bool {
+pub(super) fn is_toc_or_page_artifact(p: &str) -> bool {
     let decoded = decode_html_entities(p);
     let trimmed = decoded.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
@@ -480,7 +480,7 @@ pub fn is_toc_or_page_artifact(p: &str) -> bool {
 /// Detects boilerplate cross-reference paragraphs (e.g. `For a discussion of our legal proceedings,
 /// refer to Note 11 - Commitments and Contingencies...`) that carry no new claims, dollar figures, or risk terms.
 #[must_use]
-pub fn is_cross_reference_boilerplate(p: &str) -> bool {
+pub(super) fn is_cross_reference_boilerplate(p: &str) -> bool {
     let decoded = decode_html_entities(p);
     let trimmed = decoded.trim();
     if trimmed.is_empty() || trimmed.len() > 380 {
@@ -553,7 +553,7 @@ pub fn classify_diff_excerpt_noise(p: &str) -> Option<&'static str> {
 /// Collapses whitespace, lowercases, and normalizes footnote numbers (`Note 10` -> `note <n>`)
 /// so routine footnote renumbering produces zero diff churn.
 #[must_use]
-pub fn normalize_paragraph_for_diff(p: &str) -> String {
+pub(super) fn normalize_paragraph_for_diff(p: &str) -> String {
     let decoded = decode_html_entities(p);
     let words: Vec<&str> = decoded.split_whitespace().collect();
     let mut out = String::with_capacity(decoded.len());
@@ -885,7 +885,11 @@ pub fn format_diff_baseline(
 
 /// Diffs one section between the previous and current filing text.
 #[must_use]
-pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -> SectionDiff {
+pub(super) fn diff_section(
+    item_code: &'static str,
+    prev: &[String],
+    curr: &[String],
+) -> SectionDiff {
     let raw_prev_set: BTreeSet<String> = prev.iter().map(|p| normalize_paragraph(p)).collect();
     let raw_curr_set: BTreeSet<String> = curr.iter().map(|p| normalize_paragraph(p)).collect();
     let raw_added_paragraphs = raw_curr_set.difference(&raw_prev_set).count();

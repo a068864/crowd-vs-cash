@@ -15,16 +15,42 @@ path = "src/main.rs"
 
 [lints.rust]
 unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
 
 [lints.clippy]
-# Regression guardrails; pedantic is run explicitly, not by default.
+all = { level = "warn", priority = -1 }
+# Panics & leftovers (stricter than BeautifulRust: deny unwrap/expect in non-test code)
+unwrap_used = "deny"
+expect_used = "deny"
+panic_in_result_fn = "warn"
+missing_assert_message = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
-# Non-test code must not add unwraps/expects; test code is exempted via
-# cfg_attr(test, allow(...)) in lib.rs and crate-level allows in tests/.
-unwrap_used = "deny"
-expect_used = "deny"
+# Suppressions must use #[expect] with a reason
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+# API shape & idioms from BeautifulRust (non-[lib] rules)
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+string_add = "warn"
+wildcard_imports = "warn"
+# Output discipline (keeps stdout pure JSON-RPC for `cvc mcp`)
+print_stdout = "warn"
+print_stderr = "warn"
+# Lossy casts (without banning every `as` cast via `as_conversions`)
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+# Targeted bug/perf catches from pedantic
+large_futures = "warn"
+large_stack_arrays = "warn"
+unchecked_time_subtraction = "warn"
+float_cmp = "warn"
 
 [dependencies]
 # MCP stdio server & CLI dual-mode

@@ -492,6 +492,10 @@ struct McpFilingDiffRow {
 }
 
 #[derive(Debug, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat MCP wire payload preserving existing schema fields"
+)]
 struct McpMacroRegime {
     as_of_utc: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2353,7 +2357,7 @@ fn project_mcp_macro(
                 continue;
             }
             if active_cross_venue.len() < cv_limit {
-                let venue_count = m.venues.len().min(u8::MAX as usize) as u8;
+                let venue_count = u8::try_from(m.venues.len()).unwrap_or(u8::MAX);
                 active_cross_venue.push(McpCrossVenueRow {
                     category: m.category,
                     title: m.title,

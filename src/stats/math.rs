@@ -175,7 +175,7 @@ pub fn round2(v: f64) -> f64 {
 }
 
 #[must_use]
-pub fn round3(v: f64) -> f64 {
+pub(super) fn round3(v: f64) -> f64 {
     let r = (v * 1000.0).round() / 1000.0;
     if r == 0.0 { 0.0 } else { r }
 }

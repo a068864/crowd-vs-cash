@@ -88,6 +88,7 @@ impl Drop for InflightLeader {
     }
 }
 
+#[derive(Debug)]
 pub struct FetchSpec<'a> {
     pub source: &'a str,
     pub cache_key: &'a str,
@@ -135,6 +136,22 @@ pub struct SourceClients {
     pub(crate) finra_limiter: Arc<DirectLimiter>,
     pub(crate) finnhub_limiter: Arc<DirectLimiter>,
     pub(crate) finnhub_sem: Arc<Semaphore>,
+}
+
+impl std::fmt::Debug for SourceClients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceClients")
+            .field("http", &self.http)
+            .field("sec_ua", &self.sec_ua)
+            .field("wiki_ua", &self.wiki_ua)
+            .field(
+                "finnhub_token",
+                &self.finnhub_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("url_rewrites", &self.url_rewrites)
+            .field("max_fetch_retries", &self.max_fetch_retries)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SourceClients {
@@ -879,6 +896,10 @@ pub(crate) fn deserialize_opt_i64<'de, D: Deserializer<'de>>(
             Some(FlexScalar::Uint(v)) => i64::try_from(v).ok(),
             Some(FlexScalar::Float(v)) => {
                 let r = v.round();
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "value is explicitly range-checked within i64 bounds"
+                )]
                 (r.is_finite() && r >= i64::MIN as f64 && r < 9_223_372_036_854_775_808.0)
                     .then_some(r as i64)
             }

@@ -1197,7 +1197,7 @@ mod tests {
             assert!(!super::market_matches_filters(&missing, &options));
         }
 
-        let mut middle = complete.clone();
+        let mut middle = complete;
         middle.yes_prob = Some(0.50);
         middle.signals.implied_probability = Some(0.50);
         assert!(!super::market_matches_filters(

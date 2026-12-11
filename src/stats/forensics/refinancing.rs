@@ -16,9 +16,9 @@ use super::accruals::ttm_fcf_from_quarters;
 use super::helpers::{fy, provenance, quarterly_rows, sum_4q_field, unavailable_fields};
 use super::types::ForensicsInput;
 
-pub const FALLBACK_TREASURY_5Y_PCT: f64 = 4.25;
-pub const FALLBACK_IG_SPREAD_PCT: f64 = 1.75;
-pub const FALLBACK_HY_SPREAD_PCT: f64 = 4.25;
+pub(super) const FALLBACK_TREASURY_5Y_PCT: f64 = 4.25;
+pub(super) const FALLBACK_IG_SPREAD_PCT: f64 = 1.75;
+pub(super) const FALLBACK_HY_SPREAD_PCT: f64 = 4.25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +31,10 @@ pub enum RefinancingRateBasis {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat JSON schema output struct preserving refinancing cliff flags"
+)]
 #[schemars(
     description = "Debt rollover stress test: reprices near-term maturities to benchmark Treasury + corporate OAS and evaluates pro-forma EBIT interest coverage."
 )]

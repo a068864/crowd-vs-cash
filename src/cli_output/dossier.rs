@@ -297,13 +297,13 @@ pub(crate) fn render_dossier_with_freshness(
             (None, None) => String::new(),
         };
         let mut buy_sell = pair;
-        if let Some(total) = r.total_analysts.filter(|n| *n > 0)
+        if let Some(total) = r
+            .total_analysts
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
             && !buy_sell.is_empty()
         {
-            buy_sell.push_str(&format!(
-                " ({})",
-                plural(total as usize, "analyst", "analysts")
-            ));
+            buy_sell.push_str(&format!(" ({})", plural(total, "analyst", "analysts")));
         }
         if let Some(d) = r.buy_pct_delta_1m_pp {
             let mom = format!("buy {} MoM", fmt_opt_pp(Some(d)));

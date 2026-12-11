@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 //! Drift guard: the four distribution manifests must agree on package identity,
 //! and the two MCP server declarations must stay in lockstep.
 

@@ -40,7 +40,7 @@ impl TerminalValue {
 /// Forward DCF present value of `years` of FCF growing at `fcf_cagr` from
 /// `base_fcf_usd`, discounted at `hurdle_rate`, plus the discounted terminal value.
 #[must_use]
-pub fn forward_dcf(
+pub(super) fn forward_dcf(
     base_fcf_usd: f64,
     years: u32,
     hurdle_rate: f64,

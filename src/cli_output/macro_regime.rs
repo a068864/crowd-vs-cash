@@ -129,7 +129,7 @@ pub(crate) fn render_macro_with_options(
             for fc in &diff.fred_changes {
                 let delta_str = match fc.unit.as_str() {
                     "%" | "pp" => format!("{} pp", fmt_signed_f64_commas(fc.delta, 2)),
-                    "persons" if fc.delta.is_finite() => fmt_signed_i64(fc.delta.round() as i64),
+                    "persons" if fc.delta.is_finite() => fmt_signed_i64(round_f64_i64(fc.delta)),
                     "persons" => MISSING.to_string(),
                     "USD bn" => format!("{} bn", fmt_signed_f64_commas(fc.delta, 1)),
                     "USD tn" => format!("{} tn", fmt_signed_f64_commas(fc.delta, 2)),
@@ -870,7 +870,7 @@ pub(super) fn format_fred_latest(series: &FredSeriesSummary) -> String {
         return MISSING.to_string();
     }
     match series.unit.as_str() {
-        "persons" => fmt_i64(series.latest_value.round() as i64),
+        "persons" => fmt_i64(round_f64_i64(series.latest_value)),
         "USD bn" => fmt_f64_commas(series.latest_value, 1),
         "USD tn" => fmt_f64_commas(series.latest_value, 2),
         "bps" => format!("{:.1}", series.latest_value),
@@ -884,7 +884,7 @@ pub(super) fn format_fred_change(series: &FredSeriesSummary) -> String {
     };
     match series.unit.as_str() {
         "%" | "pp" => format!("{} pp", fmt_signed_f64_commas(value, 2)),
-        "persons" => fmt_signed_i64(value.round() as i64),
+        "persons" => fmt_signed_i64(round_f64_i64(value)),
         "USD bn" => fmt_signed_f64_commas(value, 1),
         "USD tn" => fmt_signed_f64_commas(value, 2),
         "bps" => format!("{} bps", fmt_signed_f64_commas(value, 1)),

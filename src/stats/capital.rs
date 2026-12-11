@@ -177,7 +177,7 @@ pub struct CapitalInput<'a> {
 }
 
 #[must_use]
-pub fn compute_capital(input: CapitalInput) -> CapitalStats {
+pub fn compute_capital(input: CapitalInput<'_>) -> CapitalStats {
     let mut fy_rows = input
         .rows
         .iter()
@@ -602,7 +602,7 @@ fn compute_refinancing(
     fy_rows: &[&SecXbrlQuarterRecord],
     fq: &[&SecXbrlQuarterRecord],
     issuer: IssuerClass,
-    input: CapitalInput,
+    input: CapitalInput<'_>,
 ) -> MetricValue<RefinancingStress> {
     if matches!(issuer, IssuerClass::BankOrInsurer | IssuerClass::Reit) {
         return MetricValue::not_applicable(issuer, "debt/EBITDA refinancing stress");

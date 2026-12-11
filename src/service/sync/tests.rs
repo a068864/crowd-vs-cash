@@ -327,12 +327,12 @@ async fn run_source_task_enforces_deadline_and_recovers_after_circuit_cooldown()
     // Short-circuited failure inside cooldown must not extend opened_at
     cb.record_failure_at(
         "apewisdom",
-        t0 + CIRCUIT_COOLDOWN - StdDuration::from_secs(10),
+        t0 + CIRCUIT_COOLDOWN.saturating_sub(StdDuration::from_secs(10)),
     );
     assert!(cb.is_open_at(
         "apewisdom",
         SourceClass::NonCoreCrowd,
-        t0 + CIRCUIT_COOLDOWN - StdDuration::from_secs(1),
+        t0 + CIRCUIT_COOLDOWN.saturating_sub(StdDuration::from_secs(1)),
     ));
     // Once cooldown elapses, half-open probe is permitted and success resets state
     assert!(!cb.is_open_at(

@@ -61,7 +61,7 @@ async fn async_main() -> ExitCode {
         .with_ansi(false)
         .init();
 
-    if let Err(error) = run().await {
+    if let Err(error) = Box::pin(run()).await {
         if matches!(error, CvcError::BrokenPipe) {
             tracing::debug!("stdout pipe closed; exiting cleanly");
             return ExitCode::SUCCESS;
@@ -89,5 +89,5 @@ async fn run() -> crowd_vs_cash::error::Result<()> {
     cli.validate()?;
     let config = AppConfig::load();
     let service = CvcService::new(config).await?;
-    run_cli(cli, service).await
+    Box::pin(run_cli(cli, service)).await
 }
