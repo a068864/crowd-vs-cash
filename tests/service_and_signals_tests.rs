@@ -1715,6 +1715,7 @@ async fn fault_isolation_degrades_non_core_crowd_without_aborting_edgar_persiste
             ("https://seekingalpha.com".into(), base_url.clone()),
             ("https://gamma-api.polymarket.com".into(), base_url.clone()),
             ("https://clob.polymarket.com".into(), base_url.clone()),
+            ("https://data-api.polymarket.com".into(), base_url.clone()),
             ("https://wikimedia.org".into(), base_url.clone()),
             ("https://en.wikipedia.org".into(), base_url.clone()),
             ("https://cdn.finra.org".into(), base_url),
@@ -2669,6 +2670,7 @@ async fn sync_single_ticker_refreshes_linked_market_once_without_tripping_circui
         url_rewrites: vec![
             ("https://gamma-api.polymarket.com".into(), base_url.clone()),
             ("https://clob.polymarket.com".into(), base_url.clone()),
+            ("https://data-api.polymarket.com".into(), base_url.clone()),
             ("https://www.sec.gov".into(), base_url.clone()),
             ("https://data.sec.gov".into(), base_url.clone()),
             ("https://apewisdom.io".into(), base_url.clone()),
@@ -2813,5 +2815,160 @@ async fn finnhub_total_outage_does_not_clear_parent_finnhub_health() {
         parent_degraded, 1,
         "total Finnhub outage must NOT clear prior 'finnhub' degraded health"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn polymarket_fetch_market_quote_uses_data_api_v2_prices_history() {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    let now = Utc::now().timestamp();
+    let history_body = serde_json::json!({
+        "data": [
+            {"timestamp": now - 14 * 86_400, "price": 0.20, "resolution_seconds": 3600},
+            {"timestamp": now - 7 * 86_400, "price": 0.30, "resolution_seconds": 3600},
+            {"timestamp": now - 86_400, "price": 0.35, "resolution_seconds": 3600},
+            {"timestamp": now - 1_800, "price": 0.40, "resolution_seconds": 0}
+        ],
+        "pagination": {
+            "limit": 10000,
+            "offset": 0,
+            "has_more": false,
+            "next_cursor": null
+        }
+    })
+    .to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let captured_history_path = Arc::new(Mutex::new(None::<String>));
+    let captured_srv = Arc::clone(&captured_history_path);
+    let history_body_srv = Arc::new(history_body);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let captured_conn = Arc::clone(&captured_srv);
+            let history_conn = Arc::clone(&history_body_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+
+                let (status, content_type, body): (&str, &str, String) =
+                    if path.starts_with("/markets") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"[{
+                                "id": "999",
+                                "slug": "fed-cut-25",
+                                "question": "Fed cut 25bps?",
+                                "outcomes": ["Yes", "No"],
+                                "outcomePrices": ["0.40", "0.60"],
+                                "clobTokenIds": ["tok-yes-1", "tok-no-1"],
+                                "volumeNum": 50000,
+                                "liquidityNum": 25000
+                            }]"#
+                            .into(),
+                        )
+                    } else if path.starts_with("/spread") {
+                        ("200 OK", "application/json", r#"{"spread":"0.02"}"#.into())
+                    } else if path.starts_with("/midpoint") {
+                        ("200 OK", "application/json", r#"{"mid":"0.40"}"#.into())
+                    } else if path.starts_with("/data-api/v2/prices-history") {
+                        *captured_conn.lock().await = Some(path);
+                        ("200 OK", "application/json", (*history_conn).clone())
+                    } else if path.contains("/prices-history") {
+                        (
+                            "410 Gone",
+                            "application/json",
+                            r#"{"error":"CLOB price history has been retired"}"#.into(),
+                        )
+                    } else {
+                        ("404 Not Found", "text/plain", "not found".into())
+                    };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let cfg = AppConfig {
+        url_rewrites: vec![
+            ("https://gamma-api.polymarket.com".into(), base_url.clone()),
+            ("https://clob.polymarket.com".into(), base_url.clone()),
+            (
+                "https://data-api.polymarket.com".into(),
+                format!("{base_url}/data-api"),
+            ),
+        ],
+        retry_max_attempts: Some(0),
+        ..AppConfig::default()
+    };
+    let db = common::db().await;
+    let clients = crowd_vs_cash::sources::SourceClients::new(&cfg).unwrap();
+
+    let quote =
+        crowd_vs_cash::sources::polymarket::fetch_market_quote(&clients, &db, "fed-cut-25", true)
+            .await
+            .unwrap();
+
+    let recorded_path = captured_history_path
+        .lock()
+        .await
+        .clone()
+        .expect("Data API v2 /v2/prices-history must be requested");
+    assert!(
+        recorded_path.starts_with("/data-api/v2/prices-history?"),
+        "expected /data-api/v2/prices-history path, got {recorded_path}"
+    );
+    assert!(
+        recorded_path.contains("token_id=tok-yes-1"),
+        "expected token_id=tok-yes-1 in {recorded_path}"
+    );
+    assert!(
+        recorded_path.contains("interval=1m"),
+        "expected interval=1m in {recorded_path}"
+    );
+    assert!(
+        recorded_path.contains("bucket_seconds=3600"),
+        "expected bucket_seconds=3600 in {recorded_path}"
+    );
+
+    let d24 = quote.delta_24h.expect("delta_24h populated");
+    let d7 = quote.delta_7d.expect("delta_7d populated");
+    let d14 = quote.delta_14d.expect("delta_14d populated");
+    assert!(
+        (d24 - 0.05).abs() < 1e-9,
+        "expected delta_24h ~= 0.05, got {d24}"
+    );
+    assert!(
+        (d7 - 0.10).abs() < 1e-9,
+        "expected delta_7d ~= 0.10, got {d7}"
+    );
+    assert!(
+        (d14 - 0.20).abs() < 1e-9,
+        "expected delta_14d ~= 0.20, got {d14}"
+    );
+
     server.abort();
 }

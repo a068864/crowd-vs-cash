@@ -11,6 +11,7 @@ use crate::sources::{
 
 const GAMMA_BASE: &str = "https://gamma-api.polymarket.com";
 const CLOB_BASE: &str = "https://clob.polymarket.com";
+const DATA_API_BASE: &str = "https://data-api.polymarket.com";
 const TTL_SEARCH_SECS: i64 = 10 * 60;
 const TTL_QUOTE_SECS: i64 = 15 * 60;
 
@@ -315,14 +316,21 @@ struct ClobSpreadResp {
 }
 
 #[derive(Debug, Deserialize)]
-struct ClobHistoryResp {
-    history: Option<Vec<ClobHistoryPoint>>,
+struct DataApiHistoryResp {
+    data: Option<Vec<DataApiHistoryPoint>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct ClobHistoryPoint {
-    t: i64,
-    p: f64,
+struct DataApiHistoryPoint {
+    timestamp: i64,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    price: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PriceHistoryPoint {
+    timestamp: i64,
+    price: f64,
 }
 
 pub async fn search_markets_with_cache(
@@ -1011,11 +1019,11 @@ pub async fn fetch_market_quote(
         }
     };
 
-    // Fetch 14d CLOB history for delta calculations
+    // Fetch 14d Data API v2 price history for delta calculations
     let (delta_24h, delta_7d, delta_14d) = if token_id.is_empty() {
         (None, None, None)
     } else {
-        fetch_clob_deltas(clients, db, &token_id, prob, force_refresh).await
+        fetch_price_history_deltas(clients, db, &token_id, prob, force_refresh).await
     };
 
     Ok(MarketQuote {
@@ -1145,7 +1153,29 @@ pub fn parse_clob_spread_json(body: &str) -> Option<f64> {
     resp.spread.filter(|s| (0.0..=1.0).contains(s))
 }
 
-async fn fetch_clob_deltas(
+fn parse_price_history_json(body: &str) -> Result<Vec<PriceHistoryPoint>> {
+    let resp: DataApiHistoryResp =
+        parse_source_json("polymarket", "Data API price history JSON", body)?;
+    let Some(rows) = resp.data else {
+        return Err(CvcError::source(
+            "polymarket",
+            "Data API price history is missing its data array",
+        ));
+    };
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            row.price
+                .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+                .map(|price| PriceHistoryPoint {
+                    timestamp: row.timestamp,
+                    price,
+                })
+        })
+        .collect())
+}
+
+async fn fetch_price_history_deltas(
     clients: &SourceClients,
     db: &Db,
     token_id: &str,
@@ -1153,11 +1183,11 @@ async fn fetch_clob_deltas(
     force_refresh: bool,
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
     let url = format!(
-        "{CLOB_BASE}/prices-history?market={}&interval=1m&fidelity=60",
+        "{DATA_API_BASE}/v2/prices-history?token_id={}&interval=1m&bucket_seconds=3600",
         urlencoding::encode(token_id)
     );
-    let cache_key = format!("poly:hist:{token_id}");
-    let (parsed, _) = match clients
+    let cache_key = format!("poly:hist:v2:{token_id}");
+    let (pts, _) = match clients
         .cached_get(
             db,
             &clients.http,
@@ -1169,43 +1199,31 @@ async fn fetch_clob_deltas(
                 TTL_QUOTE_SECS,
                 force_refresh,
             ),
-            |body| {
-                let resp: ClobHistoryResp =
-                    parse_source_json("polymarket", "CLOB history JSON", body)?;
-                if resp.history.is_some() {
-                    Ok(resp)
-                } else {
-                    Err(CvcError::source(
-                        "polymarket",
-                        "CLOB history is missing its history array",
-                    ))
-                }
-            },
+            parse_price_history_json,
         )
         .await
     {
         Ok(res) => res,
         Err(e) => {
-            tracing::warn!(token_id, error = %e, "Polymarket CLOB price history fetch failed");
+            tracing::warn!(token_id, error = %e, "Polymarket price history fetch failed");
             return (None, None, None);
         }
     };
 
-    let pts = parsed.history.unwrap_or_default();
     if pts.is_empty() {
         return (None, None, None);
     }
 
     let now = Utc::now().timestamp();
-    compute_clob_deltas(&pts, current_prob, now)
+    compute_price_history_deltas(&pts, current_prob, now)
 }
 
-fn compute_clob_deltas(
-    pts: &[ClobHistoryPoint],
+fn compute_price_history_deltas(
+    pts: &[PriceHistoryPoint],
     current_prob: f64,
     now: i64,
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
-    // Compare CLOB history points against the latest history point (same midpoint/last basis)
+    // Compare history points against the latest history point (same midpoint/last basis)
     // to avoid half-spread skew from live CLOB ask quotes.
     let current_ref = nearest_prob_before(pts, now, 6 * 3_600).unwrap_or(current_prob);
     let d1 = nearest_prob_before(pts, now - 86_400, 12 * 3_600).map(|old| current_ref - old);
@@ -1223,16 +1241,16 @@ fn extract_gamma_spread(mkt: &GammaMarket) -> Option<f64> {
 }
 
 fn nearest_prob_before(
-    pts: &[ClobHistoryPoint],
+    pts: &[PriceHistoryPoint],
     target_ts: i64,
     tolerance_secs: i64,
 ) -> Option<f64> {
     let max_diff = u64::try_from(tolerance_secs).unwrap_or(0);
     pts.iter()
-        .filter(|pt| pt.p.is_finite())
-        .min_by_key(|pt| pt.t.abs_diff(target_ts))
-        .filter(|pt| pt.t.abs_diff(target_ts) <= max_diff)
-        .map(|pt| pt.p)
+        .filter(|pt| pt.price.is_finite())
+        .min_by_key(|pt| pt.timestamp.abs_diff(target_ts))
+        .filter(|pt| pt.timestamp.abs_diff(target_ts) <= max_diff)
+        .map(|pt| pt.price)
 }
 
 pub fn parse_gamma_search_json(body: &str) -> Result<Vec<PredictionMarketCandidate>> {
@@ -1465,8 +1483,8 @@ pub(crate) fn days_to_close(end_date: Option<&str>) -> Option<u32> {
 #[cfg(test)]
 mod delta_tests {
     use super::{
-        ClobHistoryPoint, compute_clob_deltas, days_to_close, nearest_prob_before,
-        parse_gamma_market_metadata, parse_gamma_market_quote_json,
+        PriceHistoryPoint, compute_price_history_deltas, days_to_close, nearest_prob_before,
+        parse_gamma_market_metadata, parse_gamma_market_quote_json, parse_price_history_json,
     };
 
     #[test]
@@ -1542,14 +1560,14 @@ mod delta_tests {
     #[test]
     fn recent_single_point_cannot_become_its_own_24h_baseline() {
         let now = 1_800_000_000;
-        let recent = [ClobHistoryPoint {
-            t: now - 300,
-            p: 0.5,
+        let recent = [PriceHistoryPoint {
+            timestamp: now - 300,
+            price: 0.5,
         }];
         assert_eq!(nearest_prob_before(&recent, now - 86_400, 12 * 3_600), None);
-        let valid = [ClobHistoryPoint {
-            t: now - 86_400,
-            p: 0.4,
+        let valid = [PriceHistoryPoint {
+            timestamp: now - 86_400,
+            price: 0.4,
         }];
         assert_eq!(
             nearest_prob_before(&valid, now - 86_400, 12 * 3_600),
@@ -1565,17 +1583,17 @@ mod delta_tests {
     fn clob_deltas_use_history_basis_and_zero_book_ignores_zero_spread() {
         let now = 1_800_000_000;
         let pts = [
-            ClobHistoryPoint {
-                t: now - 86_400,
-                p: 0.50,
+            PriceHistoryPoint {
+                timestamp: now - 86_400,
+                price: 0.50,
             },
-            ClobHistoryPoint {
-                t: now - 1_800,
-                p: 0.50,
+            PriceHistoryPoint {
+                timestamp: now - 1_800,
+                price: 0.50,
             },
         ];
         // Even if live CLOB ask is 0.60, flat midpoint history yields 0.0 delta (no half-spread skew).
-        let (d1, _, _) = compute_clob_deltas(&pts, 0.60, now);
+        let (d1, _, _) = compute_price_history_deltas(&pts, 0.60, now);
         assert_eq!(d1, Some(0.0));
 
         let zero_book_with_zero_spread = r#"{
@@ -1645,6 +1663,53 @@ mod delta_tests {
             out[0].signals.price_change_24h.is_none(),
             "105 is not a valid daily probability change: {:?}",
             out[0].signals.price_change_24h
+        );
+    }
+
+    #[test]
+    fn parses_data_api_v2_price_history_and_filters_invalid_prices() {
+        let body = r#"{
+            "data": [
+                {"timestamp": 1794373200, "price": 0.095, "resolution_seconds": 3600},
+                {"timestamp": 1794376800, "price": "0.125", "resolution_seconds": 3600},
+                {"timestamp": 1794380400, "price": null, "resolution_seconds": 3600},
+                {"timestamp": 1794384000, "price": -0.01, "resolution_seconds": 3600},
+                {"timestamp": 1794387600, "price": 1.05, "resolution_seconds": 3600},
+                {"timestamp": 1796965609, "price": 0.0255, "resolution_seconds": 0}
+            ],
+            "pagination": {"limit": 10000, "offset": 0, "has_more": false, "next_cursor": null}
+        }"#;
+        let pts = parse_price_history_json(body).expect("valid Data API v2 payload");
+        assert_eq!(
+            pts,
+            vec![
+                PriceHistoryPoint {
+                    timestamp: 1794373200,
+                    price: 0.095,
+                },
+                PriceHistoryPoint {
+                    timestamp: 1794376800,
+                    price: 0.125,
+                },
+                PriceHistoryPoint {
+                    timestamp: 1796965609,
+                    price: 0.0255,
+                },
+            ],
+            "should retain valid numeric/string unit-range prices and filter null/out-of-range rows"
+        );
+    }
+
+    #[test]
+    fn rejects_missing_data_or_malformed_price_history_json() {
+        let legacy = r#"{"history":[{"t":1794373200,"p":0.5}]}"#;
+        assert!(
+            parse_price_history_json(legacy).is_err(),
+            "legacy CLOB history payload without `data` array must fail"
+        );
+        assert!(
+            parse_price_history_json("not-json").is_err(),
+            "malformed JSON must fail"
         );
     }
 }
