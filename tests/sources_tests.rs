@@ -3470,3 +3470,179 @@ async fn prediction_market_quote_extracts_depth_from_kalshi_and_polymarket() {
     assert_eq!(kq.open_interest_usd, Some(22_000.0));
     assert_eq!(kq.liquidity_usd, Some(12_345.67));
 }
+
+#[tokio::test]
+async fn filing_text_diffs_propagate_sec_403_negative_cache_empty_and_check_prev_accession() {
+    use crowd_vs_cash::config::AppConfig;
+    use crowd_vs_cash::db::Db;
+    use crowd_vs_cash::db::repo::{FilingTextDiffRecord, TickerRecord};
+    use crowd_vs_cash::sources::SourceClients;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let mode = Arc::new(AtomicUsize::new(0)); // 0 = 403, 1 = empty-section HTML, 2 = full 10-K HTML
+    let doc_hits = Arc::new(AtomicUsize::new(0));
+    let mode_srv = Arc::clone(&mode);
+    let hits_srv = Arc::clone(&doc_hits);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let m = mode_srv.load(Ordering::SeqCst);
+            let h = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let (status, body) = if path.contains("/Archives/edgar/data/") {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    match m {
+                        0 => ("403 Forbidden", "Access Denied".to_string()),
+                        1 => (
+                            "200 OK",
+                            "<html><body><p>Cover page only with no matching section headings.</p></body></html>"
+                                .to_string(),
+                        ),
+                        _ => (
+                            "200 OK",
+                            format!(
+                                "<html><body><p>Item 1A. Risk Factors</p><p>Material risk paragraph for {path} with enough prose length to pass the section extractor cleanly and test diffing.</p><p>Item 1B. Unresolved Staff Comments</p></body></html>"
+                            ),
+                        ),
+                    }
+                } else {
+                    ("404 Not Found", "not found".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let db = Db::open_in_memory().await.unwrap();
+    db.upsert_ticker(&TickerRecord {
+        symbol: "DIFF".into(),
+        name: "Diff Test Corp".into(),
+        cik: Some("0000123456".into()),
+        wiki_slug: None,
+        added_at: 0,
+    })
+    .await
+    .unwrap();
+    let cfg = AppConfig {
+        url_rewrites: vec![("https://www.sec.gov".to_string(), base.clone())],
+        retry_max_attempts: Some(0),
+        ..AppConfig::default()
+    };
+    let clients = SourceClients::new(&cfg).unwrap();
+
+    let submissions = serde_json::json!({
+        "filings": {
+            "recent": {
+                "accessionNumber": ["0000123456-26-000002", "0000123456-25-000001"],
+                "filingDate": ["2026-02-15", "2025-02-15"],
+                "form": ["10-K", "10-K"],
+                "primaryDocument": ["curr10k.htm", "prev10k.htm"],
+                "items": [[], []],
+                "primaryDocDescription": ["10-K", "10-K"]
+            },
+            "files": []
+        }
+    });
+    db.cache_put(
+        "sec:submissions:0000123456",
+        &submissions.to_string(),
+        3_600,
+    )
+    .await
+    .unwrap();
+
+    // 1. HTTP 403 from SEC must return Err (not Ok(vec![])).
+    let err = edgar::fetch_filing_text_diffs(&clients, &db, "DIFF", "0000123456", false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("HTTP 403"),
+        "expected HTTP 403 error, got {err}"
+    );
+
+    // 2. Empty-section 10-K pair caches __EMPTY__ and skips re-fetch on second call.
+    mode.store(1, Ordering::SeqCst);
+    doc_hits.store(0, Ordering::SeqCst);
+    let empty_rows = edgar::fetch_filing_text_diffs(&clients, &db, "DIFF", "0000123456", false)
+        .await
+        .unwrap();
+    assert!(empty_rows.is_empty());
+    assert_eq!(doc_hits.load(Ordering::SeqCst), 2);
+    let empty_rows_cached =
+        edgar::fetch_filing_text_diffs(&clients, &db, "DIFF", "0000123456", false)
+            .await
+            .unwrap();
+    assert!(empty_rows_cached.is_empty());
+    assert_eq!(
+        doc_hits.load(Ordering::SeqCst),
+        2,
+        "empty diff negative cache must skip redundant 10-K downloads"
+    );
+
+    // 3. Existing row with matching accession_no but stale prev_accession must NOT skip re-diff.
+    db.upsert_filing_text_diffs(&[FilingTextDiffRecord {
+        symbol: "DIFF".into(),
+        form: "10-K".into(),
+        period_key: "FY2026".into(),
+        item_code: "risk_factors".into(),
+        accession_no: "0000123456-26-000002".into(),
+        prev_accession: Some("0000123456-24-999999".into()), // mismatch vs 25-000001
+        filing_date: "2026-02-15".into(),
+        added_paragraphs: 1,
+        removed_paragraphs: 0,
+        jaccard_churn: Some(0.1),
+        risk_keywords: None,
+        excerpt: None,
+        extraction_confidence: "full".into(),
+        provenance_json: r#"{"extractor_version":2}"#.into(),
+        modal_hardening_count: 0,
+        priority_score: 0.0,
+        thesis_drift_excerpt: None,
+        updated_at: 0,
+    }])
+    .await
+    .unwrap();
+    // Clear negative cache by switching mode=2 and using force_refresh=false after removing empty key.
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM raw_http_cache WHERE cache_key LIKE 'sec:diff_empty:%'",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    mode.store(2, Ordering::SeqCst);
+    doc_hits.store(0, Ordering::SeqCst);
+    let recomputed = edgar::fetch_filing_text_diffs(&clients, &db, "DIFF", "0000123456", false)
+        .await
+        .unwrap();
+    assert!(!recomputed.is_empty());
+    assert_eq!(doc_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        recomputed[0].prev_accession.as_deref(),
+        Some("0000123456-25-000001")
+    );
+
+    server.abort();
+}

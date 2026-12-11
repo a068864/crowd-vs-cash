@@ -2,6 +2,7 @@ use crate::db::repo::SecXbrlQuarterRecord;
 
 use super::super::issuers::{IssuerClass, MetricValue, PeriodBasis};
 use super::accruals::{compute_dilution, compute_sbc_fcf};
+use super::balance_sheet::compute_piotroski;
 use super::compute_forensics;
 use super::types::{
     ForensicsInput, ForensicsStats, PiotroskiComponents, PiotroskiProfile, SbcFcfProfile,
@@ -559,4 +560,52 @@ fn fcf_provenance_matches_fy_fallback_when_quarterly_cashflow_is_incomplete() {
     assert_eq!(ttm_fcf_usd(&rows), Some(320.0));
     let prov = fcf_provenance(&rows, Some("0000320193")).expect("fy fallback provenance");
     assert_eq!(prov.accession_no, "0000320193-26-000010");
+}
+
+#[test]
+fn exact_2x_and_halfx_splits_yield_none_in_piotroski_and_unavailable_in_short_tail_dilution() {
+    let mut fy24 = rec("2024-12-31", "FY");
+    fy24.net_income_usd = Some(100.0);
+    fy24.ocf_usd = Some(120.0);
+    fy24.total_assets_usd = Some(1000.0);
+    fy24.current_assets_usd = Some(400.0);
+    fy24.current_liabilities_usd = Some(200.0);
+    fy24.revenue_usd = Some(800.0);
+    fy24.cogs_usd = Some(400.0);
+    fy24.total_debt_usd = Some(100.0);
+    fy24.diluted_shares = Some(100.0);
+
+    let mut fy25 = fy24.clone();
+    fy25.period_end = "2025-12-31".into();
+    fy25.diluted_shares = Some(200.0); // exact 2:1 split
+
+    let pio_2x = compute_piotroski(&[&fy24, &fy25], IssuerClass::GeneralCorporate, None)
+        .as_value()
+        .cloned()
+        .unwrap();
+    assert_eq!(pio_2x.components.no_dilution, None);
+
+    fy25.diluted_shares = Some(50.0); // exact 1:2 reverse split
+    let pio_half = compute_piotroski(&[&fy24, &fy25], IssuerClass::GeneralCorporate, None)
+        .as_value()
+        .cloned()
+        .unwrap();
+    assert_eq!(pio_half.components.no_dilution, None);
+
+    // Recent split leaving only 3 consistent tail points (< 4 required for 3y CAGR)
+    let mut fy22 = rec("2022-12-31", "FY");
+    fy22.diluted_shares = Some(100.0);
+    let mut fy23 = rec("2023-12-31", "FY");
+    fy23.diluted_shares = Some(200.0); // 2:1 split boundary -> tail starts at fy23 (len 3)
+    let mut fy24_d = rec("2024-12-31", "FY");
+    fy24_d.diluted_shares = Some(202.0);
+    let mut fy25_d = rec("2025-12-31", "FY");
+    fy25_d.diluted_shares = Some(204.0);
+    let dil = compute_dilution(&[&fy22, &fy23, &fy24_d, &fy25_d], None);
+    assert_eq!(
+        dil,
+        MetricValue::Unavailable {
+            missing_inputs: vec!["split_consistent_shares".to_string()],
+        }
+    );
 }

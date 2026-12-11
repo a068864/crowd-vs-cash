@@ -972,6 +972,23 @@ fn fp_specificity(fp: &str, form: &str) -> u8 {
     }
 }
 
+fn cross_concept_beats(cand: (usize, &str, &str, &str), cur: (usize, &str, &str, &str)) -> bool {
+    let (cand_priority, cand_filed, cand_form, cand_accn) = cand;
+    let (cur_priority, cur_filed, cur_form, cur_accn) = cur;
+    let cand_amend = is_amendment_form(cand_form);
+    let cur_amend = is_amendment_form(cur_form);
+    if cand_amend && !cur_amend && cand_filed >= cur_filed {
+        return true;
+    }
+    if cur_amend && !cand_amend && cur_filed >= cand_filed {
+        return false;
+    }
+    cand_priority < cur_priority
+        || (cand_priority == cur_priority
+            && filing_rank(cand_filed, cand_form, cand_accn)
+                > filing_rank(cur_filed, cur_form, cur_accn))
+}
+
 fn collect_flow_points(
     facts: &[ConceptMap; 2],
     concepts: &[&str],
@@ -1016,10 +1033,10 @@ fn collect_flow_points(
         let key = (pt.start, pt.end, pt.span);
         match best.get(&key) {
             Some(cur) => {
-                let better = pt.priority < cur.priority
-                    || (pt.priority == cur.priority
-                        && filing_rank(&pt.filed, &pt.form, &pt.accn)
-                            > filing_rank(&cur.filed, &cur.form, &cur.accn));
+                let better = cross_concept_beats(
+                    (pt.priority, &pt.filed, &pt.form, &pt.accn),
+                    (cur.priority, &cur.filed, &cur.form, &cur.accn),
+                );
                 if better {
                     best.insert(key, pt);
                 }
@@ -1105,10 +1122,10 @@ fn collect_instant_points(
     for ((_, end_str), pt) in per_concept {
         match best.get(&end_str) {
             Some(cur) => {
-                let better = pt.priority < cur.priority
-                    || (pt.priority == cur.priority
-                        && filing_rank(&pt.filed, &pt.form, &pt.accn)
-                            > filing_rank(&cur.filed, &cur.form, &cur.accn));
+                let better = cross_concept_beats(
+                    (pt.priority, &pt.filed, &pt.form, &pt.accn),
+                    (cur.priority, &cur.filed, &cur.form, &cur.accn),
+                );
                 if better {
                     best.insert(end_str, pt);
                 }
@@ -1491,5 +1508,50 @@ mod tests {
             ..Default::default()
         });
         assert!(matches!(cliff, crate::stats::MetricValue::Computed { .. }));
+    }
+
+    #[test]
+    fn later_amendment_on_synonym_tag_beats_unamended_primary_concept() {
+        let json = r#"{
+          "cik": 999999,
+          "entityName": "RESTATE SYM",
+          "facts": {
+            "us-gaap": {
+              "Revenues": {
+                "units": {
+                  "USD": [
+                    { "start": "2025-01-01", "end": "2025-12-31", "val": 1000000000.0, "accn": "0000999999-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                  ]
+                }
+              },
+              "RevenueFromContractWithCustomerExcludingAssessedTax": {
+                "units": {
+                  "USD": [
+                    { "start": "2025-01-01", "end": "2025-12-31", "val": 920000000.0, "accn": "0000999999-26-000002", "fp": "FY", "form": "10-K/A", "filed": "2026-04-01" }
+                  ]
+                }
+              },
+              "StockholdersEquity": {
+                "units": {
+                  "USD": [
+                    { "end": "2025-12-31", "val": 500000000.0, "accn": "0000999999-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                  ]
+                }
+              },
+              "EquityAttributableToOwnersOfParent": {
+                "units": {
+                  "USD": [
+                    { "end": "2025-12-31", "val": 470000000.0, "accn": "0000999999-26-000002", "fp": "FY", "form": "10-K/A", "filed": "2026-04-01" }
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let rows = parse_xbrl_company_facts_json(json, "RSYM").unwrap();
+        let fy = rows.iter().find(|r| r.fiscal_period == "FY").unwrap();
+        assert_eq!(fy.revenue_usd, Some(920_000_000.0));
+        assert_eq!(fy.equity_usd, Some(470_000_000.0));
+        assert_eq!(fy.form, "10-K/A");
     }
 }

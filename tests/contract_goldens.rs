@@ -538,7 +538,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_build_ticker_dossier",
         &hash_json(&d1_val),
-        "990873ed5db2f8b00bd4edc604d04cce9dc6048f6569f330bacdd7a35c451b18",
+        "914cf01d4ce40d935125711ebe8c90ff2e27321cc85f8fe8a0b0558a57251be9",
     );
 
     let forensics_ctx = svc.get_fundamental_forensics("ACME").await.unwrap();
@@ -547,7 +547,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_get_fundamental_forensics",
         &hash_json(&f_val),
-        "f5b293034bbd07c1961a5ac4383d66731f3e2f7477844d939e81b1735c69fba2",
+        "219ba721b71d1a85fc6cc333933005059b46c3605afcf731b7a8a089301aa0e7",
     );
 
     let scan = svc.scan_watchlist("flag_count", 25).await.unwrap();

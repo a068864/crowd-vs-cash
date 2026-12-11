@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::db::repo::{MarketQuoteRecord, SecXbrlQuarterRecord};
 
 use super::forensics::{
-    consecutive_fy_pair, fy, opt, provenance, quarterly_rows, unavailable_fields,
+    consecutive_fy_pair, fy, is_unadjusted_split_jump, opt, provenance, quarterly_rows,
+    unavailable_fields,
 };
 use super::issuers::{IssuerClass, MetricValue, PeriodBasis};
 use super::round2;
@@ -324,10 +325,9 @@ fn compute_buyback_efficiency(
 
     // Match buyback spend to the exact share-count delta window, and reject splits.
     let has_split = |shares: &[f64]| -> bool {
-        shares.windows(2).any(|w| {
-            let r = w[1] / w[0];
-            !(0.5..=2.0).contains(&r)
-        })
+        shares
+            .windows(2)
+            .any(|w| is_unadjusted_split_jump(w[1], w[0]))
     };
     let q_attempt = if fq.len() == 4 {
         let b: Option<f64> = fq[1..]
@@ -419,8 +419,7 @@ fn split_free_yoy_share_delta_pct(
         if !(curr.is_finite() && prev.is_finite() && curr > 0.0 && prev > 0.0) {
             return None;
         }
-        let ratio = curr / prev;
-        if !(0.5..=2.0).contains(&ratio) {
+        if is_unadjusted_split_jump(curr, prev) {
             return None;
         }
         Some(round2(((curr - prev) / prev) * 100.0))
@@ -986,5 +985,63 @@ mod tests {
             Some(400.0)
         );
         assert!(with_fy.refinancing.is_computed());
+    }
+
+    #[test]
+    fn exact_2x_and_halfx_splits_do_not_trigger_buyback_mirage_or_efficiency() {
+        let quote = MarketQuoteRecord {
+            symbol: "SPLT".into(),
+            source: "finnhub".into(),
+            price: 50.0,
+            change: None,
+            change_pct: None,
+            high: None,
+            low: None,
+            open: None,
+            prev_close: None,
+            quote_ts: Some(1_700_000_000),
+            updated_at: 1_700_000_000,
+        };
+        let mut fy24 = row("2024-12-31", "FY");
+        set(&mut fy24, 500.0, 100.0);
+        fy24.sbc_usd = Some(10.0);
+        fy24.buybacks_usd = Some(-100.0);
+        fy24.diluted_shares = Some(100.0);
+
+        let mut fy25_2x = fy24.clone();
+        fy25_2x.period_end = "2025-12-31".into();
+        fy25_2x.diluted_shares = Some(200.0); // exact 2:1 split
+
+        let cap_2x = compute_capital(CapitalInput {
+            quote: Some(&quote),
+            rows: &[fy24.clone(), fy25_2x],
+            issuer: IssuerClass::GeneralCorporate,
+            ..Default::default()
+        });
+        assert_eq!(
+            cap_2x.buyback_efficiency,
+            MetricValue::unavailable(&["split_consistent_shares"])
+        );
+        let sy_2x = cap_2x.shareholder_yield.as_value().unwrap();
+        assert_eq!(sy_2x.diluted_shares_yoy_delta_pct, None);
+        assert!(!sy_2x.buyback_mirage);
+
+        let mut fy25_half = fy24.clone();
+        fy25_half.period_end = "2025-12-31".into();
+        fy25_half.diluted_shares = Some(50.0); // exact 1:2 reverse split
+
+        let cap_half = compute_capital(CapitalInput {
+            quote: Some(&quote),
+            rows: &[fy24, fy25_half],
+            issuer: IssuerClass::GeneralCorporate,
+            ..Default::default()
+        });
+        assert_eq!(
+            cap_half.buyback_efficiency,
+            MetricValue::unavailable(&["split_consistent_shares"])
+        );
+        let sy_half = cap_half.shareholder_yield.as_value().unwrap();
+        assert_eq!(sy_half.diluted_shares_yoy_delta_pct, None);
+        assert!(!sy_half.buyback_mirage);
     }
 }

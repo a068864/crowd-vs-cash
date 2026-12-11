@@ -2,7 +2,7 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 
-use super::circuit::{CIRCUIT_COOLDOWN, SourceCircuitBreaker, SourceClass};
+use super::circuit::{CIRCUIT_COOLDOWN, CORE_CIRCUIT_COOLDOWN, SourceCircuitBreaker, SourceClass};
 use super::normalize_unique_symbols;
 use crate::config::AppConfig;
 use crate::db::Db;
@@ -401,6 +401,90 @@ async fn circuit_breaker_opens_for_non_core_crowd_and_preserves_last_good_sync()
         })
         .await;
     assert_eq!(core_recovery.unwrap(), 99);
+}
+
+#[tokio::test]
+async fn core_circuit_breaker_opens_on_repeated_timeouts_or_403_and_recovers() {
+    // 1. Deterministic threshold (3) & cooldown recovery without sleeping 120s
+    let cb = SourceCircuitBreaker::default();
+    let t0 = std::time::Instant::now();
+    for _ in 0..2 {
+        cb.record_failure_for_kind_at("edgar", SourceFailureKind::Timeout, "timed out", t0);
+        assert!(!cb.is_open_at("edgar", SourceClass::Core, t0));
+    }
+    cb.record_failure_for_kind_at("edgar", SourceFailureKind::Timeout, "timed out", t0);
+    assert!(cb.is_open_at("edgar", SourceClass::Core, t0));
+    assert!(cb.is_open_at(
+        "edgar",
+        SourceClass::Core,
+        t0 + CORE_CIRCUIT_COOLDOWN.saturating_sub(StdDuration::from_secs(1)),
+    ));
+    assert!(!cb.is_open_at("edgar", SourceClass::Core, t0 + CORE_CIRCUIT_COOLDOWN));
+    cb.record_success("edgar");
+    assert!(!cb.is_open_at("edgar", SourceClass::Core, t0));
+
+    // 2. Service integration: 3x HTTP 403 on Core trips CircuitOpen, preserves last_good_sync_utc,
+    // and short-circuits the 4th invocation without executing it.
+    let db = Db::open_in_memory().await.unwrap();
+    let cfg = AppConfig {
+        core_timeout_ms: Some(30),
+        ..Default::default()
+    };
+    let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
+    svc.run_source_task("edgar_filing_diff", "AAPL", SourceClass::Core, async {
+        Ok::<usize, CvcError>(1)
+    })
+    .await
+    .unwrap();
+
+    for sym in ["AAPL", "MSFT", "NVDA"] {
+        let _ = svc
+            .run_source_task("edgar_filing_diff", sym, SourceClass::Core, async {
+                Err::<usize, CvcError>(CvcError::source(
+                    "edgar_filing_text",
+                    "HTTP 403: Access Denied",
+                ))
+            })
+            .await;
+    }
+
+    let fourth = svc
+        .run_source_task::<usize, _>("edgar_filing_diff", "GOOG", SourceClass::Core, async {
+            panic!("core circuit should have prevented execution after 3x HTTP 403")
+        })
+        .await;
+    assert!(fourth.is_err());
+
+    let degraded = db
+        .with_conn(|conn| crate::db::repo::list_degraded_sources_conn(conn, Some("GOOG")))
+        .await
+        .unwrap();
+    assert_eq!(degraded.len(), 1);
+    assert_eq!(degraded[0].source_name, "edgar_filing_diff");
+    assert_eq!(degraded[0].failure_kind, SourceFailureKind::CircuitOpen);
+
+    let aapl_degraded = db
+        .with_conn(|conn| crate::db::repo::list_degraded_sources_conn(conn, Some("AAPL")))
+        .await
+        .unwrap();
+    assert_eq!(aapl_degraded.len(), 1);
+    assert!(aapl_degraded[0].last_good_sync_utc.is_some());
+
+    // 3. 3x Timeout on Core also trips CircuitOpen.
+    for sym in ["AAPL", "MSFT", "NVDA"] {
+        let _ = svc
+            .run_source_task("edgar", sym, SourceClass::Core, async {
+                tokio::time::sleep(StdDuration::from_millis(80)).await;
+                Ok::<usize, CvcError>(1)
+            })
+            .await;
+    }
+    let timeout_fourth = svc
+        .run_source_task::<usize, _>("edgar", "GOOG", SourceClass::Core, async {
+            panic!("core circuit should have prevented execution after 3x Timeout")
+        })
+        .await;
+    assert!(timeout_fourth.is_err());
 }
 
 #[test]

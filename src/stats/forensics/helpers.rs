@@ -153,6 +153,108 @@ pub fn fcf_provenance(rows: &[SecXbrlQuarterRecord], cik: Option<&str>) -> Optio
     provenance(rec, &["ocf", "capex"], cik)
 }
 
+fn ttm_sbc_adjusted_fcf_with_source(
+    rows: &[SecXbrlQuarterRecord],
+) -> Option<(f64, &SecXbrlQuarterRecord, bool)> {
+    let fq = quarterly_rows(rows);
+    if fq.len() == 4
+        && let Some(last_q) = fq.last().copied()
+    {
+        let ocf = fq
+            .iter()
+            .map(|r| r.ocf_usd.filter(|v| v.is_finite()))
+            .sum::<Option<f64>>();
+        let capex = fq
+            .iter()
+            .map(|r| r.capex_usd.filter(|v| v.is_finite()).map(f64::abs))
+            .sum::<Option<f64>>();
+        if let Some(headline) = ocf.zip(capex).map(|(o, c)| o - c).filter(|v| v.is_finite()) {
+            let sbc = fq
+                .iter()
+                .map(|r| r.sbc_usd.filter(|v| v.is_finite()))
+                .sum::<Option<f64>>();
+            return Some(match sbc {
+                Some(s) if (headline - s).is_finite() => (headline - s, last_q, true),
+                _ => (headline, last_q, false),
+            });
+        }
+    }
+    let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
+        rows.iter().filter(|r| r.fiscal_period == "FY").collect();
+    fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    let f = fy(&fy_rows, 0)?;
+    let headline =
+        f.ocf_usd.filter(|v| v.is_finite())? - f.capex_usd.filter(|v| v.is_finite())?.abs();
+    if !headline.is_finite() {
+        return None;
+    }
+    match f.sbc_usd.filter(|v| v.is_finite()) {
+        Some(sbc) if (headline - sbc).is_finite() => Some((headline - sbc, f, true)),
+        _ => Some((headline, f, false)),
+    }
+}
+
+/// TTM SBC-adjusted free cash flow (`OCF - |CapEx| - SBC`) when SBC is reported,
+/// falling back to headline FCF (`OCF - |CapEx|`) when SBC is absent.
+pub fn ttm_sbc_adjusted_fcf_usd(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
+    ttm_sbc_adjusted_fcf_with_source(rows).map(|(fcf, _, _)| fcf)
+}
+
+/// Realized SBC-adjusted free-cash-flow CAGR (fraction) over 3..=5 trailing fiscal years.
+/// Uses `OCF - |CapEx| - SBC` when both endpoints report SBC, headline FCF when `latest`
+/// omits SBC, and `None` when endpoint bases differ or either endpoint is non-positive.
+pub fn sbc_adjusted_fcf_cagr_5y(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
+    let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
+        rows.iter().filter(|r| r.fiscal_period == "FY").collect();
+    fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    if fy_rows.len() > 6 {
+        fy_rows.drain(..fy_rows.len() - 6);
+    }
+    let latest_row = fy_rows.last()?;
+    let earliest_row = fy_rows.first()?;
+    let use_sbc = match (
+        latest_row.sbc_usd.filter(|v| v.is_finite()),
+        earliest_row.sbc_usd.filter(|v| v.is_finite()),
+    ) {
+        (Some(_), Some(_)) => true,
+        (Some(_), None) => return None,
+        (None, _) => false,
+    };
+    let adj_fcf = |r: &SecXbrlQuarterRecord| {
+        let base =
+            r.ocf_usd.filter(|v| v.is_finite())? - r.capex_usd.filter(|v| v.is_finite())?.abs();
+        let v = if use_sbc {
+            base - r.sbc_usd.filter(|v| v.is_finite())?
+        } else {
+            base
+        };
+        v.is_finite().then_some(v).filter(|v| *v > 0.0)
+    };
+    let latest = adj_fcf(latest_row)?;
+    let earliest = adj_fcf(earliest_row)?;
+    let years = (NaiveDate::parse_from_str(&latest_row.period_end, "%Y-%m-%d").ok()?
+        - NaiveDate::parse_from_str(&earliest_row.period_end, "%Y-%m-%d").ok()?)
+    .num_days() as f64
+        / 365.25;
+    if years < 3.0 {
+        return None;
+    }
+    Some(round4((latest / earliest).powf(1.0 / years) - 1.0))
+}
+
+/// Audit-trail provenance for the SBC-adjusted FCF base (`ocf`, `capex`, and `sbc` when used).
+pub fn sbc_adjusted_fcf_provenance(
+    rows: &[SecXbrlQuarterRecord],
+    cik: Option<&str>,
+) -> Option<Provenance> {
+    let (_, rec, used_sbc) = ttm_sbc_adjusted_fcf_with_source(rows)?;
+    if used_sbc {
+        provenance(rec, &["ocf", "capex", "sbc"], cik)
+    } else {
+        provenance(rec, &["ocf", "capex"], cik)
+    }
+}
+
 /// Quarterly rows sorted ascending, filtered to the most recent complete 4-quarter
 /// trailing window: adjacent quarter-ends must be 60..=125 days apart, total span
 /// 240..=305 days, and not shadowed by a strictly newer annual FY row.
@@ -271,6 +373,12 @@ pub(crate) fn provenance(
         .collect();
     let parts: Vec<Option<&Provenance>> = built.iter().map(|o| o.as_ref()).collect();
     Provenance::merge(&parts)
+}
+
+/// True when consecutive share counts jump by >= 2x or drop by <= 0.5x,
+/// indicating an unadjusted split or reverse-split boundary.
+pub(crate) fn is_unadjusted_split_jump(curr: f64, prev: f64) -> bool {
+    curr >= prev * 2.0 || curr <= prev / 2.0
 }
 
 pub(crate) fn sum_4q_field(

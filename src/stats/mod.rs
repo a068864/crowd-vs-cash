@@ -62,7 +62,8 @@ pub use forensics::{
     DilutionProfile, ForensicsInput, ForensicsStats, PiotroskiComponents, PiotroskiProfile,
     RefinancingCliffProfile, RefinancingRateBasis, RoicProfile, SbcFcfProfile, SloanProfile,
     WorkingCapitalDivergenceProfile, compute_forensics, compute_refinancing_cliff, fcf_cagr_5y,
-    fcf_provenance, ttm_fcf_usd,
+    fcf_provenance, sbc_adjusted_fcf_cagr_5y, sbc_adjusted_fcf_provenance, ttm_fcf_usd,
+    ttm_sbc_adjusted_fcf_usd,
 };
 pub use fundamentals::{
     AnalystRatingStats, EarningsStats, MarketQuoteStats, RecentFilingsStats, SecFundamentalsStats,

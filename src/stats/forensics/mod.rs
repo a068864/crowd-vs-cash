@@ -26,9 +26,13 @@ use balance_sheet::{
 };
 
 pub(crate) use helpers::{
-    consecutive_fy_pair, fy, opt, provenance, quarterly_rows, unavailable_fields,
+    consecutive_fy_pair, fy, is_unadjusted_split_jump, opt, provenance, quarterly_rows,
+    unavailable_fields,
 };
-pub use helpers::{fcf_cagr_5y, fcf_provenance, ttm_fcf_usd};
+pub use helpers::{
+    fcf_cagr_5y, fcf_provenance, sbc_adjusted_fcf_cagr_5y, sbc_adjusted_fcf_provenance,
+    ttm_fcf_usd, ttm_sbc_adjusted_fcf_usd,
+};
 pub use refinancing::{RefinancingCliffProfile, RefinancingRateBasis, compute_refinancing_cliff};
 pub use types::{
     AcuteSecEventSummary, BalanceSheetDeltaProfile, BeneishComponents, BeneishProfile,

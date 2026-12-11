@@ -1302,6 +1302,7 @@ async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_
         crowd_vs_cash::stats::MetricValue::Computed { value, .. } => value,
         other => panic!("expected computed expectations: {other:?}"),
     };
+    assert!(exp.base_implied_fcf_cagr_pct.is_some());
     let base_cell = exp
         .cells
         .iter()
@@ -1557,16 +1558,20 @@ async fn dossier_payload_exposes_completeness_value_trap_gate_ev_components_and_
         Some("sec_xbrl")
     );
 
-    // 3. Expectations exposes percentage-point fields alongside raw fractions.
-    let exp = dossier
-        .fundamental_context
-        .expectations
-        .as_value()
-        .expect("expectations computed");
-    assert!(exp.base_implied_fcf_cagr_pct.is_some());
+    // 3. Expectations uses SBC-adjusted FCF: TRAP has +$60M FCF but -$100M SBC-adjusted FCF,
+    // so Reverse DCF is suppressed as NotApplicable.
+    assert!(matches!(
+        dossier.fundamental_context.expectations,
+        crowd_vs_cash::stats::MetricValue::NotApplicable { .. }
+    ));
 
     // 4. Forensic summary activates value_trap_gate_active, archetype tags, and filing risk keywords.
     let fs = &dossier.fundamental_context.forensic_summary;
+    assert!(
+        fs.suppressed_metrics
+            .iter()
+            .any(|m| m.metric == "expectations")
+    );
     assert!(fs.value_trap_gate_active);
     assert!(fs.archetype_tags.contains(&"saas_high_sbc".to_string()));
     assert!(fs.archetype_tags.contains(&"retailer_leases".to_string()));
@@ -1602,6 +1607,51 @@ async fn dossier_payload_exposes_completeness_value_trap_gate_ev_components_and_
             .forensic_trap_flags
             .contains(&"high_sbc_burn".to_string())
     );
+}
+
+#[tokio::test]
+async fn reverse_dcf_suppresses_saas_high_sbc_when_sbc_adjusted_fcf_is_negative() {
+    let saas_xbrl = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/xbrl/saas_high_sbc/companyfacts.json"),
+    )
+    .unwrap();
+    let rows =
+        crowd_vs_cash::sources::edgar::parse_xbrl_company_facts_json(&saas_xbrl, "SAAS").unwrap();
+    let (svc, db) = common::svc().await;
+    let now_ts = Utc::now().timestamp();
+    db.upsert_ticker(&TickerRecord {
+        symbol: "SAAS".into(),
+        name: "CloudDilute Software Inc".into(),
+        cik: Some("0000234567".into()),
+        wiki_slug: None,
+        added_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "SAAS".into(),
+        source: "finnhub".into(),
+        price: 48.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_sec_xbrl_quarters(&rows).await.unwrap();
+
+    let ctx = svc.get_fundamental_forensics("SAAS").await.unwrap();
+    assert!(matches!(
+        ctx.expectations,
+        crowd_vs_cash::stats::MetricValue::NotApplicable { ref reason }
+            if reason.contains("not positive")
+    ));
 }
 
 #[tokio::test]

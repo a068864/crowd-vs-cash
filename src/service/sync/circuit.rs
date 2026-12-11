@@ -13,6 +13,8 @@ pub(crate) const DEFAULT_CORE_DEADLINE: StdDuration = StdDuration::from_secs(90)
 pub(crate) const DEFAULT_CROWD_DEADLINE: StdDuration = StdDuration::from_secs(25);
 const CIRCUIT_OPEN_THRESHOLD: u32 = 2;
 pub(crate) const CIRCUIT_COOLDOWN: StdDuration = StdDuration::from_secs(300);
+const CORE_CIRCUIT_OPEN_THRESHOLD: u32 = 3;
+pub(crate) const CORE_CIRCUIT_COOLDOWN: StdDuration = StdDuration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceClass {
@@ -24,6 +26,14 @@ pub(crate) enum SourceClass {
 struct CircuitEntry {
     failures: u32,
     opened_at: Option<std::time::Instant>,
+    core_failures: u32,
+    core_opened_at: Option<std::time::Instant>,
+}
+
+fn is_core_breaker_failure(kind: SourceFailureKind, detail: &str) -> bool {
+    kind == SourceFailureKind::Timeout
+        || detail.contains("HTTP 403")
+        || detail.to_ascii_lowercase().contains("403 forbidden")
 }
 
 #[derive(Debug, Default)]
@@ -44,16 +54,20 @@ impl SourceCircuitBreaker {
         class: SourceClass,
         now: std::time::Instant,
     ) -> bool {
-        if class == SourceClass::Core {
-            return false;
-        }
         let Ok(guard) = self.state.lock() else {
             return false;
         };
-        guard.get(source_name).is_some_and(|e| {
-            e.failures >= CIRCUIT_OPEN_THRESHOLD
-                && e.opened_at
-                    .is_some_and(|t| now.saturating_duration_since(t) < CIRCUIT_COOLDOWN)
+        guard.get(source_name).is_some_and(|e| match class {
+            SourceClass::Core => {
+                e.core_failures >= CORE_CIRCUIT_OPEN_THRESHOLD
+                    && e.core_opened_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < CORE_CIRCUIT_COOLDOWN)
+            }
+            SourceClass::NonCoreCrowd => {
+                e.failures >= CIRCUIT_OPEN_THRESHOLD
+                    && e.opened_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < CIRCUIT_COOLDOWN)
+            }
         })
     }
 
@@ -68,6 +82,25 @@ impl SourceCircuitBreaker {
     }
 
     pub(crate) fn record_failure_at(&self, source_name: &str, now: std::time::Instant) -> u32 {
+        self.record_failure_for_kind_at(source_name, SourceFailureKind::Other, "", now)
+    }
+
+    pub(crate) fn record_failure_for_kind(
+        &self,
+        source_name: &str,
+        kind: SourceFailureKind,
+        detail: &str,
+    ) -> u32 {
+        self.record_failure_for_kind_at(source_name, kind, detail, std::time::Instant::now())
+    }
+
+    pub(crate) fn record_failure_for_kind_at(
+        &self,
+        source_name: &str,
+        kind: SourceFailureKind,
+        detail: &str,
+        now: std::time::Instant,
+    ) -> u32 {
         let Ok(mut guard) = self.state.lock() else {
             return 0;
         };
@@ -76,6 +109,8 @@ impl SourceCircuitBreaker {
             .or_insert(CircuitEntry {
                 failures: 0,
                 opened_at: None,
+                core_failures: 0,
+                core_opened_at: None,
             });
         entry.failures = entry.failures.saturating_add(1);
         if entry.failures >= CIRCUIT_OPEN_THRESHOLD
@@ -84,6 +119,16 @@ impl SourceCircuitBreaker {
                 .is_none_or(|t| now.saturating_duration_since(t) >= CIRCUIT_COOLDOWN)
         {
             entry.opened_at = Some(now);
+        }
+        if kind != SourceFailureKind::CircuitOpen && is_core_breaker_failure(kind, detail) {
+            entry.core_failures = entry.core_failures.saturating_add(1);
+            if entry.core_failures >= CORE_CIRCUIT_OPEN_THRESHOLD
+                && entry
+                    .core_opened_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= CORE_CIRCUIT_COOLDOWN)
+            {
+                entry.core_opened_at = Some(now);
+            }
         }
         entry.failures
     }
@@ -189,7 +234,9 @@ impl CvcService {
         kind: SourceFailureKind,
         detail: String,
     ) {
-        let _ = self.circuit_breaker.record_failure(source_name);
+        let _ = self
+            .circuit_breaker
+            .record_failure_for_kind(source_name, kind, &detail);
         let scope_owned = scope.to_string();
         let source_owned = source_name.to_string();
         let now_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();

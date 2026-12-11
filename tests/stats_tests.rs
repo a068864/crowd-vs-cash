@@ -5730,7 +5730,7 @@ fn form4_noise_classification_flags_exercise_financed_selling_and_net30d_exclude
 
 use crowd_vs_cash::stats::{
     CapitalInput, IssuerClass, compute_capital, compute_expectations, compute_forensics,
-    fcf_cagr_5y, ttm_fcf_usd,
+    fcf_cagr_5y, sbc_adjusted_fcf_cagr_5y, ttm_fcf_usd, ttm_sbc_adjusted_fcf_usd,
 };
 
 fn fixture_rows(name: &str) -> Vec<SecXbrlQuarterRecord> {
@@ -5799,15 +5799,28 @@ fn golden_saas_high_sbc_flags_burn_and_dilution() {
     let hist = fcf_cagr_5y(&rows).unwrap();
     assert!((hist - 0.2037).abs() < 0.005, "fcf cagr: {hist}");
 
-    // Reverse DCF: $12B EV against $480M base FCF computes an implied growth.
-    let expectations = compute_expectations(
+    // Reverse DCF: $12B EV against $480M headline FCF computes, while SBC-adjusted FCF (-$220M)
+    // suppresses Reverse DCF as NotApplicable.
+    let expectations_headline = compute_expectations(
         Some(12_000_000_000.0),
         ttm_fcf_usd(&rows),
         fcf_cagr_5y(&rows),
         IssuerClass::GeneralCorporate,
         None,
     );
-    assert!(expectations.is_computed());
+    assert!(expectations_headline.is_computed());
+    assert!((ttm_sbc_adjusted_fcf_usd(&rows).unwrap() - (-220_000_000.0)).abs() < 1.0);
+    let expectations_sbc_adj = compute_expectations(
+        Some(12_000_000_000.0),
+        ttm_sbc_adjusted_fcf_usd(&rows),
+        sbc_adjusted_fcf_cagr_5y(&rows),
+        IssuerClass::GeneralCorporate,
+        None,
+    );
+    assert!(matches!(
+        expectations_sbc_adj,
+        MetricValue::NotApplicable { ref reason } if reason.contains("not positive")
+    ));
 
     // Capital: waterfall computed; buybacks retired fewer shares than issued
     // historically -> net dilution keeps efficiency Unavailable.

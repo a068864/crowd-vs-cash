@@ -532,7 +532,10 @@ impl SourceClients {
                 continue;
             }
 
-            if treat_not_found_as_none && matches!(status.as_u16(), 403 | 404) {
+            if treat_not_found_as_none
+                && (status.as_u16() == 404
+                    || (status.as_u16() == 403 && !matches!(profile, HttpProfile::Sec)))
+            {
                 return Ok(None);
             }
 
@@ -1051,6 +1054,37 @@ mod tests {
             Some("ok-body")
         );
         assert_eq!(handle.join().unwrap(), 4);
+
+        let (sec_url, sec_handle) = serve_responses(vec![
+            ("404 Not Found", "missing"),
+            ("403 Forbidden", "denied"),
+        ]);
+        assert_eq!(
+            clients
+                .fetch_optional_text_with_retry(
+                    HttpProfile::Sec,
+                    None,
+                    "edgar_filing_text",
+                    "sec404",
+                    &sec_url
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        let sec_err = clients
+            .fetch_optional_text_with_retry(
+                HttpProfile::Sec,
+                None,
+                "edgar_filing_text",
+                "sec403",
+                &sec_url,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(sec_err.contains("HTTP 403"), "{sec_err}");
+        assert_eq!(sec_handle.join().unwrap(), 2);
     }
 
     #[tokio::test]

@@ -386,9 +386,11 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
                 forensics_deteriorating = true;
             }
         }
-        if let MetricValue::Computed { value: ref v, .. } = f.beneish {
+        if let MetricValue::Computed { value: ref v, .. } = f.beneish
+            && let Some(m) = v.m_score
+        {
             has_computed_forensics = true;
-            if v.m_score.is_some_and(|m| m > -1.78) {
+            if m > -1.78 {
                 forensics_deteriorating = true;
             }
         }
@@ -400,9 +402,14 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
         }
         if let MetricValue::Computed { value: ref v, .. } = f.sbc_fcf {
             has_computed_forensics = true;
-            if is_high_sbc_burn(v) {
+            if is_high_sbc_burn(v) || (v.fcf_ttm_usd > 0.0 && v.sbc_adjusted_fcf_ttm_usd <= 0.0) {
                 forensics_deteriorating = true;
             }
+        }
+        if let MetricValue::Computed { value: ref v, .. } = f.dilution
+            && v.dilution_band == super::DilutionBand::ChronicDilution
+        {
+            forensics_deteriorating = true;
         }
         if let MetricValue::Computed { value: ref v, .. } = f.working_capital_divergence
             && (v.ar_growth_minus_revenue_pp >= 10.0
@@ -416,15 +423,20 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
         {
             forensics_deteriorating = true;
         }
-        if matches!(f.roic, MetricValue::Computed { .. }) {
-            has_computed_forensics = true;
-        }
     }
-    if let Some(cap) = inputs.capital
-        && let MetricValue::Computed { value: ref sy, .. } = cap.shareholder_yield
-        && (sy.uncovered_payout || sy.buyback_mirage)
-    {
-        forensics_deteriorating = true;
+    if let Some(cap) = inputs.capital {
+        if let MetricValue::Computed { value: ref sy, .. } = cap.shareholder_yield
+            && (sy.uncovered_payout || sy.buyback_mirage)
+        {
+            forensics_deteriorating = true;
+        }
+        if let MetricValue::Computed {
+            value: ref refi, ..
+        } = cap.refinancing
+            && refi.tier == super::RefinancingTier::Stressed
+        {
+            forensics_deteriorating = true;
+        }
     }
     let forensics_intact = has_computed_forensics && !forensics_deteriorating;
 
@@ -746,7 +758,7 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
             push(EmpiricalFlag::HighSbcBurn);
         }
         if let MetricValue::Computed { value: ref v, .. } = f.dilution
-            && v.diluted_share_cagr_5y_pct.is_some_and(|c| c >= 5.0)
+            && v.dilution_band == super::DilutionBand::ChronicDilution
         {
             push(EmpiricalFlag::ChronicDilution);
         }
@@ -1651,5 +1663,275 @@ mod tests {
         assert!(
             !evaluate_empirical_flags(&stale_inputs).contains(&"contrarian_neglect".to_string())
         );
+    }
+
+    #[test]
+    fn forensics_intact_rejects_roic_only_incomplete_beneish_and_trap_disqualifiers() {
+        use super::super::{
+            BeneishComponents, BeneishProfile, BeneishZone, DilutionBand, DilutionProfile,
+            PeriodBasis, RefinancingStress, RefinancingTier, RoicProfile, SbcFcfProfile,
+        };
+        use crate::stats::capital::{BuybackEfficiency, CapitalStats, NetShareholderYield};
+
+        let compressed_val = ValuationStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-10".into()),
+            sources: vec!["finnhub".into()],
+            confidence_flag: None,
+            market_cap_usd: None,
+            enterprise_value_usd: None,
+            pe_ttm: Some(10.0),
+            pe_ttm_5y_median: Some(20.0),
+            pe_ttm_5y_pctl: Some(12.0),
+            forward_pe: None,
+            pb: None,
+            pb_5y_median: None,
+            pb_5y_pctl: None,
+            ev_ebitda: None,
+            ev_ebitda_5y_median: None,
+            ev_ebitda_5y_pctl: None,
+            fcf_yield_pct: None,
+            operating_margin_ttm_pct: None,
+            net_cash_pct_mcap: None,
+            gross_buyback_yield_pct: None,
+            net_diluted_share_chg_yoy_pct: None,
+            week_52_high_usd: None,
+            week_52_low_usd: None,
+            ev_components: None,
+            fcf_yield_basis: None,
+            suppressed_multiples: Vec::new(),
+            pe_5y_band: None,
+            pb_5y_band: None,
+            ev_ebitda_5y_band: None,
+            fcf_yield_tone: None,
+            buyback_yield_tone: None,
+        };
+        let muted_chatter = RetailChatterStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-10".into()),
+            source: Some("apewisdom".into()),
+            sample_days: 30,
+            rank: None,
+            rank_24h_ago: None,
+            mentions_24h: Some(0),
+            mentions_24h_ago: None,
+            upvotes_24h: None,
+            percentile_90d: Some(15.0),
+            mentions_log_mad_z: None,
+            percentile_band: None,
+            mentions_24h_ratio: None,
+        };
+        let elevated_chatter = RetailChatterStats {
+            rank: Some(5),
+            mentions_24h: Some(50),
+            percentile_90d: Some(92.0),
+            ..muted_chatter.clone()
+        };
+
+        let blank_forensics = |issuer_class: IssuerClass| ForensicsStats {
+            issuer_class,
+            sbc_fcf: MetricValue::unavailable(&["ocf"]),
+            dilution: MetricValue::unavailable(&["diluted_shares"]),
+            sloan_accruals: MetricValue::unavailable(&["net_income"]),
+            piotroski: MetricValue::unavailable(&["net_income"]),
+            beneish: MetricValue::unavailable(&["revenue"]),
+            working_capital_divergence: MetricValue::unavailable(&["accounts_receivable"]),
+            roic: MetricValue::unavailable(&["operating_income"]),
+            refinancing_cliff: MetricValue::unavailable(&["short_term_debt"]),
+            balance_sheet_delta: MetricValue::unavailable(&["total_debt"]),
+            acute_sec_shocks_90d: Vec::new(),
+            acute_sec_events_90d: Vec::new(),
+        };
+
+        // 1. ROIC-only Computed (even negative ROIC) must NOT qualify for ContrarianNeglect.
+        let mut roic_only = blank_forensics(IssuerClass::GeneralCorporate);
+        roic_only.roic = MetricValue::computed(
+            RoicProfile {
+                annual: vec![("2024-12-31".into(), -5.0), ("2025-12-31".into(), -8.0)],
+                roic_5y_median_pct: Some(-6.5),
+                roiic_3y_pct: None,
+                roiic_5y_pct: None,
+                note: String::new(),
+                is_compounding_moat: false,
+            },
+            None,
+        );
+        let roic_inputs = EmpiricalFlagInputs {
+            valuation: Some(&compressed_val),
+            forensics: Some(&roic_only),
+            retail_chatter: Some(&muted_chatter),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        };
+        assert_eq!(classify_contrarian_regime(&roic_inputs).regime, None);
+
+        // 2. Incomplete Beneish (m_score: None) alone must NOT qualify for ContrarianNeglect.
+        let mut incomplete_ben = blank_forensics(IssuerClass::GeneralCorporate);
+        incomplete_ben.beneish = MetricValue::computed(
+            BeneishProfile {
+                components: BeneishComponents {
+                    dsri: Some(1.0),
+                    gmi: Some(1.0),
+                    aqi: Some(1.0),
+                    sgi: Some(1.0),
+                    depi: None,
+                    sgai: None,
+                    lvgi: None,
+                    tata: None,
+                },
+                m_score: None,
+                missing_components: vec!["DEPI".into()],
+                restated_inputs: false,
+                zone: BeneishZone::Incomplete,
+                null_reason: None,
+            },
+            None,
+        );
+        let ben_inputs = EmpiricalFlagInputs {
+            valuation: Some(&compressed_val),
+            forensics: Some(&incomplete_ben),
+            retail_chatter: Some(&muted_chatter),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        };
+        assert_eq!(classify_contrarian_regime(&ben_inputs).regime, None);
+
+        // Base intact forensics (clean Sloan) for testing newly added disqualifiers.
+        let base_rows = vec![
+            fy_row("2024-12-31", 90.0, 120.0, 1000.0, 950.0),
+            fy_row("2025-12-31", 100.0, 130.0, 1000.0, 1000.0),
+        ];
+        let clean_forensics = crate::stats::compute_forensics(ForensicsInput {
+            rows: &base_rows,
+            issuer: IssuerClass::GeneralCorporate,
+            cik: None,
+            ..Default::default()
+        });
+
+        // 3. 3y-only ChronicDilution blocks ContrarianNeglect, emits chronic_dilution, and feeds CrowdedValueTrap.
+        let mut dil_forensics = clean_forensics.clone();
+        dil_forensics.dilution = MetricValue::computed(
+            DilutionProfile {
+                diluted_share_cagr_3y_pct: Some(7.5),
+                diluted_share_cagr_5y_pct: None,
+                net_share_change_5y_pct: None,
+                gross_buybacks_5y_usd: None,
+                net_cost_per_share_retired_usd: None,
+                split_adjusted: true,
+                headline_cagr_pct: Some(7.5),
+                dilution_band: DilutionBand::ChronicDilution,
+                headline_horizon_years: Some(3),
+            },
+            None,
+        );
+        let dil_muted = EmpiricalFlagInputs {
+            valuation: Some(&compressed_val),
+            forensics: Some(&dil_forensics),
+            retail_chatter: Some(&muted_chatter),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        };
+        assert_eq!(classify_contrarian_regime(&dil_muted).regime, None);
+        assert!(evaluate_empirical_flags(&dil_muted).contains(&"chronic_dilution".to_string()));
+        let dil_elevated = EmpiricalFlagInputs {
+            retail_chatter: Some(&elevated_chatter),
+            ..dil_muted
+        };
+        assert_eq!(
+            classify_contrarian_regime(&dil_elevated).regime,
+            Some(ContrarianRegime::CrowdedValueTrap)
+        );
+
+        // 4. SbcTurnsPositiveFcfNegative (even when sbc_pct_ocf < 50% and sbc_pct_rev < 15%)
+        // blocks ContrarianNeglect and feeds CrowdedValueTrap.
+        let mut sbc_flip = clean_forensics.clone();
+        sbc_flip.sbc_fcf = MetricValue::computed(
+            SbcFcfProfile {
+                ocf_ttm_usd: 100.0,
+                capex_ttm_usd: 60.0,
+                sbc_ttm_usd: 45.0,
+                revenue_ttm_usd: 1000.0,
+                fcf_ttm_usd: 40.0,
+                sbc_adjusted_fcf_ttm_usd: -5.0,
+                sbc_pct_ocf: Some(45.0),
+                sbc_pct_revenue: 4.5,
+                confidence_flags: Vec::new(),
+                period_basis: PeriodBasis::LatestFy,
+                fcf_negative: false,
+            },
+            None,
+        );
+        let sbc_muted = EmpiricalFlagInputs {
+            valuation: Some(&compressed_val),
+            forensics: Some(&sbc_flip),
+            retail_chatter: Some(&muted_chatter),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        };
+        assert_eq!(classify_contrarian_regime(&sbc_muted).regime, None);
+        let sbc_elevated = EmpiricalFlagInputs {
+            retail_chatter: Some(&elevated_chatter),
+            ..sbc_muted
+        };
+        assert_eq!(
+            classify_contrarian_regime(&sbc_elevated).regime,
+            Some(ContrarianRegime::CrowdedValueTrap)
+        );
+
+        // 5. RefinancingTier::Stressed blocks ContrarianNeglect and feeds CrowdedValueTrap.
+        let stressed_cap = CapitalStats {
+            issuer_class: IssuerClass::GeneralCorporate,
+            waterfall_ttm: MetricValue::unavailable(&["ocf"]),
+            waterfall_period_basis: None,
+            buyback_efficiency: MetricValue::<BuybackEfficiency>::unavailable(&["buybacks"]),
+            shareholder_yield: MetricValue::<NetShareholderYield>::unavailable(&["ocf"]),
+            refinancing: MetricValue::computed(
+                RefinancingStress {
+                    debt_ebitda: Some(5.5),
+                    interest_coverage: Some(1.2),
+                    hy_oas_pct: Some(6.0),
+                    ig_oas_pct: None,
+                    tier: RefinancingTier::Stressed,
+                },
+                None,
+            ),
+        };
+        let stress_muted = EmpiricalFlagInputs {
+            valuation: Some(&compressed_val),
+            forensics: Some(&clean_forensics),
+            capital: Some(&stressed_cap),
+            retail_chatter: Some(&muted_chatter),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        };
+        assert_eq!(classify_contrarian_regime(&stress_muted).regime, None);
+        let stress_elevated = EmpiricalFlagInputs {
+            retail_chatter: Some(&elevated_chatter),
+            ..stress_muted
+        };
+        assert_eq!(
+            classify_contrarian_regime(&stress_elevated).regime,
+            Some(ContrarianRegime::CrowdedValueTrap)
+        );
+
+        // 6. BankOrInsurer and Reit remain ineligible for ContrarianNeglect.
+        for issuer in [IssuerClass::BankOrInsurer, IssuerClass::Reit] {
+            let f = crate::stats::compute_forensics(ForensicsInput {
+                rows: &base_rows,
+                issuer,
+                cik: None,
+                ..Default::default()
+            });
+            let inputs = EmpiricalFlagInputs {
+                valuation: Some(&compressed_val),
+                forensics: Some(&f),
+                retail_chatter: Some(&muted_chatter),
+                as_of: Some("2026-12-11"),
+                ..Default::default()
+            };
+            assert_eq!(classify_contrarian_regime(&inputs).regime, None);
+        }
     }
 }

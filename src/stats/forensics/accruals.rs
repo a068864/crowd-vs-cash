@@ -4,7 +4,8 @@ use super::super::classifications::{AccrualBand, BeneishZone, DilutionBand};
 use super::super::issuers::{IssuerClass, MetricNullReason, MetricValue, PeriodBasis, Provenance};
 use super::super::{round2, round4};
 use super::helpers::{
-    consecutive_fy_pair, fy, provenance, short_period_label, sum_4q_field, unavailable_fields,
+    consecutive_fy_pair, fy, is_unadjusted_split_jump, provenance, short_period_label,
+    sum_4q_field, unavailable_fields,
 };
 use super::types::{
     BeneishComponents, BeneishProfile, DilutionProfile, SbcFcfProfile, SloanProfile,
@@ -126,7 +127,7 @@ pub(crate) fn compute_dilution(
     let mut split_adjusted = false;
     let mut base = 0usize;
     for i in 1..counts.len() {
-        if counts[i] >= counts[i - 1] * 2.0 || counts[i] <= counts[i - 1] / 2.0 {
+        if is_unadjusted_split_jump(counts[i], counts[i - 1]) {
             base = i;
             split_adjusted = true;
         }
@@ -169,6 +170,9 @@ pub(crate) fn compute_dilution(
     let cagr_3y = cagr(3).map(round2);
     let cagr_5y = cagr(5).map(round2);
     let headline_cagr_pct = cagr_5y.or(cagr_3y);
+    if split_adjusted && headline_cagr_pct.is_none() {
+        return MetricValue::unavailable(&["split_consistent_shares"]);
+    }
     let headline_horizon_years = if cagr_5y.is_some() {
         Some(5)
     } else if cagr_3y.is_some() {

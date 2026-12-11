@@ -563,6 +563,7 @@ pub async fn fetch_filing_text_diffs(
     };
     let mut rows = Vec::new();
     let mut doc_budget = MAX_FILING_TEXT_DOCS_PER_SYNC;
+    let mut last_fetch_err: Option<CvcError> = None;
 
     for (form, specs) in [
         ("10-K", ANNUAL_REPORT_SECTIONS),
@@ -579,29 +580,53 @@ pub async fn fetch_filing_text_diffs(
             && existing_diffs.iter().any(|r| {
                 r.form == form
                     && r.accession_no == filings[0].accession_number
+                    && r.prev_accession.as_deref() == Some(filings[1].accession_number.as_str())
                     && r.provenance_json.contains("\"extractor_version\":2")
             })
         {
             continue;
         }
+        let empty_key = format!(
+            "sec:diff_empty:{form}:{}:{}",
+            filings[0].accession_number, filings[1].accession_number
+        );
+        if !force_refresh && db.cache_get(&empty_key, false).await?.is_some() {
+            continue;
+        }
         if doc_budget < 2 {
             break;
         }
-        let (Some(cur_text), Some(prev_text)) = tokio::join!(
+        let (cur_res, prev_res) = tokio::join!(
             fetch_filing_lines(clients, cik_num, filings[0]),
             fetch_filing_lines(clients, cik_num, filings[1]),
-        ) else {
-            tracing::warn!(symbol, form, "skipping filing text diff; docs unreadable");
-            continue;
+        );
+        let (cur_text, prev_text) = match (cur_res, prev_res) {
+            (Ok(Some(c)), Ok(Some(p))) => (c, p),
+            (Err(e), _) | (_, Err(e)) => {
+                if e.to_string().contains("HTTP 403") {
+                    return Err(e);
+                }
+                tracing::warn!(symbol, form, error = %e, "skipping filing text diff; fetch error");
+                last_fetch_err = Some(e);
+                continue;
+            }
+            (Ok(None), _) | (_, Ok(None)) => {
+                tracing::warn!(symbol, form, "skipping filing text diff; docs unreadable");
+                continue;
+            }
         };
         doc_budget -= 2;
-        rows.extend(compute_filing_text_diffs(
-            symbol,
-            form,
-            specs,
-            &cur_text,
-            Some(&prev_text),
-        ));
+        let form_rows = compute_filing_text_diffs(symbol, form, specs, &cur_text, Some(&prev_text));
+        if form_rows.is_empty() {
+            if let Err(e) = db
+                .cache_put(&empty_key, "__EMPTY__", TTL_SUBMISSIONS_SECS)
+                .await
+            {
+                tracing::warn!(empty_key, error = %e, "failed caching empty filing text diff");
+            }
+        } else {
+            rows.extend(form_rows);
+        }
     }
 
     // 8-K watcher: priority items on the latest 8-K that no older 8-K reported.
@@ -642,6 +667,12 @@ pub async fn fetch_filing_text_diffs(
                 updated_at: now,
             });
         }
+    }
+
+    if rows.is_empty()
+        && let Some(err) = last_fetch_err
+    {
+        return Err(err);
     }
 
     Ok(rows)
@@ -736,14 +767,16 @@ async fn fetch_filing_lines(
     clients: &SourceClients,
     cik_num: u64,
     entry: &FilingIndexEntry,
-) -> Option<FilingText> {
+) -> Result<Option<FilingText>> {
     let acc_nodashes = entry.accession_number.replace('-', "");
-    let doc = sec_path_filename(&entry.primary_document)?;
+    let Some(doc) = sec_path_filename(&entry.primary_document) else {
+        return Ok(None);
+    };
     let url = format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{doc}");
     let retry_key = format!("sec:filing_text:{}", entry.accession_number);
     // Fetch uncached: 10-K/DEF 14A iXBRL documents can be 10-25 MB each and the
     // computed diffs are already persisted in `edgar_filing_text_diffs`.
-    let html = match clients
+    let Some(html) = clients
         .fetch_optional_text_with_retry(
             HttpProfile::Sec,
             Some(&clients.sec_limiter),
@@ -751,21 +784,16 @@ async fn fetch_filing_lines(
             &retry_key,
             &url,
         )
-        .await
-    {
-        Ok(Some(html)) => html,
-        Ok(None) => return None,
-        Err(e) => {
-            tracing::debug!(accession = %entry.accession_number, error = %e, "SEC filing text fetch failed");
-            return None;
-        }
+        .await?
+    else {
+        return Ok(None);
     };
-    Some(FilingText {
+    Ok(Some(FilingText {
         accession_no: entry.accession_number.clone(),
         filing_date: entry.filing_date.clone(),
         report_date: entry.report_date.clone(),
         lines: html_to_prose_lines(&html),
-    })
+    }))
 }
 
 #[cfg(test)]

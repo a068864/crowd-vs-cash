@@ -40,8 +40,9 @@ use crate::stats::{
     compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
     compute_retail_chatter_stats, compute_sec_fundamentals_stats,
     compute_valuation_stats_for_issuer, compute_wiki_stats, detect_financial_co_movement,
-    diff_snapshots, evaluate_empirical_flags, extract_publisher_name, fcf_cagr_5y, fcf_provenance,
-    format_diff_baseline, is_retailer_leases, round1, round2, ttm_fcf_usd, ttm_xbrl_sum,
+    diff_snapshots, evaluate_empirical_flags, extract_publisher_name, format_diff_baseline,
+    is_retailer_leases, round1, round2, sbc_adjusted_fcf_cagr_5y, sbc_adjusted_fcf_provenance,
+    ttm_sbc_adjusted_fcf_usd, ttm_xbrl_sum,
 };
 
 use super::markets::build_cached_link_stats_from_snaps;
@@ -89,14 +90,14 @@ fn compute_fundamental_stats(
         acute_events: extra.acute_events,
         as_of_date: extra.as_of_date,
     });
-    // Match equity valuation (market cap) to levered equity FCF (OCF - |CapEx|)
+    // Match equity valuation (market cap) to SBC-adjusted levered equity FCF (OCF - |CapEx| - SBC)
     // and equity hurdle rates (10%/12%).
     let expectations = compute_expectations(
         market_cap_usd,
-        ttm_fcf_usd(q_rows),
-        fcf_cagr_5y(q_rows),
+        ttm_sbc_adjusted_fcf_usd(q_rows),
+        sbc_adjusted_fcf_cagr_5y(q_rows),
         issuer_class,
-        fcf_provenance(q_rows, cik),
+        sbc_adjusted_fcf_provenance(q_rows, cik),
     );
     let capital = compute_capital(CapitalInput {
         quote: quote_rec,
