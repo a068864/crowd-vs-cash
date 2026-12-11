@@ -790,7 +790,11 @@ impl From<FilingTextDiffRecord> for FilingTextDiffSummary {
             matches!(r.item_code.as_str(), "risk_factors" | "critical_accounting")
                 && r.jaccard_churn.is_some_and(|c| c.is_finite() && c >= 0.35);
 
-        let (is_material, suppressed_reason) = if extractor_version >= 2 {
+        // A truncated-head diff only analyzed the section head: absence of risk
+        // signals there is not evidence of absence, so force material review.
+        let (is_material, suppressed_reason) = if r.extraction_confidence == "truncated_head" {
+            (true, None)
+        } else if extractor_version >= 2 {
             let mat = prov_val
                 .as_ref()
                 .and_then(|v| v.get("is_material"))
@@ -1505,5 +1509,34 @@ mod tests {
             assert_eq!(src.is_retail_attention_telemetry(), expected_retail);
         }
         assert!("unknown_feed".parse::<UpstreamSource>().is_err());
+    }
+
+    #[test]
+    fn truncated_head_diffs_are_forced_material() {
+        let base = FilingTextDiffRecord {
+            form: "10-K".into(),
+            period_key: "FY2025".into(),
+            item_code: "risk_factors".into(),
+            filing_date: "2026-02-01".into(),
+            accession_no: "0000000000-26-000001".into(),
+            // No paragraph deltas or keywords: hygiene would normally suppress this row.
+            extraction_confidence: "truncated_head".into(),
+            provenance_json: r#"{"extractor_version":2,"is_material":false}"#.into(),
+            ..Default::default()
+        };
+        let summary = FilingTextDiffSummary::from(base.clone());
+        assert!(
+            summary.is_material,
+            "truncated-head diff must force material review (fail closed)"
+        );
+        assert!(summary.suppressed_reason.is_none());
+
+        let mut full = base;
+        full.extraction_confidence = "full".into();
+        let summary = FilingTextDiffSummary::from(full);
+        assert!(
+            !summary.is_material,
+            "full-extraction quiet diff stays suppressed"
+        );
     }
 }
