@@ -13,6 +13,31 @@ const TTL_WIKI_SECS: i64 = 24 * 3_600;
 const TTL_OPENSEARCH_SECS: i64 = 7 * 86_400;
 const TTL_WIKI_AUDIT_SECS: i64 = 12 * 3_600;
 
+async fn wiki_get<T, F>(
+    clients: &SourceClients,
+    db: &Db,
+    cache_key: &str,
+    url: &str,
+    ttl_secs: i64,
+    force_refresh: bool,
+    parser: F,
+) -> Result<T>
+where
+    F: Fn(&str) -> Result<T> + Copy,
+{
+    let _permit = clients.wiki_sem.acquire().await.ok();
+    let (val, _) = clients
+        .cached_get_profile(
+            db,
+            HttpProfile::Wiki,
+            Some(&clients.wiki_limiter),
+            FetchSpec::new("wikipedia", cache_key, url, ttl_secs, force_refresh),
+            parser,
+        )
+        .await?;
+    Ok(val)
+}
+
 #[derive(Debug, Deserialize)]
 struct WikiPageviewsResp {
     items: Vec<WikiPageviewItem>,
@@ -256,23 +281,16 @@ pub async fn resolve_corporate_wiki_slug(
         "https://en.wikipedia.org/w/api.php?action=query&redirects=1&prop=description&titles={encoded_titles}&format=json&formatversion=2"
     );
     let probe_key = format!("wiki:corp:{}", trimmed.to_lowercase());
-    let _permit = clients.wiki_sem.acquire().await.ok();
-    let (slug, _) = clients
-        .cached_get_profile(
-            db,
-            HttpProfile::Wiki,
-            Some(&clients.wiki_limiter),
-            FetchSpec::new(
-                "wikipedia",
-                &probe_key,
-                &probe_url,
-                TTL_OPENSEARCH_SECS,
-                false,
-            ),
-            parse_corporate_wiki_slug_json,
-        )
-        .await?;
-    Ok(slug)
+    wiki_get(
+        clients,
+        db,
+        &probe_key,
+        &probe_url,
+        TTL_OPENSEARCH_SECS,
+        false,
+        parse_corporate_wiki_slug_json,
+    )
+    .await
 }
 
 /// Uses `MediaWiki` canonical redirect + description probing (with `OpenSearch` fallback) to infer a
@@ -288,8 +306,12 @@ pub async fn resolve_wiki_slug(
     }
 
     // Step 1: single-call canonical redirect + description probe for corporate variants
-    if let Ok(Some(slug)) = resolve_corporate_wiki_slug(clients, db, trimmed).await {
-        return Ok(Some(slug));
+    match resolve_corporate_wiki_slug(clients, db, trimmed).await {
+        Ok(Some(slug)) => return Ok(Some(slug)),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::debug!(query = trimmed, error = %e, "corporate Wikipedia slug probe failed; falling back to OpenSearch");
+        }
     }
 
     // Step 2: OpenSearch fallback, preferring explicit corporate-titled hits over bare nouns
@@ -299,16 +321,16 @@ pub async fn resolve_wiki_slug(
     );
     let cache_key = format!("wiki:opensearch:{}", trimmed.to_lowercase());
 
-    let _permit = clients.wiki_sem.acquire().await.ok();
-    let (opensearch, _) = clients
-        .cached_get_profile(
-            db,
-            HttpProfile::Wiki,
-            Some(&clients.wiki_limiter),
-            FetchSpec::new("wikipedia", &cache_key, &url, TTL_OPENSEARCH_SECS, false),
-            |body| parse_source_json::<OpenSearchResp>("wikipedia", "opensearch JSON", body),
-        )
-        .await?;
+    let opensearch = wiki_get(
+        clients,
+        db,
+        &cache_key,
+        &url,
+        TTL_OPENSEARCH_SECS,
+        false,
+        |body| parse_source_json::<OpenSearchResp>("wikipedia", "opensearch JSON", body),
+    )
+    .await?;
 
     if !opensearch.urls.is_empty() {
         let slugs: Vec<String> = opensearch
@@ -424,17 +446,16 @@ pub async fn repair_non_company_wiki_slug(
     );
     let cache_key = format!("wiki:repair:{}:{}", cur_low, name.to_lowercase());
 
-    let _permit = clients.wiki_sem.acquire().await.ok();
-    let (repair, _) = clients
-        .cached_get_profile(
-            db,
-            HttpProfile::Wiki,
-            Some(&clients.wiki_limiter),
-            FetchSpec::new("wikipedia", &cache_key, &url, TTL_OPENSEARCH_SECS, false),
-            |body| detect_non_corporate_slug_repair(body, cur),
-        )
-        .await?;
-    Ok(repair)
+    wiki_get(
+        clients,
+        db,
+        &cache_key,
+        &url,
+        TTL_OPENSEARCH_SECS,
+        false,
+        |body| detect_non_corporate_slug_repair(body, cur),
+    )
+    .await
 }
 
 /// Fetches 95 days of daily English Wikipedia user pageviews for `wiki_slug`.
@@ -458,18 +479,16 @@ pub async fn fetch_wiki_pageviews(
     );
     let cache_key = format!("wiki:pv:{canonical_slug}:{start}:{end}");
 
-    let _permit = clients.wiki_sem.acquire().await.ok();
-    let (points, _) = clients
-        .cached_get_profile(
-            db,
-            HttpProfile::Wiki,
-            Some(&clients.wiki_limiter),
-            FetchSpec::new("wikipedia", &cache_key, &url, TTL_WIKI_SECS, force_refresh),
-            parse_wiki_pageviews_json,
-        )
-        .await?;
-
-    Ok(points)
+    wiki_get(
+        clients,
+        db,
+        &cache_key,
+        &url,
+        TTL_WIKI_SECS,
+        force_refresh,
+        parse_wiki_pageviews_json,
+    )
+    .await
 }
 
 /// Conditional single-call `MediaWiki` audit (`prop=categories|revisions`) invoked when Wikipedia
@@ -491,25 +510,17 @@ pub async fn fetch_wiki_spike_audit(
     );
     let cache_key = format!("wiki:audit:{canonical_slug}");
 
-    let _permit = clients.wiki_sem.acquire().await.ok();
     let now_ts = Utc::now().timestamp();
-    let (audit, _) = clients
-        .cached_get_profile(
-            db,
-            HttpProfile::Wiki,
-            Some(&clients.wiki_limiter),
-            FetchSpec::new(
-                "wikipedia",
-                &cache_key,
-                &url,
-                TTL_WIKI_AUDIT_SECS,
-                force_refresh,
-            ),
-            |body| parse_wiki_spike_audit_json(body, symbol, &canonical_slug, now_ts),
-        )
-        .await?;
-
-    Ok(audit)
+    wiki_get(
+        clients,
+        db,
+        &cache_key,
+        &url,
+        TTL_WIKI_AUDIT_SECS,
+        force_refresh,
+        |body| parse_wiki_spike_audit_json(body, symbol, &canonical_slug, now_ts),
+    )
+    .await
 }
 
 /// Pure parser for `MediaWiki` `prop=categories|revisions` (`formatversion=2`) JSON.

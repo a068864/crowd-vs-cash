@@ -184,15 +184,9 @@ pub(super) fn compute_macro_data_completeness(
     let has_core_labor = ["ICSA", "CCSA", "SAHMREALTIME"]
         .iter()
         .any(|id| present_ids.contains(id));
-    let has_core_credit_or_curve = [
-        "BAMLH0A0HYM2",
-        "BAMLC0A0CM",
-        "T10Y2Y",
-        "T10Y3M",
-        "DFII10",
-    ]
-    .iter()
-    .any(|id| present_ids.contains(id));
+    let has_core_credit_or_curve = ["BAMLH0A0HYM2", "BAMLC0A0CM", "T10Y2Y", "T10Y3M", "DFII10"]
+        .iter()
+        .any(|id| present_ids.contains(id));
     let real_economy_data_available = has_core_labor || has_core_credit_or_curve;
 
     let total_errors_and_degraded = failed_sources.len() + uncovered_feed_degradations;

@@ -11,7 +11,7 @@ pub enum CvcError {
     LockPoisoned,
 
     #[error("blocking task failed: {0}")]
-    Join(String),
+    Join(#[from] tokio::task::JoinError),
 
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
@@ -51,6 +51,9 @@ pub enum CvcError {
     #[error("broken pipe")]
     BrokenPipe,
 
+    #[error("local database refused writes during sync")]
+    SyncStorageFailure,
+
     #[error("{0}")]
     NotFound(String),
 }
@@ -59,6 +62,7 @@ impl CvcError {
     pub fn exit_code(&self) -> std::process::ExitCode {
         match self {
             Self::BrokenPipe => std::process::ExitCode::SUCCESS,
+            Self::SyncStorageFailure => std::process::ExitCode::from(2),
             Self::TotalSourceFailure { .. } => std::process::ExitCode::from(3),
             _ => std::process::ExitCode::FAILURE,
         }
@@ -119,17 +123,10 @@ impl CvcError {
                     ),
                 }
             }
-            Self::Db(error)
-                if {
-                    let lower = error.to_string().to_ascii_lowercase();
-                    lower.contains("not a database")
-                        || lower.contains("malformed")
-                        || lower.contains("corrupt")
-                } =>
-            {
+            Self::Db(error) if is_db_corrupt_error(error) => {
                 "The local database file appears to be corrupted.\n\nHow to fix:\n  Rename or move ~/.crowd-vs-cash/data.db (or the path set by CVC_DB_PATH);\n  cvc recreates it on the next run, which discards the damaged data.".to_string()
             }
-            Self::Db(error) if error.to_string().to_lowercase().contains("locked") => {
+            Self::Db(error) if is_db_locked_error(error) => {
                 "The local database is in use.\n\nHow to fix:\n  Close other running cvc commands, then retry.".to_string()
             }
             Self::Db(_) => {
@@ -165,7 +162,7 @@ impl CvcError {
             } => format!(
                 "All upstream data sources failed for cvc {command} and no cached baseline exists ({warning_count} source warning(s)).\n\nHow to fix:\n  Check your internet or proxy connection, then retry.\n  Run cvc status to inspect local data and source configuration."
             ),
-            Self::BrokenPipe => String::new(),
+            Self::BrokenPipe | Self::SyncStorageFailure => String::new(),
             Self::NotFound(message) => format!(
                 "{message}\n\nHow to fix:\n  Run cvc watch list or cvc analyze <SYMBOL> to check tracked entries."
             ),
@@ -177,6 +174,31 @@ impl CvcError {
 #[must_use]
 pub fn render_cli_error(error: &CvcError) -> String {
     error.cli_message()
+}
+
+fn is_db_corrupt_error(error: &rusqlite::Error) -> bool {
+    if let rusqlite::Error::SqliteFailure(ffi, _) = error
+        && matches!(
+            ffi.code,
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+        )
+    {
+        return true;
+    }
+    let lower = error.to_string().to_ascii_lowercase();
+    lower.contains("not a database") || lower.contains("malformed") || lower.contains("corrupt")
+}
+
+fn is_db_locked_error(error: &rusqlite::Error) -> bool {
+    if let rusqlite::Error::SqliteFailure(ffi, _) = error
+        && matches!(
+            ffi.code,
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+        )
+    {
+        return true;
+    }
+    error.to_string().to_ascii_lowercase().contains("locked")
 }
 
 /// Short, actionable wording for non-fatal source warnings in human output.

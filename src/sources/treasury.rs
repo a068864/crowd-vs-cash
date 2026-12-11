@@ -39,14 +39,17 @@ struct FiscalDataResponse<T> {
 struct OperatingCashRow {
     record_date: Option<String>,
     account_type: Option<String>,
-    open_today_bal: Option<String>,
-    close_today_bal: Option<String>,
+    #[serde(default, deserialize_with = "crate::sources::deserialize_opt_f64")]
+    open_today_bal: Option<f64>,
+    #[serde(default, deserialize_with = "crate::sources::deserialize_opt_f64")]
+    close_today_bal: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct DebtToPennyRow {
     record_date: Option<String>,
-    tot_pub_debt_out_amt: Option<String>,
+    #[serde(default, deserialize_with = "crate::sources::deserialize_opt_f64")]
+    tot_pub_debt_out_amt: Option<f64>,
 }
 
 /// Fetches daily Treasury General Account (TGA) closing balances from the key-free
@@ -56,21 +59,10 @@ pub async fn fetch_daily_tga(
     db: &Db,
     force_refresh: bool,
 ) -> Result<Vec<MacroSeriesObservationRecord>> {
-    fetch_daily_tga_with_base(clients, db, TREASURY_FISCAL_BASE, force_refresh).await
-}
-
-#[doc(hidden)]
-pub async fn fetch_daily_tga_with_base(
-    clients: &SourceClients,
-    db: &Db,
-    base_url: &str,
-    force_refresh: bool,
-) -> Result<Vec<MacroSeriesObservationRecord>> {
     let start_date =
         (Utc::now().date_naive() - Duration::days(TREASURY_LOOKBACK_DAYS)).format("%Y-%m-%d");
     let url = format!(
-        "{}/v1/accounting/dts/operating_cash_balance?fields=record_date,account_type,open_today_bal,close_today_bal&filter=record_date:gte:{start_date}&sort=-record_date&page[size]=2500",
-        base_url.trim_end_matches('/'),
+        "{TREASURY_FISCAL_BASE}/v1/accounting/dts/operating_cash_balance?fields=record_date,account_type,open_today_bal,close_today_bal&filter=record_date:gte:{start_date}&sort=-record_date&page[size]=2500",
     );
     let cache_key = "treasury:dts:tga:v1";
     let now_ts = Utc::now().timestamp();
@@ -99,21 +91,10 @@ pub async fn fetch_daily_public_debt(
     db: &Db,
     force_refresh: bool,
 ) -> Result<Vec<MacroSeriesObservationRecord>> {
-    fetch_daily_public_debt_with_base(clients, db, TREASURY_FISCAL_BASE, force_refresh).await
-}
-
-#[doc(hidden)]
-pub async fn fetch_daily_public_debt_with_base(
-    clients: &SourceClients,
-    db: &Db,
-    base_url: &str,
-    force_refresh: bool,
-) -> Result<Vec<MacroSeriesObservationRecord>> {
     let start_date =
         (Utc::now().date_naive() - Duration::days(TREASURY_LOOKBACK_DAYS)).format("%Y-%m-%d");
     let url = format!(
-        "{}/v2/accounting/od/debt_to_penny?fields=record_date,tot_pub_debt_out_amt&filter=record_date:gte:{start_date}&sort=-record_date&page[size]=400",
-        base_url.trim_end_matches('/'),
+        "{TREASURY_FISCAL_BASE}/v2/accounting/od/debt_to_penny?fields=record_date,tot_pub_debt_out_amt&filter=record_date:gte:{start_date}&sort=-record_date&page[size]=400",
     );
     let cache_key = "treasury:od:debt_to_penny:v1";
     let now_ts = Utc::now().timestamp();
@@ -161,20 +142,11 @@ pub fn parse_treasury_tga_json(
         let low = acct.to_ascii_lowercase();
         let is_tga_closing = low.contains("tga") && low.contains("closing")
             || low.contains("treasury general account") && low.contains("closing");
-        let is_tga_legacy = (low.contains("treasury general account")
-            || low.contains("federal reserve account"))
-            && !low.contains("opening");
-
-        if !is_tga_closing && !is_tga_legacy {
+        if !is_tga_closing {
             continue;
         }
 
-        let raw_millions = if is_tga_closing {
-            parse_currency_str(row.close_today_bal.as_deref())
-                .or_else(|| parse_currency_str(row.open_today_bal.as_deref()))
-        } else {
-            parse_currency_str(row.close_today_bal.as_deref())
-        };
+        let raw_millions = row.close_today_bal.or(row.open_today_bal);
         let Some(millions) = raw_millions.filter(|v| v.is_finite() && *v >= 0.0) else {
             continue;
         };
@@ -185,10 +157,7 @@ pub fn parse_treasury_tga_json(
             value: millions / 1_000.0,
             fetched_at,
         };
-        // Prefer explicit TGA Closing Balance row if both appear for the same date.
-        if is_tga_closing || !by_date.contains_key(&date_str) {
-            by_date.insert(date_str, rec);
-        }
+        by_date.insert(date_str, rec);
     }
     Ok(by_date.into_values().collect())
 }
@@ -212,7 +181,8 @@ pub fn parse_treasury_debt_json(
         let Ok(date) = NaiveDate::parse_from_str(date_raw.trim(), "%Y-%m-%d") else {
             continue;
         };
-        let Some(usd) = parse_currency_str(row.tot_pub_debt_out_amt.as_deref())
+        let Some(usd) = row
+            .tot_pub_debt_out_amt
             .filter(|v| v.is_finite() && *v > 0.0)
         else {
             continue;
@@ -229,12 +199,4 @@ pub fn parse_treasury_debt_json(
         );
     }
     Ok(by_date.into_values().collect())
-}
-
-fn parse_currency_str(raw: Option<&str>) -> Option<f64> {
-    let s = raw?.trim();
-    if s.is_empty() || s.eq_ignore_ascii_case("null") {
-        return None;
-    }
-    s.replace(',', "").parse::<f64>().ok()
 }

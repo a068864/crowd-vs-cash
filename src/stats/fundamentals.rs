@@ -410,8 +410,8 @@ pub fn compute_earnings_stats(rows: &[EarningsRecord]) -> EarningsStats {
             hour: r.hour.clone(),
             quarter: r.quarter,
             year: r.year,
-            eps_estimate_usd: r.estimate_eps.map(round4),
-            revenue_estimate_usd: r.revenue_estimate.map(round2),
+            eps_estimate_usd: r.estimate_eps.filter(|v| v.is_finite()).map(round4),
+            revenue_estimate_usd: r.revenue_estimate.filter(|v| v.is_finite()).map(round2),
         });
 
     let mut surprises: Vec<&EarningsRecord> = rows
@@ -575,8 +575,8 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
                 json!(r.period_end),
                 json!(r.fiscal_period),
                 json!(r.form),
-                json!(r.revenue_usd.map(round2)),
-                json!(r.eps_diluted.map(round4)),
+                json!(r.revenue_usd.filter(|v| v.is_finite()).map(round2)),
+                json!(r.eps_diluted.filter(|v| v.is_finite()).map(round4)),
                 json!(r.filed_date),
             ]
         })
@@ -587,8 +587,8 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
             json!(fy.period_end),
             json!(fy.fiscal_period),
             json!(fy.form),
-            json!(fy.revenue_usd.map(round2)),
-            json!(fy.eps_diluted.map(round4)),
+            json!(fy.revenue_usd.filter(|v| v.is_finite()).map(round2)),
+            json!(fy.eps_diluted.filter(|v| v.is_finite()).map(round4)),
             json!(fy.filed_date),
         ]);
     }

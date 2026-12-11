@@ -364,8 +364,15 @@ pub fn section_priority_weight(item_code: &str) -> f64 {
 }
 
 fn is_bare_numeric_token(tok: &str) -> bool {
-    let s = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '.' | '$' | '%' | ';' | ':' | '-' | '—' | '–'));
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+    let s = tok.trim_matches(|c: char| {
+        matches!(
+            c,
+            '(' | ')' | ',' | '.' | '$' | '%' | ';' | ':' | '-' | '—' | '–'
+        )
+    });
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
 }
 
 /// Detects stripped HTML/XBRL financial table rows (e.g. `long-term operating lease liabilities 1,837 625`
@@ -387,10 +394,7 @@ pub fn is_numeric_table_row(p: &str) -> bool {
         .iter()
         .filter(|t| t.chars().any(|c| c.is_ascii_alphabetic()))
         .count();
-    let numeric_tokens = tokens
-        .iter()
-        .filter(|t| is_bare_numeric_token(t))
-        .count();
+    let numeric_tokens = tokens.iter().filter(|t| is_bare_numeric_token(t)).count();
 
     // Pure numeric/currency line (e.g. "$ 14,184 $ 14,264" or "389,488")
     if alpha_words == 0 && numeric_tokens >= 1 {
@@ -453,9 +457,7 @@ pub fn is_toc_or_page_artifact(p: &str) -> bool {
     {
         return true;
     }
-    if trimmed.len() <= 140
-        && (trimmed.contains("proxy statement") && trimmed.contains('|'))
-    {
+    if trimmed.len() <= 140 && (trimmed.contains("proxy statement") && trimmed.contains('|')) {
         return true;
     }
     // TOC entry ending with bare page number (no sentence-ending period)
@@ -465,9 +467,9 @@ pub fn is_toc_or_page_artifact(p: &str) -> bool {
             && tokens.last().is_some_and(|last| {
                 (1..=4).contains(&last.len()) && last.chars().all(|c| c.is_ascii_digit())
             })
-            && tokens[..tokens.len() - 1]
-                .iter()
-                .all(|t| t.chars().any(|c| c.is_ascii_alphabetic()) || matches!(*t, "&" | "-" | "and" | "of"))
+            && tokens[..tokens.len() - 1].iter().all(|t| {
+                t.chars().any(|c| c.is_ascii_alphabetic()) || matches!(*t, "&" | "-" | "and" | "of")
+            })
         {
             return true;
         }
@@ -559,8 +561,7 @@ pub fn normalize_paragraph_for_diff(p: &str) -> String {
     for word in words {
         let low = word.to_lowercase();
         let token = if prev_was_note {
-            let trimmed_num =
-                low.trim_end_matches(['.', ',', ';', ':', ')', ']']);
+            let trimmed_num = low.trim_end_matches(['.', ',', ';', ':', ')', ']']);
             if !trimmed_num.is_empty() && trimmed_num.chars().all(|c| c.is_ascii_digit()) {
                 let suffix = &low[trimmed_num.len()..];
                 format!("<n>{suffix}")
@@ -827,8 +828,9 @@ fn collapse_whitespace_keep_case(p: &str) -> String {
 }
 
 fn normalize_paragraph(p: &str) -> String {
-    let mut out = String::with_capacity(p.len());
-    for word in p.split_whitespace() {
+    let decoded = decode_html_entities(p);
+    let mut out = String::with_capacity(decoded.len());
+    for word in decoded.split_whitespace() {
         if !out.is_empty() {
             out.push(' ');
         }
@@ -1006,7 +1008,10 @@ pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -
             }
             let numeric_changed =
                 matched_prev_norm.is_some_and(|r| has_numeric_threshold_change(r, a_norm.as_str()));
-            let kw_hits = RISK_KEYWORDS.iter().filter(|kw| a_norm.contains(**kw)).count()
+            let kw_hits = RISK_KEYWORDS
+                .iter()
+                .filter(|kw| a_norm.contains(**kw))
+                .count()
                 + THESIS_DRIFT_TERMS
                     .iter()
                     .filter(|kw| a_norm.contains(**kw))
@@ -1059,14 +1064,14 @@ pub fn diff_section(item_code: &'static str, prev: &[String], curr: &[String]) -
     } else {
         let raw =
             top_score + (modal_hardening_count as f64) * 10.0 + (risk_keywords.len() as f64) * 5.0;
-        (raw * 100.0).round() / 100.0
+        crate::stats::round2(raw)
     };
 
     SectionDiff {
         item_code,
         added_paragraphs: added.len(),
         removed_paragraphs: removed_count,
-        jaccard_churn: (churn * 1000.0).round() / 1000.0,
+        jaccard_churn: crate::stats::math::round3(churn),
         risk_keywords,
         excerpt,
         thesis_drift_excerpt,

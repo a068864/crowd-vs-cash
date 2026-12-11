@@ -12,6 +12,7 @@ use crate::service::{CvcService, SourceFailureKind};
 pub(crate) const DEFAULT_CORE_DEADLINE: StdDuration = StdDuration::from_secs(90);
 pub(crate) const DEFAULT_CROWD_DEADLINE: StdDuration = StdDuration::from_secs(25);
 const CIRCUIT_OPEN_THRESHOLD: u32 = 2;
+pub(crate) const CIRCUIT_COOLDOWN: StdDuration = StdDuration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceClass {
@@ -19,36 +20,72 @@ pub(crate) enum SourceClass {
     NonCoreCrowd,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CircuitEntry {
+    failures: u32,
+    opened_at: Option<std::time::Instant>,
+}
+
 #[derive(Debug, Default)]
 pub struct SourceCircuitBreaker {
-    consecutive_failures: Mutex<HashMap<String, u32>>,
+    state: Mutex<HashMap<String, CircuitEntry>>,
 }
 
 impl SourceCircuitBreaker {
     #[must_use]
     pub(crate) fn is_open(&self, source_name: &str, class: SourceClass) -> bool {
+        self.is_open_at(source_name, class, std::time::Instant::now())
+    }
+
+    #[must_use]
+    pub(crate) fn is_open_at(
+        &self,
+        source_name: &str,
+        class: SourceClass,
+        now: std::time::Instant,
+    ) -> bool {
         if class == SourceClass::Core {
             return false;
         }
-        let Ok(guard) = self.consecutive_failures.lock() else {
+        let Ok(guard) = self.state.lock() else {
             return false;
         };
-        guard.get(source_name).copied().unwrap_or(0) >= CIRCUIT_OPEN_THRESHOLD
+        guard.get(source_name).is_some_and(|e| {
+            e.failures >= CIRCUIT_OPEN_THRESHOLD
+                && e.opened_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < CIRCUIT_COOLDOWN)
+        })
     }
 
     pub fn record_success(&self, source_name: &str) {
-        if let Ok(mut guard) = self.consecutive_failures.lock() {
-            guard.insert(source_name.to_string(), 0);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.remove(source_name);
         }
     }
 
     pub fn record_failure(&self, source_name: &str) -> u32 {
-        let Ok(mut guard) = self.consecutive_failures.lock() else {
+        self.record_failure_at(source_name, std::time::Instant::now())
+    }
+
+    pub(crate) fn record_failure_at(&self, source_name: &str, now: std::time::Instant) -> u32 {
+        let Ok(mut guard) = self.state.lock() else {
             return 0;
         };
-        let entry = guard.entry(source_name.to_string()).or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
+        let entry = guard
+            .entry(source_name.to_string())
+            .or_insert(CircuitEntry {
+                failures: 0,
+                opened_at: None,
+            });
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= CIRCUIT_OPEN_THRESHOLD
+            && entry
+                .opened_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= CIRCUIT_COOLDOWN)
+        {
+            entry.opened_at = Some(now);
+        }
+        entry.failures
     }
 }
 
@@ -112,23 +149,6 @@ pub(crate) fn classify_message(message: &str) -> SourceFailureKind {
     } else {
         SourceFailureKind::Other
     }
-}
-
-#[cfg(test)]
-pub(crate) async fn with_source_deadline<T>(
-    deadline: StdDuration,
-    source: &'static str,
-    symbol: &str,
-    fut: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    tokio::time::timeout(deadline, fut)
-        .await
-        .unwrap_or_else(|_| {
-            Err(CvcError::source(
-                source,
-                format!("{symbol}: timed out after {} seconds", deadline.as_secs()),
-            ))
-        })
 }
 
 impl CvcService {

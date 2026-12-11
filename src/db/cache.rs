@@ -125,7 +125,7 @@ impl Db {
             let sql = format!(
                 "SELECT EXISTS(SELECT 1 FROM raw_http_cache WHERE expires_at > ? AND cache_key IN ({placeholders}))"
             );
-            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut stmt = conn.prepare(&sql)?;
             let params_iter = std::iter::once(rusqlite::types::Value::Integer(now))
                 .chain(keys.into_iter().map(rusqlite::types::Value::Text));
             stmt.query_row(params_from_iter(params_iter), |r| r.get(0))

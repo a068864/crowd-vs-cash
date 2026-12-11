@@ -88,7 +88,7 @@ pub(crate) fn render_sync(r: &SyncStatusReport, theme: &Theme) -> String {
     out
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme) -> String {
     render_status_with_freshness(
         r,
@@ -265,11 +265,9 @@ pub(crate) fn render_status_with_freshness(
             .filter(|p| !p.as_os_str().is_empty())
             .map_or_else(
                 || {
-                    crate::config::normalize_path(
-                        std::path::PathBuf::from("~/.crowd-vs-cash/.env"),
-                    )
-                    .display()
-                    .to_string()
+                    crate::config::normalize_path(std::path::PathBuf::from("~/.crowd-vs-cash/.env"))
+                        .display()
+                        .to_string()
                 },
                 |p| p.join(".env").display().to_string(),
             );

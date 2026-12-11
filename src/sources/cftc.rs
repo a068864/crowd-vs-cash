@@ -53,6 +53,15 @@ impl CftcDetailedKind {
     }
 
     #[must_use]
+    pub fn from_str_code(raw: &str) -> Option<Self> {
+        match raw {
+            "tff" => Some(Self::Tff),
+            "disaggregated" => Some(Self::Disaggregated),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn fast_money_label(self) -> &'static str {
         match self {
             Self::Tff => "Leveraged Money",

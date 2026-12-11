@@ -69,7 +69,15 @@ fn parses_sec_form4_open_market_only_and_10b5_1() {
   </nonDerivativeTable>
 </ownershipDocument>"#;
 
-    let rows = edgar::parse_form4_xml(xml, "0001234567-26-000001", "NVDA", "2026-11-24");
+    let rows = edgar::parse_form4_xml_strict(
+        xml,
+        "0001234567-26-000001",
+        "NVDA",
+        None,
+        "2026-11-24",
+        false,
+    )
+    .transactions;
     assert_eq!(
         rows.len(),
         4,
@@ -137,7 +145,9 @@ fn form4_pre_tx_shares_adds_on_disposal_and_subtracts_on_acquisition() {
       </nonDerivativeTable>
     </ownershipDocument>
     ";
-    let rows = edgar::parse_form4_xml(xml, "NVDA", "0001-26-0001", "2026-03-03");
+    let rows =
+        edgar::parse_form4_xml_strict(xml, "NVDA", "0001-26-0001", None, "2026-03-03", false)
+            .transactions;
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].tx_code, "S");
     assert_eq!(rows[0].pre_tx_shares, Some(1000.0));
@@ -248,7 +258,7 @@ fn parses_polymarket_kalshi_and_social_fixtures() {
     <pubDate>Thu, 03 Dec 2026 14:30:00 GMT</pubDate>
   </item>
 </channel></rss>"#;
-    let gnews = social::parse_google_news_rss(rss, "NVDA", 5);
+    let gnews = social::parse_rss_feed(rss, "NVDA", "google_news", "gnews", 5);
     assert_eq!(gnews.len(), 1);
     assert_eq!(gnews[0].source, "google_news");
     assert!(gnews[0].title_or_text.contains("Reuters"));
@@ -1992,7 +2002,7 @@ DATE,OPEN,HIGH,LOW,CLOSE
 12/04/2026,21.490000,22.420000,18.980000,21.670000
 ";
     let cutoff = NaiveDate::from_ymd_opt(2025, 11, 1).unwrap();
-    let vix_rows = fred::parse_cboe_vix_csv(csv, cutoff, 1_796_568_000).unwrap();
+    let vix_rows = fred::parse_cboe_index_csv(csv, "VIXCLS", cutoff, 1_796_568_000).unwrap();
     assert_eq!(vix_rows.len(), 2);
     assert_eq!(vix_rows[0].series_id, "VIXCLS");
     assert_eq!(vix_rows[0].observation_date, "2026-12-03");
@@ -3203,7 +3213,15 @@ fn form4_aff10b5_one_and_economic_intent_purification() {
 </ownershipDocument>"#
     );
 
-    let r1 = edgar::parse_form4_xml(&xml_plan_and_f, "0001-26-000001", "TEST", &file_d);
+    let r1 = edgar::parse_form4_xml_strict(
+        &xml_plan_and_f,
+        "0001-26-000001",
+        "TEST",
+        None,
+        &file_d,
+        false,
+    )
+    .transactions;
     assert_eq!(r1.len(), 2);
     assert_eq!(r1[0].aff_10b5_1, Some(true));
     assert_eq!(r1[0].tx_class, Form4TxClass::TaxWithholding);
@@ -3211,16 +3229,34 @@ fn form4_aff10b5_one_and_economic_intent_purification() {
     assert_eq!(r1[1].aff_10b5_1, Some(true));
     assert_eq!(r1[1].tx_class, Form4TxClass::Planned10b51Sell);
 
-    let r2 = edgar::parse_form4_xml(&xml_planned_buy, "0001-26-000002", "TEST", &file_d);
+    let r2 = edgar::parse_form4_xml_strict(
+        &xml_planned_buy,
+        "0001-26-000002",
+        "TEST",
+        None,
+        &file_d,
+        false,
+    )
+    .transactions;
     assert_eq!(r2[0].aff_10b5_1, Some(true));
     assert_eq!(r2[0].tx_class, Form4TxClass::PlannedOpenMarketBuy);
 
-    let r3 = edgar::parse_form4_xml(&xml_cfo_buy, "0001-26-000003", "TEST", &file_d);
+    let r3 =
+        edgar::parse_form4_xml_strict(&xml_cfo_buy, "0001-26-000003", "TEST", None, &file_d, false)
+            .transactions;
     assert_eq!(r3[0].aff_10b5_1, Some(false));
     assert_eq!(r3[0].tx_class, Form4TxClass::DiscretionaryOpenMarketBuy);
     assert!(r3[0].is_officer);
 
-    let r4 = edgar::parse_form4_xml(&xml_missing_flag_buy, "0001-26-000004", "TEST", &file_d);
+    let r4 = edgar::parse_form4_xml_strict(
+        &xml_missing_flag_buy,
+        "0001-26-000004",
+        "TEST",
+        None,
+        &file_d,
+        false,
+    )
+    .transactions;
     assert_eq!(r4[0].aff_10b5_1, None);
     assert_eq!(r4[0].tx_class, Form4TxClass::DiscretionaryOpenMarketBuy);
     assert!(!r4[0].is_officer);

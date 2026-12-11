@@ -98,21 +98,6 @@ fn contract_resolution_error(
 }
 
 impl CvcService {
-    pub async fn search_prediction_markets(
-        &self,
-        query: &str,
-        venue: &str,
-        limit: usize,
-    ) -> Result<(Vec<PredictionMarketCandidate>, Vec<SourceErrorRecord>)> {
-        self.search_prediction_markets_with_options(
-            query,
-            venue,
-            limit,
-            MarketSearchOptions::default(),
-        )
-        .await
-    }
-
     pub async fn search_prediction_markets_with_options(
         &self,
         query: &str,
@@ -318,7 +303,7 @@ impl CvcService {
 
         // Tier 1: recurring catalyst keywords extracted from recent headlines (cached or quick Google News RSS)
         if max_news_queries > 0 {
-            let news_sources = self.config.all_news_sources();
+            let news_sources = crate::config::ALL_NEWS_SOURCES;
             let mut raw_headlines = self
                 .db
                 .get_recent_text_evidence(symbol, news_sources, 24)
@@ -473,25 +458,6 @@ impl CvcService {
 
         let out = rank_and_dedupe_candidates_by(ranked, limit, &search.sort, search.max_per_event);
         (out, errors)
-    }
-
-    pub async fn link_prediction_market(
-        &self,
-        raw_symbol: &str,
-        contract_id: &str,
-        relation: &str,
-    ) -> Result<(
-        EventLinkRecord,
-        Option<LinkedMarketStats>,
-        Vec<SourceErrorRecord>,
-    )> {
-        self.link_prediction_market_with_basis(
-            raw_symbol,
-            contract_id,
-            relation,
-            LinkBasis::MacroProxy,
-        )
-        .await
     }
 
     pub async fn link_prediction_market_with_basis(
@@ -829,7 +795,10 @@ pub(super) fn build_cached_link_stats_from_snaps(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat constructor assembling LinkedMarketStats fields without intermediate wrapper"
+)]
 fn build_linked_market_stats(
     link: &EventLinkRecord,
     yes_prob: f64,

@@ -10,7 +10,7 @@ use crate::sources::polymarket::PredictionMarketCandidate;
 
 use super::{
     CompactTable, FedDominantOutcome, MetricStatus, PREDICTION_MAX_SPREAD_PP,
-    PREDICTION_MIN_LIQUIDITY_USD, fomc_decision_date_for_month, round2,
+    PREDICTION_MIN_LIQUIDITY_USD, round2,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -417,16 +417,7 @@ pub fn compute_implied_fed_path_as_of(
 }
 
 fn is_past_fomc_meeting(year: i32, month: u32, today: NaiveDate) -> bool {
-    let cur_ym = (today.year(), today.month());
-    if (year, month) < cur_ym {
-        return true;
-    }
-    if (year, month) == cur_ym
-        && let Some(decision_date) = fomc_decision_date_for_month(year, month)
-    {
-        return decision_date < today;
-    }
-    false
+    super::macro_metrics::is_fomc_year_month_past(year, month, today)
 }
 
 /// Rounds three non-negative probability shares summing to 1.0 into two-decimal percentages

@@ -47,17 +47,25 @@ pub fn forward_dcf(
     terminal: &TerminalValue,
     fcf_cagr: f64,
 ) -> f64 {
+    let Ok(years_i32) = i32::try_from(years) else {
+        return f64::NAN;
+    };
     let mut pv = 0.0;
-    for t in 1..=years {
-        let fcf_t = base_fcf_usd * (1.0 + fcf_cagr).powi(t as i32);
-        pv += fcf_t / (1.0 + hurdle_rate).powi(t as i32);
+    for t in 1..=years_i32 {
+        let fcf_t = base_fcf_usd * (1.0 + fcf_cagr).powi(t);
+        pv += fcf_t / (1.0 + hurdle_rate).powi(t);
     }
-    let fcf_n = base_fcf_usd * (1.0 + fcf_cagr).powi(years as i32);
+    let fcf_n = base_fcf_usd * (1.0 + fcf_cagr).powi(years_i32);
     let terminal_value = match terminal {
         TerminalValue::ExitMultiple(m) => m * fcf_n,
-        TerminalValue::Gordon { growth } => fcf_n * (1.0 + growth) / (hurdle_rate - growth),
+        TerminalValue::Gordon { growth } => {
+            if (hurdle_rate - growth).abs() <= 1e-12 {
+                return f64::NAN;
+            }
+            fcf_n * (1.0 + growth) / (hurdle_rate - growth)
+        }
     };
-    pv + terminal_value / (1.0 + hurdle_rate).powi(years as i32)
+    pv + terminal_value / (1.0 + hurdle_rate).powi(years_i32)
 }
 
 /// Solves for the FCF CAGR the market is implicitly paying for: the growth `g`

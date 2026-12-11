@@ -26,14 +26,13 @@ use crate::sources::{
 };
 use crate::stats::{
     AccrualBand, AnalystCrowding, BeneishZone, CompactTable, DataReadiness, DiffSeverity,
-    DilutionBand, EarningsStats, FedDominantOutcome, FinraShortStats,
-    InsiderRegime, InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats, MetricMove,
-    MetricMoveKind, MetricStatus, MetricUnit, MetricValue, PercentileBand, PeriodBasis,
-    PredictionMarketsStats, RecentFilingsStats, RetailChatterStats, SecFundamentalsStats,
-    SignalTone, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus, ValuationStats, WikiStats,
-    describe_flag,
+    DilutionBand, EarningsStats, FedDominantOutcome, FinraShortStats, InsiderRegime, InsiderStats,
+    IssuerClass, LinkedMarketStats, MarketQuoteStats, MetricMove, MetricMoveKind, MetricStatus,
+    MetricUnit, MetricValue, PercentileBand, PeriodBasis, PredictionMarketsStats,
+    RecentFilingsStats, RetailChatterStats, SecFundamentalsStats, SignalTone, SnapshotDiff,
+    SnapshotDiffReport, SnapshotDiffStatus, ValuationStats, WikiStats, describe_flag,
 };
-const MISSING: &str = "—";
+const MISSING: &str = crate::cli_format::DASH;
 const UNKNOWN_DATE: &str = "unknown-date";
 
 mod diff;
@@ -49,9 +48,9 @@ mod sync;
 #[cfg(test)]
 use dossier::*;
 
-use diff::*;
-use markets::*;
-use publisher::*;
+use diff::{market_titles_from_dossier, render_snapshot_diff};
+use markets::{human_venue, render_prediction_markets};
+use publisher::append_formatted_headlines;
 
 pub(crate) use diff::{render_snapshot_diff_report, render_watchlist_diff};
 pub(crate) use dossier::render_dossier_with_freshness;

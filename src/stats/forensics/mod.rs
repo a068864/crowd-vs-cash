@@ -8,7 +8,7 @@
 mod accruals;
 mod balance_sheet;
 mod helpers;
-pub mod refinancing;
+mod refinancing;
 mod types;
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ use crate::db::repo::RetailChatterRecord;
 
 use super::{
     MetricStatus, PercentileBand, RETAIL_CHATTER_MIN_SAMPLE_DAYS, classify_percentile_band,
-    empirical_percentile, log_mad_z, round2,
+    empirical_percentile, round2,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -156,21 +156,11 @@ pub fn compute_retail_chatter_stats(
         None => Some(0.0),
     };
     let mentions_log_mad_z = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_any_mentions {
-        latest_mentions_opt.and_then(|latest_m| {
-            log_mad_z(&mentions_series, latest_m)
-                .or_else(|| {
-                    // Iglewicz-Hoaglin zero-MAD fallback for sparse viral breakouts
-                    // where >=50% of synced days sit outside the top-200 (0 mentions).
-                    let logged: Vec<f64> = mentions_series.iter().map(|v| v.ln_1p()).collect();
-                    let med = crate::stats::median(&logged)?;
-                    let mean_ad = logged.iter().map(|v| (v - med).abs()).sum::<f64>()
-                        / logged.len().max(1) as f64;
-                    let scale = (1.2533 * mean_ad).max(0.25);
-                    let z = (latest_m.ln_1p() - med) / scale;
-                    z.is_finite().then_some(z)
-                })
-                .map(round2)
-        })
+        latest_mentions_opt
+            .and_then(|latest_m| {
+                crate::stats::math::log_mad_z_with_fallback(&mentions_series, latest_m)
+            })
+            .map(round2)
     } else {
         None
     };

@@ -82,7 +82,7 @@ pub(crate) fn list_filing_text_diffs_conn(
     symbol: &str,
     limit: usize,
 ) -> rusqlite::Result<Vec<FilingTextDiffRecord>> {
-    let limit = limit as i64;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare_cached(
         r"
         SELECT symbol, form, period_key, item_code, accession_no, prev_accession,

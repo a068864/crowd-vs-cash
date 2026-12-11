@@ -11,6 +11,7 @@ use crate::error::{CvcError, Result};
 
 const INITIAL_SCHEMA: &str = include_str!("../../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../../migrations/0002_high_precision_monitor.sql");
+const MIGRATION_0003: &str = include_str!("../../migrations/0003_filing_diff_index.sql");
 
 #[derive(Debug, Clone)]
 pub struct Db {
@@ -30,8 +31,7 @@ impl Db {
             configure_and_migrate(&conn, true)?;
             Ok(conn)
         })
-        .await
-        .map_err(|e| CvcError::Join(e.to_string()))??;
+        .await??;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -44,8 +44,7 @@ impl Db {
             configure_and_migrate(&conn, false)?;
             Ok(conn)
         })
-        .await
-        .map_err(|e| CvcError::Join(e.to_string()))??;
+        .await??;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -62,8 +61,7 @@ impl Db {
             let mut guard = conn.lock().map_err(|_| CvcError::LockPoisoned)?;
             f(&mut guard).map_err(CvcError::from)
         })
-        .await
-        .map_err(|e| CvcError::Join(e.to_string()))?
+        .await?
     }
 
     pub(crate) async fn with_tx<T, F>(&self, f: F) -> Result<T>
@@ -106,41 +104,30 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> rusqlite::Resul
     conn.pragma_update(None, "cache_size", -16_384_i64)?;
     conn.set_prepared_statement_cache_capacity(64);
 
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version < 1 {
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> rusqlite::Result<()> {
-            let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            if version < 1 {
-                conn.execute_batch(INITIAL_SCHEMA)?;
-            }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => conn.execute_batch("COMMIT;")?,
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK;");
-                return Err(err);
-            }
-        }
-    }
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version < 2 {
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> rusqlite::Result<()> {
-            let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            if version < 2 {
-                conn.execute_batch(MIGRATION_0002)?;
-            }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => conn.execute_batch("COMMIT;")?,
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK;");
-                return Err(err);
-            }
-        }
-    }
+    apply_migration(conn, 1, INITIAL_SCHEMA)?;
+    apply_migration(conn, 2, MIGRATION_0002)?;
+    apply_migration(conn, 3, MIGRATION_0003)?;
     Ok(())
+}
+
+fn apply_migration(conn: &Connection, target_version: i64, sql: &str) -> rusqlite::Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version >= target_version {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let res = (|| -> rusqlite::Result<()> {
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version < target_version {
+            conn.execute_batch(sql)?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn.execute_batch("COMMIT;"),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
 }

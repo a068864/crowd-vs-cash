@@ -24,16 +24,6 @@ pub fn parse_submissions_material_filings(
     ))
 }
 
-/// Pure zero-extra-call extractor for typed intra-quarter SEC acute events from `submissions/CIK*.json`.
-pub fn parse_submissions_acute_events(
-    body: &str,
-    symbol: &str,
-) -> Result<Vec<SecAcuteEventRecord>> {
-    let subs: SubmissionsResp = parse_source_json("edgar", "submissions JSON", body)?;
-    let entries = flatten_recent_filings(&subs.filings.recent);
-    Ok(extract_acute_events_from_entries(&entries, symbol))
-}
-
 pub(super) fn extract_acute_events_from_entries(
     entries: &[FilingIndexEntry],
     symbol: &str,
@@ -269,7 +259,9 @@ fn is_prose_layout_table_line(line: &str) -> bool {
         .iter()
         .filter(|t| {
             let s = t.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '.' | '$' | '%' | ';'));
-            !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
         })
         .count();
     if numeric_tokens >= 3 && alpha_words < 10 {
@@ -277,9 +269,7 @@ fn is_prose_layout_table_line(line: &str) -> bool {
     }
     // Reject trailing TOC page numbers like "... 28"
     if tokens.last().is_some_and(|last| {
-        !last.is_empty()
-            && last.len() <= 4
-            && last.chars().all(|c| c.is_ascii_digit())
+        !last.is_empty() && last.len() <= 4 && last.chars().all(|c| c.is_ascii_digit())
     }) && !trimmed.ends_with('.')
     {
         return false;
@@ -497,27 +487,6 @@ fn skip_closing_tag_ci<'a>(haystack: &'a str, tag: &str) -> Option<&'a str> {
     None
 }
 
-#[cfg(test)]
-fn strip_html_blocks(input: &str, tag_names: &[&str]) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(lt) = rest.find('<') {
-        out.push_str(&rest[..lt]);
-        let after_lt = &rest[lt + 1..];
-        if let Some(tag) = match_skip_block_tag(after_lt, tag_names)
-            && let Some(after_close) = skip_closing_tag_ci(&after_lt[tag.len()..], tag)
-        {
-            out.push(' ');
-            rest = after_close;
-            continue;
-        }
-        out.push('<');
-        rest = after_lt;
-    }
-    out.push_str(rest);
-    out
-}
-
 fn is_8k_boilerplate(line: &str) -> bool {
     let low = line.to_lowercase();
     low.contains("shall not be deemed")
@@ -608,7 +577,9 @@ pub fn find_exhibit_99_1_href(html: &str) -> Option<String> {
                 None => break,
             }
         } else {
-            pos = attr_start + 1;
+            // `attr_start` sits right after ASCII `"href="`, so it is always a UTF-8 char
+            // boundary and strictly advances past the current match.
+            pos = attr_start;
             continue;
         };
         let href = html[val_start..val_end].trim();
@@ -748,17 +719,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_html_blocks_preserves_header_tags_and_removes_head_and_script() {
-        let html = "<html><HEAD><title>Drop</title></head><body><header>Keep header</header><script type=\"text/javascript\">bad()</script><p>Body</p><script>more()</script></body></html>";
-        let stripped = strip_html_blocks(html, &["head", "script"]);
-        assert!(!stripped.contains("Drop"));
-        assert!(!stripped.contains("bad()"));
-        assert!(!stripped.contains("more()"));
-        assert!(stripped.contains("<header>Keep header</header>"));
-        assert!(stripped.contains("<p>Body</p>"));
-    }
-
-    #[test]
     fn html_to_prose_lines_handles_utf8_whitespace_closing_and_nested_tables() {
         let html = "<html><body>\
             <table><tr><td><abcd\u{2014}123</td><td><table><tr><td>Inner</td></tr></table></td></tr></table   >\
@@ -766,5 +726,11 @@ mod tests {
             </body></html>";
         let lines = html_to_prose_lines(html);
         assert_eq!(lines, vec!["Substantive liquidity prose after the table."]);
+    }
+
+    #[test]
+    fn find_exhibit_99_1_href_skips_multibyte_char_after_href_without_panicking() {
+        let html = "<a href=\u{201c}bad.htm\u{201d}>Curly</a><a href=\"ex99-1.htm\">99.1</a>";
+        assert_eq!(find_exhibit_99_1_href(html).as_deref(), Some("ex99-1.htm"));
     }
 }

@@ -8,17 +8,33 @@ echo "Building and installing cvc from $REPO_ROOT ..."
 DATA_DIR="${CVC_DATA_DIR:-$HOME/.crowd-vs-cash}"
 mkdir -p "$DATA_DIR"
 chmod 700 "$DATA_DIR"
-cat > "$DATA_DIR/.env.example" <<'EOF'
-# Required by SEC EDGAR and Wikimedia REST APIs (replace with your real contact)
-SEC_USER_AGENT="CrowdVsCash/0.1 (your-email@example.com)"
-WIKI_USER_AGENT="CrowdVsCash/0.1 (https://github.com/you/crowd-vs-cash; your-email@example.com)"
+if [ -f "$REPO_ROOT/.env.example" ]; then
+  cp "$REPO_ROOT/.env.example" "$DATA_DIR/.env.example"
+else
+  cat > "$DATA_DIR/.env.example" <<'EOF'
+# Required by SEC EDGAR and Wikimedia APIs (replace placeholder email with your own)
+SEC_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
+WIKI_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
 
-# Optional free-tier enhancers (uncomment when desired)
-# Finnhub (https://finnhub.io/register): analyst ratings, earnings estimates/surprises, quotes, valuation ratios, company news
+# Optional API keys (free tiers)
 # FINNHUB_API_KEY=""
-# FRED (https://fred.stlouisfed.org/docs/api/api_key.html): macro rates, credit, inflation, labor, financial conditions, liquidity
 # FRED_API_KEY=""
+
+# Storage & Cache TTLs (optional)
+# CVC_DATA_DIR="~/.crowd-vs-cash"
+# CVC_DB_PATH="~/.crowd-vs-cash/data.db"
+# CVC_MAX_CACHE_AGE_HOURS=24
+# CVC_MAX_SEC_CACHE_AGE_HOURS=168
+
+# CLI Display & Diagnostics (optional)
+# CVC_LOG="warn"
+# CVC_NO_BANNER=0
+# NO_COLOR=0
+# CLICOLOR=1
+# CLICOLOR_FORCE=0
+# COLUMNS=116
 EOF
+fi
 chmod 600 "$DATA_DIR/.env.example"
 
 if [ ! -f "$DATA_DIR/.env" ]; then

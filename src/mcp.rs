@@ -694,15 +694,26 @@ fn enum_snake<T: Serialize>(val: &T) -> String {
         .unwrap_or_default()
 }
 
-fn display_venue(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("polymarket") {
-        "Polymarket".to_string()
-    } else if trimmed.eq_ignore_ascii_case("kalshi") {
-        "Kalshi".to_string()
-    } else {
-        trimmed.to_string()
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
     }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn fits_budget<T: Serialize>(value: &T, max_bytes: usize) -> bool {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value).is_ok() && counter.0 <= max_bytes
+}
+
+fn display_venue(raw: &str) -> String {
+    crate::cli_format::display_venue(raw).to_string()
 }
 
 fn stale_ticker_error(symbol: &str, age_hours: Option<f64>) -> CallToolResult {
@@ -803,29 +814,6 @@ pub async fn invoke_get_macro_regime_for_test(
         .await
 }
 
-#[doc(hidden)]
-pub async fn invoke_analyze_ticker_json(
-    service: CvcService,
-    symbol: &str,
-    _refresh: bool,
-) -> std::result::Result<String, String> {
-    let res = invoke_get_dossier_for_test(service, symbol, Some("summary"), Some(true)).await;
-    if res.is_error == Some(true) {
-        let msg = res
-            .content
-            .first()
-            .and_then(|c| c.as_text())
-            .map(|t| t.text.clone())
-            .unwrap_or_else(|| "dossier error".to_string());
-        return Err(msg);
-    }
-    res.content
-        .first()
-        .and_then(|c| c.as_text())
-        .map(|t| t.text.clone())
-        .ok_or_else(|| "empty tool result".to_string())
-}
-
 #[tool_router]
 impl CvcMcpServer {
     #[tool(
@@ -923,16 +911,10 @@ impl CvcMcpServer {
             ),
         };
 
-        while payload.rows.rows.len() > 1 {
-            match serde_json::to_string(&payload) {
-                Ok(s) if s.len() <= MAX_SUMMARY_PAYLOAD_BYTES => break,
-                Ok(_) => {
-                    payload.rows.rows.pop();
-                    payload.returned_count = payload.rows.rows.len();
-                    payload.truncated = true;
-                }
-                Err(e) => return err_text(&e.to_string()),
-            }
+        while payload.rows.rows.len() > 1 && !fits_budget(&payload, MAX_SUMMARY_PAYLOAD_BYTES) {
+            payload.rows.rows.pop();
+            payload.returned_count = payload.rows.rows.len();
+            payload.truncated = true;
         }
         ok_json(&payload)
     }
@@ -1894,7 +1876,7 @@ fn project_mcp_dossier(
         symbol: dossier.symbol,
         name: dossier.name,
         cik,
-        issuer_class: enum_snake(&issuer_class),
+        issuer_class: issuer_class.as_str().to_string(),
         archetype_tags: f_ctx.forensic_summary.archetype_tags.clone(),
         as_of_utc: dossier.as_of_utc,
         cache_age_hours,
@@ -1972,11 +1954,12 @@ fn sync_dossier_disclosures(payload: &mut McpTickerDossier) {
             payload.truncated_fields.join(",")
         ));
     }
-    if let Some(url) = payload
-        .last_synced_edgar_url
-        .as_deref()
-        .or_else(|| payload.forensics.as_ref().and_then(|f| f.xbrl_edgar_url.as_deref()))
-    {
+    if let Some(url) = payload.last_synced_edgar_url.as_deref().or_else(|| {
+        payload
+            .forensics
+            .as_ref()
+            .and_then(|f| f.xbrl_edgar_url.as_deref())
+    }) {
         items.push(format!("edgar={url}"));
     }
     payload.mandatory_disclosures = items;
@@ -1990,15 +1973,17 @@ fn mark_truncated(truncated: &mut bool, truncated_fields: &mut Vec<String>, fiel
 }
 
 fn trim_dossier_once(payload: &mut McpTickerDossier) {
-    let fits = |p: &McpTickerDossier| {
-        serde_json::to_string(p).is_ok_and(|s| s.len() <= MAX_SUMMARY_PAYLOAD_BYTES)
-    };
+    let fits = |p: &McpTickerDossier| fits_budget(p, MAX_SUMMARY_PAYLOAD_BYTES);
     if fits(payload) {
         return;
     }
     while !payload.recent_filings.is_empty() && !fits(payload) {
         payload.recent_filings.pop();
-        mark_truncated(&mut payload.truncated, &mut payload.truncated_fields, "recent_filings");
+        mark_truncated(
+            &mut payload.truncated,
+            &mut payload.truncated_fields,
+            "recent_filings",
+        );
     }
     if fits(payload) {
         return;
@@ -2122,7 +2107,7 @@ fn enforce_dossier_budget(payload: &mut McpTickerDossier) {
     for _ in 0..3 {
         trim_dossier_once(payload);
         sync_dossier_disclosures(payload);
-        if serde_json::to_string(payload).is_ok_and(|s| s.len() <= MAX_SUMMARY_PAYLOAD_BYTES) {
+        if fits_budget(payload, MAX_SUMMARY_PAYLOAD_BYTES) {
             break;
         }
     }
@@ -2281,7 +2266,11 @@ fn project_mcp_macro(
         let contract_limit = if is_summary { 4 } else { 12 };
 
         let mut active_contracts = Vec::new();
-        for m in report.polymarket_macro.into_iter().chain(report.kalshi_macro) {
+        for m in report
+            .polymarket_macro
+            .into_iter()
+            .chain(report.kalshi_macro)
+        {
             if let Some(today) = as_of_date
                 && is_date_expired(m.end_date.as_deref(), today)
             {
@@ -2289,7 +2278,10 @@ fn project_mcp_macro(
                     "expired contract '{}' ({}, end_date {} < as_of {})",
                     m.title,
                     m.external_id,
-                    m.end_date.as_deref().and_then(|d| d.get(..10)).unwrap_or(""),
+                    m.end_date
+                        .as_deref()
+                        .and_then(|d| d.get(..10))
+                        .unwrap_or(""),
                     today
                 );
                 if expired_set.insert(msg.clone()) {
@@ -2304,7 +2296,11 @@ fn project_mcp_macro(
                     contract_id: m.external_id,
                     title: m.title,
                     yes_prob_pct: m.yes_prob.map(|p| round1(p * 100.0)),
-                    end_date: m.end_date.as_deref().and_then(|d| d.get(..10)).map(String::from),
+                    end_date: m
+                        .end_date
+                        .as_deref()
+                        .and_then(|d| d.get(..10))
+                        .map(String::from),
                     url,
                 });
             }
@@ -2315,7 +2311,10 @@ fn project_mcp_macro(
             if let Some(today) = as_of_date
                 && is_fomc_meeting_past(&m.meeting, today)
             {
-                let msg = format!("expired implied_fed_path meeting '{}' (before {today})", m.meeting);
+                let msg = format!(
+                    "expired implied_fed_path meeting '{}' (before {today})",
+                    m.meeting
+                );
                 if !expired_or_stale_contracts
                     .iter()
                     .any(|e| e.contains(&m.meeting))
@@ -2343,7 +2342,10 @@ fn project_mcp_macro(
                 let msg = format!(
                     "expired cross-venue contract '{}' (end_date {} < as_of {today})",
                     m.title,
-                    m.end_date.as_deref().and_then(|d| d.get(..10)).unwrap_or(""),
+                    m.end_date
+                        .as_deref()
+                        .and_then(|d| d.get(..10))
+                        .unwrap_or(""),
                 );
                 if expired_set.insert(msg.clone()) {
                     expired_or_stale_contracts.push(msg);
@@ -2358,13 +2360,20 @@ fn project_mcp_macro(
                     consensus_prob_pct: m.consensus_prob_pct,
                     venue_count,
                     spread_pp: m.spread_pp,
-                    end_date: m.end_date.as_deref().and_then(|d| d.get(..10)).map(String::from),
+                    end_date: m
+                        .end_date
+                        .as_deref()
+                        .and_then(|d| d.get(..10))
+                        .map(String::from),
                     urls: m.urls,
                 });
             }
         }
 
-        if active_fed_path.is_empty() && active_cross_venue.is_empty() && active_contracts.is_empty() {
+        if active_fed_path.is_empty()
+            && active_cross_venue.is_empty()
+            && active_contracts.is_empty()
+        {
             None
         } else {
             Some(McpMacroOdds {
@@ -2534,9 +2543,7 @@ fn pop_fred_row_prefer_non_extreme(rows: &mut Vec<McpFredRow>) {
 }
 
 fn trim_macro_once(payload: &mut McpMacroRegime) {
-    let fits = |p: &McpMacroRegime| {
-        serde_json::to_string(p).is_ok_and(|s| s.len() <= MAX_SUMMARY_PAYLOAD_BYTES)
-    };
+    let fits = |p: &McpMacroRegime| fits_budget(p, MAX_SUMMARY_PAYLOAD_BYTES);
     if fits(payload) {
         return;
     }
@@ -2689,7 +2696,7 @@ fn enforce_macro_budget(payload: &mut McpMacroRegime) {
     for _ in 0..3 {
         trim_macro_once(payload);
         sync_macro_disclosures(payload);
-        if serde_json::to_string(payload).is_ok_and(|s| s.len() <= MAX_SUMMARY_PAYLOAD_BYTES) {
+        if fits_budget(payload, MAX_SUMMARY_PAYLOAD_BYTES) {
             break;
         }
     }
@@ -3108,28 +3115,106 @@ mod tests {
     }
 
     #[test]
-    fn project_and_budget_macro_filters_expired_contracts_includes_ccsa_and_preserves_safety_fields() {
+    fn project_and_budget_macro_filters_expired_contracts_includes_ccsa_and_preserves_safety_fields()
+     {
+        use crate::service::{EvidenceItem, FredSeriesSummary, MacroDataCompleteness};
         use crate::sources::polymarket::PredictionMarketCandidate;
         use crate::stats::{
             CftcCotStats, CopperGoldMetric, CrossVenueMacroMarket, FedDominantOutcome,
             ImpliedFedMeetingPath, MacroDiagnostics, MacroNewsVelocityStats,
             MacroTransmissionChain, MetricStatus, SahmLaborDecomposition, TransmissionLink,
         };
-        use crate::service::{EvidenceItem, FredSeriesSummary, MacroDataCompleteness};
 
         let fred_macro = [
-            ("BAMLH0A0HYM2", "Rates & Credit", "%", 3.2, Some("tight"), Some(15.0)),
-            ("CCSA", "Labor", "persons", 1_920_000.0, Some("watch_cooling"), Some(78.0)),
-            ("ICSA", "Labor", "persons", 215_000.0, Some("benign"), Some(30.0)),
-            ("SAHMREALTIME", "Recession", "pp", 0.52, Some("recession_trigger_active"), Some(95.0)),
-            ("T10Y2Y", "Rates & Credit", "%", 0.15, Some("flat"), Some(50.0)),
-            ("T10Y3M", "Rates & Credit", "%", -0.25, Some("inverted"), Some(40.0)),
-            ("DFII10", "Rates & Credit", "%", 2.15, Some("restrictive"), Some(88.0)),
-            ("T5YIFR", "Inflation", "%", 2.30, Some("anchored"), Some(52.0)),
-            ("NFCI", "Financial Conditions", "index", -0.35, Some("loose"), Some(25.0)),
-            ("VIXCLS", "Volatility", "index", 16.5, Some("neutral"), Some(45.0)),
+            (
+                "BAMLH0A0HYM2",
+                "Rates & Credit",
+                "%",
+                3.2,
+                Some("tight"),
+                Some(15.0),
+            ),
+            (
+                "CCSA",
+                "Labor",
+                "persons",
+                1_920_000.0,
+                Some("watch_cooling"),
+                Some(78.0),
+            ),
+            (
+                "ICSA",
+                "Labor",
+                "persons",
+                215_000.0,
+                Some("benign"),
+                Some(30.0),
+            ),
+            (
+                "SAHMREALTIME",
+                "Recession",
+                "pp",
+                0.52,
+                Some("recession_trigger_active"),
+                Some(95.0),
+            ),
+            (
+                "T10Y2Y",
+                "Rates & Credit",
+                "%",
+                0.15,
+                Some("flat"),
+                Some(50.0),
+            ),
+            (
+                "T10Y3M",
+                "Rates & Credit",
+                "%",
+                -0.25,
+                Some("inverted"),
+                Some(40.0),
+            ),
+            (
+                "DFII10",
+                "Rates & Credit",
+                "%",
+                2.15,
+                Some("restrictive"),
+                Some(88.0),
+            ),
+            (
+                "T5YIFR",
+                "Inflation",
+                "%",
+                2.30,
+                Some("anchored"),
+                Some(52.0),
+            ),
+            (
+                "NFCI",
+                "Financial Conditions",
+                "index",
+                -0.35,
+                Some("loose"),
+                Some(25.0),
+            ),
+            (
+                "VIXCLS",
+                "Volatility",
+                "index",
+                16.5,
+                Some("neutral"),
+                Some(45.0),
+            ),
             ("RRPONTSYD", "Liquidity", "USD bn", 45.0, None, Some(5.0)),
-            ("DERIVED_NET_LIQUIDITY", "Liquidity", "USD bn", 5900.0, None, Some(60.0)),
+            (
+                "DERIVED_NET_LIQUIDITY",
+                "Liquidity",
+                "USD bn",
+                5900.0,
+                None,
+                Some(60.0),
+            ),
         ]
         .into_iter()
         .map(|(id, cat, unit, val, band, pctl)| FredSeriesSummary {
@@ -3387,9 +3472,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_dossier_exposes_leases_apewisdom_status_pm_basis_and_enhancers() {
-        use crate::db::repo::{
-            LinkBasis, RetailChatterRecord, SecXbrlQuarterRecord, TickerRecord,
-        };
+        use crate::db::repo::{LinkBasis, RetailChatterRecord, SecXbrlQuarterRecord, TickerRecord};
 
         let db = Db::open_in_memory().await.unwrap();
         let config = AppConfig::default();
@@ -3453,7 +3536,8 @@ mod tests {
             .await
             .unwrap();
 
-        let res = invoke_get_dossier_for_test(svc.clone(), "RETL", Some("summary"), Some(true)).await;
+        let res =
+            invoke_get_dossier_for_test(svc.clone(), "RETL", Some("summary"), Some(true)).await;
         assert_eq!(res.is_error, Some(false));
         let val: Value = serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(val["enhancers_inactive"], json!(["finnhub", "fred"]));
@@ -3482,7 +3566,8 @@ mod tests {
         }])
         .await
         .unwrap();
-        let res_ranked = invoke_get_dossier_for_test(svc, "RETL", Some("attention"), Some(true)).await;
+        let res_ranked =
+            invoke_get_dossier_for_test(svc, "RETL", Some("attention"), Some(true)).await;
         assert_eq!(res_ranked.is_error, Some(false));
         let val_ranked: Value =
             serde_json::from_str(&res_ranked.content[0].as_text().unwrap().text).unwrap();
@@ -3492,9 +3577,9 @@ mod tests {
 
     #[test]
     fn project_mcp_macro_scans_all_contracts_past_limit_for_expiry_and_clears_empty_wrappers() {
+        use crate::service::MacroDataCompleteness;
         use crate::sources::polymarket::PredictionMarketCandidate;
         use crate::stats::MacroRegimeSynthesis;
-        use crate::service::MacroDataCompleteness;
 
         let active_pm: Vec<PredictionMarketCandidate> = (1..=4)
             .map(|i| PredictionMarketCandidate {
@@ -3704,11 +3789,17 @@ mod tests {
             finnhub_api_key: Some("test-fh".into()),
             ..AppConfig::default()
         };
-        let svc = CvcService::from_parts(config, db.clone(), SourceClients::new(&AppConfig::default()).unwrap());
+        let svc = CvcService::from_parts(
+            config,
+            db.clone(),
+            SourceClients::new(&AppConfig::default()).unwrap(),
+        );
         let now = Utc::now();
         let today = now.date_naive();
         let now_ts = now.timestamp();
-        let recent_trade = (today - chrono::Duration::days(3)).format("%Y-%m-%d").to_string();
+        let recent_trade = (today - chrono::Duration::days(3))
+            .format("%Y-%m-%d")
+            .to_string();
 
         db.upsert_ticker(&TickerRecord {
             symbol: "TRAP".into(),
@@ -3771,35 +3862,38 @@ mod tests {
         })
         .await
         .unwrap();
-        let make_tx = |line_idx: i64, tx_code: &str, usd_value: f64, is_10b5_1: bool| InsiderTxRecord {
-            accession_no: "0007-26-000001".into(),
-            line_idx,
-            symbol: "TRAP".into(),
-            filing_date: recent_trade.clone(),
-            trade_date: recent_trade.clone(),
-            insider_name: "PAT LEE".into(),
-            insider_title: "CEO".into(),
-            tx_code: tx_code.into(),
-            shares: 1_000.0,
-            price: 10.0,
-            usd_value,
-            is_10b5_1,
-            is_corporate_insider: true,
-            is_ten_pct_owner: false,
-            ownership_type: "D".into(),
-            nature_of_ownership: None,
-            post_tx_shares: Some(50_000.0),
-            rpt_owner_cik: Some("000888".into()),
-            is_amendment: false,
-            pre_tx_shares: Some(49_000.0),
-            is_plan_flagged: is_10b5_1,
-            is_footnote_10b5_1: false,
-            is_tax_withholding: false,
-            ..Default::default()
-        };
+        let make_tx =
+            |line_idx: i64, tx_code: &str, usd_value: f64, is_10b5_1: bool| InsiderTxRecord {
+                accession_no: "0007-26-000001".into(),
+                line_idx,
+                symbol: "TRAP".into(),
+                filing_date: recent_trade.clone(),
+                trade_date: recent_trade.clone(),
+                insider_name: "PAT LEE".into(),
+                insider_title: "CEO".into(),
+                tx_code: tx_code.into(),
+                shares: 1_000.0,
+                price: 10.0,
+                usd_value,
+                is_10b5_1,
+                is_corporate_insider: true,
+                is_ten_pct_owner: false,
+                ownership_type: "D".into(),
+                nature_of_ownership: None,
+                post_tx_shares: Some(50_000.0),
+                rpt_owner_cik: Some("000888".into()),
+                is_amendment: false,
+                pre_tx_shares: Some(49_000.0),
+                is_plan_flagged: is_10b5_1,
+                is_footnote_10b5_1: false,
+                is_tax_withholding: false,
+                ..Default::default()
+            };
         db.replace_insider_transactions_for_symbol(
             "TRAP",
-            &(today - chrono::Duration::days(90)).format("%Y-%m-%d").to_string(),
+            &(today - chrono::Duration::days(90))
+                .format("%Y-%m-%d")
+                .to_string(),
             &[
                 make_tx(0, "P", 400_000.0, false),
                 make_tx(1, "S", 100_000.0, false),
@@ -3881,11 +3975,16 @@ mod tests {
         })
         .await
         .unwrap();
-        let neg_res = invoke_get_dossier_for_test(svc.clone(), "NEG", Some("all"), Some(true)).await;
+        let neg_res =
+            invoke_get_dossier_for_test(svc.clone(), "NEG", Some("all"), Some(true)).await;
         assert_eq!(neg_res.is_error, Some(false));
         let neg_json: Value =
             serde_json::from_str(&neg_res.content[0].as_text().unwrap().text).unwrap();
-        assert!(neg_json["valuation"].get("pb_discount_to_book_pct").is_none());
+        assert!(
+            neg_json["valuation"]
+                .get("pb_discount_to_book_pct")
+                .is_none()
+        );
         assert!(neg_json["forensics"].get("sbc_pct_fcf").is_none());
 
         // Ticker with no market/sec cache timestamps emits stale_cache=missing.

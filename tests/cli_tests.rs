@@ -506,7 +506,10 @@ fn unresolved_symbol_and_offline_watch_add_fail_without_polluting_watchlist() {
         String::from_utf8_lossy(&zzz_out.stdout)
     );
 
-    let list_out = cvc(&dir).args(["watch", "list", "--json"]).output().unwrap();
+    let list_out = cvc(&dir)
+        .args(["watch", "list", "--json"])
+        .output()
+        .unwrap();
     assert_eq!(list_out.status.code(), Some(0));
     let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
     assert_eq!(
@@ -519,7 +522,9 @@ fn unresolved_symbol_and_offline_watch_add_fail_without_polluting_watchlist() {
     assert_eq!(scan_out.status.code(), Some(0));
     let scan_stdout = String::from_utf8_lossy(&scan_out.stdout);
     assert!(
-        scan_stdout.contains("watchlist is empty") && !scan_stdout.contains("ZZZZZZ") && !scan_stdout.contains("MSFT"),
+        scan_stdout.contains("watchlist is empty")
+            && !scan_stdout.contains("ZZZZZZ")
+            && !scan_stdout.contains("MSFT"),
         "scan was polluted:\n{scan_stdout}"
     );
 
@@ -584,7 +589,9 @@ fn macro_total_upstream_failure_exits_three_and_keeps_json_valid() {
         "stderr:\n{}",
         String::from_utf8_lossy(&human_out.stderr)
     );
-    assert!(String::from_utf8_lossy(&human_out.stderr).contains("All upstream data sources failed"));
+    assert!(
+        String::from_utf8_lossy(&human_out.stderr).contains("All upstream data sources failed")
+    );
 
     let mut json_cmd = cvc(&dir);
     proxy.apply(&mut json_cmd);
@@ -777,7 +784,10 @@ fn mcp_initialize_and_tools_list_round_trip() {
         "get_macro_regime",
         "sync_ticker",
     ] {
-        assert!(tool_names.contains(&expected), "missing {expected} in {tool_names:?}");
+        assert!(
+            tool_names.contains(&expected),
+            "missing {expected} in {tool_names:?}"
+        );
     }
 }
 

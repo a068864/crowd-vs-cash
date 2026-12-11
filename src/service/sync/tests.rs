@@ -2,7 +2,7 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 
-use super::circuit::{SourceClass, with_source_deadline};
+use super::circuit::{CIRCUIT_COOLDOWN, SourceCircuitBreaker, SourceClass};
 use super::normalize_unique_symbols;
 use crate::config::AppConfig;
 use crate::db::Db;
@@ -295,19 +295,53 @@ async fn persist_helpers_and_cached_sync_write_domain_tables() {
 }
 
 #[tokio::test]
-async fn source_deadline_isolates_slow_source_and_reports_symbol() {
+async fn run_source_task_enforces_deadline_and_recovers_after_circuit_cooldown() {
+    let db = Db::open_in_memory().await.unwrap();
+    let cfg = AppConfig {
+        core_timeout_ms: Some(25),
+        crowd_timeout_ms: Some(200),
+        ..Default::default()
+    };
+    let svc = CvcService::from_parts(cfg.clone(), db, SourceClients::new(&cfg).unwrap());
+
     let (slow, fast) = tokio::join!(
-        with_source_deadline(StdDuration::from_millis(20), "edgar", "NVDA", async {
+        svc.run_source_task("edgar", "NVDA", SourceClass::Core, async {
             tokio::time::sleep(StdDuration::from_millis(200)).await;
             Ok::<usize, CvcError>(1)
         }),
-        with_source_deadline(StdDuration::from_millis(200), "yahoo", "NVDA", async {
+        svc.run_source_task("yahoo", "NVDA", SourceClass::NonCoreCrowd, async {
             Ok::<usize, CvcError>(42)
         }),
     );
     let err = slow.unwrap_err().to_string();
     assert!(err.contains("edgar") && err.contains("NVDA"), "{err}");
     assert_eq!(fast.unwrap(), 42);
+
+    // Deterministic half-open recovery after cooldown without sleeping 300s
+    let cb = SourceCircuitBreaker::default();
+    let t0 = std::time::Instant::now();
+    cb.record_failure_at("apewisdom", t0);
+    assert!(!cb.is_open_at("apewisdom", SourceClass::NonCoreCrowd, t0));
+    cb.record_failure_at("apewisdom", t0);
+    assert!(cb.is_open_at("apewisdom", SourceClass::NonCoreCrowd, t0));
+    // Short-circuited failure inside cooldown must not extend opened_at
+    cb.record_failure_at(
+        "apewisdom",
+        t0 + CIRCUIT_COOLDOWN - StdDuration::from_secs(10),
+    );
+    assert!(cb.is_open_at(
+        "apewisdom",
+        SourceClass::NonCoreCrowd,
+        t0 + CIRCUIT_COOLDOWN - StdDuration::from_secs(1),
+    ));
+    // Once cooldown elapses, half-open probe is permitted and success resets state
+    assert!(!cb.is_open_at(
+        "apewisdom",
+        SourceClass::NonCoreCrowd,
+        t0 + CIRCUIT_COOLDOWN,
+    ));
+    cb.record_success("apewisdom");
+    assert!(!cb.is_open_at("apewisdom", SourceClass::NonCoreCrowd, t0));
 }
 
 #[tokio::test]

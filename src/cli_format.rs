@@ -8,6 +8,17 @@ use std::collections::BTreeMap;
 /// The single missing-value representation for every human-readable slot.
 pub const DASH: &str = "—";
 
+pub(crate) fn display_venue(venue: &str) -> &str {
+    let trimmed = venue.trim();
+    if trimmed.eq_ignore_ascii_case("polymarket") {
+        "Polymarket"
+    } else if trimmed.eq_ignore_ascii_case("kalshi") {
+        "Kalshi"
+    } else {
+        trimmed
+    }
+}
+
 /// Joins only the present parts with ` · `, dropping absent legs entirely so
 /// output never contains dangling `· —` or `· Not reported` tokens.
 #[must_use]
@@ -63,11 +74,11 @@ pub fn fmt_market_ref(raw: &str) -> String {
         None => ("", raw),
     };
     let tail = id_tail(id);
-    match venue {
-        "polymarket" => format!("Polymarket market {tail}"),
-        "kalshi" => format!("Kalshi market {tail}"),
-        "" => format!("market {tail}"),
-        other => format!("{other} market {tail}"),
+    let label = display_venue(venue);
+    if label.is_empty() {
+        format!("market {tail}")
+    } else {
+        format!("{label} market {tail}")
     }
 }
 

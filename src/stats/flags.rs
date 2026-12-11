@@ -16,7 +16,9 @@ use super::{
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
-#[schemars(description = "Exhaustive typed empirical flag emitted by deterministic distribution checks.")]
+#[schemars(
+    description = "Exhaustive typed empirical flag emitted by deterministic distribution checks."
+)]
 pub enum EmpiricalFlag {
     WikiAttentionSpike,
     FinraShortTopDecile,
@@ -123,7 +125,9 @@ impl EmpiricalFlag {
             Self::ValuationPbTopQuintile5y => "valuation_pb_top_quintile_5y",
             Self::ValuationEvEbitdaBottomQuintile5y => "valuation_ev_ebitda_bottom_quintile_5y",
             Self::ValuationEvEbitdaTopQuintile5y => "valuation_ev_ebitda_top_quintile_5y",
-            Self::ValuationDislocationPositiveRevisions => "valuation_dislocation_positive_revisions",
+            Self::ValuationDislocationPositiveRevisions => {
+                "valuation_dislocation_positive_revisions"
+            }
             Self::ValuationCheapFallingEstimates => "valuation_cheap_falling_estimates",
             Self::ValuationRichFallingEstimates => "valuation_rich_falling_estimates",
             Self::SloanAccrualsHigh => "sloan_accruals_high",
@@ -177,7 +181,9 @@ impl std::str::FromStr for EmpiricalFlag {
             "valuation_pb_top_quintile_5y" => Ok(Self::ValuationPbTopQuintile5y),
             "valuation_ev_ebitda_bottom_quintile_5y" => Ok(Self::ValuationEvEbitdaBottomQuintile5y),
             "valuation_ev_ebitda_top_quintile_5y" => Ok(Self::ValuationEvEbitdaTopQuintile5y),
-            "valuation_dislocation_positive_revisions" => Ok(Self::ValuationDislocationPositiveRevisions),
+            "valuation_dislocation_positive_revisions" => {
+                Ok(Self::ValuationDislocationPositiveRevisions)
+            }
             "valuation_cheap_falling_estimates" => Ok(Self::ValuationCheapFallingEstimates),
             "valuation_rich_falling_estimates" => Ok(Self::ValuationRichFallingEstimates),
             "sloan_accruals_high" => Ok(Self::SloanAccrualsHigh),
@@ -312,6 +318,40 @@ fn summarize_acute_events_90d(
     (has_distress, has_debt_203, form_144_count)
 }
 
+fn is_high_sbc_burn(v: &super::SbcFcfProfile) -> bool {
+    v.sbc_pct_ocf.is_some_and(|pct| pct >= 50.0)
+        || v.sbc_pct_revenue >= 15.0
+        || (v.ocf_ttm_usd <= 0.0
+            && v.sbc_ttm_usd > 0.0
+            // Cash-burning issuer: SBC >= 50% of the burn magnitude.
+            && v.sbc_ttm_usd >= 0.5 * v.ocf_ttm_usd.abs())
+}
+
+fn is_exercise_financed_selling(insiders: &super::InsiderStats) -> bool {
+    insiders
+        .exercise_financed_sells_90d_usd
+        .is_some_and(|financed| {
+            financed > 0.0
+                && insiders.other_sells.total_usd > 0.0
+                && insiders.other_sells.tx_count >= 2
+                && financed / insiders.other_sells.total_usd >= 0.5
+        })
+}
+
+fn eps_revision_direction(r: &super::EpsRevisionStats) -> (bool, bool) {
+    let rising = r.rev_30d_pct.is_some_and(|v| v >= 2.0);
+    let falling = !rising
+        && (r.rev_30d_pct.is_some_and(|v| v <= -3.0) || r.rev_90d_pct.is_some_and(|v| v <= -5.0));
+    (rising, falling)
+}
+
+fn is_wiki_suppressed(wiki: &WikiStats) -> bool {
+    matches!(
+        wiki.spike_context,
+        Some(WikiSpikeContext::ObituaryOrBiography | WikiSpikeContext::UnconfirmedCulturalOrBrand)
+    )
+}
+
 #[must_use]
 pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> ContrarianRegimeAssessment {
     let val_compressed = inputs
@@ -360,12 +400,7 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
         }
         if let MetricValue::Computed { value: ref v, .. } = f.sbc_fcf {
             has_computed_forensics = true;
-            if v.sbc_pct_ocf.is_some_and(|pct| pct >= 50.0)
-                || v.sbc_pct_revenue >= 15.0
-                || (v.ocf_ttm_usd <= 0.0
-                    && v.sbc_ttm_usd > 0.0
-                    && v.sbc_ttm_usd >= 0.5 * v.ocf_ttm_usd.abs())
-            {
+            if is_high_sbc_burn(v) {
                 forensics_deteriorating = true;
             }
         }
@@ -407,15 +442,7 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
     let has_acute_debt_or_accounting = has_acute_distress_shock || has_debt_203;
     let has_form_144_cluster = form_144_count >= 2;
 
-    let suppressed_wiki = inputs.wiki.is_some_and(|w| {
-        matches!(
-            w.spike_context,
-            Some(
-                WikiSpikeContext::ObituaryOrBiography
-                    | WikiSpikeContext::UnconfirmedCulturalOrBrand
-            )
-        )
-    });
+    let suppressed_wiki = inputs.wiki.is_some_and(is_wiki_suppressed);
     let elevated_retail = inputs
         .retail_chatter
         .filter(|c| c.status == MetricStatus::Ok)
@@ -459,12 +486,7 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
     let neg_revisions = inputs
         .eps_revisions
         .filter(|r| r.status == MetricStatus::Ok)
-        .is_some_and(|r| {
-            let rising = r.rev_30d_pct.is_some_and(|v| v >= 2.0);
-            !rising
-                && (r.rev_30d_pct.is_some_and(|v| v <= -3.0)
-                    || r.rev_90d_pct.is_some_and(|v| v <= -5.0))
-        });
+        .is_some_and(|r| eps_revision_direction(r).1);
     if neg_revisions {
         disconfirmation_legs.push("negative_eps_revisions".to_string());
     }
@@ -472,13 +494,9 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
         .insiders
         .filter(|i| i.status == MetricStatus::Ok)
         .is_some_and(|i| {
-            let exercise_financed = i.exercise_financed_sells_90d_usd.is_some_and(|f| {
-                f > 0.0
-                    && i.other_sells.total_usd > 0.0
-                    && i.other_sells.tx_count >= 2
-                    && f / i.other_sells.total_usd >= 0.5
-            });
-            i.other_sells.tx_count >= 2 && i.discretionary_buys.tx_count == 0 && !exercise_financed
+            i.other_sells.tx_count >= 2
+                && i.discretionary_buys.tx_count == 0
+                && !is_exercise_financed_selling(i)
         });
     if discretionary_selling || has_form_144_cluster {
         disconfirmation_legs.push("discretionary_insider_selling_or_144_supply".to_string());
@@ -533,22 +551,24 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
 
 #[must_use]
 pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String> {
+    let regime = classify_contrarian_regime(inputs);
+    evaluate_empirical_flags_with_regime(inputs, &regime)
+}
+
+#[must_use]
+pub(crate) fn evaluate_empirical_flags_with_regime(
+    inputs: &EmpiricalFlagInputs<'_>,
+    regime: &ContrarianRegimeAssessment,
+) -> Vec<String> {
     let mut flags = Vec::new();
     let mut push = |flag: EmpiricalFlag| flags.push(flag.as_str().to_string());
 
     if let Some(wiki) = inputs.wiki
         && wiki.status == MetricStatus::Ok
+        && !is_wiki_suppressed(wiki)
+        && is_wiki_spiking(wiki)
     {
-        let suppressed = matches!(
-            wiki.spike_context,
-            Some(
-                WikiSpikeContext::ObituaryOrBiography
-                    | WikiSpikeContext::UnconfirmedCulturalOrBrand
-            )
-        );
-        if !suppressed && is_wiki_spiking(wiki) {
-            push(EmpiricalFlag::WikiAttentionSpike);
-        }
+        push(EmpiricalFlag::WikiAttentionSpike);
     }
 
     if let Some(finra) = inputs.finra
@@ -569,14 +589,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
             push(EmpiricalFlag::InsiderClusterBuying);
         }
         // Discretionary sales that mostly re-finance option exercises are noise, not conviction.
-        let exercise_financed = insiders
-            .exercise_financed_sells_90d_usd
-            .is_some_and(|financed| {
-                financed > 0.0
-                    && insiders.other_sells.total_usd > 0.0
-                    && insiders.other_sells.tx_count >= 2
-                    && financed / insiders.other_sells.total_usd >= 0.5
-            });
+        let exercise_financed = is_exercise_financed_selling(insiders);
         if exercise_financed {
             push(EmpiricalFlag::InsiderExerciseFinancedSelling);
         }
@@ -692,11 +705,8 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         if let Some(rev) = inputs.eps_revisions
             && rev.status == MetricStatus::Ok
         {
-            let rising = rev.rev_30d_pct.is_some_and(|r| r >= 2.0);
             // Do not fire falling-estimate flags when 30d revisions have actively turned positive.
-            let falling = !rising
-                && (rev.rev_30d_pct.is_some_and(|r| r <= -3.0)
-                    || rev.rev_90d_pct.is_some_and(|r| r <= -5.0));
+            let (rising, falling) = eps_revision_direction(rev);
             if cheap_multiple && rising {
                 push(EmpiricalFlag::ValuationDislocationPositiveRevisions);
             } else if cheap_multiple && falling {
@@ -731,12 +741,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
             push(EmpiricalFlag::PiotroskiWeak);
         }
         if let MetricValue::Computed { value: ref v, .. } = f.sbc_fcf
-            && (v.sbc_pct_ocf.is_some_and(|pct| pct >= 50.0)
-                || v.sbc_pct_revenue >= 15.0
-                || (v.ocf_ttm_usd <= 0.0
-                    && v.sbc_ttm_usd > 0.0
-                    // Cash-burning issuer: SBC >= 50% of the burn magnitude.
-                    && v.sbc_ttm_usd >= 0.5 * v.ocf_ttm_usd.abs()))
+            && is_high_sbc_burn(v)
         {
             push(EmpiricalFlag::HighSbcBurn);
         }
@@ -795,7 +800,7 @@ pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String>
         }
     }
 
-    match classify_contrarian_regime(inputs).regime {
+    match regime.regime {
         Some(ContrarianRegime::ContrarianNeglect) => push(EmpiricalFlag::ContrarianNeglect),
         Some(ContrarianRegime::CrowdedValueTrap) => push(EmpiricalFlag::CrowdedValueTrap),
         None => {}
@@ -1076,165 +1081,6 @@ pub fn describe_flag(code: &str) -> FlagDescriptor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::db::repo::SecXbrlQuarterRecord;
-    use crate::stats::ForensicsInput;
-    use crate::stats::issuers::IssuerClass;
-
-    fn fy_row(pe: &str, ni: f64, ocf: f64, ta: f64, rev: f64) -> SecXbrlQuarterRecord {
-        SecXbrlQuarterRecord {
-            symbol: "TEST".into(),
-            period_end: pe.into(),
-            fiscal_period: "FY".into(),
-            form: "10-K".into(),
-            net_income_usd: Some(ni),
-            ocf_usd: Some(ocf),
-            total_assets_usd: Some(ta),
-            revenue_usd: Some(rev),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn high_accruals_flag_fires() {
-        let rows = vec![
-            fy_row("2022-12-31", 250.0, 90.0, 1000.0, 900.0),
-            fy_row("2023-12-31", 300.0, 100.0, 1000.0, 1000.0),
-        ];
-        let f = crate::stats::compute_forensics(ForensicsInput {
-            rows: &rows,
-            issuer: IssuerClass::GeneralCorporate,
-            cik: None,
-            ..Default::default()
-        });
-        let inputs = EmpiricalFlagInputs {
-            forensics: Some(&f),
-            ..Default::default()
-        };
-        let flags = evaluate_empirical_flags(&inputs);
-        assert!(flags.contains(&"sloan_accruals_high".to_string()));
-    }
-
-    #[test]
-    fn benign_forensics_emit_no_flags() {
-        let rows = vec![fy_row("2023-12-31", 100.0, 130.0, 1000.0, 1000.0)];
-        let f = crate::stats::compute_forensics(ForensicsInput {
-            rows: &rows,
-            issuer: IssuerClass::GeneralCorporate,
-            cik: None,
-            ..Default::default()
-        });
-        let inputs = EmpiricalFlagInputs {
-            forensics: Some(&f),
-            ..Default::default()
-        };
-        let flags = evaluate_empirical_flags(&inputs);
-        assert!(flags.is_empty(), "got {flags:?}");
-    }
-
-    #[test]
-    fn degraded_or_stale_crowd_telemetry_blocks_contrarian_neglect() {
-        let rows = vec![
-            fy_row("2024-12-31", 90.0, 120.0, 1000.0, 950.0),
-            fy_row("2025-12-31", 100.0, 130.0, 1000.0, 1000.0),
-        ];
-        let forensics = crate::stats::compute_forensics(ForensicsInput {
-            rows: &rows,
-            issuer: IssuerClass::GeneralCorporate,
-            cik: None,
-            ..Default::default()
-        });
-        let valuation = ValuationStats {
-            status: MetricStatus::Ok,
-            reason: None,
-            as_of: Some("2026-12-10".into()),
-            sources: vec!["finnhub".into()],
-            confidence_flag: None,
-            market_cap_usd: None,
-            enterprise_value_usd: None,
-            pe_ttm: Some(10.0),
-            pe_ttm_5y_median: Some(20.0),
-            pe_ttm_5y_pctl: Some(15.0),
-            forward_pe: None,
-            pb: None,
-            pb_5y_median: None,
-            pb_5y_pctl: None,
-            ev_ebitda: None,
-            ev_ebitda_5y_median: None,
-            ev_ebitda_5y_pctl: None,
-            fcf_yield_pct: None,
-            operating_margin_ttm_pct: None,
-            net_cash_pct_mcap: None,
-            gross_buyback_yield_pct: None,
-            net_diluted_share_chg_yoy_pct: None,
-            week_52_high_usd: None,
-            week_52_low_usd: None,
-            ev_components: None,
-            fcf_yield_basis: None,
-            suppressed_multiples: Vec::new(),
-            pe_5y_band: None,
-            pb_5y_band: None,
-            ev_ebitda_5y_band: None,
-            fcf_yield_tone: None,
-            buyback_yield_tone: None,
-        };
-        let fresh_chatter = RetailChatterStats {
-            status: MetricStatus::Ok,
-            reason: None,
-            as_of: Some("2026-12-10".into()),
-            source: Some("apewisdom".into()),
-            sample_days: 30,
-            rank: None,
-            rank_24h_ago: None,
-            mentions_24h: Some(0),
-            mentions_24h_ago: None,
-            upvotes_24h: None,
-            percentile_90d: Some(15.0),
-            mentions_log_mad_z: None,
-            percentile_band: None,
-            mentions_24h_ratio: None,
-        };
-
-        let ok_inputs = EmpiricalFlagInputs {
-            valuation: Some(&valuation),
-            forensics: Some(&forensics),
-            retail_chatter: Some(&fresh_chatter),
-            as_of: Some("2026-12-11"),
-            crowd_telemetry_degraded: false,
-            ..Default::default()
-        };
-        assert_eq!(
-            classify_contrarian_regime(&ok_inputs).regime,
-            Some(ContrarianRegime::ContrarianNeglect)
-        );
-        assert!(evaluate_empirical_flags(&ok_inputs).contains(&"contrarian_neglect".to_string()));
-
-        let degraded_inputs = EmpiricalFlagInputs {
-            crowd_telemetry_degraded: true,
-            ..ok_inputs
-        };
-        assert_eq!(classify_contrarian_regime(&degraded_inputs).regime, None);
-        assert!(
-            !evaluate_empirical_flags(&degraded_inputs).contains(&"contrarian_neglect".to_string())
-        );
-
-        let stale_chatter = RetailChatterStats {
-            as_of: Some("2026-11-01".into()),
-            ..fresh_chatter.clone()
-        };
-        let stale_inputs = EmpiricalFlagInputs {
-            retail_chatter: Some(&stale_chatter),
-            ..ok_inputs
-        };
-        assert_eq!(classify_contrarian_regime(&stale_inputs).regime, None);
-        assert!(
-            !evaluate_empirical_flags(&stale_inputs).contains(&"contrarian_neglect".to_string())
-        );
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[schemars(
     description = "Factual auto-generated macro regime & divergence synthesis banner (no composite scores)."
@@ -1274,8 +1120,15 @@ fn fmt_ordinal(value: f64) -> String {
 }
 
 fn fmt_flag_value(value: f64, unit: &str) -> String {
+    if !value.is_finite() {
+        return format!("n/a {unit}");
+    }
     if unit == "persons" {
-        let n = value.round() as i64;
+        let rounded = value.round();
+        if !(i64::MIN as f64..9_223_372_036_854_775_808.0).contains(&rounded) {
+            return format!("n/a {unit}");
+        }
+        let n = rounded as i64;
         let digits = n.unsigned_abs().to_string();
         let mut out = String::new();
         for (i, ch) in digits.chars().enumerate() {
@@ -1631,5 +1484,164 @@ pub fn evaluate_macro_regime_synthesis_as_of(
         extreme_flags,
         divergence_flags,
         banner_lines,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::repo::SecXbrlQuarterRecord;
+    use crate::stats::ForensicsInput;
+    use crate::stats::issuers::IssuerClass;
+
+    fn fy_row(pe: &str, ni: f64, ocf: f64, ta: f64, rev: f64) -> SecXbrlQuarterRecord {
+        SecXbrlQuarterRecord {
+            symbol: "TEST".into(),
+            period_end: pe.into(),
+            fiscal_period: "FY".into(),
+            form: "10-K".into(),
+            net_income_usd: Some(ni),
+            ocf_usd: Some(ocf),
+            total_assets_usd: Some(ta),
+            revenue_usd: Some(rev),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn high_accruals_flag_fires() {
+        let rows = vec![
+            fy_row("2022-12-31", 250.0, 90.0, 1000.0, 900.0),
+            fy_row("2023-12-31", 300.0, 100.0, 1000.0, 1000.0),
+        ];
+        let f = crate::stats::compute_forensics(ForensicsInput {
+            rows: &rows,
+            issuer: IssuerClass::GeneralCorporate,
+            cik: None,
+            ..Default::default()
+        });
+        let inputs = EmpiricalFlagInputs {
+            forensics: Some(&f),
+            ..Default::default()
+        };
+        let flags = evaluate_empirical_flags(&inputs);
+        assert!(flags.contains(&"sloan_accruals_high".to_string()));
+    }
+
+    #[test]
+    fn benign_forensics_emit_no_flags() {
+        let rows = vec![fy_row("2023-12-31", 100.0, 130.0, 1000.0, 1000.0)];
+        let f = crate::stats::compute_forensics(ForensicsInput {
+            rows: &rows,
+            issuer: IssuerClass::GeneralCorporate,
+            cik: None,
+            ..Default::default()
+        });
+        let inputs = EmpiricalFlagInputs {
+            forensics: Some(&f),
+            ..Default::default()
+        };
+        let flags = evaluate_empirical_flags(&inputs);
+        assert!(flags.is_empty(), "got {flags:?}");
+    }
+
+    #[test]
+    fn degraded_or_stale_crowd_telemetry_blocks_contrarian_neglect() {
+        let rows = vec![
+            fy_row("2024-12-31", 90.0, 120.0, 1000.0, 950.0),
+            fy_row("2025-12-31", 100.0, 130.0, 1000.0, 1000.0),
+        ];
+        let forensics = crate::stats::compute_forensics(ForensicsInput {
+            rows: &rows,
+            issuer: IssuerClass::GeneralCorporate,
+            cik: None,
+            ..Default::default()
+        });
+        let valuation = ValuationStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-10".into()),
+            sources: vec!["finnhub".into()],
+            confidence_flag: None,
+            market_cap_usd: None,
+            enterprise_value_usd: None,
+            pe_ttm: Some(10.0),
+            pe_ttm_5y_median: Some(20.0),
+            pe_ttm_5y_pctl: Some(15.0),
+            forward_pe: None,
+            pb: None,
+            pb_5y_median: None,
+            pb_5y_pctl: None,
+            ev_ebitda: None,
+            ev_ebitda_5y_median: None,
+            ev_ebitda_5y_pctl: None,
+            fcf_yield_pct: None,
+            operating_margin_ttm_pct: None,
+            net_cash_pct_mcap: None,
+            gross_buyback_yield_pct: None,
+            net_diluted_share_chg_yoy_pct: None,
+            week_52_high_usd: None,
+            week_52_low_usd: None,
+            ev_components: None,
+            fcf_yield_basis: None,
+            suppressed_multiples: Vec::new(),
+            pe_5y_band: None,
+            pb_5y_band: None,
+            ev_ebitda_5y_band: None,
+            fcf_yield_tone: None,
+            buyback_yield_tone: None,
+        };
+        let fresh_chatter = RetailChatterStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-10".into()),
+            source: Some("apewisdom".into()),
+            sample_days: 30,
+            rank: None,
+            rank_24h_ago: None,
+            mentions_24h: Some(0),
+            mentions_24h_ago: None,
+            upvotes_24h: None,
+            percentile_90d: Some(15.0),
+            mentions_log_mad_z: None,
+            percentile_band: None,
+            mentions_24h_ratio: None,
+        };
+
+        let ok_inputs = EmpiricalFlagInputs {
+            valuation: Some(&valuation),
+            forensics: Some(&forensics),
+            retail_chatter: Some(&fresh_chatter),
+            as_of: Some("2026-12-11"),
+            crowd_telemetry_degraded: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_contrarian_regime(&ok_inputs).regime,
+            Some(ContrarianRegime::ContrarianNeglect)
+        );
+        assert!(evaluate_empirical_flags(&ok_inputs).contains(&"contrarian_neglect".to_string()));
+
+        let degraded_inputs = EmpiricalFlagInputs {
+            crowd_telemetry_degraded: true,
+            ..ok_inputs
+        };
+        assert_eq!(classify_contrarian_regime(&degraded_inputs).regime, None);
+        assert!(
+            !evaluate_empirical_flags(&degraded_inputs).contains(&"contrarian_neglect".to_string())
+        );
+
+        let stale_chatter = RetailChatterStats {
+            as_of: Some("2026-11-01".into()),
+            ..fresh_chatter.clone()
+        };
+        let stale_inputs = EmpiricalFlagInputs {
+            retail_chatter: Some(&stale_chatter),
+            ..ok_inputs
+        };
+        assert_eq!(classify_contrarian_regime(&stale_inputs).regime, None);
+        assert!(
+            !evaluate_empirical_flags(&stale_inputs).contains(&"contrarian_neglect".to_string())
+        );
     }
 }

@@ -39,7 +39,7 @@ unicode-width = "0.2"
 tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "time", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
 governor = { version = "0.10", default-features = false, features = ["std"] }
-futures = "0.3"
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
 quick-xml = "0.37"
 urlencoding = "2.1"
 
@@ -57,3 +57,6 @@ dotenvy = "0.15"
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter"] }
+
+[dev-dependencies]
+tokio = { version = "1.45", features = ["io-util", "net"] }

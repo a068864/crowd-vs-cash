@@ -5,7 +5,7 @@ fn median_in_place(clean: &mut [f64]) -> Option<f64> {
     if n == 0 {
         return None;
     }
-    let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+    let cmp = |a: &f64, b: &f64| a.total_cmp(b);
     let mid = n / 2;
     let (left, upper_ref, _) = clean.select_nth_unstable_by(mid, cmp);
     let upper = *upper_ref;
@@ -122,15 +122,12 @@ pub fn bisect_monotone(f: impl Fn(f64) -> f64, lo: f64, hi: f64) -> Option<f64> 
     let mut lo = lo;
     let mut hi = hi;
     let mut f_lo = f(lo);
-    if !f_lo.is_finite() || !f(hi).is_finite() || f_lo > 0.0 {
+    let mut f_hi = f(hi);
+    if !f_lo.is_finite() || !f_hi.is_finite() || f_lo > 0.0 || f_hi < 0.0 {
         return None;
     }
     if f_lo == 0.0 {
         return Some(lo);
-    }
-    let mut f_hi = f(hi);
-    if f_hi < 0.0 {
-        return None;
     }
     if f_hi == 0.0 {
         return Some(hi);
@@ -178,13 +175,34 @@ pub fn round2(v: f64) -> f64 {
 }
 
 #[must_use]
+pub fn round3(v: f64) -> f64 {
+    let r = (v * 1000.0).round() / 1000.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+#[must_use]
 pub fn round4(v: f64) -> f64 {
     let r = (v * 10000.0).round() / 10000.0;
     if r == 0.0 { 0.0 } else { r }
 }
 
-#[must_use]
-pub fn log_mad_z(series: &[f64], value: f64) -> Option<f64> {
+pub(crate) fn iglewicz_zero_mad_z(abs_devs: &[f64], signed_diff: f64) -> Option<f64> {
+    if abs_devs.is_empty() {
+        return None;
+    }
+    let mean_ad = abs_devs.iter().sum::<f64>() / abs_devs.len() as f64;
+    let scale = (1.2533 * mean_ad).max(0.25);
+    let z = signed_diff / scale;
+    z.is_finite().then_some(z)
+}
+
+#[derive(Clone, Copy)]
+enum ZeroMadPolicy {
+    ReturnNone,
+    IglewiczFallback,
+}
+
+fn log_mad_z_inner(series: &[f64], value: f64, zero_mad: ZeroMadPolicy) -> Option<f64> {
     // ln(1 + x) is undefined for x <= -1: reject corrupt inputs up front
     // instead of leaking NaN or silently shrinking the median basis.
     let valid = |v: f64| v.is_finite() && v > -1.0;
@@ -197,16 +215,30 @@ pub fn log_mad_z(series: &[f64], value: f64) -> Option<f64> {
         *v = (*v - med).abs();
     }
     let mad = median_in_place(&mut buf)?;
+    let diff = value.ln_1p() - med;
     if !mad.is_finite() || mad <= 0.0 {
-        None
+        match zero_mad {
+            ZeroMadPolicy::ReturnNone => None,
+            ZeroMadPolicy::IglewiczFallback => iglewicz_zero_mad_z(&buf, diff),
+        }
     } else {
-        let z = 0.6745 * (value.ln_1p() - med) / mad;
+        let z = 0.6745 * diff / mad;
         z.is_finite().then_some(z)
     }
 }
+
+pub(crate) fn log_mad_z_with_fallback(series: &[f64], value: f64) -> Option<f64> {
+    log_mad_z_inner(series, value, ZeroMadPolicy::IglewiczFallback)
+}
+
+#[must_use]
+pub fn log_mad_z(series: &[f64], value: f64) -> Option<f64> {
+    log_mad_z_inner(series, value, ZeroMadPolicy::ReturnNone)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::log_mad_z;
+    use super::{log_mad_z, log_mad_z_with_fallback};
 
     #[test]
     fn log_mad_z_rejects_inputs_where_ln1p_is_undefined() {
@@ -222,5 +254,19 @@ mod tests {
         );
         // Valid inputs still compute.
         assert!(log_mad_z(&[1.0, 2.0, 3.0], 5.0).is_some());
+    }
+
+    #[test]
+    fn log_mad_z_with_fallback_handles_zero_mad_and_invalid_inputs() {
+        let sparse = [0.0, 0.0, 0.0, 0.0, 10.0];
+        assert_eq!(log_mad_z(&sparse, 50.0), None);
+
+        let mean_ad = 10.0_f64.ln_1p() / 5.0;
+        let expected = 50.0_f64.ln_1p() / (1.2533 * mean_ad).max(0.25);
+        let actual = log_mad_z_with_fallback(&sparse, 50.0).expect("fallback computes");
+        assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
+
+        assert_eq!(log_mad_z_with_fallback(&sparse, -1.0), None);
+        assert_eq!(log_mad_z_with_fallback(&sparse, f64::NAN), None);
     }
 }

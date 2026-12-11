@@ -162,21 +162,25 @@ fn form4_xml_candidates(
     )
 }
 
-pub async fn fetch_form4_transactions(
+async fn fetch_submissions(
     clients: &SourceClients,
     db: &Db,
-    symbol: &str,
     cik_padded: &str,
+    base_url: Option<&str>,
     force_refresh: bool,
-) -> Result<Form4SyncData> {
+) -> Result<(u64, SubmissionsResp)> {
     let cik_num: u64 = cik_padded
         .trim()
         .parse::<u64>()
         .ok()
         .filter(|n| *n > 0)
         .ok_or_else(|| CvcError::InvalidArg(format!("invalid SEC CIK '{cik_padded}'")))?;
-    let url = format!("https://data.sec.gov/submissions/CIK{cik_padded}.json");
-    let cache_key = format!("sec:submissions:{cik_padded}");
+    let padded = format!("{cik_num:010}");
+    let base = base_url
+        .unwrap_or("https://data.sec.gov")
+        .trim_end_matches('/');
+    let url = format!("{base}/submissions/CIK{padded}.json");
+    let cache_key = format!("sec:submissions:{padded}");
     let (subs, _) = clients
         .cached_get_profile(
             db,
@@ -192,6 +196,17 @@ pub async fn fetch_form4_transactions(
             |body| parse_source_json::<SubmissionsResp>("edgar", "submissions JSON", body),
         )
         .await?;
+    Ok((cik_num, subs))
+}
+
+pub async fn fetch_form4_transactions(
+    clients: &SourceClients,
+    db: &Db,
+    symbol: &str,
+    cik_padded: &str,
+    force_refresh: bool,
+) -> Result<Form4SyncData> {
+    let (cik_num, subs) = fetch_submissions(clients, db, cik_padded, None, force_refresh).await?;
 
     let cutoff = (Utc::now() - Duration::days(95))
         .format("%Y-%m-%d")
@@ -227,24 +242,32 @@ pub async fn fetch_form4_transactions(
             let ov_url = format!("https://data.sec.gov/submissions/{file_name}");
             let ov_key = format!("sec:submissions:ov:{file_name}");
             overflow_fetched += 1;
-            if let Ok((ov_recent, _)) = clients
+            match clients
                 .cached_get_profile(
                     db,
                     HttpProfile::Sec,
                     Some(&clients.sec_limiter),
                     FetchSpec::new("edgar", &ov_key, &ov_url, TTL_SUBMISSIONS_SECS, false),
                     |body| {
-                        serde_json::from_str::<RecentFilings>(body)
-                            .map_err(crate::error::CvcError::from)
+                        parse_source_json::<RecentFilings>(
+                            "edgar",
+                            "overflow submissions JSON",
+                            body,
+                        )
                     },
                 )
                 .await
             {
-                extend_entries_dedup(
-                    &mut entries,
-                    &mut seen_accessions,
-                    flatten_recent_filings(&ov_recent),
-                );
+                Ok((ov_recent, _)) => {
+                    extend_entries_dedup(
+                        &mut entries,
+                        &mut seen_accessions,
+                        flatten_recent_filings(&ov_recent),
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!(file = %file_name, error = %e, "SEC overflow submissions fetch failed");
+                }
             }
         }
     }
@@ -368,33 +391,7 @@ pub async fn fetch_acute_events_from_submissions(
     base_url: Option<&str>,
     force_refresh: bool,
 ) -> Result<Vec<SecAcuteEventRecord>> {
-    let cik_num: u64 = cik_padded
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| CvcError::InvalidArg(format!("invalid SEC CIK '{cik_padded}'")))?;
-    let padded = format!("{cik_num:010}");
-    let base = base_url
-        .unwrap_or("https://data.sec.gov")
-        .trim_end_matches('/');
-    let url = format!("{base}/submissions/CIK{padded}.json");
-    let cache_key = format!("sec:submissions:{padded}");
-    let (subs, _) = clients
-        .cached_get_profile(
-            db,
-            HttpProfile::Sec,
-            Some(&clients.sec_limiter),
-            FetchSpec::new(
-                "edgar",
-                &cache_key,
-                &url,
-                TTL_SUBMISSIONS_SECS,
-                force_refresh,
-            ),
-            |body| parse_source_json::<SubmissionsResp>("edgar", "submissions JSON", body),
-        )
-        .await?;
+    let (_, subs) = fetch_submissions(clients, db, cik_padded, base_url, force_refresh).await?;
     let entries = flatten_recent_filings(&subs.filings.recent);
     Ok(extract_acute_events_from_entries(&entries, symbol))
 }
@@ -552,29 +549,7 @@ pub async fn fetch_filing_text_diffs(
     cik_padded: &str,
     force_refresh: bool,
 ) -> Result<Vec<FilingTextDiffRecord>> {
-    let cik_num: u64 = cik_padded
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| CvcError::InvalidArg(format!("invalid SEC CIK '{cik_padded}'")))?;
-    let url = format!("https://data.sec.gov/submissions/CIK{cik_padded}.json");
-    let cache_key = format!("sec:submissions:{cik_padded}");
-    let (subs, _) = clients
-        .cached_get_profile(
-            db,
-            HttpProfile::Sec,
-            Some(&clients.sec_limiter),
-            FetchSpec::new(
-                "edgar",
-                &cache_key,
-                &url,
-                TTL_SUBMISSIONS_SECS,
-                force_refresh,
-            ),
-            |body| parse_source_json::<SubmissionsResp>("edgar", "submissions JSON", body),
-        )
-        .await?;
+    let (cik_num, subs) = fetch_submissions(clients, db, cik_padded, None, force_refresh).await?;
     let diff_horizon = (Utc::now() - Duration::days(365 * 4))
         .format("%Y-%m-%d")
         .to_string();
@@ -584,9 +559,7 @@ pub async fn fetch_filing_text_diffs(
     let existing_diffs = if force_refresh {
         Vec::new()
     } else {
-        db.list_filing_text_diffs(symbol, 30)
-            .await
-            .unwrap_or_default()
+        db.list_filing_text_diffs(symbol, 30).await?
     };
     let mut rows = Vec::new();
     let mut doc_budget = MAX_FILING_TEXT_DOCS_PER_SYNC;
@@ -731,24 +704,28 @@ async fn collect_filing_diff_entries(
         let ov_url = format!("https://data.sec.gov/submissions/{file_name}");
         let ov_key = format!("sec:submissions:ov:{file_name}");
         overflow_fetched += 1;
-        if let Ok((ov_recent, _)) = clients
+        match clients
             .cached_get_profile(
                 db,
                 HttpProfile::Sec,
                 Some(&clients.sec_limiter),
                 FetchSpec::new("edgar", &ov_key, &ov_url, TTL_SUBMISSIONS_SECS, false),
                 |body| {
-                    serde_json::from_str::<RecentFilings>(body)
-                        .map_err(crate::error::CvcError::from)
+                    parse_source_json::<RecentFilings>("edgar", "overflow submissions JSON", body)
                 },
             )
             .await
         {
-            extend_entries_dedup(
-                &mut entries,
-                &mut seen_accessions,
-                flatten_recent_filings(&ov_recent),
-            );
+            Ok((ov_recent, _)) => {
+                extend_entries_dedup(
+                    &mut entries,
+                    &mut seen_accessions,
+                    flatten_recent_filings(&ov_recent),
+                );
+            }
+            Err(e) => {
+                tracing::debug!(file = %file_name, error = %e, "SEC overflow submissions fetch failed");
+            }
         }
     }
 
@@ -766,7 +743,7 @@ async fn fetch_filing_lines(
     let retry_key = format!("sec:filing_text:{}", entry.accession_number);
     // Fetch uncached: 10-K/DEF 14A iXBRL documents can be 10-25 MB each and the
     // computed diffs are already persisted in `edgar_filing_text_diffs`.
-    let html = clients
+    let html = match clients
         .fetch_optional_text_with_retry(
             HttpProfile::Sec,
             Some(&clients.sec_limiter),
@@ -775,8 +752,14 @@ async fn fetch_filing_lines(
             &url,
         )
         .await
-        .ok()
-        .flatten()?;
+    {
+        Ok(Some(html)) => html,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::debug!(accession = %entry.accession_number, error = %e, "SEC filing text fetch failed");
+            return None;
+        }
+    };
     Some(FilingText {
         accession_no: entry.accession_number.clone(),
         filing_date: entry.filing_date.clone(),

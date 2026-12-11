@@ -8,7 +8,6 @@ use crate::sources::clean_snippet;
 
 #[derive(Debug, Clone)]
 pub struct Form4ParseResult {
-    pub issuer_cik_padded: Option<String>,
     pub issuer_matches: bool,
     pub transactions: Vec<InsiderTxRecord>,
 }
@@ -38,17 +37,6 @@ pub(super) fn normalize_cik_10(raw: &str) -> Option<String> {
     } else {
         Some(format!("{num:010}"))
     }
-}
-
-/// Pure XML parser for SEC EDGAR Form 4 filings (backward-compatible helper without CIK gating).
-#[must_use]
-pub fn parse_form4_xml(
-    xml: &str,
-    accession_no: &str,
-    symbol: &str,
-    filing_date: &str,
-) -> Vec<InsiderTxRecord> {
-    parse_form4_xml_strict(xml, accession_no, symbol, None, filing_date, false).transactions
 }
 
 /// Strict pure XML parser for SEC EDGAR Form 4 filings:
@@ -250,7 +238,6 @@ pub fn parse_form4_xml_strict(
     };
     if !issuer_matches {
         return Form4ParseResult {
-            issuer_cik_padded,
             issuer_matches: false,
             transactions: Vec::new(),
         };
@@ -397,7 +384,6 @@ pub fn parse_form4_xml_strict(
     }
 
     Form4ParseResult {
-        issuer_cik_padded,
         issuer_matches: true,
         transactions: out,
     }

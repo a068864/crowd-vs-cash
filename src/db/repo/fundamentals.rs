@@ -608,15 +608,6 @@ impl Db {
             .await
     }
 
-    pub async fn get_company_valuation(
-        &self,
-        symbol: &str,
-    ) -> Result<Option<CompanyValuationRecord>> {
-        let symbol = symbol.to_string();
-        self.with_conn(move |conn| get_company_valuation_conn(conn, &symbol))
-            .await
-    }
-
     pub async fn upsert_eps_estimate_snapshots(
         &self,
         rows: &[EpsEstimateSnapshotRecord],

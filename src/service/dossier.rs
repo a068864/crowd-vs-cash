@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{DateTime, Days, Duration, NaiveDate, Utc};
 use serde_json::json;
 
+use crate::config::{ALL_NEWS_SOURCES, RSS_NEWS_SOURCES};
 use crate::db::cache::cache_has_key_conn;
 use crate::db::repo::{
     AnalystRecommendationRecord, CompanyValuationRecord, DailyMetricRow, EpsEstimateSnapshotRecord,
@@ -802,16 +803,8 @@ impl CvcService {
                 as_of_date: Some(&today_str),
             },
         );
-        let mut filing_text_diffs: Vec<FilingTextDiffSummary> = diff_rows
-            .into_iter()
-            .map(|row| {
-                let mut summary = FilingTextDiffSummary::from(row);
-                summary.edgar_url =
-                    edgar_filing_index_url(ticker.cik.as_deref(), &summary.accession_no);
-                summary
-            })
-            .collect();
-        enrich_diff_baselines(&mut filing_text_diffs, &q_rows);
+        let filing_text_diffs =
+            build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &q_rows);
         let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
             valuation: Some(&valuation),
             forensics: Some(&forensics),
@@ -927,8 +920,8 @@ impl CvcService {
         let insider_since_date = (now - Duration::days(90)).format("%Y-%m-%d").to_string();
         let since_90d_ts = now_ts - 90 * 86_400;
         let spread_since = (today - Duration::days(21)).format("%Y-%m-%d").to_string();
-        let news_sources = self.config.all_news_sources();
-        let rss_sources = self.config.rss_news_sources();
+        let news_sources = ALL_NEWS_SOURCES;
+        let rss_sources = RSS_NEWS_SOURCES;
 
         let loaded = self
             .db
@@ -989,7 +982,7 @@ impl CvcService {
                 }
             }
             degraded_sources.sort_by(|a, b| a.source_name.cmp(&b.source_name));
-            let st = assemble_ticker_state(
+            let (st, _, _) = assemble_ticker_state(
                 &t,
                 inputs,
                 &shared,
@@ -1093,43 +1086,42 @@ impl CvcService {
         let insider_since_date = (now - Duration::days(90)).format("%Y-%m-%d").to_string();
         let since_90d_ts = now_ts - 90 * 86_400;
         let spread_since = (today - Duration::days(21)).format("%Y-%m-%d").to_string();
-        let news_sources = self.config.all_news_sources();
-        let rss_sources = self.config.rss_news_sources();
         let ticker_clone = ticker.clone();
-        let need_shared = shared.is_none();
-
-        let (mut inputs, owned_shared, degraded_sources) = self
-            .db
-            .with_conn(move |conn| {
-                let inputs = load_ticker_inputs_conn(
-                    conn,
-                    &ticker_clone,
-                    &since_date,
-                    &insider_since_date,
-                    since_90d_ts,
-                    news_sources,
-                    rss_sources,
-                    true,
-                    include_dossier_extras,
-                )?;
-                let loaded_shared = if need_shared {
-                    Some(load_shared_ticker_state_conn(
+        let owned_shared;
+        let (mut inputs, degraded_sources, shared_ref) = if let Some(s) = shared {
+            let (inputs, degraded) = self
+                .db
+                .with_conn(move |conn| {
+                    load_ticker_inputs_and_degraded_conn(
                         conn,
+                        &ticker_clone,
                         &since_date,
-                        &spread_since,
-                    )?)
-                } else {
-                    None
-                };
-                let degraded_sources =
-                    list_degraded_sources_conn(conn, Some(&ticker_clone.symbol))?;
-                Ok((inputs, loaded_shared, degraded_sources))
-            })
-            .await?;
-
-        let shared_ref = match shared {
-            Some(s) => s,
-            None => owned_shared.as_ref().ok_or(CvcError::LockPoisoned)?,
+                        &insider_since_date,
+                        since_90d_ts,
+                        include_dossier_extras,
+                    )
+                })
+                .await?;
+            (inputs, degraded, s)
+        } else {
+            let (inputs, loaded_shared, degraded) = self
+                .db
+                .with_conn(move |conn| {
+                    let (inputs, degraded) = load_ticker_inputs_and_degraded_conn(
+                        conn,
+                        &ticker_clone,
+                        &since_date,
+                        &insider_since_date,
+                        since_90d_ts,
+                        include_dossier_extras,
+                    )?;
+                    let loaded_shared =
+                        load_shared_ticker_state_conn(conn, &since_date, &spread_since)?;
+                    Ok((inputs, loaded_shared, degraded))
+                })
+                .await?;
+            owned_shared = loaded_shared;
+            (inputs, degraded, &owned_shared)
         };
 
         let linked_market_rows = if refresh_links {
@@ -1152,15 +1144,9 @@ impl CvcService {
                 .collect()
         };
 
-        let q_rows = inputs.q_rows.clone();
         let raw_headlines = std::mem::take(&mut inputs.raw_headlines);
         let diff_rows = std::mem::take(&mut inputs.diff_rows);
-        let txs = if include_dossier_extras {
-            inputs.txs.clone()
-        } else {
-            Vec::new()
-        };
-        let state = assemble_ticker_state(
+        let (state, q_rows, mut txs) = assemble_ticker_state(
             ticker,
             inputs,
             shared_ref,
@@ -1169,6 +1155,9 @@ impl CvcService {
             &today_str,
             &degraded_sources,
         );
+        if !include_dossier_extras {
+            txs.clear();
+        }
         Ok(CachedTickerBundle {
             state,
             q_rows,
@@ -1223,13 +1212,13 @@ impl CvcService {
     pub(super) async fn capture_synced_ticker_snapshot(
         &self,
         ticker: &TickerRecord,
-        refresh_links: bool,
+        force_refresh_links: bool,
         errors: &mut Vec<SourceErrorRecord>,
         shared: Option<&SharedTickerState>,
     ) -> Result<()> {
         let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let bundle = self
-            .compute_cached_ticker_state(ticker, refresh_links, false, false, errors, shared)
+            .compute_cached_ticker_state(ticker, true, force_refresh_links, false, errors, shared)
             .await?;
         self.capture_ticker_snapshot(ticker, &bundle.state, &as_of_utc)
             .await?;
@@ -1267,13 +1256,13 @@ impl CvcService {
         let changes_since_last_scan = self
             .capture_ticker_snapshot(ticker, &bundle.state, &as_of_utc)
             .await?;
-        self.assemble_dossier_from_state(
+        Ok(self.assemble_dossier_from_state(
             ticker,
             as_of_utc,
             bundle,
             changes_since_last_scan,
             errors,
-        )
+        ))
     }
 
     fn assemble_dossier_from_state(
@@ -1283,7 +1272,7 @@ impl CvcService {
         bundle: CachedTickerBundle,
         changes_since_last_scan: Option<SnapshotDiff>,
         errors: Vec<SourceErrorRecord>,
-    ) -> Result<TickerDossier> {
+    ) -> TickerDossier {
         let CachedTickerBundle {
             state: st,
             q_rows,
@@ -1332,16 +1321,8 @@ impl CvcService {
             headlines: headlines_table,
         };
 
-        let mut filing_text_diffs: Vec<FilingTextDiffSummary> = diff_rows
-            .into_iter()
-            .map(|row| {
-                let mut summary = FilingTextDiffSummary::from(row);
-                summary.edgar_url =
-                    edgar_filing_index_url(ticker.cik.as_deref(), &summary.accession_no);
-                summary
-            })
-            .collect();
-        enrich_diff_baselines(&mut filing_text_diffs, &q_rows);
+        let filing_text_diffs =
+            build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &q_rows);
         let q_slice = &q_rows[..q_rows.len().min(4)];
         let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
             issuer_class: st.issuer_class,
@@ -1371,8 +1352,7 @@ impl CvcService {
             || filing_text_diffs.iter().any(|d| {
                 d.is_material
                     && (d.has_risk_keywords || d.is_high_churn || d.modal_hardening_count > 0)
-            })
-        {
+            }) {
             TriageBucket::ActionReviewRequired
         } else {
             TriageBucket::QuietThesisIntact
@@ -1386,7 +1366,7 @@ impl CvcService {
             forensic_summary,
         };
 
-        Ok(TickerDossier {
+        TickerDossier {
             schema: TICKER_DOSSIER_SCHEMA.to_string(),
             symbol: ticker.symbol.clone(),
             name: ticker.name.clone(),
@@ -1419,7 +1399,7 @@ impl CvcService {
             degraded_sources,
             triage_bucket,
             untrusted_text,
-        })
+        }
     }
 
     /// Read-only freshness inspection for a single ticker's local SQLite cache.
@@ -1558,7 +1538,7 @@ impl CvcService {
             bundle,
             changes_since_last_scan,
             errors,
-        )?;
+        );
         Ok(Some((dossier, txs, ttm_ebit_usd)))
     }
 
@@ -1603,24 +1583,19 @@ impl CvcService {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
 
-        let mut diffs: Vec<FilingTextDiffSummary> = diff_rows
-            .into_iter()
-            .map(|row| {
-                let mut summary = FilingTextDiffSummary::from(row);
-                summary.edgar_url =
-                    edgar_filing_index_url(ticker.cik.as_deref(), &summary.accession_no);
-                summary
-            })
-            .filter(|d| d.is_material)
-            .filter(|d| {
-                let Some(ref f) = filter_norm else {
-                    return true;
-                };
-                d.item_code.eq_ignore_ascii_case(f)
-                    || d.form.eq_ignore_ascii_case(f)
-                    || d.item_code.to_ascii_lowercase().contains(f)
-            })
-            .collect();
+        let mut diffs: Vec<FilingTextDiffSummary> =
+            build_filing_text_diff_summaries_raw(diff_rows, ticker.cik.as_deref())
+                .into_iter()
+                .filter(|d| d.is_material)
+                .filter(|d| {
+                    let Some(ref f) = filter_norm else {
+                        return true;
+                    };
+                    d.item_code.eq_ignore_ascii_case(f)
+                        || d.form.eq_ignore_ascii_case(f)
+                        || d.item_code.to_ascii_lowercase().contains(f)
+                })
+                .collect();
 
         let total_matching = diffs.len();
         diffs.truncate(limit.clamp(1, 20));
@@ -1962,6 +1937,30 @@ fn load_ticker_diff_records_conn(
     Ok((Some(current_record), previous_record))
 }
 
+fn build_filing_text_diff_summaries_raw(
+    diff_rows: Vec<FilingTextDiffRecord>,
+    cik: Option<&str>,
+) -> Vec<FilingTextDiffSummary> {
+    diff_rows
+        .into_iter()
+        .map(|row| {
+            let mut summary = FilingTextDiffSummary::from(row);
+            summary.edgar_url = edgar_filing_index_url(cik, &summary.accession_no);
+            summary
+        })
+        .collect()
+}
+
+fn build_filing_text_diff_summaries(
+    diff_rows: Vec<FilingTextDiffRecord>,
+    cik: Option<&str>,
+    q_rows: &[SecXbrlQuarterRecord],
+) -> Vec<FilingTextDiffSummary> {
+    let mut summaries = build_filing_text_diff_summaries_raw(diff_rows, cik);
+    enrich_diff_baselines(&mut summaries, q_rows);
+    summaries
+}
+
 fn enrich_diff_baselines(diffs: &mut [FilingTextDiffSummary], q_rows: &[SecXbrlQuarterRecord]) {
     let find_period_info = |acc: Option<&str>,
                             filed: Option<&str>,
@@ -1994,7 +1993,9 @@ fn enrich_diff_baselines(diffs: &mut [FilingTextDiffSummary], q_rows: &[SecXbrlQ
                 Vec::new()
             }
         } else {
-            let annual = |r: &&SecXbrlQuarterRecord| r.form == form || (form == "10-K" && r.fiscal_period == "FY");
+            let annual = |r: &&SecXbrlQuarterRecord| {
+                r.form == form || (form == "10-K" && r.fiscal_period == "FY")
+            };
             let by_acc: Vec<&SecXbrlQuarterRecord> = acc
                 .map(|a| {
                     q_rows
@@ -2083,10 +2084,7 @@ fn enrich_diff_baselines(diffs: &mut [FilingTextDiffSummary], q_rows: &[SecXbrlQ
                 ));
             }
         } else {
-            let needs_baseline = d
-                .diff_baseline
-                .as_deref()
-                .is_none_or(|b| !b.contains("FY"));
+            let needs_baseline = d.diff_baseline.as_deref().is_none_or(|b| !b.contains("FY"));
             if needs_baseline && (d.period_end.is_some() || prev_pe.is_some()) {
                 let prev_filed = d.prev_filing_date.as_deref().unwrap_or("");
                 d.diff_baseline = Some(format_diff_baseline(
@@ -2194,7 +2192,33 @@ struct TickerDbInputs {
     acute_events: Vec<SecAcuteEventRecord>,
 }
 
-#[allow(clippy::too_many_arguments)]
+fn load_ticker_inputs_and_degraded_conn(
+    conn: &rusqlite::Connection,
+    ticker: &TickerRecord,
+    since_date: &str,
+    insider_since_date: &str,
+    since_90d_ts: i64,
+    include_dossier_extras: bool,
+) -> rusqlite::Result<(TickerDbInputs, Vec<DegradedSource>)> {
+    let inputs = load_ticker_inputs_conn(
+        conn,
+        ticker,
+        since_date,
+        insider_since_date,
+        since_90d_ts,
+        ALL_NEWS_SOURCES,
+        RSS_NEWS_SOURCES,
+        true,
+        include_dossier_extras,
+    )?;
+    let degraded = list_degraded_sources_conn(conn, Some(&ticker.symbol))?;
+    Ok((inputs, degraded))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal single-transaction DB loader for cached ticker state"
+)]
 fn load_ticker_inputs_conn(
     conn: &rusqlite::Connection,
     ticker: &TickerRecord,
@@ -2299,7 +2323,11 @@ fn assemble_ticker_state(
     now_ts: i64,
     today_str: &str,
     degraded_sources: &[DegradedSource],
-) -> ComputedTickerState {
+) -> (
+    ComputedTickerState,
+    Vec<SecXbrlQuarterRecord>,
+    Vec<InsiderTxRecord>,
+) {
     let mut wiki = compute_wiki_stats(
         &inputs.daily,
         ticker.wiki_slug.clone(),
@@ -2413,30 +2441,35 @@ fn assemble_ticker_state(
         crowd_telemetry_degraded: is_crowd_telemetry_degraded(degraded_sources),
     };
     let contrarian_regime = classify_contrarian_regime(&flag_inputs);
-    let empirical_flags = evaluate_empirical_flags(&flag_inputs);
+    let empirical_flags =
+        crate::stats::evaluate_empirical_flags_with_regime(&flag_inputs, &contrarian_regime);
 
-    ComputedTickerState {
-        wiki,
-        news_velocity,
-        retail_chatter,
-        insiders,
-        short_volume,
-        prediction_markets,
-        linked_market_rows,
-        quote,
-        valuation,
-        analyst_ratings,
-        eps_revisions,
-        earnings: inputs.earnings,
-        sec_fundamentals,
-        recent_filings,
-        issuer_class: inputs.issuer_class,
-        forensics,
-        expectations,
-        capital,
-        contrarian_regime,
-        empirical_flags,
-    }
+    (
+        ComputedTickerState {
+            wiki,
+            news_velocity,
+            retail_chatter,
+            insiders,
+            short_volume,
+            prediction_markets,
+            linked_market_rows,
+            quote,
+            valuation,
+            analyst_ratings,
+            eps_revisions,
+            earnings: inputs.earnings,
+            sec_fundamentals,
+            recent_filings,
+            issuer_class: inputs.issuer_class,
+            forensics,
+            expectations,
+            capital,
+            contrarian_regime,
+            empirical_flags,
+        },
+        inputs.q_rows,
+        inputs.txs,
+    )
 }
 
 #[derive(Clone, Copy)]

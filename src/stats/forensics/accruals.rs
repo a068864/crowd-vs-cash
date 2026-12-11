@@ -4,8 +4,7 @@ use super::super::classifications::{AccrualBand, BeneishZone, DilutionBand};
 use super::super::issuers::{IssuerClass, MetricNullReason, MetricValue, PeriodBasis, Provenance};
 use super::super::{round2, round4};
 use super::helpers::{
-    consecutive_fy_pair, fy, provenance, quarterly_rows, short_period_label, sum_4q_field,
-    unavailable_fields,
+    consecutive_fy_pair, fy, provenance, short_period_label, sum_4q_field, unavailable_fields,
 };
 use super::types::{
     BeneishComponents, BeneishProfile, DilutionProfile, SbcFcfProfile, SloanProfile,
@@ -262,7 +261,10 @@ pub(crate) fn compute_sloan(
             avg_total_assets_usd: round2(avg_ta),
             ratio_pct: round2(ratio * 100.0),
             band,
-            period_label: Some(short_period_label(&latest.period_end, &latest.fiscal_period)),
+            period_label: Some(short_period_label(
+                &latest.period_end,
+                &latest.fiscal_period,
+            )),
         },
         provenance: provenance(latest, &["net_income", "ocf", "total_assets"], cik),
     }
@@ -469,9 +471,4 @@ pub(crate) fn ttm_fcf_from_quarters(fq: &[&SecXbrlQuarterRecord]) -> Option<f64>
     let capex = sum_4q_field(fq, |r| r.capex_usd.map(f64::abs))?;
     let fcf = ocf - capex;
     fcf.is_finite().then_some(fcf)
-}
-
-#[allow(dead_code)]
-pub(crate) fn has_complete_quarters(rows: &[SecXbrlQuarterRecord]) -> bool {
-    quarterly_rows(rows).len() == 4
 }

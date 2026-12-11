@@ -2277,12 +2277,15 @@ async fn hygiene_valuation_tables_and_issuer_replace_roundtrip() {
     .await
     .unwrap();
 
-    let poisoned = edgar::parse_form4_xml(
+    let poisoned = edgar::parse_form4_xml_strict(
         r"<ownershipDocument><reportingOwner><reportingOwnerId><rptOwnerName>BERKSHIRE</rptOwnerName></reportingOwnerId></reportingOwner><nonDerivativeTable><nonDerivativeTransaction><transactionDate><value>2026-11-20</value></transactionDate><transactionCoding><transactionCode>P</transactionCode></transactionCoding><transactionAmounts><transactionShares><value>100</value></transactionShares><transactionPricePerShare><value>50</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction></nonDerivativeTable></ownershipDocument>",
         "acc_old",
         "BRK.B",
+        None,
         "2026-11-21",
-    );
+        false,
+    )
+    .transactions;
     db.replace_insider_transactions_for_symbol("BRK.B", "2026-09-01", &poisoned)
         .await
         .unwrap();
@@ -2353,14 +2356,19 @@ async fn scan_watchlist_and_dossier_share_flags_prune_cache_and_reject_manifold(
     let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
 
     assert!(
-        svc.link_prediction_market("AAPL", "bad id!", "bullish")
+        svc.link_prediction_market_with_basis("AAPL", "bad id!", "bullish", LinkBasis::MacroProxy)
             .await
             .is_err()
     );
     assert!(
-        svc.link_prediction_market("AAPL", "OAIAGI-26", "neutral")
-            .await
-            .is_err()
+        svc.link_prediction_market_with_basis(
+            "AAPL",
+            "OAIAGI-26",
+            "neutral",
+            LinkBasis::MacroProxy
+        )
+        .await
+        .is_err()
     );
 
     db.cache_put("expired:k", "old", 1).await.unwrap();
@@ -2874,7 +2882,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 2);
+    assert_eq!(user_ver, 3);
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[
@@ -5777,10 +5785,7 @@ fn golden_saas_high_sbc_flags_burn_and_dilution() {
         ..EmpiricalFlagInputs::default()
     });
     assert!(flags.contains(&"high_sbc_burn".to_string()), "{flags:?}");
-    assert!(
-        flags.contains(&"chronic_dilution".to_string()),
-        "{flags:?}"
-    );
+    assert!(flags.contains(&"chronic_dilution".to_string()), "{flags:?}");
     assert!(
         !flags.contains(&"sloan_accruals_high".to_string()),
         "{flags:?}"
@@ -7706,4 +7711,146 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
         fresh_res.conviction_tier,
         Some(ContrarianConvictionTier::Elevated)
     );
+}
+
+#[test]
+fn compute_insider_stats_ignores_non_finite_usd_values_without_panicking() {
+    let mut nan_buy = InsiderTxRecord {
+        accession_no: "acc-nan".into(),
+        line_idx: 0,
+        symbol: "TEST".into(),
+        filing_date: "2026-12-01".into(),
+        trade_date: "2026-12-01".into(),
+        insider_name: "ALICE".into(),
+        insider_title: "CEO".into(),
+        tx_code: "P".into(),
+        shares: 100.0,
+        price: 10.0,
+        usd_value: f64::NAN,
+        is_10b5_1: false,
+        is_corporate_insider: true,
+        is_ten_pct_owner: false,
+        ownership_type: "D".into(),
+        ..Default::default()
+    };
+    let inf_sell = InsiderTxRecord {
+        accession_no: "acc-inf".into(),
+        tx_code: "S".into(),
+        insider_name: "BOB".into(),
+        usd_value: f64::INFINITY,
+        ..nan_buy.clone()
+    };
+    let mut ten_pct_nan = nan_buy.clone();
+    ten_pct_nan.accession_no = "acc-10pct".into();
+    ten_pct_nan.is_corporate_insider = false;
+    ten_pct_nan.is_ten_pct_owner = true;
+
+    nan_buy.usd_value = f64::NAN;
+    let valid_buy = InsiderTxRecord {
+        accession_no: "acc-ok".into(),
+        insider_name: "CAROL".into(),
+        usd_value: 25_000.0,
+        ..nan_buy.clone()
+    };
+    let bob_exercise = InsiderTxRecord {
+        accession_no: "acc-bob-ex".into(),
+        tx_code: "M".into(),
+        insider_name: "BOB".into(),
+        usd_value: 0.0,
+        ..nan_buy.clone()
+    };
+    let dave_exercise = InsiderTxRecord {
+        accession_no: "acc-dave-ex".into(),
+        tx_code: "M".into(),
+        insider_name: "DAVE".into(),
+        usd_value: 0.0,
+        ..nan_buy.clone()
+    };
+    let dave_valid_sell = InsiderTxRecord {
+        accession_no: "acc-dave-ok".into(),
+        tx_code: "S".into(),
+        insider_name: "DAVE".into(),
+        usd_value: 50_000.0,
+        ..nan_buy.clone()
+    };
+    let dave_nan_sell = InsiderTxRecord {
+        accession_no: "acc-dave-nan".into(),
+        tx_code: "S".into(),
+        insider_name: "DAVE".into(),
+        usd_value: f64::NAN,
+        ..nan_buy.clone()
+    };
+
+    let stats = compute_insider_stats(
+        &[
+            nan_buy,
+            inf_sell,
+            ten_pct_nan,
+            valid_buy,
+            bob_exercise,
+            dave_exercise,
+            dave_valid_sell,
+            dave_nan_sell,
+        ],
+        true,
+        30,
+    );
+    assert_eq!(stats.discretionary_buys.total_usd, 25_000.0);
+    assert!(stats.discretionary_net_30d_usd.is_some_and(f64::is_finite));
+    assert!(
+        stats
+            .ten_pct_owner_summary
+            .is_some_and(|s| s.buys_usd.is_finite())
+    );
+    assert_eq!(stats.exercise_financed_sells_90d_usd, Some(50_000.0));
+}
+
+#[test]
+fn valuation_normalizes_negative_outflow_buybacks_usd() {
+    let mut rows = Vec::new();
+    for (pe, fp) in [
+        ("2025-03-31", "Q1"),
+        ("2025-06-30", "Q2"),
+        ("2025-09-30", "Q3"),
+        ("2025-12-31", "Q4"),
+    ] {
+        rows.push(SecXbrlQuarterRecord {
+            symbol: "OUT".into(),
+            period_end: pe.into(),
+            fiscal_period: fp.into(),
+            form: "10-Q".into(),
+            revenue_usd: Some(250.0),
+            operating_income_usd: Some(50.0),
+            net_income_usd: Some(40.0),
+            ocf_usd: Some(60.0),
+            capex_usd: Some(-10.0),
+            buybacks_usd: Some(-25.0),
+            ..Default::default()
+        });
+    }
+    let val_cache = CompanyValuationRecord {
+        symbol: "OUT".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: None,
+        market_cap_usd: Some(1_000.0),
+        shares_outstanding: Some(100.0),
+        pe_ttm: None,
+        forward_pe: None,
+        pb_annual: None,
+        equity_p_fcf_ttm: None,
+        ev_to_ebitda_ttm: None,
+        operating_margin_ttm_pct: None,
+        week_52_high: None,
+        week_52_low: None,
+        series_json: None,
+        updated_at: 1_796_300_000,
+    };
+    let stats = crowd_vs_cash::stats::compute_valuation_stats_for_issuer(
+        None,
+        Some(&val_cache),
+        &rows,
+        crowd_vs_cash::stats::IssuerClass::GeneralCorporate,
+    );
+    assert_eq!(stats.gross_buyback_yield_pct, Some(10.0));
 }

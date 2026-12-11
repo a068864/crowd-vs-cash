@@ -290,32 +290,9 @@ pub async fn fetch_fred_next_release_date(
     let Some(api_key) = api_key.filter(|key| !key.trim().is_empty()) else {
         return Ok(None);
     };
-    fetch_fred_next_release_date_with_base(
-        clients,
-        db,
-        FRED_BASE,
-        release_id,
-        api_key,
-        today,
-        force_refresh,
-    )
-    .await
-}
-
-#[doc(hidden)]
-pub async fn fetch_fred_next_release_date_with_base(
-    clients: &SourceClients,
-    db: &Db,
-    base_url: &str,
-    release_id: u32,
-    api_key: &str,
-    today: NaiveDate,
-    force_refresh: bool,
-) -> Result<Option<NaiveDate>> {
     let start_str = today.format("%Y-%m-%d").to_string();
     let url = format!(
-        "{}/release/dates?release_id={release_id}&api_key={}&file_type=json&include_release_dates_with_no_data=true&realtime_start={start_str}&sort_order=asc&limit=50",
-        base_url.trim_end_matches('/'),
+        "{FRED_BASE}/release/dates?release_id={release_id}&api_key={}&file_type=json&include_release_dates_with_no_data=true&realtime_start={start_str}&sort_order=asc&limit=50",
         urlencoding::encode(api_key),
     );
     let cache_key = format!("fred:release_dates:{release_id}:{start_str}:v1");
@@ -355,20 +332,10 @@ pub async fn fetch_cboe_vix_history(
     db: &Db,
     force_refresh: bool,
 ) -> Result<Vec<MacroSeriesObservationRecord>> {
-    fetch_cboe_vix_history_from_url(clients, db, CBOE_VIX_HISTORY_URL, force_refresh).await
-}
-
-#[doc(hidden)]
-pub async fn fetch_cboe_vix_history_from_url(
-    clients: &SourceClients,
-    db: &Db,
-    url: &str,
-    force_refresh: bool,
-) -> Result<Vec<MacroSeriesObservationRecord>> {
     fetch_cboe_index_history_from_url(
         clients,
         db,
-        url,
+        CBOE_VIX_HISTORY_URL,
         "cboe:vix_history:v1",
         "VIXCLS",
         force_refresh,
@@ -382,20 +349,10 @@ pub async fn fetch_cboe_vix3m_history(
     db: &Db,
     force_refresh: bool,
 ) -> Result<Vec<MacroSeriesObservationRecord>> {
-    fetch_cboe_vix3m_history_from_url(clients, db, CBOE_VIX3M_HISTORY_URL, force_refresh).await
-}
-
-#[doc(hidden)]
-pub async fn fetch_cboe_vix3m_history_from_url(
-    clients: &SourceClients,
-    db: &Db,
-    url: &str,
-    force_refresh: bool,
-) -> Result<Vec<MacroSeriesObservationRecord>> {
     fetch_cboe_index_history_from_url(
         clients,
         db,
-        url,
+        CBOE_VIX3M_HISTORY_URL,
         "cboe:vix3m_history:v1",
         "VIX3M",
         force_refresh,
@@ -423,15 +380,6 @@ async fn fetch_cboe_index_history_from_url(
         )
         .await?;
     Ok(rows)
-}
-
-/// Parses Cboe's `DATE,OPEN,HIGH,LOW,CLOSE` VIX CSV into `VIXCLS` observation records >= `cutoff`.
-pub fn parse_cboe_vix_csv(
-    body: &str,
-    cutoff: NaiveDate,
-    fetched_at: i64,
-) -> Result<Vec<MacroSeriesObservationRecord>> {
-    parse_cboe_index_csv(body, "VIXCLS", cutoff, fetched_at)
 }
 
 /// Parses a Cboe `DATE,OPEN,HIGH,LOW,CLOSE` volatility index CSV into observation records >= `cutoff`.

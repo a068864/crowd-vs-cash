@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn render_dossier(d: &TickerDossier, show_urls: bool, theme: &Theme) -> String {
     render_dossier_with_freshness(d, show_urls, None, theme)
 }
@@ -18,7 +18,11 @@ pub(crate) fn render_dossier_with_freshness(
         .saturating_sub(visible_width(&sym_suffix))
         .max(1);
     let fitted_name = truncate_display_width(&d.name, max_name_w);
-    let _ = writeln!(out, "{}", theme.header(&format!("{fitted_name}{sym_suffix}")));
+    let _ = writeln!(
+        out,
+        "{}",
+        theme.header(&format!("{fitted_name}{sym_suffix}"))
+    );
     let _ = writeln!(
         out,
         "{}",
@@ -556,7 +560,8 @@ pub(super) fn render_sec_fundamentals_and_forensics(
         (Some(pe), None, _) => Some(pe.to_string()),
         (None, _, _) => None,
     };
-    let header_status = (sec.status != MetricStatus::Missing || sec.reason.is_some()).then_some(sec.status);
+    let header_status =
+        (sec.status != MetricStatus::Missing || sec.reason.is_some()).then_some(sec.status);
     append_section_header(
         out,
         "SEC FUNDAMENTALS & FORENSICS",
@@ -580,7 +585,10 @@ pub(super) fn render_sec_fundamentals_and_forensics(
                 .iter()
                 .map(|s| s.as_str())
                 .collect();
-            format!("{issuer_label} · Value-trap gate ACTIVE ({})", sigs.join(", "))
+            format!(
+                "{issuer_label} · Value-trap gate ACTIVE ({})",
+                sigs.join(", ")
+            )
         };
         kv_tone(out, "  ", "Issuer / gate", &gate_text, Tone::Danger, theme);
     } else if !fc.forensic_summary.archetype_tags.is_empty() {
@@ -638,7 +646,11 @@ pub(super) fn render_sec_fundamentals_and_forensics(
                 fmt_compact_usd(v.fcf_ttm_usd),
                 fmt_compact_usd(v.sbc_adjusted_fcf_ttm_usd),
             );
-            let tone = if v.fcf_negative { Tone::Danger } else { Tone::Plain };
+            let tone = if v.fcf_negative {
+                Tone::Danger
+            } else {
+                Tone::Plain
+            };
             kv_tone(out, "  ", cf_label, &cf_val, tone, theme);
         }
         MetricValue::Unavailable { .. } => {
@@ -1038,8 +1050,6 @@ pub(super) fn append_retail_chatter_section(
     );
     append_reason(out, rc.reason.as_deref(), theme);
 }
-
-
 
 pub(super) fn human_trap_reason(code: &str) -> &str {
     match code {
@@ -1621,7 +1631,9 @@ mod tests {
         };
         let mut out = String::new();
         render_sec_fundamentals_and_forensics(&mut out, &sec, &fc, &Theme::plain());
-        assert!(out.contains("SEC FUNDAMENTALS & FORENSICS [OK] · 2026-10-25 (10-Q, filed 2026-11-04)"));
+        assert!(
+            out.contains("SEC FUNDAMENTALS & FORENSICS [OK] · 2026-10-25 (10-Q, filed 2026-11-04)")
+        );
         assert!(out.contains("Quarter (Q3)        Revenue $1.00B (+8.0% YoY) · GAAP EPS $0.45"));
     }
 
@@ -1912,7 +1924,10 @@ mod tests {
             forensic_summary: crate::service::ForensicSummary {
                 archetype_tags: vec!["general_corporate".into()],
                 value_trap_gate_active: true,
-                value_trap_signals: vec![ValueTrapFlag::SloanAccrualsHigh, ValueTrapFlag::HighSbcBurn],
+                value_trap_signals: vec![
+                    ValueTrapFlag::SloanAccrualsHigh,
+                    ValueTrapFlag::HighSbcBurn,
+                ],
                 ..Default::default()
             },
         };
@@ -1942,7 +1957,9 @@ mod tests {
                 removed_paragraphs: 1,
                 jaccard_churn: Some(0.5),
                 risk_keywords: None,
-                excerpt: Some("As of September 26, 2026, senior notes totaled $4.75 billion.".into()),
+                excerpt: Some(
+                    "As of September 26, 2026, senior notes totaled $4.75 billion.".into(),
+                ),
                 extraction_confidence: "full".into(),
                 has_risk_keywords: false,
                 is_high_churn: false,

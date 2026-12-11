@@ -438,8 +438,7 @@ pub fn wrap_plain_text(text: &str, first_width: usize, cont_width: usize) -> Vec
                 current = word.to_string();
                 current_len = word_len;
             } else {
-                let mut chunks =
-                    split_overlong_token(word, first_max, cont_max, lines.is_empty());
+                let mut chunks = split_overlong_token(word, first_max, cont_max, lines.is_empty());
                 if let Some((last, last_w)) = chunks.pop() {
                     for (piece, _) in chunks {
                         lines.push(piece);
@@ -854,9 +853,15 @@ mod tests {
         assert_eq!(truncate_display_width("Apple Inc.", 20), "Apple Inc.");
         assert_eq!(truncate_display_width("Apple Inc.", 0), "");
         assert_eq!(truncate_display_width("Apple Inc.", 1), "…");
-        assert_eq!(truncate_display_width("NVIDIA Corporation", 10), "NVIDIA Co…");
+        assert_eq!(
+            truncate_display_width("NVIDIA Corporation", 10),
+            "NVIDIA Co…"
+        );
         assert_eq!(truncate_display_width("日本株ETF信託", 7), "日本株…");
-        assert_eq!(visible_width(&truncate_display_width("日本株ETF信託", 6)), 5);
+        assert_eq!(
+            visible_width(&truncate_display_width("日本株ETF信託", 6)),
+            5
+        );
 
         let styled = Theme::colored().header("LONG_COMPANY_NAME_HEADER");
         let truncated_styled = truncate_display_width(&styled, 12);
@@ -882,14 +887,46 @@ mod tests {
         let s = OsStr::new;
         let cases = [
             // (is_tty, no_color, clicolor_force, force_color, clicolor, term, expected)
-            (false, None, None, None, None, Some(s("xterm-256color")), false),
-            (true, None, None, None, None, Some(s("xterm-256color")), true),
+            (
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some(s("xterm-256color")),
+                false,
+            ),
+            (
+                true,
+                None,
+                None,
+                None,
+                None,
+                Some(s("xterm-256color")),
+                true,
+            ),
             (true, None, None, None, None, Some(s("dumb")), false),
             (false, None, Some(s("1")), None, None, Some(s("dumb")), true),
-            (true, None, Some(s("1")), None, Some(s("0")), Some(s("dumb")), true),
+            (
+                true,
+                None,
+                Some(s("1")),
+                None,
+                Some(s("0")),
+                Some(s("dumb")),
+                true,
+            ),
             (false, None, None, Some(s("1")), None, Some(s("dumb")), true),
             (true, None, Some(s("0")), None, None, Some(s("dumb")), false),
-            (true, Some(s("1")), Some(s("1")), Some(s("1")), Some(s("1")), Some(s("xterm-256color")), false),
+            (
+                true,
+                Some(s("1")),
+                Some(s("1")),
+                Some(s("1")),
+                Some(s("1")),
+                Some(s("xterm-256color")),
+                false,
+            ),
             (false, Some(s("0")), Some(s("1")), None, None, None, false),
         ];
         for (tty, no_c, force, force_c, cli_c, term, want) in cases {

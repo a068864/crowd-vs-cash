@@ -219,13 +219,17 @@ fn map_stdout_error(err: io::Error) -> CvcError {
 
 fn write_stdout(text: &str) -> crate::error::Result<()> {
     let mut stdout = io::stdout().lock();
-    stdout.write_all(text.as_bytes()).map_err(map_stdout_error)?;
+    stdout
+        .write_all(text.as_bytes())
+        .map_err(map_stdout_error)?;
     stdout.flush().map_err(map_stdout_error)
 }
 
 fn write_stdout_line(text: &str) -> crate::error::Result<()> {
     let mut stdout = io::stdout().lock();
-    stdout.write_all(text.as_bytes()).map_err(map_stdout_error)?;
+    stdout
+        .write_all(text.as_bytes())
+        .map_err(map_stdout_error)?;
     stdout.write_all(b"\n").map_err(map_stdout_error)?;
     stdout.flush().map_err(map_stdout_error)
 }
@@ -798,8 +802,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                 .iter()
                 .any(|e| crate::error::is_storage_error(&e.message))
             {
-                drop(service);
-                std::process::exit(2);
+                return Err(crate::error::CvcError::SyncStorageFailure);
             }
             Ok(())
         }

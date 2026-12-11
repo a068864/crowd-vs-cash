@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::{Duration, NaiveDate, Utc};
 use futures::future::join_all;
 
-use crate::config::MACRO_REGIME_SYMBOL;
+use crate::config::{MACRO_NEWS_SOURCES, MACRO_REGIME_SYMBOL};
 use crate::db::repo::{
     CftcCotRecord, MacroSeriesObservationRecord, TextEvidenceRecord, TickerRecord,
     get_cftc_cot_reports_conn, get_macro_series_observations_conn,
@@ -69,14 +69,6 @@ struct MacroSourceFetches {
 }
 
 impl CvcService {
-    pub async fn macro_regime(&self, force_refresh: bool) -> Result<MacroRegimeReport> {
-        self.macro_regime_with_options(MacroRegimeOptions {
-            force_refresh,
-            ..Default::default()
-        })
-        .await
-    }
-
     pub async fn macro_regime_with_options(
         &self,
         options: MacroRegimeOptions,
@@ -203,7 +195,8 @@ impl CvcService {
             }
         }
         if has_fresh_releases {
-            self.save_cached_fred_release_dates(&fred_release_dates).await;
+            self.save_cached_fred_release_dates(&fred_release_dates)
+                .await;
         }
         let persisted_degraded = self
             .db
@@ -809,7 +802,7 @@ impl CvcService {
         macro_symbol: &str,
         now_ts: i64,
     ) -> Result<(Option<MacroNewsVelocityStats>, Vec<EvidenceItem>)> {
-        let macro_sources = self.config.macro_news_sources();
+        let macro_sources = MACRO_NEWS_SOURCES;
         let velocity_since = now_ts - 35 * 86_400;
         let sym = macro_symbol.to_string();
         let (velocity_rows, raw_headlines) = self

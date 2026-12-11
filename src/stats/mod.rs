@@ -8,7 +8,7 @@ mod filing_diff;
 mod flags;
 mod forensics;
 mod fundamentals;
-pub mod issuers;
+mod issuers;
 mod macro_metrics;
 mod markets;
 mod math;
@@ -36,28 +36,26 @@ pub use classifications::{
     ValueTrapFlag, classify_percentile_band, classify_signed_tone,
 };
 pub use diff::{
-    DiffSeverity, DiffThresholds, MetricMove, MetricMoveKind, PrimaryEventChange, SnapshotDiff,
-    SnapshotDiffReport, SnapshotDiffStatus, diff_snapshots, diff_snapshots_with_thresholds,
+    DiffSeverity, MetricMove, MetricMoveKind, PrimaryEventChange, SnapshotDiff, SnapshotDiffReport,
+    SnapshotDiffStatus, diff_snapshots,
 };
 pub use eps_revisions::{EpsRevisionStats, compute_eps_revision_stats};
 pub use expectations::{
-    ExpectationsStats, ImpliedGrowthCell, TerminalValue, compute_expectations, forward_dcf,
-    implied_fcf_cagr,
+    ExpectationsStats, ImpliedGrowthCell, compute_expectations, implied_fcf_cagr,
 };
 pub use filing_diff::{
-    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, QUARTERLY_REPORT_SECTIONS, RISK_KEYWORDS,
-    RedlineKind, RedlineToken, SectionDiff, SectionSpec, classify_diff_excerpt_noise,
-    compute_filing_text_diffs, compute_redline_tokens, detect_modal_hardening, diff_section,
-    extract_section, format_diff_baseline, is_cross_reference_boilerplate, is_numeric_table_row,
-    is_toc_or_page_artifact, new_priority_8k_items, normalize_paragraph_for_diff,
-    parse_redline_tokens_from_provenance, section_priority_weight, strip_date_rollforwards,
+    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, QUARTERLY_REPORT_SECTIONS, RedlineKind,
+    RedlineToken, SectionSpec, classify_diff_excerpt_noise, compute_filing_text_diffs,
+    detect_modal_hardening, format_diff_baseline, new_priority_8k_items,
+    parse_redline_tokens_from_provenance, strip_date_rollforwards,
 };
+pub(crate) use flags::evaluate_empirical_flags_with_regime;
 pub use flags::{
     ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, COT_MAX_AGE_DAYS, COT_SPLIT_MIN_DIV_PP,
     EmpiricalFlag, EmpiricalFlagInputs, FlagDescriptor, MacroRegimeSynthesis,
     classify_contrarian_regime, describe_flag, evaluate_empirical_flags,
     evaluate_macro_regime_synthesis, evaluate_macro_regime_synthesis_as_of,
-    fred_series_max_age_days, is_piotroski_weak, is_wiki_spiking,
+    fred_series_max_age_days, is_wiki_spiking,
 };
 pub use forensics::{
     AcuteSecEventSummary, BalanceSheetDeltaProfile, BeneishComponents, BeneishProfile,
@@ -88,8 +86,7 @@ pub use macro_metrics::{
 pub use markets::{
     CrossVenueMacroMarket, ImpliedFedMeetingPath, LinkedMarketStats, PredictionMarketsStats,
     compute_implied_fed_path, compute_implied_fed_path_as_of, compute_prediction_markets_stats,
-    effective_liquidity_usd, is_primary_signal_eligible, merge_cross_venue_macro_markets,
-    passes_liquidity_gate,
+    is_primary_signal_eligible, merge_cross_venue_macro_markets,
 };
 pub use math::{
     bisect_monotone, empirical_percentile, log_mad_z, mean, median, rolling_dated_means, round1,
@@ -105,10 +102,9 @@ pub(crate) use news_velocity::{
     STORY_CLUSTER_WINDOW_SECS, extract_publisher_name,
 };
 pub use positioning::{
-    CftcCotStats, DiscretionaryClusterBuy30d, FinraShortStats, InsiderBucket, InsiderRoleTier,
-    InsiderStats, TenPctOwnerSummary, apply_insider_sync_meta, classify_insider_role,
-    compute_cftc_cot_stats, compute_finra_short_stats, compute_insider_stats,
-    compute_stake_change_pct, count_14d_clusters,
+    CftcCotStats, DiscretionaryClusterBuy30d, FinraShortStats, InsiderBucket, InsiderStats,
+    TenPctOwnerSummary, apply_insider_sync_meta, compute_cftc_cot_stats, compute_finra_short_stats,
+    compute_insider_stats, count_14d_clusters,
 };
 pub use retail_chatter::{RetailChatterStats, compute_retail_chatter_stats};
 pub(crate) use valuation::ttm_xbrl_sum;
@@ -117,16 +113,16 @@ pub use valuation::{
     compute_valuation_stats_for_issuer,
 };
 
-pub const WIKI_MIN_SAMPLE_DAYS: usize = 30;
-pub const FINRA_MIN_SAMPLE_DAYS: usize = 20;
-pub const CFTC_MIN_SAMPLE_WEEKS: usize = 26;
-pub const ANALYST_MIN_COUNT: i64 = 5;
-pub const PREDICTION_MIN_LIQUIDITY_USD: f64 = 10_000.0;
-pub const PREDICTION_MAX_SPREAD_PP: f64 = 10.0;
-pub const NEWS_VELOCITY_MIN_SAMPLE_DAYS: usize = 30;
-pub const RETAIL_CHATTER_MIN_SAMPLE_DAYS: usize = 30;
-pub const EPS_REVISION_MIN_SPAN_DAYS: usize = 23;
-pub const VALUATION_MIN_HISTORY_POINTS: usize = 4;
+pub(crate) const WIKI_MIN_SAMPLE_DAYS: usize = 30;
+pub(crate) const FINRA_MIN_SAMPLE_DAYS: usize = 20;
+pub(crate) const CFTC_MIN_SAMPLE_WEEKS: usize = 26;
+pub(crate) const ANALYST_MIN_COUNT: i64 = 5;
+pub(crate) const PREDICTION_MIN_LIQUIDITY_USD: f64 = 10_000.0;
+pub(crate) const PREDICTION_MAX_SPREAD_PP: f64 = 10.0;
+pub(crate) const NEWS_VELOCITY_MIN_SAMPLE_DAYS: usize = 30;
+pub(crate) const RETAIL_CHATTER_MIN_SAMPLE_DAYS: usize = 30;
+pub(crate) const EPS_REVISION_MIN_SPAN_DAYS: usize = 23;
+pub(crate) const VALUATION_MIN_HISTORY_POINTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

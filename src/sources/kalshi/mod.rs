@@ -8,7 +8,7 @@ use crate::sources::{FetchSpec, HttpProfile, SourceClients};
 pub use catalog::{KalshiSeriesEntry, match_series_entries, parse_kalshi_series_json};
 pub use markets::{
     fetch_market_quote, parse_kalshi_candle_deltas, parse_kalshi_events_filtered,
-    parse_kalshi_markets_json, search_macro_markets, search_markets, search_markets_with_cache,
+    parse_kalshi_markets_json, search_macro_markets, search_markets_with_cache,
 };
 
 const KALSHI_PRIMARY: &str = "https://api.elections.kalshi.com/trade-api/v2";
@@ -65,7 +65,10 @@ where
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper taking explicit base URLs for test injection alongside fetch params"
+)]
 pub(super) async fn kalshi_get_with_bases<T, F>(
     clients: &SourceClients,
     db: &Db,
@@ -90,7 +93,7 @@ where
     }
 
     let primary_url = format!("{primary_base}{path}");
-    if let Ok(parsed) = clients
+    match clients
         .fetch_parse_and_cache(
             db,
             HttpProfile::Default,
@@ -100,18 +103,21 @@ where
         )
         .await
     {
-        Ok(parsed)
-    } else {
-        let alt_url = format!("{alt_base}{path}");
-        clients
-            .fetch_parse_and_cache(
-                db,
-                HttpProfile::Default,
-                Some(&clients.kalshi_limiter),
-                FetchSpec::new("kalshi", cache_key, &alt_url, ttl_secs, force_refresh),
-                parser,
-            )
-            .await
+        Ok(parsed) => Ok(parsed),
+        Err(e @ crate::error::CvcError::Db(_)) => Err(e),
+        Err(primary_err) => {
+            tracing::debug!(cache_key, error = %primary_err, "Kalshi primary host failed; trying fallback host");
+            let alt_url = format!("{alt_base}{path}");
+            clients
+                .fetch_parse_and_cache(
+                    db,
+                    HttpProfile::Default,
+                    Some(&clients.kalshi_limiter),
+                    FetchSpec::new("kalshi", cache_key, &alt_url, ttl_secs, force_refresh),
+                    parser,
+                )
+                .await
+        }
     }
 }
 

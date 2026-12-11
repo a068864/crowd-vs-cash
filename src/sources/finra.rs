@@ -136,7 +136,7 @@ pub async fn fetch_finra_short_volume(
         trading_days.push((offset as usize, day));
     }
 
-    let (mut batch, net_err_count, last_err_msg) = fetch_finra_prefix(
+    let (mut batch, mut net_err_count, mut last_err_msg) = fetch_finra_prefix(
         clients,
         db,
         "CNMS",
@@ -156,7 +156,7 @@ pub async fn fetch_finra_short_volume(
 
     if !missing_syms.is_empty() && net_err_count < 3 {
         // Check FORFshvol (OTC Reporting Facility) across trading days for unmatched tickers
-        if let Ok((otc_batch, _, _)) = fetch_finra_prefix(
+        match fetch_finra_prefix(
             clients,
             db,
             "FORF",
@@ -166,7 +166,19 @@ pub async fn fetch_finra_short_volume(
         )
         .await
         {
-            batch.extend(otc_batch);
+            Ok((otc_batch, otc_errs, otc_last_err)) => {
+                batch.extend(otc_batch);
+                net_err_count = net_err_count.saturating_add(otc_errs);
+                if last_err_msg.is_none() {
+                    last_err_msg = otc_last_err;
+                }
+            }
+            Err(e @ CvcError::Db(_)) => return Err(e),
+            Err(e) => {
+                tracing::debug!(error = %e, "FINRA FORF fallback failed");
+                net_err_count = net_err_count.saturating_add(1);
+                last_err_msg.get_or_insert_with(|| e.to_string());
+            }
         }
     }
 

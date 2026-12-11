@@ -268,11 +268,11 @@ cvc unlink NVDA <CONTRACT_ID>
   * **Core Lane (90s deadline, never circuit-broken):** SEC EDGAR (submissions, filings, XBRL `companyfacts`, Form 4), FINRA, FRED, US Treasury, CFTC COT, Finnhub calendar.
   * **Crowd Lane (25s deadline, circuit-breaker eligible):** ApeWisdom, RSS/social, Wikipedia, Kalshi, Polymarket. Opens after `CIRCUIT_OPEN_THRESHOLD = 2` consecutive failures and falls back cleanly to last-good rows in SQLite.
   * **Deterministic retries:** Up to 2 retries on HTTP `429`/`5xx` only, using `blake3`-derived jitter. Outcomes are classified into `Timeout`, `RateLimited`, `UpstreamHttpError`, `SchemaOrParseError`, `NetworkError`, `CircuitOpen`, or `Other`.
-* **L2 · Local SQLite Storage (`src/db/`):** Bundled `rusqlite` running `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, and `busy_timeout = 5000` ms across **24 persistent tables** (`migrations/0001_initial.sql` + `0002_high_precision_monitor.sql`), including:
-  * `sec_xbrl_quarters` (51 columns including leases, SBC, debt maturity inputs, and per-metric `fact_provenance_json` linking every number back to its exact EDGAR accession, form, filing date, and XBRL concept).
-  * `insider_transactions_v2` (`10b5-1` tri-state `true`/`false`/`unknown`, corporate insider vs. `10%` owner, direct/indirect ownership, pre/post share counts, amendments, reporting-owner CIK).
-  * `edgar_filing_text_diffs`, `sec_acute_events`, `form_144_filings`, `text_evidence`.
-  * `macro_series_observations`, `macro_release_calendar`, `cftc_cot_reports`, `prediction_snapshots` (cross-venue Kalshi + Polymarket).
+* **L2 · Local SQLite Storage (`src/db/`):** Bundled `rusqlite` running `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, and `busy_timeout = 5000` ms across **23 persistent tables** (`migrations/0001_initial.sql` + `0002_high_precision_monitor.sql` + `0003_filing_diff_index.sql`), including:
+  * `sec_xbrl_quarters` (42 columns including leases, SBC, debt maturity inputs, and per-metric `fact_provenance_json` linking every number back to its exact EDGAR accession, form, filing date, and XBRL concept).
+  * `insider_transactions` (`10b5-1` tri-state `true`/`false`/`unknown`, corporate insider vs. `10%` owner, direct/indirect ownership, pre/post share counts, amendments, reporting-owner CIK).
+  * `edgar_filing_text_diffs`, `sec_acute_events`, `text_evidence`.
+  * `macro_series_observations`, `cftc_cot_reports`, `prediction_snapshots` (cross-venue Kalshi + Polymarket).
   * `raw_http_cache` (`blake3` request→response fingerprinting), `api_quota_ledger`, and `source_sync_health`.
 * **L3 · Pure Statistical & Forensic Engines (`src/stats/`, zero I/O):** Pure functions over database records.
 * **L4 · Assembly & Freshness Gates (`src/service/dossier.rs`, `markets.rs`):** Enforces market/SEC staleness gates, computes regimes, and caps summary payloads.

@@ -80,7 +80,7 @@ pub(crate) fn query_text_evidence_conn(
     }
     dyn_params.push(&limit);
 
-    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map(dyn_params.as_slice(), |r| {
             Ok(TextEvidenceRecord {

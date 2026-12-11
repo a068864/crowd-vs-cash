@@ -321,17 +321,6 @@ struct ClobHistoryPoint {
     p: f64,
 }
 
-/// Searches active Polymarket markets via Gamma API.
-/// Uses Gamma `/public-search` when available and falls back to filtered `/events` scan.
-pub async fn search_markets(
-    clients: &SourceClients,
-    db: &Db,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<PredictionMarketCandidate>> {
-    search_markets_with_cache(clients, db, query, limit, TTL_SEARCH_SECS, false).await
-}
-
 pub async fn search_markets_with_cache(
     clients: &SourceClients,
     db: &Db,
@@ -436,11 +425,13 @@ pub(crate) fn is_high_signal_macro_market_without_geo(
         let Some(end_ts) = parse_end_date_ts(end_date) else {
             return false;
         };
-        let diff_secs = end_ts - now_ts;
+        let Some(diff_secs) = end_ts.checked_sub(now_ts) else {
+            return false;
+        };
         if diff_secs < 0 {
             return false;
         }
-        let days = (diff_secs / 86_400) as u32;
+        let days = u32::try_from(diff_secs / 86_400).unwrap_or(u32::MAX);
         if days > MACRO_MAX_EXPIRY_DAYS {
             return false;
         }
@@ -881,6 +872,7 @@ pub async fn fetch_market_quote(
     // Fetch live CLOB spread first, then use CLOB midpoint only on tight books (<= 10pp)
     // and last-trade-price / Gamma outcomePrices otherwise (never one-sided best ask).
     let mut yes_prob = meta_prob;
+    let mut last_clob_err: Option<CvcError> = None;
     if !token_id.is_empty() {
         if spread.is_none() {
             let spread_url = format!(
@@ -888,7 +880,7 @@ pub async fn fetch_market_quote(
                 urlencoding::encode(&token_id)
             );
             let spread_key = format!("poly:clob_spread:{token_id}");
-            if let Ok((parsed_spread, _)) = clients
+            match clients
                 .cached_get(
                     db,
                     &clients.http,
@@ -908,7 +900,12 @@ pub async fn fetch_market_quote(
                 )
                 .await
             {
-                spread = Some(parsed_spread);
+                Ok((parsed_spread, _)) => spread = Some(parsed_spread),
+                Err(e @ CvcError::Db(_)) => return Err(e),
+                Err(e) => {
+                    tracing::debug!(token_id, error = %e, "Polymarket CLOB spread fetch failed");
+                    last_clob_err = Some(e);
+                }
             }
         }
 
@@ -919,7 +916,7 @@ pub async fn fetch_market_quote(
                 urlencoding::encode(&token_id)
             );
             let mid_key = format!("poly:clob_mid:{token_id}");
-            if let Ok((p, _)) = clients
+            match clients
                 .cached_get(
                     db,
                     &clients.http,
@@ -947,7 +944,12 @@ pub async fn fetch_market_quote(
                 )
                 .await
             {
-                yes_prob = Some(p);
+                Ok((p, _)) => yes_prob = Some(p),
+                Err(e @ CvcError::Db(_)) => return Err(e),
+                Err(e) => {
+                    tracing::debug!(token_id, error = %e, "Polymarket CLOB midpoint fetch failed");
+                    last_clob_err = Some(e);
+                }
             }
         } else {
             let last_url = format!(
@@ -955,7 +957,7 @@ pub async fn fetch_market_quote(
                 urlencoding::encode(&token_id)
             );
             let last_key = format!("poly:clob_last:{token_id}");
-            if let Ok((p, _)) = clients
+            match clients
                 .cached_get(
                     db,
                     &clients.http,
@@ -983,17 +985,27 @@ pub async fn fetch_market_quote(
                 )
                 .await
             {
-                yes_prob = Some(p);
+                Ok((p, _)) => yes_prob = Some(p),
+                Err(e @ CvcError::Db(_)) => return Err(e),
+                Err(e) => {
+                    tracing::debug!(token_id, error = %e, "Polymarket CLOB last-trade fetch failed");
+                    last_clob_err = Some(e);
+                }
             }
         }
     }
 
-    let prob = yes_prob.ok_or_else(|| {
-        CvcError::source(
-            "polymarket",
-            format!("unable to resolve price for {external_id}"),
-        )
-    })?;
+    let prob = match yes_prob {
+        Some(p) => p,
+        None => {
+            return Err(last_clob_err.unwrap_or_else(|| {
+                CvcError::source(
+                    "polymarket",
+                    format!("unable to resolve price for {external_id}"),
+                )
+            }));
+        }
+    };
 
     // Fetch 14d CLOB history for delta calculations
     let (delta_24h, delta_7d, delta_14d) = if token_id.is_empty() {
@@ -1084,12 +1096,13 @@ pub fn parse_gamma_market_quote_json(body: &str, label: &str) -> Result<GammaMar
 
 fn parse_gamma_market_metadata(body: &str, label: &str) -> Result<GammaMarketMeta> {
     let mkt: GammaMarket = if body.trim_start().starts_with('[') {
-        let list: Vec<GammaMarket> = serde_json::from_str(body)?;
+        let list: Vec<GammaMarket> =
+            parse_source_json("polymarket", "Gamma market array JSON", body)?;
         list.into_iter()
             .next()
             .ok_or_else(|| CvcError::source("polymarket", format!("no market found for {label}")))?
     } else {
-        serde_json::from_str(body)?
+        parse_source_json("polymarket", "Gamma market JSON", body)?
     };
 
     let yes_idx = yes_index(&mkt.outcomes);
@@ -1210,10 +1223,11 @@ fn nearest_prob_before(
     target_ts: i64,
     tolerance_secs: i64,
 ) -> Option<f64> {
+    let max_diff = u64::try_from(tolerance_secs).unwrap_or(0);
     pts.iter()
         .filter(|pt| pt.p.is_finite())
-        .min_by_key(|pt| (pt.t - target_ts).abs())
-        .filter(|pt| (pt.t - target_ts).abs() <= tolerance_secs)
+        .min_by_key(|pt| pt.t.abs_diff(target_ts))
+        .filter(|pt| pt.t.abs_diff(target_ts) <= max_diff)
         .map(|pt| pt.p)
 }
 
@@ -1295,12 +1309,7 @@ pub fn parse_gamma_events_filtered(
             }
         }
     }
-    out.sort_by(|a, b| {
-        b.volume_usd
-            .unwrap_or(0.0)
-            .partial_cmp(&a.volume_usd.unwrap_or(0.0))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    crate::sources::sort_candidates_by_volume_desc(&mut out);
     Ok(out)
 }
 

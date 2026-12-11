@@ -169,7 +169,9 @@ pub struct SloanProfile {
     #[schemars(description = "Pre-classified Sloan accrual band.")]
     pub band: AccrualBand,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Explicit fiscal period label (e.g. FY25) for the Sloan accrual calculation.")]
+    #[schemars(
+        description = "Explicit fiscal period label (e.g. FY25) for the Sloan accrual calculation."
+    )]
     pub period_label: Option<String>,
 }
 
@@ -296,13 +298,21 @@ pub struct WorkingCapitalDivergenceProfile {
     description = "Structured XBRL gross debt and ASC 842 operating lease balance changes vs. prior FY-end or YoY baseline."
 )]
 pub struct BalanceSheetDeltaProfile {
-    #[schemars(description = "ISO period-end date (YYYY-MM-DD) of the latest balance sheet snapshot.")]
+    #[schemars(
+        description = "ISO period-end date (YYYY-MM-DD) of the latest balance sheet snapshot."
+    )]
     pub current_period_end: String,
-    #[schemars(description = "Short period label of the latest balance sheet snapshot (e.g. Q3'26, FY25).")]
+    #[schemars(
+        description = "Short period label of the latest balance sheet snapshot (e.g. Q3'26, FY25)."
+    )]
     pub current_period_label: String,
-    #[schemars(description = "ISO period-end date (YYYY-MM-DD) of the comparison baseline snapshot.")]
+    #[schemars(
+        description = "ISO period-end date (YYYY-MM-DD) of the comparison baseline snapshot."
+    )]
     pub baseline_period_end: String,
-    #[schemars(description = "Short period label of the comparison baseline snapshot (e.g. FY25).")]
+    #[schemars(
+        description = "Short period label of the comparison baseline snapshot (e.g. FY25)."
+    )]
     pub baseline_period_label: String,
     #[schemars(description = "Human-readable comparison window label (e.g. Q3'26 vs FY25).")]
     pub comparison_label: String,

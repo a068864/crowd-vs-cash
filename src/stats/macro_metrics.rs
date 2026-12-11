@@ -125,7 +125,7 @@ pub fn compute_vix_vix3m_ratio_series(
 ) -> Vec<MacroSeriesObservationRecord> {
     align_pair_observations(DERIVED_VIX_VIX3M_SPEC.id, vix, vix3m, 3, |spot, three_m| {
         if three_m > 0.0 {
-            (spot / three_m * 1000.0).round() / 1000.0
+            crate::stats::math::round3(spot / three_m)
         } else {
             f64::NAN
         }
@@ -738,12 +738,16 @@ pub fn is_fomc_meeting_past(meeting: &str, today: NaiveDate) -> bool {
     let Some((y, m)) = ym else {
         return false;
     };
+    is_fomc_year_month_past(y, m, today)
+}
+
+pub(crate) fn is_fomc_year_month_past(year: i32, month: u32, today: NaiveDate) -> bool {
     let cur_ym = (today.year(), today.month());
-    if (y, m) < cur_ym {
+    if (year, month) < cur_ym {
         return true;
     }
-    if (y, m) == cur_ym
-        && let Some(decision_date) = fomc_decision_date_for_month(y, m)
+    if (year, month) == cur_ym
+        && let Some(decision_date) = fomc_decision_date_for_month(year, month)
     {
         return decision_date < today;
     }
@@ -1061,7 +1065,7 @@ pub struct SahmLaborDecomposition {
 #[schemars(description = "One stage in the macro causal transmission chain.")]
 pub struct TransmissionLink {
     #[schemars(
-        description = "Stage state: restrictive, inverted, stressed, tightening, cooling, benign, divergent, aligned, or unavailable."
+        description = "Stage state: restrictive, inverted, inverted_and_restrictive, stressed, tightening, cooling, benign, divergent, aligned, neutral, or unavailable."
     )]
     pub state: String,
     #[schemars(description = "Concise factual readout of the active series at this stage.")]

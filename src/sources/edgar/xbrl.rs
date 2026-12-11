@@ -560,7 +560,7 @@ struct XbrlPeriodBucket {
     debt_issuance: Option<f64>,
     cash_change: Option<f64>,
     accession_no: String,
-    fact_meta: HashMap<String, FactMeta>,
+    fact_meta: std::collections::BTreeMap<String, FactMeta>,
 }
 
 /// Pure parser for SEC EDGAR XBRL `companyfacts` JSON.
@@ -583,24 +583,24 @@ pub fn parse_xbrl_company_facts_json(
     let eps_unit = format!("{primary_ccy}/shares");
     let eps_slice = [eps_unit.as_str()];
 
-    let rev_flows = collect_flow_points(facts, REVENUE_CONCEPTS, &ccy_slice, false);
-    let opinc_flows = collect_flow_points(facts, OPINC_CONCEPTS, &ccy_slice, false);
-    let ni_flows = collect_flow_points(facts, NET_INCOME_CONCEPTS, &ccy_slice, false);
-    let eps_flows = collect_flow_points(facts, EPS_CONCEPTS, &eps_slice, false);
-    let shares_flows = collect_flow_points(facts, DILUTED_SHARES_CONCEPTS, &["shares"], false);
-    let da_flows = collect_flow_points(facts, DA_COMBINED_CONCEPTS, &ccy_slice, false);
-    let ocf_flows = collect_flow_points(facts, OCF_CONCEPTS, &ccy_slice, false);
-    let capex_flows = collect_flow_points(facts, CAPEX_CONCEPTS, &ccy_slice, false);
-    let buyback_flows = collect_flow_points(facts, BUYBACK_CONCEPTS, &ccy_slice, false);
-    let sbc_flows = collect_flow_points(facts, SBC_CONCEPTS, &ccy_slice, false);
-    let interest_flows = collect_flow_points(facts, INTEREST_EXPENSE_CONCEPTS, &ccy_slice, false);
-    let dividends_flows = collect_flow_points(facts, DIVIDENDS_PAID_CONCEPTS, &ccy_slice, false);
-    let acquisitions_flows = collect_flow_points(facts, ACQUISITIONS_CONCEPTS, &ccy_slice, false);
-    let debt_repay_flows = collect_flow_points(facts, DEBT_REPAYMENT_CONCEPTS, &ccy_slice, false);
-    let debt_issue_flows = collect_flow_points(facts, DEBT_ISSUANCE_CONCEPTS, &ccy_slice, false);
-    let cash_change_flows = collect_flow_points(facts, CASH_CHANGE_CONCEPTS, &ccy_slice, false);
-    let cogs_flows = collect_flow_points(facts, COGS_CONCEPTS, &ccy_slice, false);
-    let sga_flows = collect_flow_points(facts, SGA_CONCEPTS, &ccy_slice, false);
+    let rev_flows = collect_flow_points(facts, REVENUE_CONCEPTS, &ccy_slice);
+    let opinc_flows = collect_flow_points(facts, OPINC_CONCEPTS, &ccy_slice);
+    let ni_flows = collect_flow_points(facts, NET_INCOME_CONCEPTS, &ccy_slice);
+    let eps_flows = collect_flow_points(facts, EPS_CONCEPTS, &eps_slice);
+    let shares_flows = collect_flow_points(facts, DILUTED_SHARES_CONCEPTS, &["shares"]);
+    let da_flows = collect_flow_points(facts, DA_COMBINED_CONCEPTS, &ccy_slice);
+    let ocf_flows = collect_flow_points(facts, OCF_CONCEPTS, &ccy_slice);
+    let capex_flows = collect_flow_points(facts, CAPEX_CONCEPTS, &ccy_slice);
+    let buyback_flows = collect_flow_points(facts, BUYBACK_CONCEPTS, &ccy_slice);
+    let sbc_flows = collect_flow_points(facts, SBC_CONCEPTS, &ccy_slice);
+    let interest_flows = collect_flow_points(facts, INTEREST_EXPENSE_CONCEPTS, &ccy_slice);
+    let dividends_flows = collect_flow_points(facts, DIVIDENDS_PAID_CONCEPTS, &ccy_slice);
+    let acquisitions_flows = collect_flow_points(facts, ACQUISITIONS_CONCEPTS, &ccy_slice);
+    let debt_repay_flows = collect_flow_points(facts, DEBT_REPAYMENT_CONCEPTS, &ccy_slice);
+    let debt_issue_flows = collect_flow_points(facts, DEBT_ISSUANCE_CONCEPTS, &ccy_slice);
+    let cash_change_flows = collect_flow_points(facts, CASH_CHANGE_CONCEPTS, &ccy_slice);
+    let cogs_flows = collect_flow_points(facts, COGS_CONCEPTS, &ccy_slice);
+    let sga_flows = collect_flow_points(facts, SGA_CONCEPTS, &ccy_slice);
 
     // Resolve standalone quarters (including derived Q2/Q3/Q4 from YTD & FY) + FY
     let rev_resolved = resolve_flow_series(&rev_flows, true, false);
@@ -685,15 +685,8 @@ pub fn parse_xbrl_company_facts_json(
                     },
                 );
                 let newer_filing = b.filed_date.is_empty()
-                    || (
-                        rf.filed.as_str(),
-                        is_amendment_form(&rf.form),
-                        rf.accn.as_str(),
-                    ) > (
-                        b.filed_date.as_str(),
-                        is_amendment_form(&b.form),
-                        b.accession_no.as_str(),
-                    );
+                    || filing_rank(&rf.filed, &rf.form, &rf.accn)
+                        > filing_rank(&b.filed_date, &b.form, &b.accession_no);
                 if newer_filing {
                     b.form = rf.form.clone();
                     b.filed_date = rf.filed.clone();
@@ -961,6 +954,10 @@ fn is_amendment_form(form: &str) -> bool {
     form.trim().ends_with("/A")
 }
 
+fn filing_rank<'a>(filed: &'a str, form: &str, accn: &'a str) -> (&'a str, bool, &'a str) {
+    (filed, is_amendment_form(form), accn)
+}
+
 fn fp_specificity(fp: &str, form: &str) -> u8 {
     match fp {
         "Q1" | "Q2" | "Q3" | "Q4" => {
@@ -979,7 +976,6 @@ fn collect_flow_points(
     facts: &[ConceptMap; 2],
     concepts: &[&str],
     unit_keys: &[&str],
-    take_abs: bool,
 ) -> Vec<FlowPoint> {
     // Pass 1: Deduplicate within each (concept, start, end, span) by (filed, is_amendment, accn)
     // so restatements and same-day /A amendments win within their own concept.
@@ -992,26 +988,15 @@ fn collect_flow_points(
                 continue;
             };
             for e in entries {
-                let Some(mut pt) =
-                    classify_flow_entry(e, priority, format!("{taxonomy}:{concept}"))
+                let Some(pt) = classify_flow_entry(e, priority, format!("{taxonomy}:{concept}"))
                 else {
                     continue;
                 };
-                if take_abs {
-                    pt.val = pt.val.abs();
-                }
                 let key = (priority, pt.start, pt.end, pt.span);
                 match per_concept.get(&key) {
                     Some(cur) => {
-                        let better = (
-                            pt.filed.as_str(),
-                            is_amendment_form(&pt.form),
-                            pt.accn.as_str(),
-                        ) > (
-                            cur.filed.as_str(),
-                            is_amendment_form(&cur.form),
-                            cur.accn.as_str(),
-                        );
+                        let better = filing_rank(&pt.filed, &pt.form, &pt.accn)
+                            > filing_rank(&cur.filed, &cur.form, &cur.accn);
                         if better {
                             per_concept.insert(key, pt);
                         }
@@ -1033,15 +1018,8 @@ fn collect_flow_points(
             Some(cur) => {
                 let better = pt.priority < cur.priority
                     || (pt.priority == cur.priority
-                        && (
-                            pt.filed.as_str(),
-                            is_amendment_form(&pt.form),
-                            pt.accn.as_str(),
-                        ) > (
-                            cur.filed.as_str(),
-                            is_amendment_form(&cur.form),
-                            cur.accn.as_str(),
-                        ));
+                        && filing_rank(&pt.filed, &pt.form, &pt.accn)
+                            > filing_rank(&cur.filed, &cur.form, &cur.accn));
                 if better {
                     best.insert(key, pt);
                 }
@@ -1108,15 +1086,8 @@ fn collect_instant_points(
                 let key = (priority, end_str.to_string());
                 match per_concept.get(&key) {
                     Some(cur) => {
-                        let better = (
-                            pt.filed.as_str(),
-                            is_amendment_form(&pt.form),
-                            pt.accn.as_str(),
-                        ) > (
-                            cur.filed.as_str(),
-                            is_amendment_form(&cur.form),
-                            cur.accn.as_str(),
-                        );
+                        let better = filing_rank(&pt.filed, &pt.form, &pt.accn)
+                            > filing_rank(&cur.filed, &cur.form, &cur.accn);
                         if better {
                             per_concept.insert(key, pt);
                         }
@@ -1136,15 +1107,8 @@ fn collect_instant_points(
             Some(cur) => {
                 let better = pt.priority < cur.priority
                     || (pt.priority == cur.priority
-                        && (
-                            pt.filed.as_str(),
-                            is_amendment_form(&pt.form),
-                            pt.accn.as_str(),
-                        ) > (
-                            cur.filed.as_str(),
-                            is_amendment_form(&cur.form),
-                            cur.accn.as_str(),
-                        ));
+                        && filing_rank(&pt.filed, &pt.form, &pt.accn)
+                            > filing_rank(&cur.filed, &cur.form, &cur.accn));
                 if better {
                     best.insert(end_str, pt);
                 }
@@ -1178,15 +1142,8 @@ fn resolve_flow_series(
                 let key = (p.end_str.clone(), false);
                 let val = if take_abs { p.val.abs() } else { p.val };
                 let replace = out.get(&key).is_none_or(|(_, rf)| {
-                    (
-                        p.filed.as_str(),
-                        is_amendment_form(&p.form),
-                        p.accn.as_str(),
-                    ) > (
-                        rf.filed.as_str(),
-                        is_amendment_form(&rf.form),
-                        rf.accn.as_str(),
-                    )
+                    filing_rank(&p.filed, &p.form, &p.accn)
+                        > filing_rank(&rf.filed, &rf.form, &rf.accn)
                 });
                 if replace {
                     // Preserve a more specific 10-Q/frame quarter label if the replacing 10-K/A
@@ -1222,15 +1179,8 @@ fn resolve_flow_series(
                 let key = (p.end_str.clone(), true);
                 let val = if take_abs { p.val.abs() } else { p.val };
                 let replace = out.get(&key).is_none_or(|(_, rf)| {
-                    (
-                        p.filed.as_str(),
-                        is_amendment_form(&p.form),
-                        p.accn.as_str(),
-                    ) > (
-                        rf.filed.as_str(),
-                        is_amendment_form(&rf.form),
-                        rf.accn.as_str(),
-                    )
+                    filing_rank(&p.filed, &p.form, &p.accn)
+                        > filing_rank(&rf.filed, &rf.form, &rf.accn)
                 });
                 if replace {
                     out.insert(
@@ -1315,15 +1265,9 @@ fn resolve_flow_series(
 /// Derived YTD-diff value: provenance carries both component tags and the later-filed
 /// filing so derived numbers remain auditable.
 fn derived_diff(minuend: &FlowPoint, subtrahend: &FlowPoint, take_abs: bool) -> ResolvedFlow {
-    let dominant = if (
-        minuend.filed.as_str(),
-        is_amendment_form(&minuend.form),
-        minuend.accn.as_str(),
-    ) >= (
-        subtrahend.filed.as_str(),
-        is_amendment_form(&subtrahend.form),
-        subtrahend.accn.as_str(),
-    ) {
+    let dominant = if filing_rank(&minuend.filed, &minuend.form, &minuend.accn)
+        >= filing_rank(&subtrahend.filed, &subtrahend.form, &subtrahend.accn)
+    {
         minuend
     } else {
         subtrahend

@@ -74,18 +74,35 @@ if (-not (Test-Path $DataDir)) {
 }
 
 $EnvExample = Join-Path $DataDir ".env.example"
-$EnvExampleContent = @"
-# Required by SEC EDGAR and Wikimedia REST APIs (replace with your real contact)
-SEC_USER_AGENT="CrowdVsCash/0.1 (your-email@example.com)"
-WIKI_USER_AGENT="CrowdVsCash/0.1 (https://github.com/you/crowd-vs-cash; your-email@example.com)"
+$RepoEnvExample = Join-Path $RepoRoot ".env.example"
+if (Test-Path $RepoEnvExample) {
+    Copy-Item $RepoEnvExample $EnvExample -Force
+} else {
+    $EnvExampleContent = @"
+# Required by SEC EDGAR and Wikimedia APIs (replace placeholder email with your own)
+SEC_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
+WIKI_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
 
-# Optional free-tier enhancers (uncomment when desired)
-# Finnhub (https://finnhub.io/register): analyst ratings, earnings estimates/surprises, quotes, valuation ratios, company news
+# Optional API keys (free tiers)
 # FINNHUB_API_KEY=""
-# FRED (https://fred.stlouisfed.org/docs/api/api_key.html): macro rates, credit, inflation, labor, financial conditions, liquidity
 # FRED_API_KEY=""
+
+# Storage & Cache TTLs (optional)
+# CVC_DATA_DIR="~/.crowd-vs-cash"
+# CVC_DB_PATH="~/.crowd-vs-cash/data.db"
+# CVC_MAX_CACHE_AGE_HOURS=24
+# CVC_MAX_SEC_CACHE_AGE_HOURS=168
+
+# CLI Display & Diagnostics (optional)
+# CVC_LOG="warn"
+# CVC_NO_BANNER=0
+# NO_COLOR=0
+# CLICOLOR=1
+# CLICOLOR_FORCE=0
+# COLUMNS=116
 "@
-[System.IO.File]::WriteAllText($EnvExample, $EnvExampleContent, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText($EnvExample, $EnvExampleContent, [System.Text.UTF8Encoding]::new($false))
+}
 
 $EnvFile = Join-Path $DataDir ".env"
 if (-not (Test-Path $EnvFile)) {

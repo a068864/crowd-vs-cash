@@ -227,11 +227,7 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
             let added_text = fmt_unix_timestamp(t.added_at);
             let card_items = vec![
                 theme.symbol(&t.symbol),
-                format!(
-                    "{} {}",
-                    theme.muted("SEC"),
-                    theme.paint(cik_tone, cik_text)
-                ),
+                format!("{} {}", theme.muted("SEC"), theme.paint(cik_tone, cik_text)),
             ];
             for line in wrap_styled_items(&card_items, " · ", "  ", "  ", theme.max_width()) {
                 let _ = writeln!(out, "{line}");

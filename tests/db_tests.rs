@@ -835,7 +835,7 @@ async fn sync_query_plans_use_covering_indexes() {
             let mut diffs = conn.prepare(
                 "EXPLAIN QUERY PLAN SELECT accession_no FROM edgar_filing_text_diffs
                  WHERE symbol = 'NVDA'
-                 ORDER BY filing_date DESC, form ASC, item_code ASC",
+                 ORDER BY filing_date DESC, priority_score DESC, form ASC, item_code ASC",
             )?;
             let diff_plan = diffs
                 .query_map([], |row| row.get::<_, String>(3))?
@@ -909,7 +909,29 @@ async fn delete_ticker_removes_non_fk_chatter_and_eps_rows_alongside_cascaded_ta
             SnapshotMetrics::default(),
         );
         db.upsert_snapshot(&snap.to_record()).await.unwrap();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO source_sync_health (
+                     scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail
+                 ) VALUES (?1, 'finnhub_quote', NULL, '2026-12-01T12:00:00Z', 'upstream_http_error', 'HTTP 500')",
+                rusqlite::params![symbol],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO source_sync_health (
+                 scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail
+             ) VALUES ('macro', 'fred', NULL, '2026-12-01T12:00:00Z', 'timeout', 'timeout')",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
     db.upsert_retail_chatter_daily(&[RetailChatterRecord {
         symbol: "ORCL".into(),
         trade_date: "2026-12-01".into(),
@@ -1004,6 +1026,27 @@ async fn delete_ticker_removes_non_fk_chatter_and_eps_rows_alongside_cascaded_ta
             .unwrap()
             .is_some()
     );
+    let count_health = |scope: &'static str| {
+        let db = db.clone();
+        async move {
+            db.with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM source_sync_health WHERE scope = ?1 AND failure_kind IS NOT NULL",
+                    rusqlite::params![scope],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        count_health("NVDA").await,
+        0,
+        "delete_ticker must remove source_sync_health rows for NVDA"
+    );
+    assert_eq!(count_health("AAPL").await, 1);
+    assert_eq!(count_health("macro").await, 1);
 }
 
 #[tokio::test]
@@ -1305,7 +1348,7 @@ async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() 
         .await
         .unwrap();
 
-    assert_eq!(ver, 2);
+    assert_eq!(ver, 3);
     assert_eq!(
         txs,
         vec![
@@ -1407,6 +1450,59 @@ async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() 
         }),
         "older 8-K 4.02 shock must not be evicted by newer Form 144 notices"
     );
+
+    drop(db);
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn v2_database_migrates_to_v3_and_upgrades_filing_diff_index() {
+    let uniq = format!(
+        "cvc_v2_to_v3_test_{}_{}.db",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let db_path = std::env::temp_dir().join(&uniq);
+    let _ = std::fs::remove_file(&db_path);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!(
+            "../migrations/0002_high_precision_monitor.sql"
+        ))
+        .unwrap();
+        let ver: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 2);
+    }
+
+    let db = Db::open(&db_path).await.unwrap();
+    let (ver, diff_plan): (i64, String) = db
+        .with_conn(|conn| {
+            let ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            let mut diffs = conn.prepare(
+                "EXPLAIN QUERY PLAN SELECT accession_no FROM edgar_filing_text_diffs
+                 WHERE symbol = 'NVDA'
+                 ORDER BY filing_date DESC, priority_score DESC, form ASC, item_code ASC",
+            )?;
+            let diff_plan = diffs
+                .query_map([], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .join("\n");
+            Ok((ver, diff_plan))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(ver, 3);
+    assert!(
+        diff_plan.contains("idx_filing_diffs_symbol_date"),
+        "{diff_plan}"
+    );
+    assert!(!diff_plan.contains("USE TEMP B-TREE"), "{diff_plan}");
 
     drop(db);
     let _ = std::fs::remove_file(&db_path);

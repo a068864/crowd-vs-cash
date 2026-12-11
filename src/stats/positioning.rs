@@ -434,11 +434,11 @@ pub struct CftcCotStats {
     pub fast_vs_slow_divergence_pp: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "90-day empirical percentile band of trailing 10-day short volume share."
+        description = "52-week empirical percentile band of non-commercial net positioning."
     )]
     pub percentile_band: Option<PercentileBand>,
     #[serde(default)]
-    #[schemars(description = "True when |fast_vs_slow_divergence_pp| >= 25 percentage points.")]
+    #[schemars(description = "True when |fast_vs_slow_divergence_pp| >= 15 percentage points.")]
     pub fast_slow_divergence_elevated: bool,
 }
 
@@ -549,12 +549,23 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
         median_90d_short_pct: med_90d_pct,
         latest_short_pct,
         latest_vs_10d_avg_pp,
-        latest_short_vol_shares: last.finra_short_vol.map(round2),
-        latest_total_vol_shares: last.finra_total_vol.map(round2),
+        latest_short_vol_shares: last.finra_short_vol.filter(|v| v.is_finite()).map(round2),
+        latest_total_vol_shares: last.finra_total_vol.filter(|v| v.is_finite()).map(round2),
         percentile_90d,
         sample_days,
         percentile_band: classify_percentile_band(percentile_90d),
     }
+}
+
+fn insider_identity_key(t: &InsiderTxRecord) -> String {
+    t.rpt_owner_cik
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || t.insider_name.trim().to_ascii_uppercase(),
+            str::to_string,
+        )
 }
 
 /// Counts non-overlapping 14-calendar-day clusters involving `>= 2` distinct insiders.
@@ -565,7 +576,7 @@ pub fn count_14d_clusters(txs: &[&InsiderTxRecord]) -> usize {
         .filter_map(|t| {
             NaiveDate::parse_from_str(t.trade_date.trim(), "%Y-%m-%d")
                 .ok()
-                .map(|d| (d.num_days_from_ce(), t.insider_name.trim().to_uppercase()))
+                .map(|d| (d.num_days_from_ce(), insider_identity_key(t)))
         })
         .collect();
     if dated.len() < 2 {
@@ -600,7 +611,7 @@ fn build_insider_bucket(txs: &[&InsiderTxRecord]) -> InsiderBucket {
     let mut names: HashSet<String> = HashSet::new();
     for t in txs {
         total_usd += t.usd_value;
-        names.insert(t.insider_name.trim().to_uppercase());
+        names.insert(insider_identity_key(t));
     }
     InsiderBucket {
         tx_count: txs.len(),
@@ -666,7 +677,10 @@ pub fn compute_insider_stats(
         let mut sells_usd = 0.0;
         let mut owners: HashSet<String> = HashSet::new();
         for t in &ten_pct_only_txs {
-            owners.insert(t.insider_name.trim().to_uppercase());
+            if !t.usd_value.is_finite() {
+                continue;
+            }
+            owners.insert(insider_identity_key(t));
             match t.effective_tx_class() {
                 Form4TxClass::DiscretionaryOpenMarketBuy | Form4TxClass::PlannedOpenMarketBuy => {
                     buys_usd += t.usd_value;
@@ -693,29 +707,24 @@ pub fn compute_insider_stats(
     let mut corp_open_market: Vec<&InsiderTxRecord> = Vec::new();
 
     for &t in &corp_txs {
+        if !t.usd_value.is_finite() {
+            continue;
+        }
         match t.effective_tx_class() {
             Form4TxClass::DiscretionaryOpenMarketBuy => {
-                if t.usd_value.is_finite() {
-                    corp_open_market.push(t);
-                }
+                corp_open_market.push(t);
                 disc_buys.push(t);
             }
             Form4TxClass::PlannedOpenMarketBuy => {
-                if t.usd_value.is_finite() {
-                    corp_open_market.push(t);
-                }
+                corp_open_market.push(t);
                 plan_buys.push(t);
             }
             Form4TxClass::Planned10b51Sell => {
-                if t.usd_value.is_finite() {
-                    corp_open_market.push(t);
-                }
+                corp_open_market.push(t);
                 plan_sells.push(t);
             }
             Form4TxClass::DiscretionaryOpenMarketSell => {
-                if t.usd_value.is_finite() {
-                    corp_open_market.push(t);
-                }
+                corp_open_market.push(t);
                 other_sells.push(t);
             }
             Form4TxClass::TaxWithholding => {
@@ -994,15 +1003,7 @@ fn compute_discretionary_cluster_buy_30d(
             }
             tx_count += 1;
             total_usd += t.usd_value;
-            let key = t
-                .rpt_owner_cik
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map_or_else(
-                    || t.insider_name.trim().to_ascii_uppercase(),
-                    str::to_string,
-                );
+            let key = insider_identity_key(t);
             insiders.insert(key.clone());
             let role = classify_insider_role(
                 t.is_officer,
@@ -1040,17 +1041,12 @@ fn compute_discretionary_cluster_buy_30d(
         };
         let replace = match &best {
             None => true,
-            Some(prev) => {
-                (
-                    cand.distinct_insiders,
-                    cand.role_weighted_usd.round() as i64,
-                    cand.window_end.as_deref(),
-                ) > (
-                    prev.distinct_insiders,
-                    prev.role_weighted_usd.round() as i64,
-                    prev.window_end.as_deref(),
-                )
-            }
+            Some(prev) => cand
+                .distinct_insiders
+                .cmp(&prev.distinct_insiders)
+                .then_with(|| cand.role_weighted_usd.total_cmp(&prev.role_weighted_usd))
+                .then_with(|| cand.window_end.as_deref().cmp(&prev.window_end.as_deref()))
+                .is_gt(),
         };
         if replace {
             best = Some(cand);
@@ -1066,22 +1062,22 @@ fn summarize_exercise_financed_sells(corp_txs: &[&InsiderTxRecord]) -> f64 {
         .filter_map(|t| {
             NaiveDate::parse_from_str(t.trade_date.trim(), "%Y-%m-%d")
                 .ok()
-                .map(|d| (d.num_days_from_ce(), t.insider_name.trim().to_uppercase()))
+                .map(|d| (d.num_days_from_ce(), insider_identity_key(t)))
         })
         .collect();
     if exercises.is_empty() {
         return 0.0;
     }
     let mut total = 0.0;
-    for t in corp_txs
-        .iter()
-        .filter(|t| t.effective_tx_class() == Form4TxClass::DiscretionaryOpenMarketSell)
-    {
+    for t in corp_txs.iter().filter(|t| {
+        t.effective_tx_class() == Form4TxClass::DiscretionaryOpenMarketSell
+            && t.usd_value.is_finite()
+    }) {
         let Ok(d) = NaiveDate::parse_from_str(t.trade_date.trim(), "%Y-%m-%d") else {
             continue;
         };
         let day = d.num_days_from_ce();
-        let name = t.insider_name.trim().to_uppercase();
+        let name = insider_identity_key(t);
         let financed = exercises
             .iter()
             .any(|(ex_day, ex_name)| *ex_name == name && day >= *ex_day && day - *ex_day <= 30);
@@ -1186,13 +1182,8 @@ fn pick_notable_from_group<'a>(
                 &b.insider_title,
             )
             .weight();
-        b_wt.partial_cmp(&a_wt)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                b.usd_value
-                    .partial_cmp(&a.usd_value)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+        b_wt.total_cmp(&a_wt)
+            .then_with(|| b.usd_value.total_cmp(&a.usd_value))
             .then_with(|| b.trade_date.cmp(&a.trade_date))
             .then_with(|| a.accession_no.cmp(&b.accession_no))
             .then_with(|| a.line_idx.cmp(&b.line_idx))
@@ -1206,7 +1197,7 @@ fn pick_notable_from_group<'a>(
             break;
         }
         let key = (t.accession_no.as_str(), t.line_idx);
-        let name = t.insider_name.trim().to_uppercase();
+        let name = insider_identity_key(t);
         if !picked_ids.contains(&key) && seen_insiders.insert(name) {
             picked_ids.insert(key);
             out.push(*t);
@@ -1367,16 +1358,15 @@ pub fn compute_cftc_cot_stats(
         .map(|(_, prev_net)| round2(last.noncomm_net - prev_net));
 
     let report_type = last.report_type.clone();
-    let (fast_money_label, slow_money_label) = match report_type.as_deref() {
-        Some("tff") => (
-            Some("Leveraged Money".to_string()),
-            Some("Asset Managers".to_string()),
+    let (fast_money_label, slow_money_label) = match report_type
+        .as_deref()
+        .and_then(crate::sources::cftc::CftcDetailedKind::from_str_code)
+    {
+        Some(kind) => (
+            Some(kind.fast_money_label().to_string()),
+            Some(kind.slow_money_label().to_string()),
         ),
-        Some("disaggregated") => (
-            Some("Managed Money".to_string()),
-            Some("Producer/Merchant".to_string()),
-        ),
-        _ => (None, None),
+        None => (None, None),
     };
 
     let fast_pct_series: Vec<f64> = window_52w

@@ -11,7 +11,10 @@ use super::{
     PredictionSnapshotRecord,
 };
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "1:1 SQL column mapping for ticker_event_links upsert"
+)]
 pub(crate) fn upsert_event_link_with_basis_conn(
     conn: &Connection,
     symbol: &str,
@@ -102,7 +105,10 @@ pub(crate) fn insert_prediction_snapshot_tx(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "1:1 SQL column mapping for prediction_snapshots insert"
+)]
 pub(crate) fn insert_prediction_snapshot_with_depth_tx(
     tx: &Transaction<'_>,
     link_id: i64,
@@ -146,7 +152,7 @@ pub(crate) fn get_prediction_snapshots_for_links_conn(
          WHERE link_id IN ({placeholders}) AND captured_at >= ?
          ORDER BY link_id ASC, captured_at ASC"
     );
-    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut stmt = conn.prepare(&sql)?;
     let params_iter = link_ids
         .iter()
         .map(|id| rusqlite::types::Value::Integer(*id))
@@ -348,7 +354,10 @@ impl Db {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public async wrapper matching upsert_event_link_with_basis_conn fields"
+    )]
     pub async fn upsert_event_link_with_basis(
         &self,
         symbol: &str,

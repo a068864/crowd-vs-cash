@@ -90,11 +90,11 @@ pub(crate) fn unavailable_fields<T>(fields: &[&str]) -> MetricValue<T> {
     }
 }
 
-/// TTM free cash flow (OCF minus |capex|) from the best available window:
-/// summed TTM quarterly rows (when complete and not shadowed by a newer FY), else the latest FY row.
-pub fn ttm_fcf_usd(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
+fn ttm_fcf_with_source(rows: &[SecXbrlQuarterRecord]) -> Option<(f64, &SecXbrlQuarterRecord)> {
     let fq = quarterly_rows(rows);
-    let q_fcf = if fq.len() == 4 {
+    if fq.len() == 4
+        && let Some(last_q) = fq.last().copied()
+    {
         let ocf = fq
             .iter()
             .map(|r| r.ocf_usd.filter(|v| v.is_finite()))
@@ -103,19 +103,22 @@ pub fn ttm_fcf_usd(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
             .iter()
             .map(|r| r.capex_usd.filter(|v| v.is_finite()).map(f64::abs))
             .sum::<Option<f64>>();
-        ocf.zip(capex).map(|(o, c)| o - c).filter(|v| v.is_finite())
-    } else {
-        None
-    };
-    if let Some(fcf) = q_fcf {
-        return Some(fcf);
+        if let Some(fcf) = ocf.zip(capex).map(|(o, c)| o - c).filter(|v| v.is_finite()) {
+            return Some((fcf, last_q));
+        }
     }
     let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
         rows.iter().filter(|r| r.fiscal_period == "FY").collect();
     fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
     let f = fy(&fy_rows, 0)?;
     let fcf = f.ocf_usd.filter(|v| v.is_finite())? - f.capex_usd.filter(|v| v.is_finite())?.abs();
-    fcf.is_finite().then_some(fcf)
+    fcf.is_finite().then_some((fcf, f))
+}
+
+/// TTM free cash flow (OCF minus |capex|) from the best available window:
+/// summed TTM quarterly rows (when complete and not shadowed by a newer FY), else the latest FY row.
+pub fn ttm_fcf_usd(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
+    ttm_fcf_with_source(rows).map(|(fcf, _)| fcf)
 }
 
 /// Realized free-cash-flow CAGR (fraction) from annual rows spanning 3..=5 trailing
@@ -144,18 +147,9 @@ pub fn fcf_cagr_5y(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
     Some(round4((latest / earliest).powf(1.0 / years) - 1.0))
 }
 
-/// Audit-trail provenance for the FCF base: OCF + capex provenance of the latest row.
+/// Audit-trail provenance for the FCF base: OCF + capex provenance of the active window row.
 pub fn fcf_provenance(rows: &[SecXbrlQuarterRecord], cik: Option<&str>) -> Option<Provenance> {
-    let fq = quarterly_rows(rows);
-    let rec = match fq.last() {
-        Some(l) => *l,
-        None => {
-            let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
-                rows.iter().filter(|r| r.fiscal_period == "FY").collect();
-            fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
-            fy(&fy_rows, 0)?
-        }
-    };
+    let (_, rec) = ttm_fcf_with_source(rows)?;
     provenance(rec, &["ocf", "capex"], cik)
 }
 

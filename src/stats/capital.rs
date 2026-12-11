@@ -121,10 +121,12 @@ pub struct NetShareholderYield {
     #[schemars(description = "Gross buybacks plus dividends divided by market cap (%).")]
     pub gross_shareholder_yield_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Actual diluted share shrinkage yield plus dividend yield (%).")]
+    #[schemars(
+        description = "SBC-net shareholder yield: (gross buybacks + cash dividends - SBC) / market cap (%)."
+    )]
     pub net_shareholder_yield_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "SBC-adjusted FCF yield minus any uncovered dividend shortfall (%).")]
+    #[schemars(description = "Actual diluted share shrinkage yield plus dividend yield (%).")]
     pub effective_shareholder_yield_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "TTM SBC expense as a percentage of gross buybacks (%).")]
@@ -688,8 +690,8 @@ fn compute_refinancing(
         value: RefinancingStress {
             debt_ebitda: Some(debt_ebitda),
             interest_coverage,
-            hy_oas_pct: input.hy_oas_pct.map(round2),
-            ig_oas_pct: input.ig_oas_pct.map(round2),
+            hy_oas_pct: input.hy_oas_pct.filter(|v| v.is_finite()).map(round2),
+            ig_oas_pct: input.ig_oas_pct.filter(|v| v.is_finite()).map(round2),
             tier,
         },
         provenance: prov,

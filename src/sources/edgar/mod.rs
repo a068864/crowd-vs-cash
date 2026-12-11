@@ -12,12 +12,10 @@ pub use client::{
 };
 pub use filings::{
     extract_8k_one_line_summary, extract_exhibit_99_1_headline, find_exhibit_99_1_href,
-    html_to_clean_lines, html_to_prose_lines, is_priority_8k_item, parse_submissions_acute_events,
+    html_to_clean_lines, html_to_prose_lines, is_priority_8k_item,
     parse_submissions_material_filings,
 };
-pub use form4::{
-    Form4ParseResult, dedup_form4_transactions, parse_form4_xml, parse_form4_xml_strict,
-};
+pub use form4::{Form4ParseResult, dedup_form4_transactions, parse_form4_xml_strict};
 pub use xbrl::parse_xbrl_company_facts_json;
 
 const SEC_TICKERS_URL: &str = "https://www.sec.gov/files/company_tickers.json";

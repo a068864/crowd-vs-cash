@@ -355,13 +355,13 @@ impl SourceClients {
             Ok(None) => {
                 let err = CvcError::source(spec.source, "unexpected empty response");
                 if let Some(l) = leader {
-                    l.finish(Err(err.to_string()));
+                    l.finish(Err(inflight_err_msg(&err)));
                 }
                 return Err(err);
             }
             Err(err) => {
                 if let Some(l) = leader {
-                    l.finish(Err(err.to_string()));
+                    l.finish(Err(inflight_err_msg(&err)));
                 }
                 return Err(err);
             }
@@ -370,7 +370,7 @@ impl SourceClients {
             Ok(p) => p,
             Err(err) => {
                 if let Some(l) = leader {
-                    l.finish(Err(err.to_string()));
+                    l.finish(Err(inflight_err_msg(&err)));
                 }
                 return Err(err);
             }
@@ -380,7 +380,7 @@ impl SourceClients {
             Ok(true) => {
                 if let Err(err) = db.cache_put(spec.cache_key, &shared, spec.ttl_secs).await {
                     if let Some(l) = leader {
-                        l.finish(Err(err.to_string()));
+                        l.finish(Err(inflight_err_msg(&err)));
                     }
                     return Err(err);
                 }
@@ -388,7 +388,7 @@ impl SourceClients {
             Ok(false) => {}
             Err(err) => {
                 if let Some(l) = leader {
-                    l.finish(Err(err.to_string()));
+                    l.finish(Err(inflight_err_msg(&err)));
                 }
                 return Err(err);
             }
@@ -445,7 +445,10 @@ impl SourceClients {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal HTTP retry/rate-limit loop parameterized across all profiles and attempt counters"
+    )]
     async fn fetch_text_inner(
         &self,
         client: &Client,
@@ -727,6 +730,15 @@ impl<'de> Deserialize<'de> for NonEmptyError {
     }
 }
 
+pub(crate) fn sort_candidates_by_volume_desc(items: &mut [polymarket::PredictionMarketCandidate]) {
+    items.sort_by(|a, b| {
+        b.volume_usd
+            .unwrap_or(0.0)
+            .total_cmp(&a.volume_usd.unwrap_or(0.0))
+            .then_with(|| a.external_id.cmp(&b.external_id))
+    });
+}
+
 pub(crate) async fn collect_macro_category_markets<F, Fut>(
     source_name: &str,
     fetch: F,
@@ -758,13 +770,7 @@ where
                 for item in &mut items {
                     item.matched_query = Some(category.to_string());
                 }
-                items.sort_by(|a, b| {
-                    b.volume_usd
-                        .unwrap_or(0.0)
-                        .partial_cmp(&a.volume_usd.unwrap_or(0.0))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.external_id.cmp(&b.external_id))
-                });
+                sort_candidates_by_volume_desc(&mut items);
                 let cap = if category == "Rates" {
                     polymarket::MACRO_MARKETS_PER_CATEGORY * 4
                 } else {
@@ -871,7 +877,11 @@ pub(crate) fn deserialize_opt_i64<'de, D: Deserializer<'de>>(
         match Option::<FlexScalar<'de>>::deserialize(deserializer)? {
             Some(FlexScalar::Int(v)) => Some(v),
             Some(FlexScalar::Uint(v)) => i64::try_from(v).ok(),
-            Some(FlexScalar::Float(v)) => v.is_finite().then_some(v.round() as i64),
+            Some(FlexScalar::Float(v)) => {
+                let r = v.round();
+                (r.is_finite() && r >= i64::MIN as f64 && r < 9_223_372_036_854_775_808.0)
+                    .then_some(r as i64)
+            }
             Some(FlexScalar::Str(s)) => parse_str_ignoring_commas(&s, |t| t.parse::<i64>().ok()),
             Some(FlexScalar::Other(_)) | None => None,
         },
@@ -884,6 +894,13 @@ pub(crate) fn evidence_id(source: &str, unique_key: &str) -> String {
     hasher.update(b"::");
     hasher.update(unique_key.as_bytes());
     hasher.finalize().to_hex()[..24].to_string()
+}
+
+fn inflight_err_msg(err: &CvcError) -> String {
+    match err {
+        CvcError::Source { message, .. } => message.clone(),
+        other => other.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -1087,5 +1104,44 @@ mod tests {
         assert_eq!(r1.unwrap().0, "{\"ok\":true}");
         assert_eq!(r2.unwrap().0, "{\"ok\":true}");
         assert_eq!(sf_handle.join().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn singleflight_follower_preserves_http_status_without_double_wrapping() {
+        let cfg = AppConfig {
+            retry_max_attempts: Some(0),
+            ..AppConfig::default()
+        };
+        let mut clients = SourceClients::new(&cfg).unwrap();
+        clients.http = Client::builder().no_proxy().build().unwrap();
+        let db = Db::open_in_memory().await.unwrap();
+
+        let (url, handle) = serve_responses(vec![("429 Too Many Requests", "rate limited")]);
+        let (r1, r2) = tokio::join!(
+            clients.cached_get_text(
+                &db,
+                HttpProfile::Default,
+                None,
+                FetchSpec::new("edgar", "k:sf:429", &url, 60, false)
+            ),
+            clients.cached_get_text(
+                &db,
+                HttpProfile::Default,
+                None,
+                FetchSpec::new("edgar", "k:sf:429", &url, 60, false)
+            ),
+        );
+        for res in [r1, r2] {
+            let err = res.unwrap_err();
+            let CvcError::Source { message, .. } = &err else {
+                panic!("expected Source error, got {err}");
+            };
+            assert_eq!(
+                crate::error::source_http_status(message),
+                Some(429),
+                "{message}"
+            );
+        }
+        assert_eq!(handle.join().unwrap(), 1);
     }
 }

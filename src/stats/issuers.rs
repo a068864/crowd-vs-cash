@@ -106,24 +106,13 @@ impl Provenance {
     /// Merges several provenance records: keeps the latest filing as dominant and
     /// unions the tag list.
     #[must_use]
-    #[expect(
-        clippy::unwrap_used,
-        reason = "present is checked non-empty immediately above"
-    )]
     pub fn merge(parts: &[Option<&Provenance>]) -> Option<Provenance> {
         let present: Vec<&Provenance> = parts.iter().flatten().copied().collect();
-        if present.is_empty() {
-            return None;
-        }
-        let dominant = present
-            .iter()
-            .max_by(|a, b| {
-                a.filed_date
-                    .cmp(&b.filed_date)
-                    .then(a.period_end.cmp(&b.period_end))
-            })
-            .copied()
-            .unwrap();
+        let dominant = present.iter().copied().max_by(|a, b| {
+            a.filed_date
+                .cmp(&b.filed_date)
+                .then(a.period_end.cmp(&b.period_end))
+        })?;
         let mut tags: Vec<String> = Vec::new();
         for p in &present {
             for t in &p.xbrl_tags {
@@ -241,12 +230,16 @@ pub enum MetricNullReason {
     NotApplicableInterim,
     /// Metric denominator or base value is zero or negative.
     NotApplicableNegativeBase {
-        #[schemars(description = "Human-readable explanation of the non-positive base or denominator.")]
+        #[schemars(
+            description = "Human-readable explanation of the non-positive base or denominator."
+        )]
         detail: String,
     },
     /// One or more required XBRL concepts were missing from EDGAR filings.
     MissingXbrl {
-        #[schemars(description = "SEC XBRL taxonomy concepts or internal inputs missing from the filing set.")]
+        #[schemars(
+            description = "SEC XBRL taxonomy concepts or internal inputs missing from the filing set."
+        )]
         missing_inputs: Vec<String>,
     },
 }

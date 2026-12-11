@@ -410,7 +410,7 @@ pub fn compute_valuation_stats_for_issuer(
     let ttm_ni = ttm_sum(|r| r.net_income_usd).map(|(v, _)| v);
     let ttm_ocf = ttm_sum(|r| r.ocf_usd);
     let ttm_capex = ttm_sum(|r| r.capex_usd);
-    let ttm_buybacks = ttm_sum(|r| r.buybacks_usd).map(|(v, _)| v);
+    let ttm_buybacks = ttm_sum(|r| r.buybacks_usd.map(f64::abs)).map(|(v, _)| v);
     let ttm_fcf = match (&ttm_ocf, &ttm_capex) {
         (Some((ocf, ow)), Some((capex, cw))) if ow == cw => Some(ocf - capex.abs()),
         _ => None,
@@ -796,7 +796,7 @@ pub fn compute_valuation_stats_for_issuer(
         .filter(|v| v.is_finite() && *v > 0.0)
         .map(round2);
     if let (Some(px), Some(lo), Some(hi)) = (
-        quote.map(|q| q.price).filter(|v| *v > 0.0),
+        quote.map(|q| q.price).filter(|v| v.is_finite() && *v > 0.0),
         week_52_low_usd.filter(|v| *v > 0.0),
         week_52_high_usd.filter(|v| *v > 0.0),
     ) && (px * 3.0 < lo || px > hi * 3.0)

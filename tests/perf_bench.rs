@@ -104,7 +104,7 @@ fn build_synthetic_10k_html(variant: usize) -> String {
 }
 
 #[test]
-#[ignore]
+#[ignore = "benchmark; run explicitly with --ignored"]
 fn run_hot_path_benchmarks() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture_names = [

@@ -48,7 +48,7 @@ pub(crate) fn list_sec_acute_events_conn(
     since_filing_date: &str,
     limit: usize,
 ) -> rusqlite::Result<Vec<SecAcuteEventRecord>> {
-    let limit = limit as i64;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare_cached(
         r"
         SELECT symbol, accession_no, event_kind, form, item_code,

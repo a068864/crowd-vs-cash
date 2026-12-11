@@ -163,13 +163,37 @@ mod tests {
     #[test]
     fn banner_suppression_rules() {
         let s = OsStr::new;
-        assert!(should_render_banner(true, 68, None, Some(s("xterm-256color")), None));
-        assert!(should_render_banner(true, 120, Some(s("")), None, Some(s("0"))));
+        assert!(should_render_banner(
+            true,
+            68,
+            None,
+            Some(s("xterm-256color")),
+            None
+        ));
+        assert!(should_render_banner(
+            true,
+            120,
+            Some(s("")),
+            None,
+            Some(s("0"))
+        ));
         assert!(!should_render_banner(false, 120, None, None, None));
         assert!(!should_render_banner(true, 67, None, None, None));
         assert!(!should_render_banner(true, 120, Some(s("1")), None, None));
-        assert!(!should_render_banner(true, 120, None, Some(s("dumb")), None));
-        assert!(!should_render_banner(true, 120, None, Some(s("DUMB")), None));
+        assert!(!should_render_banner(
+            true,
+            120,
+            None,
+            Some(s("dumb")),
+            None
+        ));
+        assert!(!should_render_banner(
+            true,
+            120,
+            None,
+            Some(s("DUMB")),
+            None
+        ));
         assert!(!should_render_banner(true, 120, None, None, Some(s("1"))));
     }
 }

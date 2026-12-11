@@ -14,7 +14,6 @@ use crate::error::{CvcError, Result};
 use sync::SourceCircuitBreaker;
 
 pub use dossier::{build_untrusted_text_table, validate_snapshot_since};
-pub use sync::MACRO_RELEASES_CACHE_KEY;
 pub use markets::{
     MarketSearchOptions, filter_macro_market_candidates, rank_and_dedupe_candidates,
     rank_and_dedupe_candidates_by,
@@ -28,6 +27,7 @@ pub use models::{
     TickerCacheFreshness, TickerDossier, TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY,
     UntrustedTextBlock, WatchlistCacheFreshness, WatchlistScanRow, summarize_fred_series,
 };
+pub use sync::MACRO_RELEASES_CACHE_KEY;
 
 use crate::sources::{SourceClients, edgar, wikipedia};
 

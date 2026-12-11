@@ -479,7 +479,10 @@ fn balance_sheet_delta_computes_debt_and_lease_deltas_and_suppresses_banks() {
         cik: None,
         ..Default::default()
     });
-    let bs = stats.balance_sheet_delta.as_value().expect("bs delta computed");
+    let bs = stats
+        .balance_sheet_delta
+        .as_value()
+        .expect("bs delta computed");
     assert_eq!(bs.comparison_label, "Q3'26 vs FY25");
     assert_eq!(bs.gross_debt_delta_usd, Some(2_983_000_000.0));
     assert_eq!(bs.operating_lease_delta_usd, Some(1_348_000_000.0));
@@ -502,9 +505,58 @@ fn balance_sheet_delta_computes_debt_and_lease_deltas_and_suppresses_banks() {
         MetricValue::NotApplicable { .. }
     ));
     assert_eq!(
-        bank_stats.balance_sheet_delta.null_reason(IssuerClass::BankOrInsurer),
+        bank_stats
+            .balance_sheet_delta
+            .null_reason(IssuerClass::BankOrInsurer),
         Some(MetricNullReason::NotApplicableIssuerClass {
             issuer_class: IssuerClass::BankOrInsurer
         })
     );
+}
+
+#[test]
+fn fcf_provenance_matches_fy_fallback_when_quarterly_cashflow_is_incomplete() {
+    use super::helpers::{fcf_provenance, ttm_fcf_usd};
+
+    let mut q1 = rec("2025-03-31", "Q1");
+    q1.ocf_usd = Some(100.0);
+    q1.capex_usd = Some(20.0);
+    let mut q2 = rec("2025-06-30", "Q2");
+    q2.ocf_usd = Some(100.0);
+    q2.capex_usd = Some(20.0);
+    let mut q3 = rec("2025-09-30", "Q3");
+    q3.ocf_usd = Some(100.0);
+    q3.capex_usd = Some(20.0);
+    let mut q4 = rec("2025-12-31", "Q4");
+    q4.accession_no = Some("0000320193-26-000099".into());
+    q4.ocf_usd = None;
+    q4.capex_usd = None;
+
+    let mut fy25 = rec("2025-12-31", "FY");
+    fy25.form = "10-K".into();
+    fy25.accession_no = Some("0000320193-26-000010".into());
+    fy25.ocf_usd = Some(400.0);
+    fy25.capex_usd = Some(80.0);
+    fy25.fact_provenance_json = Some(
+        serde_json::json!({
+            "ocf": {
+                "accession_no": "0000320193-26-000010",
+                "form": "10-K",
+                "filed": "2026-02-01",
+                "concept": "us-gaap:NetCashProvidedByUsedInOperatingActivities"
+            },
+            "capex": {
+                "accession_no": "0000320193-26-000010",
+                "form": "10-K",
+                "filed": "2026-02-01",
+                "concept": "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment"
+            }
+        })
+        .to_string(),
+    );
+
+    let rows = [q1, q2, q3, q4, fy25];
+    assert_eq!(ttm_fcf_usd(&rows), Some(320.0));
+    let prov = fcf_provenance(&rows, Some("0000320193")).expect("fy fallback provenance");
+    assert_eq!(prov.accession_no, "0000320193-26-000010");
 }

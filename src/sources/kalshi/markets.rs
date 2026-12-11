@@ -88,16 +88,6 @@ struct KalshiCandlePrice {
     close_dollars: Option<String>,
 }
 
-/// Searches open Kalshi events/markets by keyword (or direct series prefix like `KXFED`).
-pub async fn search_markets(
-    clients: &SourceClients,
-    db: &Db,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<PredictionMarketCandidate>> {
-    search_markets_with_cache(clients, db, query, limit, TTL_SEARCH_SECS, false).await
-}
-
 pub async fn search_markets_with_cache(
     clients: &SourceClients,
     db: &Db,
@@ -127,12 +117,7 @@ pub async fn search_markets_with_cache(
         .await
             && !list.is_empty()
         {
-            list.sort_by(|a, b| {
-                b.volume_usd
-                    .unwrap_or(0.0)
-                    .partial_cmp(&a.volume_usd.unwrap_or(0.0))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            crate::sources::sort_candidates_by_volume_desc(&mut list);
             list.truncate(limit);
             return Ok(list);
         }
@@ -260,10 +245,7 @@ pub async fn fetch_market_quote(
     )
     .await?;
 
-    let spread = match (extract_bid(&mkt), extract_ask(&mkt)) {
-        (Some(b), Some(a)) if a > 0.0 && a >= b => Some(a - b),
-        _ => None,
-    };
+    let spread = extract_two_sided_spread(&mkt);
 
     // Fetch 20-day daily candlesticks (Unix seconds) if series_ticker can be inferred
     let series_ticker = mkt
@@ -520,9 +502,7 @@ fn kalshi_market_to_candidate(m: KalshiMarket, fallback_title: &str) -> Predicti
     let bid = extract_bid(&m);
     let ask = extract_ask(&m);
     // Require a genuine two-sided book (bid > 0 and ask > 0) before computing spread/midpoint.
-    let spread = bid
-        .zip(ask)
-        .and_then(|(bid, ask)| (bid > 0.0 && ask > 0.0 && ask >= bid).then_some(ask - bid));
+    let spread = extract_two_sided_spread(&m);
     let last_prob = extract_kalshi_last_prob(&m);
     let prob = match (bid, ask, spread) {
         (Some(bid), Some(ask), Some(spread)) if spread <= 0.10 => {
@@ -658,6 +638,13 @@ fn extract_ask(m: &KalshiMarket) -> Option<f64> {
         .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
 }
 
+fn extract_two_sided_spread(m: &KalshiMarket) -> Option<f64> {
+    match (extract_bid(m), extract_ask(m)) {
+        (Some(b), Some(a)) if b > 0.0 && a > 0.0 && a >= b => Some(a - b),
+        _ => None,
+    }
+}
+
 fn extract_kalshi_prob(m: &KalshiMarket) -> Option<f64> {
     let mid = match (extract_bid(m), extract_ask(m)) {
         (Some(b), Some(a)) if b > 0.0 && a > 0.0 && a >= b => Some((b, a, a - b)),
@@ -738,9 +725,10 @@ fn compute_kalshi_candle_deltas(
     }
 
     let lookup = |target: i64, tolerance: i64| -> Option<f64> {
+        let max_diff = u64::try_from(tolerance).unwrap_or(0);
         pts.iter()
-            .min_by_key(|(ts, _)| (*ts - target).abs())
-            .filter(|(ts, _)| (*ts - target).abs() <= tolerance)
+            .min_by_key(|(ts, _)| ts.abs_diff(target))
+            .filter(|(ts, _)| ts.abs_diff(target) <= max_diff)
             .map(|(_, p)| current_prob - *p)
     };
     (
@@ -873,5 +861,19 @@ mod source_url_tests {
         )
         .unwrap();
         assert_eq!(extract_kalshi_prob(&mkt), Some(0.75));
+    }
+
+    #[test]
+    fn one_sided_kalshi_book_omits_spread() {
+        let mkt: KalshiMarket = serde_json::from_str(
+            r#"{
+                "ticker":"KXFED-26DEC-T4.25",
+                "yes_bid_dollars":"0.00",
+                "yes_ask_dollars":"0.50",
+                "last_price_dollars":"0.48"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(super::extract_two_sided_spread(&mkt), None);
     }
 }

@@ -268,11 +268,11 @@ cvc unlink NVDA <CONTRACT_ID>
   * **核心通道（Core，90 秒逾時，永不熔斷）：** SEC EDGAR（提交紀錄、申報原文、XBRL `companyfacts`、Form 4）、FINRA、FRED、美國財政部、CFTC COT、Finnhub 財報日曆。
   * **輿論/散戶通道（Crowd，25 秒逾時，支援熔斷）：** ApeWisdom、RSS/社群、維基百科、Kalshi、Polymarket。連續失敗達 `CIRCUIT_OPEN_THRESHOLD = 2` 次即開啟熔斷略過抓取，並自動回退至 SQLite 中最近一次有效資料。
   * **確定性重試：** 僅對 HTTP `429`/`5xx` 最多重試 2 次，退避抖動由 `blake3` 派生以確保測試可重現；錯誤統一歸類為 `Timeout`、`RateLimited`、`UpstreamHttpError`、`SchemaOrParseError`、`NetworkError`、`CircuitOpen` 或 `Other`。
-* **L2 · 本機 SQLite WAL 儲存層（`src/db/`）：** 內建捆綁版 `rusqlite`，啟用 `journal_mode = WAL`、`synchronous = NORMAL`、`foreign_keys = ON` 與 `busy_timeout = 5000` ms。由兩個遷移腳本（`0001_initial.sql` + `0002_high_precision_monitor.sql`）維護 **24 張持久化資料表**，核心資料表包含：
-  * `sec_xbrl_quarters`：51 欄季度/年度財務表（含租賃負債、SBC、債務到期分布，以及逐科目 `fact_provenance_json`——每個數字都能精確回溯至對應的 EDGAR Accession 編號、表單類型、申報日期與 XBRL 概念標籤）。
-  * `insider_transactions_v2`：支援 `10b5-1` 三態識別（`true`/`false`/`unknown`）、區分公司高階主管與 `10%` 大股東、直接/間接持股、交易前後股數、更正申報（Amendment）及申報人 CIK。
-  * `edgar_filing_text_diffs`、`sec_acute_events`、`form_144_filings`、`text_evidence`。
-  * `macro_series_observations`、`macro_release_calendar`、`cftc_cot_reports`、`prediction_snapshots`（跨平台合併 Kalshi 與 Polymarket）。
+* **L2 · 本機 SQLite WAL 儲存層（`src/db/`）：** 內建捆綁版 `rusqlite`，啟用 `journal_mode = WAL`、`synchronous = NORMAL`、`foreign_keys = ON` 與 `busy_timeout = 5000` ms。由三個遷移腳本（`0001_initial.sql` + `0002_high_precision_monitor.sql` + `0003_filing_diff_index.sql`）維護 **23 張持久化資料表**，核心資料表包含：
+  * `sec_xbrl_quarters`：42 欄季度/年度財務表（含租賃負債、SBC、債務到期分布，以及逐科目 `fact_provenance_json`——每個數字都能精確回溯至對應的 EDGAR Accession 編號、表單類型、申報日期與 XBRL 概念標籤）。
+  * `insider_transactions`：支援 `10b5-1` 三態識別（`true`/`false`/`unknown`）、區分公司高階主管與 `10%` 大股東、直接/間接持股、交易前後股數、更正申報（Amendment）及申報人 CIK。
+  * `edgar_filing_text_diffs`、`sec_acute_events`、`text_evidence`。
+  * `macro_series_observations`、`cftc_cot_reports`、`prediction_snapshots`（跨平台合併 Kalshi 與 Polymarket）。
   * `raw_http_cache`（`blake3` 請求→回應內容指紋）、`api_quota_ledger` 與 `source_sync_health`。
 * **L3 · 純函式統計與排雷引擎（`src/stats/`，零 I/O）：** 所有指標與標記皆在記憶體資料庫紀錄上以純函式即時派生，不寫死過時標記。
 * **L4 · 檔案組裝與新鮮度門控（`src/service/dossier.rs`、`markets.rs`）：** 檢驗市場與 SEC 快取時效、合成逆向狀態，並執行位元組預算裁剪。

@@ -102,18 +102,14 @@ pub(crate) fn render_markets(
         };
 
         if compact_cards {
-            let _ = writeln!(
-                out,
-                "  {} {}",
-                theme.muted(&idx_str),
-                human_venue(&m.venue)
-            );
+            let _ = writeln!(out, "  {} {}", theme.muted(&idx_str), human_venue(&m.venue));
             let card_metrics = vec![
                 format!("{} {}", theme.muted("YES"), theme.paint(yes_tone, &yes_str)),
                 format!("{} {}", theme.muted("Vol"), theme.paint(vol_tone, &vol_str)),
                 format!("{} {}", theme.muted("End"), theme.muted(&end_str)),
             ];
-            for line in wrap_styled_items(&card_metrics, "  ", "     ", "     ", theme.max_width()) {
+            for line in wrap_styled_items(&card_metrics, "  ", "     ", "     ", theme.max_width())
+            {
                 let _ = writeln!(out, "{line}");
             }
         } else {
@@ -203,16 +199,7 @@ pub(crate) fn render_markets(
     out
 }
 
-pub(super) fn human_venue(venue: &str) -> &str {
-    let trimmed = venue.trim();
-    if trimmed.eq_ignore_ascii_case("polymarket") {
-        "Polymarket"
-    } else if trimmed.eq_ignore_ascii_case("kalshi") {
-        "Kalshi"
-    } else {
-        venue
-    }
-}
+pub(super) use crate::cli_format::display_venue as human_venue;
 
 pub(super) fn render_prediction_markets(
     out: &mut String,

@@ -35,7 +35,7 @@ pub const MACRO_NEWS_SOURCES: &[&str] = &["seeking_alpha", "google_news"];
 pub(crate) const DEFAULT_MAX_MARKET_CACHE_AGE_HOURS: f64 = 24.0;
 pub(crate) const DEFAULT_MAX_SEC_CACHE_AGE_HOURS: f64 = 168.0;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppConfig {
     pub db_path: PathBuf,
     pub sec_user_agent: String,
@@ -55,6 +55,36 @@ pub struct AppConfig {
     pub core_timeout_ms: Option<u64>,
     #[doc(hidden)]
     pub retry_max_attempts: Option<u32>,
+}
+
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("db_path", &self.db_path)
+            .field("sec_user_agent", &self.sec_user_agent)
+            .field("wiki_user_agent", &self.wiki_user_agent)
+            .field("default_user_agent", &self.default_user_agent)
+            .field("has_custom_sec_ua", &self.has_custom_sec_ua)
+            .field("has_custom_wiki_ua", &self.has_custom_wiki_ua)
+            .field(
+                "finnhub_api_key",
+                &self.finnhub_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "fred_api_key",
+                &self.fred_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "max_market_cache_age_hours",
+                &self.max_market_cache_age_hours,
+            )
+            .field("max_sec_cache_age_hours", &self.max_sec_cache_age_hours)
+            .field("url_rewrites", &self.url_rewrites)
+            .field("crowd_timeout_ms", &self.crowd_timeout_ms)
+            .field("core_timeout_ms", &self.core_timeout_ms)
+            .field("retry_max_attempts", &self.retry_max_attempts)
+            .finish()
+    }
 }
 
 impl Default for AppConfig {
@@ -154,21 +184,6 @@ impl AppConfig {
         }
         v
     }
-
-    #[must_use]
-    pub fn rss_news_sources(&self) -> &'static [&'static str] {
-        RSS_NEWS_SOURCES
-    }
-
-    #[must_use]
-    pub fn all_news_sources(&self) -> &'static [&'static str] {
-        ALL_NEWS_SOURCES
-    }
-
-    #[must_use]
-    pub fn macro_news_sources(&self) -> &'static [&'static str] {
-        MACRO_NEWS_SOURCES
-    }
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -250,17 +265,14 @@ mod tests {
     fn seeking_alpha_is_always_included_in_default_news_sources() {
         let config = AppConfig::default();
         assert_eq!(
-            config.rss_news_sources(),
+            super::RSS_NEWS_SOURCES,
             &["yahoo", "seeking_alpha", "google_news"]
         );
         assert_eq!(
-            config.all_news_sources(),
+            super::ALL_NEWS_SOURCES,
             &["finnhub", "yahoo", "seeking_alpha", "google_news"]
         );
-        assert_eq!(
-            config.macro_news_sources(),
-            &["seeking_alpha", "google_news"]
-        );
+        assert_eq!(super::MACRO_NEWS_SOURCES, &["seeking_alpha", "google_news"]);
         assert!(!config.active_optional_sources().contains(&"seeking_alpha"));
     }
 
@@ -290,5 +302,18 @@ mod tests {
             assert!(msg.contains("CVC_MAX_CACHE_AGE_HOURS"));
             assert!(msg.contains(bad));
         }
+    }
+
+    #[test]
+    fn app_config_debug_redacts_api_keys() {
+        let cfg = AppConfig {
+            finnhub_api_key: Some("secret-finnhub-999".to_string()),
+            fred_api_key: Some("secret-fred-888".to_string()),
+            ..AppConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("secret-finnhub-999"), "{dbg}");
+        assert!(!dbg.contains("secret-fred-888"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
     }
 }

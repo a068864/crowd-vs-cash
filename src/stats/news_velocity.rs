@@ -500,14 +500,13 @@ pub fn compute_news_velocity_stats(
         }
         // zero-fill: as above
         let mad_y = median(&scratch).unwrap_or(0.0);
-        let scale = if mad_y > 1e-9 {
-            1.4826 * mad_y
-        } else {
-            let mean_ad = scratch.iter().sum::<f64>() / scratch.len().max(1) as f64;
-            (1.2533 * mean_ad).max(0.25)
-        };
         let y_now = (1.0 + unique_clusters_3d as f64).ln();
-        let z = round2((y_now - med_y) / scale);
+        let z = if mad_y > 1e-9 {
+            round2((y_now - med_y) / (1.4826 * mad_y))
+        } else {
+            // zero-fill: baseline_3d is non-empty so iglewicz_zero_mad_z only fails on non-finite inputs
+            round2(crate::stats::math::iglewicz_zero_mad_z(&scratch, y_now - med_y).unwrap_or(0.0))
+        };
 
         // Exact Poisson upper-tail p-value using 5%-upper-trimmed baseline lambda
         let lambda = upper_trimmed_mean(&baseline_3d, 0.05).max(0.15);
@@ -826,7 +825,7 @@ fn upper_trimmed_mean(values: &[f64], trim_frac: f64) -> f64 {
     if clean.is_empty() {
         return 0.0;
     }
-    clean.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    clean.sort_by(f64::total_cmp);
     let drop_top = ((clean.len() as f64) * trim_frac).floor() as usize;
     let keep = clean.len().saturating_sub(drop_top).max(1);
     clean[..keep].iter().sum::<f64>() / keep as f64
@@ -1012,9 +1011,12 @@ pub fn compute_macro_news_velocity(
         if norm.is_empty() {
             continue;
         }
-        let is_dup = clusters.iter().rev().any(|(ts, c_norm, c_tokens, _)| {
-            (r.published_at - *ts).abs() <= 48 * 3_600
-                && crate::sources::is_duplicate_headline(
+        let is_dup = clusters
+            .iter()
+            .rev()
+            .take_while(|(ts, _, _, _)| (r.published_at - *ts).abs() <= STORY_CLUSTER_WINDOW_SECS)
+            .any(|(_, c_norm, c_tokens, _)| {
+                crate::sources::is_duplicate_headline(
                     c_norm,
                     c_tokens,
                     &norm,
@@ -1023,7 +1025,7 @@ pub fn compute_macro_news_velocity(
                     3,
                     Some(0.85),
                 )
-        });
+            });
         if !is_dup {
             clusters.push((r.published_at, norm, tokens, cleaned.to_lowercase()));
         }

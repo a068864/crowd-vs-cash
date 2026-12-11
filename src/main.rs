@@ -67,7 +67,9 @@ async fn async_main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         tracing::debug!(?error, "command failed");
-        write_stderr_line(&crowd_vs_cash::error::render_cli_error(&error));
+        if !matches!(error, CvcError::SyncStorageFailure) {
+            write_stderr_line(&crowd_vs_cash::error::render_cli_error(&error));
+        }
         return error.exit_code();
     }
     ExitCode::SUCCESS

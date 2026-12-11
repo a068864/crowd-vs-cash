@@ -55,12 +55,20 @@ fn normalize_dynamic_fields(val: &mut Value, today_str: &str) {
             }
         }
         Value::String(s) => {
-            if let Some(today) = today_date
-                && let Ok(dt) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            {
-                let days_ago = (today - dt).num_days();
-                if (0..=10).contains(&days_ago) {
-                    *s = format!("<TODAY-{days_ago}d>");
+            if let Some(today) = today_date {
+                if let Ok(dt) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+                    let days_ago = (today - dt).num_days();
+                    if (0..=10).contains(&days_ago) {
+                        *s = format!("<TODAY-{days_ago}d>");
+                    }
+                } else if let Some((date_part, time_part)) = s.split_once('T')
+                    && time_part.ends_with('Z')
+                    && let Ok(dt) = chrono::NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
+                {
+                    let days_ago = (today - dt).num_days();
+                    if (0..=10).contains(&days_ago) {
+                        *s = format!("<TODAY-{days_ago}d>T{time_part}");
+                    }
                 }
             }
         }
@@ -160,12 +168,12 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_TickerDossier",
             hash_json(&serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap()),
-            "052d8bdbb5489ccd6983de23ffd0aefc374c4aa9c814631bf11d0f29c56b64b7",
+            "727da48fa1ad697381ab84453990eb7f88ea07f43733e155582a60bf0c6f8908",
         ),
         (
             "schema_FundamentalContext",
             hash_json(&serde_json::to_value(schemars::schema_for!(FundamentalContext)).unwrap()),
-            "2c6c38066454dd379123151e1a58f91519a032ebc5c785de8bd45d95b4a7277b",
+            "51103df32375c3df4a4219c5ed6d117649020a6dd169dc05cd293232d78dfd88",
         ),
         (
             "schema_WatchlistScanRow",
@@ -190,12 +198,12 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_MacroDiagnostics",
             hash_json(&serde_json::to_value(schemars::schema_for!(MacroDiagnostics)).unwrap()),
-            "6bb68b9718c4f06fda5d3d3a1d0a0a9f4f5a0ad89643a84e49e15c2251af3528",
+            "21c54ec69bba5342b6106f5a845afb7de1fcc6d76153dbfe37f2c107a968757d",
         ),
         (
             "schema_ForensicsStats",
             hash_json(&serde_json::to_value(schemars::schema_for!(ForensicsStats)).unwrap()),
-            "f3a642e4f71c33c85420e33cdf53c2442e9a7a266af7508a93c31a53e6653d0c",
+            "74f6f2b57d78eacf5c98cd756a48329d8e54cc50d673427b6c7e719bb8e9d1fb",
         ),
     ];
     for (name, actual, exp) in schemas {
@@ -532,7 +540,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_build_ticker_dossier",
         &hash_json(&d1_val),
-        "183f2fadcc60b6c5c2d959ba88141af930b834f1b256d4e67e974920db85c433",
+        "990873ed5db2f8b00bd4edc604d04cce9dc6048f6569f330bacdd7a35c451b18",
     );
 
     let forensics_ctx = svc.get_fundamental_forensics("ACME").await.unwrap();
@@ -816,10 +824,12 @@ async fn presentation_parity_cli_publisher_and_mcp_emit_identical_flags() {
     }
 
     // 3. mcp.rs tool output
-    let mcp_json = crowd_vs_cash::mcp::invoke_analyze_ticker_json(svc, "PRTY", false)
-        .await
-        .unwrap();
-    let mcp_val: Value = serde_json::from_str(&mcp_json).unwrap();
+    let mcp_res =
+        crowd_vs_cash::mcp::invoke_get_dossier_for_test(svc, "PRTY", Some("summary"), Some(true))
+            .await;
+    assert_eq!(mcp_res.is_error, Some(false));
+    let mcp_json = &mcp_res.content[0].as_text().unwrap().text;
+    let mcp_val: Value = serde_json::from_str(mcp_json).unwrap();
     let mcp_flags: BTreeSet<String> = mcp_val["empirical_flags"]
         .as_array()
         .unwrap()
@@ -1368,19 +1378,29 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
         macro_val["fred_series"][0]["fred_url"],
         "https://fred.stlouisfed.org/series/BAMLH0A0HYM2"
     );
-    assert!(macro_txt.len() <= 5_800, "macro summary {} > 5800", macro_txt.len());
     assert!(
-        macro_val["allowed_verdicts"].as_array().is_some_and(|a| !a.is_empty()),
+        macro_txt.len() <= 5_800,
+        "macro summary {} > 5800",
+        macro_txt.len()
+    );
+    assert!(
+        macro_val["allowed_verdicts"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
         "macro must emit allowed_verdicts"
     );
     assert!(
         macro_val["mandatory_disclosures"]
             .as_array()
-            .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("confidence_cap=")))),
+            .is_some_and(|a| a
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s.starts_with("confidence_cap=")))),
         "macro must emit mandatory_disclosures"
     );
     assert!(
-        macro_val["falsification_anchors"].as_array().is_some_and(|a| !a.is_empty()),
+        macro_val["falsification_anchors"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
         "macro must emit falsification_anchors"
     );
 }
@@ -1652,23 +1672,34 @@ async fn mcp_retailer_leases_emits_lease_adjusted_net_cash() {
     .await
     .unwrap();
 
-    let retl_res = invoke_get_dossier_for_test(svc.clone(), "RETL", Some("summary"), Some(true)).await;
+    let retl_res =
+        invoke_get_dossier_for_test(svc.clone(), "RETL", Some("summary"), Some(true)).await;
     assert_eq!(retl_res.is_error, Some(false));
     let retl_txt = &retl_res.content[0].as_text().unwrap().text;
-    assert!(retl_txt.len() <= 5_800, "dossier summary {} > 5800", retl_txt.len());
+    assert!(
+        retl_txt.len() <= 5_800,
+        "dossier summary {} > 5800",
+        retl_txt.len()
+    );
     let retl_val: Value = serde_json::from_str(retl_txt).unwrap();
     assert!(
-        retl_val["allowed_verdicts"].as_array().is_some_and(|a| !a.is_empty()),
+        retl_val["allowed_verdicts"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
         "dossier must emit allowed_verdicts"
     );
     assert!(
         retl_val["mandatory_disclosures"]
             .as_array()
-            .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("confidence_cap=")))),
+            .is_some_and(|a| a
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s.starts_with("confidence_cap=")))),
         "dossier must emit mandatory_disclosures"
     );
     assert!(
-        retl_val["falsification_anchors"].as_array().is_some_and(|a| !a.is_empty()),
+        retl_val["falsification_anchors"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
         "dossier must emit falsification_anchors"
     );
     assert!(retl_val["valuation"]["ev_to_mcap_x"].as_f64().is_some());
@@ -1682,7 +1713,9 @@ async fn mcp_retailer_leases_emits_lease_adjusted_net_cash() {
         retl_val["archetype_tags"]
     );
     let net_debt = retl_val["valuation"]["net_debt_mrq_usd"].as_f64().unwrap();
-    let lease = retl_val["valuation"]["operating_lease_mrq_usd"].as_f64().unwrap();
+    let lease = retl_val["valuation"]["operating_lease_mrq_usd"]
+        .as_f64()
+        .unwrap();
     let lease_adj = retl_val["valuation"]["net_cash_lease_adjusted_usd"]
         .as_f64()
         .expect("retailer_leases should emit net_cash_lease_adjusted_usd");
@@ -1693,9 +1726,10 @@ async fn mcp_retailer_leases_emits_lease_adjusted_net_cash() {
     );
 
     // 2. Seed INDU from industrial fixture and verify net_cash_lease_adjusted_usd is omitted
-    let indu_raw =
-        std::fs::read_to_string(manifest_dir.join("tests/fixtures/xbrl/industrial/companyfacts.json"))
-            .unwrap();
+    let indu_raw = std::fs::read_to_string(
+        manifest_dir.join("tests/fixtures/xbrl/industrial/companyfacts.json"),
+    )
+    .unwrap();
     db.upsert_ticker(&TickerRecord {
         symbol: "INDU".into(),
         name: "Industrial Corp".into(),
@@ -1727,7 +1761,9 @@ async fn mcp_retailer_leases_emits_lease_adjusted_net_cash() {
     let indu_val: Value =
         serde_json::from_str(&indu_res.content[0].as_text().unwrap().text).unwrap();
     assert!(
-        indu_val["valuation"].get("net_cash_lease_adjusted_usd").is_none(),
+        indu_val["valuation"]
+            .get("net_cash_lease_adjusted_usd")
+            .is_none(),
         "non-retailer must omit net_cash_lease_adjusted_usd"
     );
 }

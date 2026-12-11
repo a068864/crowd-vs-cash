@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::repo::{FilingTextDiffRecord, MacroSeriesObservationRecord, TickerSnapshotRecord};
 use crate::error::SourceErrorRecord;
+use crate::sources::decode_html_entities;
 use crate::sources::fred::FredSeriesSpec;
 use crate::sources::polymarket::PredictionMarketCandidate;
-use crate::sources::decode_html_entities;
 use crate::stats::{
     AnalystCrowding, AnalystRatingStats, CapitalStats, CftcCotStats, CompactTable,
     ContrarianRegime, ContrarianRegimeAssessment, CopperGoldMetric, CrossVenueMacroMarket,
@@ -507,7 +507,9 @@ pub struct FilingTextDiffSummary {
     )]
     pub is_material: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Reason a non-material diff row was suppressed (table_row, cross_reference_boilerplate, toc_or_artifact, no_material_change).")]
+    #[schemars(
+        description = "Reason a non-material diff row was suppressed (table_row, cross_reference_boilerplate, toc_or_artifact, no_material_change)."
+    )]
     pub suppressed_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Unfiltered added paragraph count prior to diff hygiene.")]
@@ -582,8 +584,9 @@ impl From<FilingTextDiffRecord> for FilingTextDiffSummary {
             .risk_keywords
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-        let mut is_high_churn = matches!(r.item_code.as_str(), "risk_factors" | "critical_accounting")
-            && r.jaccard_churn.is_some_and(|c| c.is_finite() && c >= 0.35);
+        let mut is_high_churn =
+            matches!(r.item_code.as_str(), "risk_factors" | "critical_accounting")
+                && r.jaccard_churn.is_some_and(|c| c.is_finite() && c >= 0.35);
 
         let (is_material, suppressed_reason) = if extractor_version >= 2 {
             let mat = prov_val
@@ -791,7 +794,7 @@ impl TickerSnapshot {
         clippy::expect_used,
         reason = "serializing plain string/number structures cannot fail"
     )]
-    pub fn canonical_parts(&self) -> (String, String, String) {
+    fn canonical_parts(&self) -> (String, String, String) {
         let metrics = self.metrics.normalized();
         let active_flags_json = serde_json::to_string(&self.active_flags)
             .expect("serializing a string set cannot fail");

@@ -2006,7 +2006,11 @@ async fn offline_reads_honor_persisted_degraded_sources_and_fred_release_dates()
     .await
     .unwrap();
 
-    let (dossier, _, _) = svc.read_cached_ticker_dossier("OFFL").await.unwrap().unwrap();
+    let (dossier, _, _) = svc
+        .read_cached_ticker_dossier("OFFL")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(dossier.data_completeness.confidence_cap, "low");
     assert_eq!(dossier.degraded_sources.len(), 3);
     assert!(
@@ -2209,7 +2213,11 @@ async fn suppressed_high_churn_diff_rows_never_trigger_gate_or_highlights() {
         diff_rep.filing_text_highlights
     );
 
-    let (_, cached_diffs, _, total) = svc.read_cached_filing_diffs("NOIS", None, 10).await.unwrap().unwrap();
+    let (_, cached_diffs, _, total) = svc
+        .read_cached_filing_diffs("NOIS", None, 10)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(cached_diffs.is_empty() && total == 0);
 }
 
@@ -2472,4 +2480,340 @@ async fn degraded_crowd_telemetry_blocks_contrarian_neglect_in_dossier_and_scan(
             .empirical_flags
             .contains(&"contrarian_neglect".to_string())
     );
+}
+
+#[tokio::test]
+async fn finnhub_clean_sync_clears_previously_degraded_subsource_health() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let body = if path.contains("/quote") {
+                    r#"{"c":105.0,"d":1.5,"dp":1.45,"h":106.0,"l":103.5,"o":104.0,"pc":103.5,"t":1765411200}"#
+                } else if path.contains("/company-news")
+                    || path.contains("/stock/recommendation")
+                    || path.contains("/stock/earnings")
+                {
+                    "[]"
+                } else if path.contains("/calendar/earnings") {
+                    r#"{"earningsCalendar":[]}"#
+                } else if path.contains("/stock/profile2") {
+                    r#"{"ticker":"FHOK","name":"Finnhub Ok Co","marketCapitalization":1000.0,"shareOutstanding":10.0,"currency":"USD"}"#
+                } else if path.contains("/stock/metric") {
+                    r#"{"metric":{},"series":{"annual":{}}}"#
+                } else {
+                    "{}"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let db = common::db().await;
+    let now = Utc::now().timestamp();
+    db.upsert_ticker(&TickerRecord {
+        symbol: "FHOK".into(),
+        name: "Finnhub Ok Co".into(),
+        cik: None,
+        wiki_slug: None,
+        added_at: now,
+    })
+    .await
+    .unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO source_sync_health (
+                 scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail
+             ) VALUES ('FHOK', 'finnhub_quote', NULL, '2026-12-10T00:00:00Z', 'upstream_http_error', 'HTTP 500')",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let cfg = AppConfig {
+        finnhub_api_key: Some("fh-test".into()),
+        url_rewrites: vec![("https://finnhub.io".into(), base_url)],
+        retry_max_attempts: Some(0),
+        crowd_timeout_ms: Some(250),
+        ..AppConfig::default()
+    };
+    let svc = common::svc_with_config(cfg, db.clone());
+    let (_, errs) = svc.sync_single_ticker("FHOK", true).await.unwrap();
+    assert!(
+        !errs.iter().any(|e| e.source.starts_with("finnhub")),
+        "unexpected finnhub errors: {errs:?}"
+    );
+
+    let degraded_fh: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM source_sync_health WHERE scope = 'FHOK' AND source_name LIKE 'finnhub%' AND failure_kind IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        degraded_fh, 0,
+        "clean Finnhub sync must clear degraded finnhub_quote health"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn sync_single_ticker_refreshes_linked_market_once_without_tripping_circuit() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let ok_hits = Arc::new(AtomicUsize::new(0));
+    let fail_hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let ok_hits_srv = Arc::clone(&ok_hits);
+    let fail_hits_srv = Arc::clone(&fail_hits);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let ok_hits_conn = Arc::clone(&ok_hits_srv);
+            let fail_hits_conn = Arc::clone(&fail_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, content_type, body) = if path.contains("pm-ok") {
+                    ok_hits_conn.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"id":"pm-ok","question":"PM Ok?","outcomes":"[\"Yes\",\"No\"]","outcomePrices":"[\"0.62\",\"0.38\"]","clobTokenIds":"[]","volumeNum":50000,"liquidityNum":25000,"spread":0.02,"slug":"pm-ok"}"#,
+                    )
+                } else if path.contains("pm-fail") {
+                    fail_hits_conn.fetch_add(1, Ordering::SeqCst);
+                    ("500 Internal Server Error", "text/plain", "upstream error")
+                } else if path.contains("rss") || path.contains("feeds.finance") {
+                    (
+                        "200 OK",
+                        "application/xml",
+                        "<rss><channel></channel></rss>",
+                    )
+                } else if path.contains("wikimedia") || path.contains("wikipedia") {
+                    ("200 OK", "application/json", r#"{"items":[]}"#)
+                } else {
+                    ("404 Not Found", "text/plain", "not found")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let db = common::db().await;
+    let now = Utc::now().timestamp();
+    for (sym, ext_id) in [("SYNC1", "pm-ok"), ("SYNC2", "pm-fail")] {
+        db.upsert_ticker(&TickerRecord {
+            symbol: sym.into(),
+            name: format!("{sym} Corp"),
+            cik: None,
+            wiki_slug: Some(format!("{sym}_Corp")),
+            added_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_event_link_with_basis(
+            sym,
+            "polymarket",
+            ext_id,
+            &format!("{sym} linked event"),
+            "bullish",
+            crowd_vs_cash::db::repo::LinkBasis::MacroProxy,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    let cfg = AppConfig {
+        url_rewrites: vec![
+            ("https://gamma-api.polymarket.com".into(), base_url.clone()),
+            ("https://clob.polymarket.com".into(), base_url.clone()),
+            ("https://www.sec.gov".into(), base_url.clone()),
+            ("https://data.sec.gov".into(), base_url.clone()),
+            ("https://apewisdom.io".into(), base_url.clone()),
+            ("https://news.google.com".into(), base_url.clone()),
+            ("https://feeds.finance.yahoo.com".into(), base_url.clone()),
+            ("https://seekingalpha.com".into(), base_url.clone()),
+            ("https://wikimedia.org".into(), base_url.clone()),
+            ("https://en.wikipedia.org".into(), base_url.clone()),
+            ("https://cdn.finra.org".into(), base_url),
+        ],
+        retry_max_attempts: Some(0),
+        crowd_timeout_ms: Some(1_000),
+        core_timeout_ms: Some(2_000),
+        ..AppConfig::default()
+    };
+    let svc = common::svc_with_config(cfg, db.clone());
+
+    let (_, errs_ok) = svc.sync_single_ticker("SYNC1", true).await.unwrap();
+    assert!(
+        !errs_ok.iter().any(|e| e.source.contains("pm-ok")),
+        "unexpected pm-ok error: {errs_ok:?}"
+    );
+    assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+    let snap_count: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM prediction_snapshots ps
+                 JOIN ticker_event_links l ON l.id = ps.link_id
+                 WHERE l.symbol = 'SYNC1'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_count, 1,
+        "sync_single_ticker must insert 1 prediction_snapshots row, not 2"
+    );
+
+    let (_, errs_fail) = svc.sync_single_ticker("SYNC2", true).await.unwrap();
+    assert_eq!(fail_hits.load(Ordering::SeqCst), 1);
+    let pm_fail_errs: Vec<_> = errs_fail
+        .iter()
+        .filter(|e| e.source == "polymarket:pm-fail")
+        .collect();
+    assert_eq!(
+        pm_fail_errs.len(),
+        1,
+        "expected single link error without circuit trip: {pm_fail_errs:?}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn finnhub_total_outage_does_not_clear_parent_finnhub_health() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap_or(0);
+                let body = "upstream 500";
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let db = common::db().await;
+    let now = Utc::now().timestamp();
+    db.upsert_ticker(&TickerRecord {
+        symbol: "FHFAIL".into(),
+        name: "Finnhub Fail Co".into(),
+        cik: None,
+        wiki_slug: Some("Finnhub_Fail_Co".into()),
+        added_at: now,
+    })
+    .await
+    .unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO source_sync_health (
+                 scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail
+             ) VALUES ('FHFAIL', 'finnhub', NULL, '2026-12-10T00:00:00Z', 'timeout', 'prior timeout')",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let cfg = AppConfig {
+        finnhub_api_key: Some("fh-test".into()),
+        url_rewrites: vec![
+            ("https://finnhub.io".into(), base_url.clone()),
+            ("https://www.sec.gov".into(), base_url.clone()),
+            ("https://data.sec.gov".into(), base_url.clone()),
+            ("https://apewisdom.io".into(), base_url.clone()),
+            ("https://news.google.com".into(), base_url.clone()),
+            ("https://feeds.finance.yahoo.com".into(), base_url.clone()),
+            ("https://seekingalpha.com".into(), base_url.clone()),
+            ("https://wikimedia.org".into(), base_url.clone()),
+            ("https://en.wikipedia.org".into(), base_url.clone()),
+            ("https://cdn.finra.org".into(), base_url),
+        ],
+        retry_max_attempts: Some(0),
+        crowd_timeout_ms: Some(250),
+        core_timeout_ms: Some(500),
+        ..AppConfig::default()
+    };
+    let svc = common::svc_with_config(cfg, db.clone());
+    let (_, errs) = svc.sync_single_ticker("FHFAIL", true).await.unwrap();
+    assert!(
+        errs.iter().any(|e| e.source.starts_with("finnhub")),
+        "expected finnhub errors on total outage: {errs:?}"
+    );
+
+    let parent_degraded: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM source_sync_health
+                 WHERE scope = 'FHFAIL' AND source_name = 'finnhub' AND failure_kind IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        parent_degraded, 1,
+        "total Finnhub outage must NOT clear prior 'finnhub' degraded health"
+    );
+    server.abort();
 }

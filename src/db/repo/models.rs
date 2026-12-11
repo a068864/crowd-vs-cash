@@ -59,22 +59,33 @@ impl Form4TxClass {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
-#[serde(rename_all = "snake_case")]
 #[schemars(
     description = "Typed intra-quarter SEC acute event extracted from submissions metadata."
 )]
 pub enum SecAcuteEventKind {
+    #[serde(rename = "item_1_01_material_agreement")]
     Item101MaterialAgreement,
+    #[serde(rename = "item_1_02_termination_agreement")]
     Item102TerminationAgreement,
+    #[serde(rename = "item_2_03_direct_financial_obligation")]
     Item203DirectFinancialObligation,
+    #[serde(rename = "item_2_04_triggering_event_acceleration")]
     Item204TriggeringEventAcceleration,
+    #[serde(rename = "item_4_01_auditor_change")]
     Item401AuditorChange,
+    #[serde(rename = "item_4_02_non_reliance_restatement")]
     Item402NonRelianceRestatement,
+    #[serde(rename = "item_5_02_officer_director_change")]
     Item502OfficerDirectorChange,
+    #[serde(rename = "late_filing_nt_10k")]
     LateFilingNt10k,
+    #[serde(rename = "late_filing_nt_10q")]
     LateFilingNt10q,
+    #[serde(rename = "form_144_planned_sale")]
     Form144PlannedSale,
+    #[serde(rename = "ownership_sc_13d")]
     OwnershipSc13d,
+    #[serde(rename = "ownership_sc_13g")]
     OwnershipSc13g,
 }
 
@@ -128,11 +139,6 @@ impl SecAcuteEventKind {
                 | Self::LateFilingNt10k
                 | Self::LateFilingNt10q
         )
-    }
-
-    #[must_use]
-    pub const fn is_debt_or_accounting_trigger(self) -> bool {
-        self.is_distress_shock() || matches!(self, Self::Item203DirectFinancialObligation)
     }
 
     #[must_use]
@@ -573,4 +579,34 @@ pub struct TickerSnapshotRecord {
     pub active_flags_json: String,
     pub metrics_json: String,
     pub fingerprint: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SecAcuteEventKind;
+
+    #[test]
+    fn sec_acute_event_kind_serde_matches_db_strings() {
+        let all = [
+            SecAcuteEventKind::Item101MaterialAgreement,
+            SecAcuteEventKind::Item102TerminationAgreement,
+            SecAcuteEventKind::Item203DirectFinancialObligation,
+            SecAcuteEventKind::Item204TriggeringEventAcceleration,
+            SecAcuteEventKind::Item401AuditorChange,
+            SecAcuteEventKind::Item402NonRelianceRestatement,
+            SecAcuteEventKind::Item502OfficerDirectorChange,
+            SecAcuteEventKind::LateFilingNt10k,
+            SecAcuteEventKind::LateFilingNt10q,
+            SecAcuteEventKind::Form144PlannedSale,
+            SecAcuteEventKind::OwnershipSc13d,
+            SecAcuteEventKind::OwnershipSc13g,
+        ];
+        for kind in all {
+            let val = serde_json::to_value(kind).unwrap();
+            assert_eq!(val, serde_json::json!(kind.as_str()));
+            let round: SecAcuteEventKind = serde_json::from_value(val).unwrap();
+            assert_eq!(round, kind);
+            assert_eq!(SecAcuteEventKind::from_db_str(kind.as_str()), Some(kind));
+        }
+    }
 }

@@ -4,9 +4,7 @@ use crate::db::repo::SecXbrlQuarterRecord;
 
 use super::super::issuers::{IssuerClass, MetricValue};
 use super::super::{median, round2};
-use super::helpers::{
-    consecutive_fy_pair, fy, provenance, short_period_label, unavailable_fields,
-};
+use super::helpers::{consecutive_fy_pair, fy, provenance, short_period_label, unavailable_fields};
 use super::types::{
     BalanceSheetDeltaProfile, PiotroskiComponents, PiotroskiProfile, RoicProfile,
     WorkingCapitalDivergenceProfile,
@@ -418,19 +416,17 @@ pub(crate) fn compute_balance_sheet_delta(
         return unavailable_fields(&["total_debt", "operating_lease_liability"]);
     };
 
-    let calc_pair = |c: Option<f64>, p: Option<f64>| -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
-        match (
-            c.filter(|v| v.is_finite()),
-            p.filter(|v| v.is_finite()),
-        ) {
-            (Some(cv), Some(pv)) => {
-                let delta = round2(cv - pv);
-                let pct = (pv.abs() > 1.0).then(|| round2(((cv - pv) / pv) * 100.0));
-                (Some(round2(cv)), Some(round2(pv)), Some(delta), pct)
+    let calc_pair =
+        |c: Option<f64>, p: Option<f64>| -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+            match (c.filter(|v| v.is_finite()), p.filter(|v| v.is_finite())) {
+                (Some(cv), Some(pv)) => {
+                    let delta = round2(cv - pv);
+                    let pct = (pv.abs() > 1.0).then(|| round2(((cv - pv) / pv) * 100.0));
+                    (Some(round2(cv)), Some(round2(pv)), Some(delta), pct)
+                }
+                _ => (None, None, None, None),
             }
-            _ => (None, None, None, None),
-        }
-    };
+        };
 
     let (gross_debt_curr_usd, gross_debt_prev_usd, gross_debt_delta_usd, gross_debt_delta_pct) =
         calc_pair(curr.total_debt_usd, prev.total_debt_usd);

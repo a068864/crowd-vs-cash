@@ -11,7 +11,7 @@ const SCAN_COLS: &[Col] = &[
     Col::right("P/E", 12),
 ];
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Theme) -> String {
     render_scan_with_freshness(rows, sort_by, None, theme)
 }
@@ -60,8 +60,10 @@ pub(crate) fn render_scan_with_freshness(
             Some(age) => format!(
                 "Cache status: STALE — cached watchlist data exceeds TTL (oldest {age:.1}h); run cvc sync to refresh."
             ),
-            None => "Cache status: STALE — cached watchlist data exceeds TTL; run cvc sync to refresh."
-                .to_string(),
+            None => {
+                "Cache status: STALE — cached watchlist data exceeds TTL; run cvc sync to refresh."
+                    .to_string()
+            }
         };
         append_wrapped_text(&mut out, "", "", &msg, theme, Tone::Warning);
     }
@@ -436,9 +438,18 @@ mod tests {
         for width in [40usize, 60, 116] {
             let rendered = render_scan(&rows, "flag_count", &Theme::plain().with_max_width(width));
             assert!(rendered.contains("ORCL"), "missing symbol at width {width}");
-            assert!(rendered.contains("$3.48M"), "sliced buy number at {width}: {rendered}");
-            assert!(rendered.contains("85.1%"), "sliced pct at {width}: {rendered}");
-            assert!(rendered.contains("16.0"), "sliced P/E at {width}: {rendered}");
+            assert!(
+                rendered.contains("$3.48M"),
+                "sliced buy number at {width}: {rendered}"
+            );
+            assert!(
+                rendered.contains("85.1%"),
+                "sliced pct at {width}: {rendered}"
+            );
+            assert!(
+                rendered.contains("16.0"),
+                "sliced P/E at {width}: {rendered}"
+            );
             for line in rendered.lines() {
                 assert!(
                     visible_width(line) <= width,

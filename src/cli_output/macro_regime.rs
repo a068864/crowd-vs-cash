@@ -69,9 +69,9 @@ pub(crate) fn render_macro_with_options(
         let _ = writeln!(out, "\n{}", theme.header("MACRO DIAGNOSTICS"));
         let labor_tone = match diag.labor_decomposition.status.as_str() {
             "sahm_active_layoff_confirmed" => Tone::Danger,
-            "sahm_active_unconfirmed_by_layoffs"
-            | "low_hire_low_fire_freeze"
-            | "cooling_watch" => Tone::Warning,
+            "sahm_active_unconfirmed_by_layoffs" | "low_hire_low_fire_freeze" | "cooling_watch" => {
+                Tone::Warning
+            }
             "benign_expansion" => Tone::Positive,
             _ => Tone::Muted,
         };
@@ -129,7 +129,8 @@ pub(crate) fn render_macro_with_options(
             for fc in &diff.fred_changes {
                 let delta_str = match fc.unit.as_str() {
                     "%" | "pp" => format!("{} pp", fmt_signed_f64_commas(fc.delta, 2)),
-                    "persons" => fmt_signed_i64(fc.delta.round() as i64),
+                    "persons" if fc.delta.is_finite() => fmt_signed_i64(fc.delta.round() as i64),
+                    "persons" => MISSING.to_string(),
                     "USD bn" => format!("{} bn", fmt_signed_f64_commas(fc.delta, 1)),
                     "USD tn" => format!("{} tn", fmt_signed_f64_commas(fc.delta, 2)),
                     "bps" => format!("{} bps", fmt_signed_f64_commas(fc.delta, 1)),
@@ -418,7 +419,11 @@ pub(crate) fn render_macro_with_options(
             let divider_w = market_w + 2 + 13 + 2 + 7 + 2 + 12 + 2 + 17 + 2 + 6;
             let compact_cot = theme.max_width() < divider_w + 2;
             if compact_cot {
-                let _ = writeln!(out, "  {}", theme.divider(theme.max_width().saturating_sub(2)));
+                let _ = writeln!(
+                    out,
+                    "  {}",
+                    theme.divider(theme.max_width().saturating_sub(2))
+                );
             } else {
                 append_table_header(&mut out, "  ", &cot_cols, 2, divider_w, theme);
             }
@@ -687,7 +692,11 @@ pub(super) fn append_fred_table_header<'a>(
 ) -> usize {
     const FRED_FIXED_COLS: usize = 2 + 2 + 11 + 2 + 11 + 2 + 14 + 2 + 17;
     if theme.max_width() < 76 {
-        let _ = writeln!(out, "  {}", theme.divider(theme.max_width().saturating_sub(2)));
+        let _ = writeln!(
+            out,
+            "  {}",
+            theme.divider(theme.max_width().saturating_sub(2))
+        );
         return 0;
     }
     let max_ind_w = theme.max_width().saturating_sub(FRED_FIXED_COLS);
@@ -766,7 +775,13 @@ pub(super) fn append_fred_series_row(
             theme.paint(tone_from_macro_band(series.percentile_band), &pctl),
         ];
         let first_prefix = theme.detail_line(2, "");
-        for line in wrap_styled_items(&card_items, " · ", &first_prefix, "     ", theme.max_width()) {
+        for line in wrap_styled_items(
+            &card_items,
+            " · ",
+            &first_prefix,
+            "     ",
+            theme.max_width(),
+        ) {
             let _ = writeln!(out, "{line}");
         }
         if let Some(band) = series.level_band.as_deref() {
@@ -851,6 +866,9 @@ pub(super) fn append_macro_banner(out: &mut String, lines: &[String], theme: &Th
 }
 
 pub(super) fn format_fred_latest(series: &FredSeriesSummary) -> String {
+    if !series.latest_value.is_finite() {
+        return MISSING.to_string();
+    }
     match series.unit.as_str() {
         "persons" => fmt_i64(series.latest_value.round() as i64),
         "USD bn" => fmt_f64_commas(series.latest_value, 1),
