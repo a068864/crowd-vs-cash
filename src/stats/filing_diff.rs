@@ -1251,7 +1251,8 @@ pub fn compute_filing_text_diffs(
         let is_material = diff.added_paragraphs > 0
             || diff.removed_paragraphs > 0
             || (!prior_missing && !diff.risk_keywords.is_empty())
-            || diff.modal_hardening_count > 0;
+            || diff.modal_hardening_count > 0
+            || truncated_head;
         let provenance = serde_json::json!({
             "extractor_version": 2,
             "accession_no": current.accession_no,
@@ -1566,6 +1567,12 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].extraction_confidence, "truncated_head");
+        let prov: serde_json::Value = serde_json::from_str(&rows[0].provenance_json).unwrap();
+        assert_eq!(
+            prov.get("is_material").and_then(serde_json::Value::as_bool),
+            Some(true),
+            "quiet truncated_head diff must persist is_material=true in provenance_json"
+        );
     }
 
     #[test]

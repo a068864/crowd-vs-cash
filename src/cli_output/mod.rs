@@ -904,8 +904,9 @@ mod tests {
             cik: Some("0000000001".into()),
             wiki_slug: Some("Suspect_Corp".into()),
             added_at: 1_796_000_000,
+            watched_at: None,
         };
-        db.upsert_ticker(&rec).await.unwrap();
+        db.upsert_cached_ticker(&rec.metadata()).await.unwrap();
         let cfg = crate::config::AppConfig::default();
         let clients = crate::sources::SourceClients::new(&cfg).unwrap();
         let svc = crate::service::CvcService::from_parts(cfg, db, clients);
@@ -941,8 +942,9 @@ mod tests {
             cik: Some("0000000001".into()),
             wiki_slug: Some("Suspect_Corp".into()),
             added_at: 1_796_000_000,
+            watched_at: None,
         };
-        db.upsert_ticker(&rec).await.unwrap();
+        db.upsert_cached_ticker(&rec.metadata()).await.unwrap();
         let cfg = crate::config::AppConfig::default();
         let clients = crate::sources::SourceClients::new(&cfg).unwrap();
         let svc = crate::service::CvcService::from_parts(cfg, db, clients);

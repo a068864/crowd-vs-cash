@@ -4,7 +4,7 @@ use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
     EPS_SNAPSHOT_RETENTION_DAYS, EarningsRecord, EpsEstimateSnapshotRecord, FilingTextDiffRecord,
     InsiderSyncMetaRecord, InsiderTxRecord, MacroSeriesObservationRecord, RetailChatterRecord,
-    SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord, WikiSpikeAuditRecord,
+    SecXbrlQuarterRecord, TextEvidenceRecord, TickerMetadata, WikiSpikeAuditRecord,
 };
 use crowd_vs_cash::service::{SnapshotMetrics, TickerSnapshot};
 
@@ -86,6 +86,7 @@ async fn fresh_database_matches_squashed_initial_schema() {
             "idx_raw_http_cache_expires",
             "idx_retail_chatter_source_date",
             "idx_sec_acute_events_symbol_date",
+            "idx_tickers_watched_at",
         ]
     );
 
@@ -276,7 +277,7 @@ async fn macro_series_observations_round_trip_update_and_filter_by_date() {
 async fn text_evidence_allows_the_same_article_for_multiple_tickers() {
     let db = common::db().await;
     for symbol in ["NVDA", "AMD"] {
-        db.upsert_ticker(&TickerRecord {
+        db.upsert_cached_ticker(&TickerMetadata {
             symbol: symbol.into(),
             name: symbol.into(),
             cik: None,
@@ -321,7 +322,7 @@ async fn text_evidence_allows_the_same_article_for_multiple_tickers() {
 #[tokio::test]
 async fn filing_text_diffs_upsert_overwrites_on_pk_and_cascade_deletes() {
     let db = common::db().await;
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "ACME".into(),
         name: "Acme Corp".into(),
         cik: None,
@@ -405,7 +406,7 @@ async fn filing_text_diffs_upsert_overwrites_on_pk_and_cascade_deletes() {
 #[tokio::test]
 async fn event_link_urls_and_deactivation_roundtrip() {
     let db = common::db().await;
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "NVDA".into(),
         name: "Nvidia".into(),
         cik: None,
@@ -470,7 +471,7 @@ async fn event_link_urls_and_deactivation_roundtrip() {
 #[tokio::test]
 async fn snapshots_and_text_evidence_have_bounded_retention() {
     let db = common::db().await;
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "ACME".into(),
         name: "Acme".into(),
         cik: None,
@@ -562,7 +563,7 @@ async fn snapshots_and_text_evidence_have_bounded_retention() {
 async fn replacing_upcoming_earnings_removes_stale_dates_only_for_that_symbol() {
     let db = common::db().await;
     for symbol in ["ACME", "OTHER"] {
-        db.upsert_ticker(&TickerRecord {
+        db.upsert_cached_ticker(&TickerMetadata {
             symbol: symbol.into(),
             name: symbol.into(),
             cik: None,
@@ -634,27 +635,33 @@ async fn repo_crud_roundtrips_for_tickers_metrics_links_evidence_and_metadata() 
     let db = common::db().await;
 
     // Ticker upsert, update, list, delete
-    let aapl = TickerRecord {
+    let aapl = TickerMetadata {
         symbol: "AAPL".into(),
         name: "Apple".into(),
         cik: Some("0000320193".into()),
         wiki_slug: Some("Apple_Inc.".into()),
         added_at: 1_700_000_000,
     };
-    db.upsert_ticker(&aapl).await.unwrap();
-    db.upsert_ticker(&TickerRecord {
-        symbol: "NVDA".into(),
-        name: "Nvidia".into(),
-        cik: Some("0001045810".into()),
-        wiki_slug: Some("Nvidia".into()),
-        added_at: 1_700_000_100,
-    })
+    db.watch_ticker(&aapl, "2026-12-01T00:00:00Z")
+        .await
+        .unwrap();
+    db.watch_ticker(
+        &TickerMetadata {
+            symbol: "NVDA".into(),
+            name: "Nvidia".into(),
+            cik: Some("0001045810".into()),
+            wiki_slug: Some("Nvidia".into()),
+            added_at: 1_700_000_100,
+        },
+        "2026-12-01T00:00:00Z",
+    )
     .await
     .unwrap();
 
     let fetched = db.get_ticker("AAPL").await.unwrap().unwrap();
     assert_eq!(fetched.name, "Apple");
-    assert_eq!(db.list_tickers().await.unwrap().len(), 2);
+    assert_eq!(db.list_watched_tickers().await.unwrap().len(), 2);
+    assert_eq!(db.list_cached_tickers().await.unwrap().len(), 2);
     assert!(db.delete_ticker("NVDA").await.unwrap());
     assert!(!db.delete_ticker("NVDA").await.unwrap());
 
@@ -865,7 +872,7 @@ async fn delete_ticker_removes_non_fk_chatter_and_eps_rows_alongside_cascaded_ta
     let now = Utc::now().timestamp();
 
     for (symbol, name) in [("NVDA", "Nvidia"), ("AAPL", "Apple")] {
-        db.upsert_ticker(&TickerRecord {
+        db.upsert_cached_ticker(&TickerMetadata {
             symbol: symbol.into(),
             name: name.into(),
             cik: None,
@@ -1124,7 +1131,7 @@ async fn sync_prunes_old_eps_estimate_snapshots_and_handles_empty_prune_safely()
 async fn audit_xbrl_upsert_updates_ev_components_and_clears_stale_fields_on_conflict() {
     let db = common::db().await;
     let now = Utc::now().timestamp();
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "JPM".into(),
         name: "JPMorgan Chase".into(),
         cik: Some("0000019617".into()),
@@ -1212,7 +1219,7 @@ async fn audit_dual_class_tickers_keep_independent_insider_transactions() {
     let db = common::db().await;
     let now = Utc::now().timestamp();
     for (sym, name) in [("GOOG", "Alphabet Class C"), ("GOOGL", "Alphabet Class A")] {
-        db.upsert_ticker(&TickerRecord {
+        db.upsert_cached_ticker(&TickerMetadata {
             symbol: sym.into(),
             name: name.into(),
             cik: Some("0001652044".into()),
@@ -1346,7 +1353,7 @@ async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() 
         .await
         .unwrap();
 
-    assert_eq!(ver, 3);
+    assert_eq!(ver, 4);
     assert_eq!(
         txs,
         vec![
@@ -1495,7 +1502,7 @@ async fn v2_database_migrates_to_v3_and_upgrades_filing_diff_index() {
         .await
         .unwrap();
 
-    assert_eq!(ver, 3);
+    assert_eq!(ver, 4);
     assert!(
         diff_plan.contains("idx_filing_diffs_symbol_date"),
         "{diff_plan}"
@@ -1504,4 +1511,151 @@ async fn v2_database_migrates_to_v3_and_upgrades_filing_diff_index() {
 
     drop(db);
     let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn migration_0003_to_0004_preserves_valid_watchlist_and_excludes_ghosts_and_sentinels() {
+    let uniq = format!(
+        "cvc_v3_to_v4_test_{}_{}.db",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let db_path = std::env::temp_dir().join(&uniq);
+    let _ = std::fs::remove_file(&db_path);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!(
+            "../migrations/0002_high_precision_monitor.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(include_str!("../migrations/0003_filing_diff_index.sql"))
+            .unwrap();
+        let ver: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 3);
+
+        conn.execute(
+            "INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at)
+             VALUES
+             ('AAPL', 'Apple', '0000320193', 'Apple_Inc.', 1700000000),
+             ('EA', 'EA', NULL, NULL, 1700000100),
+             ('__MACRO__', 'US Macro Regime', NULL, NULL, 1700000200)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&db_path).await.unwrap();
+    let (ver, has_idx): (i64, bool) = db
+        .with_conn(|conn| {
+            let ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_tickers_watched_at'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((ver, count == 1))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(ver, 4);
+    assert!(
+        has_idx,
+        "idx_tickers_watched_at must exist after v4 migration"
+    );
+
+    let watched = db.list_watched_tickers().await.unwrap();
+    assert_eq!(watched.len(), 1);
+    assert_eq!(watched[0].symbol, "AAPL");
+    assert_eq!(
+        watched[0].watched_at.as_deref(),
+        Some("2023-11-14T22:13:20Z")
+    );
+
+    let ghost = db.get_ticker("EA").await.unwrap().unwrap();
+    assert_eq!(ghost.watched_at, None);
+
+    let macro_row = db.get_ticker("__MACRO__").await.unwrap().unwrap();
+    assert_eq!(macro_row.watched_at, None);
+
+    drop(db);
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn ticker_cache_and_watchlist_repository_separation() {
+    let db = common::db().await;
+
+    // 1. Cached-only insert leaves watched_at = None and is excluded from list_watched_tickers.
+    let foo = TickerMetadata {
+        symbol: "FOO".into(),
+        name: "Foo Corp".into(),
+        cik: Some("0000123456".into()),
+        wiki_slug: None,
+        added_at: 1_700_000_000,
+    };
+    db.upsert_cached_ticker(&foo).await.unwrap();
+    let cached = db.get_ticker("FOO").await.unwrap().unwrap();
+    assert_eq!(cached.watched_at, None);
+    assert!(!cached.is_watched());
+    assert!(db.list_watched_tickers().await.unwrap().is_empty());
+
+    // 2. watch_ticker promotes cached -> watched and preserves original watched_at on updates.
+    let watched = db.watch_ticker(&foo, "2026-12-01T10:00:00Z").await.unwrap();
+    assert_eq!(watched.watched_at.as_deref(), Some("2026-12-01T10:00:00Z"));
+    assert!(watched.is_watched());
+
+    let updated = db
+        .watch_ticker(
+            &TickerMetadata {
+                wiki_slug: Some("Foo_Corp".into()),
+                ..foo.clone()
+            },
+            "2026-12-02T12:00:00Z",
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.wiki_slug.as_deref(), Some("Foo_Corp"));
+    assert_eq!(
+        updated.watched_at.as_deref(),
+        Some("2026-12-01T10:00:00Z"),
+        "repeat watch_ticker must preserve original watched_at"
+    );
+
+    // 3. upsert_cached_ticker on a watched row refreshes metadata without clearing watched_at.
+    db.upsert_cached_ticker(&TickerMetadata {
+        name: "Foo Holdings Inc".into(),
+        ..foo.clone()
+    })
+    .await
+    .unwrap();
+    let still_watched = db.get_ticker("FOO").await.unwrap().unwrap();
+    assert_eq!(still_watched.name, "Foo Holdings Inc");
+    assert_eq!(
+        still_watched.watched_at.as_deref(),
+        Some("2026-12-01T10:00:00Z")
+    );
+
+    // 4. unwatch_ticker demotes cleanly while preserving cached snapshots/EPS rows.
+    let snap = TickerSnapshot::new(
+        "FOO".into(),
+        "2026-12-01".into(),
+        "2026-12-01T12:00:00Z".into(),
+        Default::default(),
+        SnapshotMetrics::default(),
+    );
+    db.upsert_snapshot(&snap.to_record()).await.unwrap();
+    assert!(db.unwatch_ticker("FOO").await.unwrap());
+    assert!(!db.unwatch_ticker("FOO").await.unwrap());
+    assert!(db.list_watched_tickers().await.unwrap().is_empty());
+    assert_eq!(
+        db.get_ticker("FOO").await.unwrap().unwrap().watched_at,
+        None
+    );
+    assert!(db.get_latest_snapshot("FOO").await.unwrap().is_some());
 }

@@ -9,7 +9,10 @@ use chrono::Utc;
 
 use crate::config::AppConfig;
 use crate::db::Db;
-use crate::db::repo::{TickerRecord, clear_wiki_history_tx, upsert_ticker_conn};
+use crate::db::repo::{
+    TickerMetadata, TickerRecord, clear_wiki_history_tx, get_ticker_conn,
+    upsert_cached_ticker_conn, watch_ticker_conn,
+};
 use crate::error::{CvcError, Result};
 use sync::SourceCircuitBreaker;
 
@@ -62,6 +65,24 @@ impl CvcService {
         }
     }
 
+    pub async fn ensure_cached_ticker(&self, raw_symbol: &str) -> Result<TickerRecord> {
+        let symbol = normalize_symbol(raw_symbol)?;
+        let existing = self.db.get_ticker(&symbol).await?;
+        let (meta, wiki_slug_changed) = self
+            .resolve_ticker_metadata(&symbol, existing.as_ref(), None, ResolvePolicy::CacheOnly)
+            .await?;
+
+        self.db
+            .with_tx(move |tx| {
+                upsert_cached_ticker_conn(tx, &meta)?;
+                if wiki_slug_changed {
+                    clear_wiki_history_tx(tx, &meta.symbol)?;
+                }
+                get_ticker_conn(tx, &meta.symbol)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+            })
+            .await
+    }
+
     pub async fn add_or_update_ticker(
         &self,
         raw_symbol: &str,
@@ -69,19 +90,47 @@ impl CvcService {
     ) -> Result<TickerRecord> {
         let symbol = normalize_symbol(raw_symbol)?;
         let existing = self.db.get_ticker(&symbol).await?;
+        let (meta, wiki_slug_changed) = self
+            .resolve_ticker_metadata(
+                &symbol,
+                existing.as_ref(),
+                wiki_slug_override,
+                ResolvePolicy::WatchlistEnroll,
+            )
+            .await?;
+        let watched_at_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+        self.db
+            .with_tx(move |tx| {
+                let record = watch_ticker_conn(tx, &meta, &watched_at_utc)?;
+                if wiki_slug_changed {
+                    clear_wiki_history_tx(tx, &meta.symbol)?;
+                }
+                Ok(record)
+            })
+            .await
+    }
+
+    async fn resolve_ticker_metadata(
+        &self,
+        symbol: &str,
+        existing: Option<&TickerRecord>,
+        wiki_slug_override: Option<String>,
+        policy: ResolvePolicy,
+    ) -> Result<(TickerMetadata, bool)> {
         let wiki_override = wiki_slug_override
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.replace(' ', "_"));
 
-        let (mut cik, mut name) = match &existing {
+        let (mut cik, mut name) = match existing {
             Some(t) => (t.cik.clone(), t.name.clone()),
-            None => (None, symbol.clone()),
+            None => (None, symbol.to_string()),
         };
 
         let edgar_res = if cik.is_none() {
-            Some(edgar::resolve_cik_and_name(&self.clients, &self.db, &symbol).await)
+            Some(edgar::resolve_cik_and_name(&self.clients, &self.db, symbol).await)
         } else {
             None
         };
@@ -90,24 +139,37 @@ impl CvcService {
             name = clean_company_name(found_name);
         }
 
+        let existing_wiki_slug = existing.and_then(|t| t.wiki_slug.as_ref());
+        let needs_confirmation = match policy {
+            ResolvePolicy::CacheOnly => {
+                existing.is_none() && wiki_override.is_none() && cik.is_none()
+            }
+            ResolvePolicy::WatchlistEnroll => {
+                wiki_override.is_none() && cik.is_none() && existing_wiki_slug.is_none()
+            }
+        };
         let mut confirmed_wiki_slug: Option<String> = None;
-        if existing.is_none() && wiki_override.is_none() && cik.is_none() {
+        if needs_confirmation {
             match &edgar_res {
                 Some(Err(err)) => {
                     return Err(CvcError::SymbolResolutionUnavailable {
-                        symbol,
+                        symbol: symbol.to_string(),
                         reason: err.to_string(),
                     });
                 }
                 Some(Ok(None)) => {
-                    match wikipedia::resolve_corporate_wiki_slug(&self.clients, &self.db, &symbol)
+                    match wikipedia::resolve_corporate_wiki_slug(&self.clients, &self.db, symbol)
                         .await
                     {
                         Ok(Some(slug)) => confirmed_wiki_slug = Some(slug),
-                        Ok(None) => return Err(CvcError::UnresolvedSymbol { symbol }),
+                        Ok(None) => {
+                            return Err(CvcError::UnresolvedSymbol {
+                                symbol: symbol.to_string(),
+                            });
+                        }
                         Err(err) => {
                             return Err(CvcError::SymbolResolutionUnavailable {
-                                symbol,
+                                symbol: symbol.to_string(),
                                 reason: err.to_string(),
                             });
                         }
@@ -119,7 +181,7 @@ impl CvcService {
 
         let wiki_slug = match wiki_override {
             Some(s) => Some(s),
-            None => match existing.as_ref().and_then(|t| t.wiki_slug.clone()) {
+            None => match existing.and_then(|t| t.wiki_slug.clone()) {
                 Some(s) => Some(s),
                 None if confirmed_wiki_slug.is_some() => confirmed_wiki_slug,
                 None if cik.is_some() => {
@@ -132,42 +194,31 @@ impl CvcService {
             },
         };
 
-        let wiki_slug_changed = existing.as_ref().is_some_and(|t| t.wiki_slug != wiki_slug);
-        let record = TickerRecord {
-            symbol,
+        let wiki_slug_changed = existing.is_some_and(|t| t.wiki_slug != wiki_slug);
+        let metadata = TickerMetadata {
+            symbol: symbol.to_string(),
             name,
             cik,
             wiki_slug,
             added_at: existing.map_or_else(|| Utc::now().timestamp(), |t| t.added_at),
         };
-
-        let record_for_tx = record.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction()?;
-                upsert_ticker_conn(&tx, &record_for_tx)?;
-                if wiki_slug_changed {
-                    clear_wiki_history_tx(&tx, &record_for_tx.symbol)?;
-                }
-                tx.commit()?;
-                Ok(())
-            })
-            .await?;
-        Ok(record)
+        Ok((metadata, wiki_slug_changed))
     }
 
     pub async fn remove_ticker(&self, raw_symbol: &str) -> Result<bool> {
         let symbol = normalize_symbol(raw_symbol)?;
-        self.db.delete_ticker(&symbol).await
+        self.db.unwatch_ticker(&symbol).await
     }
 
     pub async fn list_watchlist(&self) -> Result<Vec<TickerRecord>> {
-        let all = self.db.list_tickers().await?;
-        Ok(all
-            .into_iter()
-            .filter(|t| !t.symbol.starts_with("__"))
-            .collect())
+        self.db.list_watched_tickers().await
     }
+}
+
+#[derive(Clone, Copy)]
+enum ResolvePolicy {
+    CacheOnly,
+    WatchlistEnroll,
 }
 
 pub fn normalize_symbol(raw: &str) -> Result<String> {

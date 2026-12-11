@@ -80,15 +80,15 @@ pub fn implied_fcf_cagr(
     hurdle_rate: f64,
     terminal: &TerminalValue,
 ) -> MetricValue<f64> {
-    let Some(ev) = target_value_usd.filter(|v| v.is_finite()) else {
+    let Some(target) = target_value_usd.filter(|v| v.is_finite()) else {
         return MetricValue::unavailable(&["target_value_usd"]);
     };
     let Some(base_fcf) = base_fcf_usd.filter(|v| v.is_finite()) else {
         return MetricValue::unavailable(&["base_fcf_usd"]);
     };
-    if ev <= 0.0 || base_fcf <= 0.0 {
+    if target <= 0.0 || base_fcf <= 0.0 {
         return MetricValue::NotApplicable {
-            reason: if ev <= 0.0 {
+            reason: if target <= 0.0 {
                 "target valuation is not positive".into()
             } else {
                 "base free cash flow is not positive".into()
@@ -120,15 +120,15 @@ pub fn implied_fcf_cagr(
         };
     }
     // Valuation is strictly increasing in g over the search window.
-    let lo_ev = forward_dcf(base_fcf, years, hurdle_rate, terminal, -0.95);
-    let hi_ev = forward_dcf(base_fcf, years, hurdle_rate, terminal, 15.0);
-    if !lo_ev.is_finite() || !hi_ev.is_finite() || ev < lo_ev || ev > hi_ev {
+    let lo_val = forward_dcf(base_fcf, years, hurdle_rate, terminal, -0.95);
+    let hi_val = forward_dcf(base_fcf, years, hurdle_rate, terminal, 15.0);
+    if !lo_val.is_finite() || !hi_val.is_finite() || target < lo_val || target > hi_val {
         return MetricValue::Unavailable {
             missing_inputs: vec!["no_solution_in_search_bounds".into()],
         };
     }
     let root = bisect_monotone(
-        |g| forward_dcf(base_fcf, years, hurdle_rate, terminal, g) - ev,
+        |g| forward_dcf(base_fcf, years, hurdle_rate, terminal, g) - target,
         -0.95,
         15.0,
     );
@@ -164,7 +164,9 @@ pub struct ImpliedGrowthCell {
     description = "Reverse DCF: equity FCF growth implied by current market cap (matched to SBC-adjusted levered equity FCF, OCF - |CapEx| - SBC, and equity hurdle rates) across a small sensitivity grid, compared with realized 5-year FCF growth."
 )]
 pub struct ExpectationsStats {
-    #[schemars(description = "TTM SBC-adjusted base FCF (OCF minus |CapEx| minus SBC) feeding the DCF (USD).")]
+    #[schemars(
+        description = "TTM SBC-adjusted base FCF (OCF minus |CapEx| minus SBC) feeding the DCF (USD)."
+    )]
     pub base_fcf_usd: MetricValue<f64>,
     #[schemars(description = "Realized 5-year FCF CAGR used as the historical anchor (fraction).")]
     pub historical_fcf_cagr_5y: MetricValue<f64>,
@@ -239,10 +241,10 @@ pub fn compute_expectations(
             reason: "base free cash flow is not positive".into(),
         };
     }
-    let Some(ev) = market_cap_usd.filter(|v| v.is_finite()) else {
+    let Some(market_cap) = market_cap_usd.filter(|v| v.is_finite()) else {
         return MetricValue::unavailable(&["market_cap_usd"]);
     };
-    if ev <= 0.0 {
+    if market_cap <= 0.0 {
         return MetricValue::NotApplicable {
             reason: "equity valuation is not positive".into(),
         };
@@ -254,7 +256,7 @@ pub fn compute_expectations(
                 hurdle_rate: hurdle,
                 terminal: terminal.as_label(),
                 implied_fcf_cagr: implied_fcf_cagr(
-                    Some(ev),
+                    Some(market_cap),
                     Some(base_fcf),
                     PROJECTION_YEARS,
                     hurdle,

@@ -1559,6 +1559,7 @@ mod tests {
             cik: Some("0000000001".into()),
             wiki_slug: Some("A_Very_Long_Wikipedia_Article_Slug_That_Still_Fits_On_Line_One_Without_Premature_Wrap_At_98_Chars".into()),
             added_at: 1_796_604_240,
+            watched_at: Some("2026-12-01T00:00:00Z".into()),
         }];
         let wl = render_watchlist(&long_slug_rec, &theme);
         let wiki_lines: Vec<&str> = wl.lines().filter(|l| l.contains("Wikipedia:")).collect();

@@ -5,7 +5,7 @@ use futures::future::join_all;
 
 use crate::config::{MACRO_NEWS_SOURCES, MACRO_REGIME_SYMBOL};
 use crate::db::repo::{
-    CftcCotRecord, MacroSeriesObservationRecord, TextEvidenceRecord, TickerRecord,
+    CftcCotRecord, MacroSeriesObservationRecord, TextEvidenceRecord, TickerMetadata,
     get_cftc_cot_reports_conn, get_macro_series_observations_conn,
     list_macro_degraded_sources_conn, query_text_evidence_conn, upsert_cftc_cot_reports_tx,
     upsert_macro_series_observations_tx,
@@ -82,14 +82,14 @@ impl CvcService {
         let today = now.date_naive();
 
         if self.db.get_ticker(macro_symbol).await?.is_none() {
-            let rec = TickerRecord {
+            let rec = TickerMetadata {
                 symbol: macro_symbol.to_string(),
                 name: "US Macro Regime".to_string(),
                 cik: None,
                 wiki_slug: None,
                 added_at: now_ts,
             };
-            self.db.upsert_ticker(&rec).await?;
+            self.db.upsert_cached_ticker(&rec).await?;
         }
 
         let fetches = self.fetch_macro_sources(force_refresh, today).await;

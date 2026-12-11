@@ -834,8 +834,9 @@ mod tests {
             cik: Some("0001045810".into()),
             wiki_slug: Some("Nvidia".into()),
             added_at: 1_796_000_000,
+            watched_at: None,
         };
-        db.upsert_ticker(&rec).await.unwrap();
+        db.upsert_cached_ticker(&rec.metadata()).await.unwrap();
         db.upsert_text_evidence(&[
             crate::db::repo::TextEvidenceRecord {
                 id: "y1".into(),

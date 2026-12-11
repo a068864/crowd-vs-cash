@@ -5,7 +5,7 @@ use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::db::repo::{
     AnalystRecommendationRecord, CftcCotRecord, CompanyValuationRecord, DailyMetricRow,
     EarningsRecord, EpsEstimateSnapshotRecord, InsiderSyncMetaRecord, InsiderTxRecord, LinkBasis,
-    MarketQuoteRecord, SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord,
+    MarketQuoteRecord, SecXbrlQuarterRecord, TextEvidenceRecord, TickerMetadata, TickerRecord,
 };
 use crowd_vs_cash::service::{
     CvcService, SnapshotMetrics, TICKER_DOSSIER_SCHEMA, TickerDossier, TickerSnapshot,
@@ -1251,13 +1251,16 @@ fn ticker_dossier_json_schema_has_descriptions_on_every_field() {
 async fn snapshot_diff_services_support_baselines_statuses_and_watchlists_without_writes() {
     let db = common::db().await;
     for symbol in ["NVDA", "AMD"] {
-        db.upsert_ticker(&TickerRecord {
-            symbol: symbol.into(),
-            name: symbol.into(),
-            cik: None,
-            wiki_slug: None,
-            added_at: 1,
-        })
+        db.watch_ticker(
+            &TickerMetadata {
+                symbol: symbol.into(),
+                name: symbol.into(),
+                cik: None,
+                wiki_slug: None,
+                added_at: 1,
+            },
+            "2026-12-01T00:00:00Z",
+        )
         .await
         .unwrap();
     }
@@ -1477,8 +1480,9 @@ async fn snapshot_metric_extractors_compute_insider_filings_and_log_mad_z() {
         cik: Some("0000000001".into()),
         wiki_slug: None,
         added_at: 1,
+        watched_at: None,
     };
-    db.upsert_ticker(&rec).await.unwrap();
+    db.upsert_cached_ticker(&rec.metadata()).await.unwrap();
     let now = Utc::now().timestamp();
     db.upsert_text_evidence(&[
         TextEvidenceRecord {
@@ -2328,7 +2332,7 @@ fn finra_holiday_apewisdom_and_eps_revisions_work() {
 #[tokio::test]
 async fn hygiene_valuation_tables_and_issuer_replace_roundtrip() {
     let db = common::db().await;
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "BRK.B".into(),
         name: "Berkshire Hathaway".into(),
         cik: Some("0001067983".into()),
@@ -2453,14 +2457,19 @@ async fn scan_watchlist_and_dossier_share_flags_prune_cache_and_reject_manifold(
     assert!(db.cache_get("recent_exp:k", true).await.unwrap().is_some());
     assert!(db.cache_get("active:k", false).await.unwrap().is_some());
 
-    let ticker = TickerRecord {
-        symbol: "TEST".into(),
-        name: "Test Corp".into(),
-        cik: Some("0000000001".into()),
-        wiki_slug: Some("Test_Corp".into()),
-        added_at: 1_796_000_000,
-    };
-    db.upsert_ticker(&ticker).await.unwrap();
+    let ticker = db
+        .watch_ticker(
+            &TickerMetadata {
+                symbol: "TEST".into(),
+                name: "Test Corp".into(),
+                cik: Some("0000000001".into()),
+                wiki_slug: Some("Test_Corp".into()),
+                added_at: 1_796_000_000,
+            },
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
     let fh_metric = r#"{
       "symbol": "TEST",
       "metric": {
@@ -2541,13 +2550,16 @@ async fn scan_watchlist_omits_insider_totals_when_metrics_are_missing() {
         ..AppConfig::default()
     };
     let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
-    db.upsert_ticker(&TickerRecord {
-        symbol: "MISSING".into(),
-        name: "Missing CIK".into(),
-        cik: None,
-        wiki_slug: Some("Missing_CIK".into()),
-        added_at: 1_796_000_000,
-    })
+    db.watch_ticker(
+        &TickerMetadata {
+            symbol: "MISSING".into(),
+            name: "Missing CIK".into(),
+            cik: None,
+            wiki_slug: Some("Missing_CIK".into()),
+            added_at: 1_796_000_000,
+        },
+        "2026-12-01T00:00:00Z",
+    )
     .await
     .unwrap();
 
@@ -2658,8 +2670,11 @@ async fn dossier_same_day_reruns_upsert_one_row_and_use_a_strictly_previous_base
         cik: Some("0001045810".into()),
         wiki_slug: Some("Nvidia".into()),
         added_at: 1_796_000_000,
+        watched_at: None,
     };
-    db.upsert_ticker(&roundtrip_rec).await.unwrap();
+    db.upsert_cached_ticker(&roundtrip_rec.metadata())
+        .await
+        .unwrap();
     let fetched = db.get_ticker("NVDA").await.unwrap().unwrap();
     assert_eq!(fetched.cik.as_deref(), Some("0001045810"));
     db.cache_put("k1", "{\"ok\":true}", 3600).await.unwrap();
@@ -2672,8 +2687,9 @@ async fn dossier_same_day_reruns_upsert_one_row_and_use_a_strictly_previous_base
         cik: None,
         wiki_slug: Some("Acme_Corp".into()),
         added_at: 1_796_000_000,
+        watched_at: None,
     };
-    db.upsert_ticker(&rec).await.unwrap();
+    db.upsert_cached_ticker(&rec.metadata()).await.unwrap();
     let svc = common::svc_with_db(db.clone());
 
     let d1 = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
@@ -2943,7 +2959,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 3);
+    assert_eq!(user_ver, 4);
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[
@@ -3658,6 +3674,23 @@ fn earnings_upcoming_filter_honors_as_of_reference_date() {
         Some("2026-11-01")
     );
 
+    // Trimmed date strings honor the pinned reference date; blank strings fall back
+    // to the wall clock rather than matching ancient historical records.
+    let st = compute_earnings_stats(&rows, Some(" 2026-09-01 "));
+    assert_eq!(
+        st.upcoming.as_ref().map(|u| u.date.as_str()),
+        Some("2026-11-01")
+    );
+    let old_only = [EarningsRecord {
+        period: "2000-01-01".into(),
+        ..rows[0].clone()
+    }];
+    let st = compute_earnings_stats(&old_only, Some("   "));
+    assert!(
+        st.upcoming.is_none(),
+        "blank as_of_date must not keep ancient earnings rows"
+    );
+
     // As of 2026-12-01 nothing is upcoming.
     let st = compute_earnings_stats(&rows, Some("2026-12-01"));
     assert!(st.upcoming.is_none());
@@ -3715,13 +3748,16 @@ async fn gapped_history_marks_wiki_and_finra_thin_and_dossier_uses_90d_insider_w
     // Dossier insider query uses a 90-day cutoff (excludes trades 92 days old).
     let (svc, db) = common::svc().await;
     let today = Utc::now().date_naive();
-    db.upsert_ticker(&TickerRecord {
-        symbol: "WINS".into(),
-        name: "Wins Corp".into(),
-        cik: Some("0000111111".into()),
-        wiki_slug: None,
-        added_at: 1,
-    })
+    db.watch_ticker(
+        &TickerMetadata {
+            symbol: "WINS".into(),
+            name: "Wins Corp".into(),
+            cik: Some("0000111111".into()),
+            wiki_slug: None,
+            added_at: 1,
+        },
+        "2026-12-01T00:00:00Z",
+    )
     .await
     .unwrap();
     let make_tx = |acc: &str, days_ago: i64, usd: f64| InsiderTxRecord {

@@ -12,6 +12,7 @@ use crate::error::{CvcError, Result};
 const INITIAL_SCHEMA: &str = include_str!("../../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../../migrations/0002_high_precision_monitor.sql");
 const MIGRATION_0003: &str = include_str!("../../migrations/0003_filing_diff_index.sql");
+const MIGRATION_0004: &str = include_str!("../../migrations/0004_watchlist_separation.sql");
 
 #[derive(Debug, Clone)]
 pub struct Db {
@@ -107,6 +108,7 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> rusqlite::Resul
     apply_migration(conn, 1, INITIAL_SCHEMA)?;
     apply_migration(conn, 2, MIGRATION_0002)?;
     apply_migration(conn, 3, MIGRATION_0003)?;
+    apply_migration(conn, 4, MIGRATION_0004)?;
     Ok(())
 }
 

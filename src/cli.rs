@@ -261,7 +261,7 @@ pub enum Commands {
 
     /// Fetch and display a factual contrarian dossier for a US stock
     #[command(
-        after_help = "Confirmed new symbols are added to your local watchlist for caching; unconfirmed symbols are rejected.\n\nExample:\n  cvc analyze <SYMBOL>\n  cvc analyze <SYMBOL> --refresh\n  cvc analyze <SYMBOL> --urls\n  cvc analyze <SYMBOL> --json"
+        after_help = "Confirmed new symbols are cached locally without changing your watchlist; unconfirmed symbols are rejected.\n\nExample:\n  cvc analyze <SYMBOL>\n  cvc analyze <SYMBOL> --refresh\n  cvc analyze <SYMBOL> --urls\n  cvc analyze <SYMBOL> --json"
     )]
     Analyze {
         /// US ticker symbol, such as NVDA, TSLA, or AAPL
@@ -417,9 +417,9 @@ pub enum Commands {
         json: bool,
     },
 
-    /// Update watchlist caches using normal cache expiry; new symbols are added
+    /// Update watchlist or specific ticker caches using normal cache expiry
     #[command(
-        after_help = "Examples:\n  cvc sync                 Update the existing watchlist\n  cvc sync <SYMBOL>...     Add or update specific companies\n\nThis respects cache TTLs. Use analyze --refresh or macro --refresh to bypass them."
+        after_help = "Examples:\n  cvc sync                 Update the existing watchlist\n  cvc sync <SYMBOL>...     Cache or update specific companies without altering your watchlist\n\nThis respects cache TTLs. Use analyze --refresh or macro --refresh to bypass them."
     )]
     Sync {
         /// Optional ticker symbols; defaults to the existing watchlist
@@ -463,7 +463,7 @@ pub enum WatchAction {
         #[arg(long)]
         json: bool,
     },
-    /// Remove a ticker and permanently delete its linked local history
+    /// Remove a ticker from your watchlist while preserving its cached local history
     Remove {
         /// US ticker symbol to remove
         symbol: String,
@@ -690,7 +690,12 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
             }
             WatchAction::Remove { symbol, yes, json } => {
                 let normalized_symbol = crate::service::normalize_symbol(&symbol)?;
-                if service.db.get_ticker(&normalized_symbol).await?.is_none() {
+                if !service
+                    .db
+                    .get_ticker(&normalized_symbol)
+                    .await?
+                    .is_some_and(|t| t.is_watched())
+                {
                     return Err(CvcError::NotFound(format!(
                         "{normalized_symbol} is not on your watchlist; nothing was removed."
                     )));
@@ -856,7 +861,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
 fn confirm_remove(symbol: &str) -> crate::error::Result<bool> {
     write_stdout(&format!(
         "Remove {symbol} from your watchlist?\n\
-         This permanently deletes its local metrics, dossier history, and linked prediction markets. [y/N] "
+         Cached historical metrics, filing diffs, and snapshots are preserved. [y/N] "
     ))?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;

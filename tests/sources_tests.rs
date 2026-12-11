@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use chrono::{Months, Utc};
 use crowd_vs_cash::db::repo::{
-    AnalystRecommendationRecord, CftcCotRecord, Form4TxClass, SecAcuteEventKind,
+    AnalystRecommendationRecord, CftcCotRecord, Form4TxClass, SecAcuteEventKind, TickerMetadata,
 };
 use crowd_vs_cash::sources::{
     apewisdom, cftc, clean_snippet, edgar, finnhub, finra, fred, kalshi, normalize_headline_tokens,
@@ -3475,7 +3475,7 @@ async fn prediction_market_quote_extracts_depth_from_kalshi_and_polymarket() {
 async fn filing_text_diffs_propagate_sec_403_negative_cache_empty_and_check_prev_accession() {
     use crowd_vs_cash::config::AppConfig;
     use crowd_vs_cash::db::Db;
-    use crowd_vs_cash::db::repo::{FilingTextDiffRecord, TickerRecord};
+    use crowd_vs_cash::db::repo::FilingTextDiffRecord;
     use crowd_vs_cash::sources::SourceClients;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3533,7 +3533,7 @@ async fn filing_text_diffs_propagate_sec_403_negative_cache_empty_and_check_prev
     });
 
     let db = Db::open_in_memory().await.unwrap();
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "DIFF".into(),
         name: "Diff Test Corp".into(),
         cik: Some("0000123456".into()),

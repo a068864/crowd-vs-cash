@@ -8,7 +8,7 @@ use crowd_vs_cash::db::Db;
 use crowd_vs_cash::db::repo::{
     AnalystRecommendationRecord, CompanyValuationRecord, EarningsRecord, EpsEstimateSnapshotRecord,
     InsiderTxRecord, MacroSeriesObservationRecord, MarketQuoteRecord, RetailChatterRecord,
-    TextEvidenceRecord, TickerRecord,
+    TextEvidenceRecord, TickerMetadata,
 };
 use crowd_vs_cash::sources::edgar::{html_to_clean_lines, parse_xbrl_company_facts_json};
 use crowd_vs_cash::sources::polymarket::{MarketSignals, PredictionMarketCandidate};
@@ -351,13 +351,16 @@ fn run_hot_path_benchmarks() {
         let mut evidence_batch = Vec::new();
         for t in 0..20 {
             let sym = format!("T{t:02}");
-            db.upsert_ticker(&TickerRecord {
-                symbol: sym.clone(),
-                name: format!("Ticker {t} Corp"),
-                cik: Some(format!("{t:010}")),
-                wiki_slug: Some(format!("Ticker_{t}")),
-                added_at: now_ts,
-            })
+            db.watch_ticker(
+                &TickerMetadata {
+                    symbol: sym.clone(),
+                    name: format!("Ticker {t} Corp"),
+                    cik: Some(format!("{t:010}")),
+                    wiki_slug: Some(format!("Ticker_{t}")),
+                    added_at: now_ts,
+                },
+                "2026-12-01T00:00:00Z",
+            )
             .await
             .unwrap();
             let wiki_pts: Vec<(String, i64)> = (0..40)

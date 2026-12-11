@@ -50,7 +50,6 @@ pub use filing_diff::{
     parse_redline_from_provenance, parse_redline_from_provenance_value,
     parse_redline_tokens_from_provenance, strip_date_rollforwards,
 };
-pub(crate) use flags::evaluate_empirical_flags_with_regime;
 pub use flags::{
     ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, COT_MAX_AGE_DAYS, COT_SPLIT_MIN_DIV_PP,
     EmpiricalFlag, EmpiricalFlagInputs, FlagDescriptor, MacroRegimeSynthesis,
@@ -58,6 +57,7 @@ pub use flags::{
     evaluate_macro_regime_synthesis, evaluate_macro_regime_synthesis_as_of,
     fred_series_max_age_days, is_wiki_spiking,
 };
+pub(crate) use flags::{MAX_FUTURE_SKEW_DAYS, evaluate_empirical_flags_with_regime};
 pub use forensics::{
     AcuteSecEventSummary, BalanceSheetDeltaProfile, BeneishComponents, BeneishProfile,
     DilutionProfile, ForensicsInput, ForensicsStats, PiotroskiComponents, PiotroskiProfile,

@@ -5,7 +5,7 @@ use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::db::repo::{
     AnalystRecommendationRecord, CompanyValuationRecord, DailyMetricRow, EpsEstimateSnapshotRecord,
     InsiderTxRecord, MacroSeriesObservationRecord, MarketQuoteRecord, SecXbrlQuarterRecord,
-    TextEvidenceRecord, TickerRecord, WikiSpikeAuditRecord,
+    TextEvidenceRecord, TickerMetadata, TickerRecord, WikiSpikeAuditRecord,
 };
 use crowd_vs_cash::service::{
     MACRO_RELEASES_CACHE_KEY, MacroRegimeOptions, UNTRUSTED_TEXT_BOUNDARY, normalize_symbol,
@@ -127,13 +127,16 @@ async fn scan_watchlist_sorts_all_modes_clamps_limit_and_rejects_invalid_sort() 
 
     // Seed two tickers with distinct metrics so every sort order is deterministic
     for (sym, name, slug) in [("AAA", "Alpha", "Alpha"), ("ZZZ", "Zeta", "Zeta")] {
-        db.upsert_ticker(&TickerRecord {
-            symbol: sym.into(),
-            name: name.into(),
-            cik: Some("0000000001".into()),
-            wiki_slug: Some(slug.into()),
-            added_at: now_ts,
-        })
+        db.watch_ticker(
+            &TickerMetadata {
+                symbol: sym.into(),
+                name: name.into(),
+                cik: Some("0000000001".into()),
+                wiki_slug: Some(slug.into()),
+                added_at: now_ts,
+            },
+            "2026-12-01T00:00:00Z",
+        )
         .await
         .unwrap();
     }
@@ -457,7 +460,7 @@ async fn sync_and_status_dry_run_excludes_macro_and_strips_db_path() {
     let svc = common::svc_with_config(config.clone(), db.clone());
 
     let now_ts = Utc::now().timestamp();
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "__MACRO__".into(),
         name: "US Macro Regime".into(),
         cik: None,
@@ -466,13 +469,16 @@ async fn sync_and_status_dry_run_excludes_macro_and_strips_db_path() {
     })
     .await
     .unwrap();
-    db.upsert_ticker(&TickerRecord {
-        symbol: "NVDA".into(),
-        name: "Nvidia".into(),
-        cik: Some("0001045810".into()),
-        wiki_slug: Some("Nvidia".into()),
-        added_at: now_ts,
-    })
+    db.watch_ticker(
+        &TickerMetadata {
+            symbol: "NVDA".into(),
+            name: "Nvidia".into(),
+            cik: Some("0001045810".into()),
+            wiki_slug: Some("Nvidia".into()),
+            added_at: now_ts,
+        },
+        "2026-12-01T00:00:00Z",
+    )
     .await
     .unwrap();
 
@@ -503,8 +509,9 @@ async fn cached_dossier_populates_recent_filings_and_co_movement_from_quote() {
         cik: Some("0000123456".into()),
         wiki_slug: Some("Acme".into()),
         added_at: now_ts,
+        watched_at: None,
     };
-    db.upsert_ticker(&rec).await.unwrap();
+    db.upsert_cached_ticker(&rec.metadata()).await.unwrap();
     db.upsert_market_quote(&MarketQuoteRecord {
         symbol: "ACME".into(),
         source: "finnhub".into(),
@@ -563,8 +570,9 @@ async fn financial_co_movement_rejects_quotes_stale_relative_to_the_wiki_spike()
         cik: Some("0000123456".into()),
         wiki_slug: Some("Acme".into()),
         added_at: 1,
+        watched_at: None,
     };
-    db.upsert_ticker(&rec).await.unwrap();
+    db.upsert_cached_ticker(&rec.metadata()).await.unwrap();
     let daily: Vec<DailyMetricRow> = (0..45)
         .map(|i| DailyMetricRow {
             symbol: "ACME".into(),
@@ -806,13 +814,16 @@ async fn updating_wiki_slug_clears_old_wiki_views_and_spike_audit() {
     let db = common::db().await;
     let config = test_service_config();
     let svc = common::svc_with_config(config.clone(), db.clone());
-    db.upsert_ticker(&TickerRecord {
-        symbol: "SLUG".into(),
-        name: "Slug Corp".into(),
-        cik: Some("0000000001".into()),
-        wiki_slug: Some("Old_Slug".into()),
-        added_at: 1_700_000_000,
-    })
+    db.watch_ticker(
+        &TickerMetadata {
+            symbol: "SLUG".into(),
+            name: "Slug Corp".into(),
+            cik: Some("0000000001".into()),
+            wiki_slug: Some("Old_Slug".into()),
+            added_at: 1_700_000_000,
+        },
+        "2026-12-01T00:00:00Z",
+    )
     .await
     .unwrap();
     db.upsert_wiki_views("SLUG", &[("2026-12-01".into(), 999)])
@@ -854,13 +865,16 @@ async fn scan_watchlist_sorts_extreme_negative_fcf_yield_before_missing() {
     let svc = common::svc_with_config(config.clone(), db.clone());
     let now_ts = Utc::now().timestamp();
     for (sym, name) in [("MISS", "Missing Co"), ("NEGF", "Negative FCF Co")] {
-        db.upsert_ticker(&TickerRecord {
-            symbol: sym.into(),
-            name: name.into(),
-            cik: None,
-            wiki_slug: Some(name.replace(' ', "_")),
-            added_at: now_ts,
-        })
+        db.watch_ticker(
+            &TickerMetadata {
+                symbol: sym.into(),
+                name: name.into(),
+                cik: None,
+                wiki_slug: Some(name.replace(' ', "_")),
+                added_at: now_ts,
+            },
+            "2026-12-01T00:00:00Z",
+        )
         .await
         .unwrap();
     }
@@ -1056,7 +1070,7 @@ async fn fundamental_forensics_reader_computes_from_cached_rows_and_errors_on_un
     let svc = common::svc_with_config(config.clone(), db.clone());
     let now_ts = Utc::now().timestamp();
 
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "ACME".into(),
         name: "Acme".into(),
         cik: Some("0000123456".into()),
@@ -1198,8 +1212,9 @@ async fn untrusted_text_boundary_is_pinned_and_attached_to_dossier_text() {
         cik: None,
         wiki_slug: None,
         added_at: now_ts,
+        watched_at: None,
     };
-    db.upsert_ticker(&rec).await.unwrap();
+    db.upsert_cached_ticker(&rec.metadata()).await.unwrap();
     db.upsert_text_evidence(&[TextEvidenceRecord {
         id: "t1".into(),
         symbol: "ACME".into(),
@@ -1226,7 +1241,7 @@ async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_
     // 1. Leveraged industrial: Market Cap = $10B, Net Debt = $10B (EV = $20B), Levered FCF = $1.05B.
     // Reverse DCF must invert Market Cap ($10B) against Levered FCF ($1.05B) at 10% equity hurdle
     // (~-4.3% implied CAGR), NOT EV ($20B) against Levered FCF (~+4.95% implied CAGR).
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "LEVR".into(),
         name: "Levered Industrial".into(),
         cik: Some("0000111111".into()),
@@ -1322,8 +1337,9 @@ async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_
         cik: Some("0000222222".into()),
         wiki_slug: None,
         added_at: now_ts,
+        watched_at: None,
     };
-    db.upsert_ticker(&bank_rec).await.unwrap();
+    db.upsert_cached_ticker(&bank_rec.metadata()).await.unwrap();
     db.set_issuer_class(
         "BNKX",
         Some(crowd_vs_cash::stats::IssuerClass::BankOrInsurer.as_str()),
@@ -1435,8 +1451,9 @@ async fn dossier_payload_exposes_completeness_value_trap_gate_ev_components_and_
         cik: Some("0000333333".into()),
         wiki_slug: Some("Value_Trap_Corp".into()),
         added_at: now_ts,
+        watched_at: None,
     };
-    db.upsert_ticker(&rec).await.unwrap();
+    db.upsert_cached_ticker(&rec.metadata()).await.unwrap();
     db.upsert_market_quote(&MarketQuoteRecord {
         symbol: "TRAP".into(),
         source: "finnhub".into(),
@@ -1620,7 +1637,7 @@ async fn reverse_dcf_suppresses_saas_high_sbc_when_sbc_adjusted_fcf_is_negative(
         crowd_vs_cash::sources::edgar::parse_xbrl_company_facts_json(&saas_xbrl, "SAAS").unwrap();
     let (svc, db) = common::svc().await;
     let now_ts = Utc::now().timestamp();
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "SAAS".into(),
         name: "CloudDilute Software Inc".into(),
         cik: Some("0000234567".into()),
@@ -1783,13 +1800,16 @@ async fn fault_isolation_degrades_non_core_crowd_without_aborting_edgar_persiste
         let cache_key = format!("finra:cnms:{}", day.format("%Y%m%d"));
         db.cache_put(&cache_key, "__HOLIDAY__", 3600).await.unwrap();
     }
-    db.upsert_ticker(&TickerRecord {
-        symbol: "ACME".into(),
-        name: "Acme Industrial Corp".into(),
-        cik: Some("0000123456".into()),
-        wiki_slug: None,
-        added_at: Utc::now().timestamp(),
-    })
+    db.watch_ticker(
+        &TickerMetadata {
+            symbol: "ACME".into(),
+            name: "Acme Industrial Corp".into(),
+            cik: Some("0000123456".into()),
+            wiki_slug: None,
+            added_at: Utc::now().timestamp(),
+        },
+        "2026-12-01T00:00:00Z",
+    )
     .await
     .unwrap();
     db.upsert_event_link(
@@ -1971,8 +1991,9 @@ async fn offline_reads_honor_persisted_degraded_sources_and_fred_release_dates()
         cik: Some("0000123456".into()),
         wiki_slug: Some("Offline_Corp".into()),
         added_at: now_ts,
+        watched_at: None,
     };
-    db.upsert_ticker(&rec).await.unwrap();
+    db.upsert_cached_ticker(&rec.metadata()).await.unwrap();
     db.upsert_market_quote(&MarketQuoteRecord {
         symbol: "OFFL".into(),
         source: "finnhub".into(),
@@ -2152,14 +2173,14 @@ async fn offline_reads_honor_persisted_degraded_sources_and_fred_release_dates()
 
 #[tokio::test]
 async fn suppressed_high_churn_diff_rows_never_trigger_gate_or_highlights() {
-    use crowd_vs_cash::db::repo::{FilingTextDiffRecord, TickerRecord, TickerSnapshotRecord};
+    use crowd_vs_cash::db::repo::{FilingTextDiffRecord, TickerMetadata, TickerSnapshotRecord};
     use crowd_vs_cash::stats::ValueTrapFlag;
 
     let (svc, db) = common::svc().await;
     let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
     let now_ts = Utc::now().timestamp();
 
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "NOIS".into(),
         name: "Noise Corp".into(),
         cik: Some("0000123456".into()),
@@ -2355,14 +2376,19 @@ async fn degraded_crowd_telemetry_blocks_contrarian_neglect_in_dossier_and_scan(
     let today = now.date_naive();
     let now_ts = now.timestamp();
 
-    let rec = TickerRecord {
-        symbol: "NEGL".into(),
-        name: "Neglect Corp".into(),
-        cik: Some("0000123456".into()),
-        wiki_slug: Some("Neglect_Corp".into()),
-        added_at: now_ts,
-    };
-    db.upsert_ticker(&rec).await.unwrap();
+    let rec = db
+        .watch_ticker(
+            &TickerMetadata {
+                symbol: "NEGL".into(),
+                name: "Neglect Corp".into(),
+                cik: Some("0000123456".into()),
+                wiki_slug: Some("Neglect_Corp".into()),
+                added_at: now_ts,
+            },
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
     db.upsert_market_quote(&MarketQuoteRecord {
         symbol: "NEGL".into(),
         source: "finnhub".into(),
@@ -2577,7 +2603,7 @@ async fn finnhub_clean_sync_clears_previously_degraded_subsource_health() {
 
     let db = common::db().await;
     let now = Utc::now().timestamp();
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "FHOK".into(),
         name: "Finnhub Ok Co".into(),
         cik: None,
@@ -2694,7 +2720,7 @@ async fn sync_single_ticker_refreshes_linked_market_once_without_tripping_circui
     let db = common::db().await;
     let now = Utc::now().timestamp();
     for (sym, ext_id) in [("SYNC1", "pm-ok"), ("SYNC2", "pm-fail")] {
-        db.upsert_ticker(&TickerRecord {
+        db.upsert_cached_ticker(&TickerMetadata {
             symbol: sym.into(),
             name: format!("{sym} Corp"),
             cik: None,
@@ -2803,7 +2829,7 @@ async fn finnhub_total_outage_does_not_clear_parent_finnhub_health() {
 
     let db = common::db().await;
     let now = Utc::now().timestamp();
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "FHFAIL".into(),
         name: "Finnhub Fail Co".into(),
         cik: None,
@@ -3037,8 +3063,9 @@ async fn future_daily_metric_date_does_not_shift_insider_flag_reference() {
         cik: Some("0000777777".into()),
         wiki_slug: None,
         added_at: now_ts,
+        watched_at: None,
     };
-    db.upsert_ticker(&rec).await.unwrap();
+    db.upsert_cached_ticker(&rec.metadata()).await.unwrap();
 
     // 20 historical FINRA rows (satisfies post-IPO guard) plus 1 corrupted/future
     // daily_metrics row 30 days ahead of wall-clock today.
@@ -3107,4 +3134,275 @@ async fn future_daily_metric_date_does_not_shift_insider_flag_reference() {
         "future daily_metrics row must not age out recent insider sales: {:?}",
         dossier.empirical_flags
     );
+}
+
+#[tokio::test]
+async fn scan_and_dossier_share_triage_and_filing_diff_filters_future_acute_events() {
+    use crowd_vs_cash::db::repo::{FilingTextDiffRecord, SecAcuteEventKind, SecAcuteEventRecord};
+    use crowd_vs_cash::stats::TriageBucket;
+
+    let db = common::db().await;
+    let svc = common::svc_with_db(db.clone());
+    let now = Utc::now();
+    let today = now.date_naive();
+    let today_str = today.format("%Y-%m-%d").to_string();
+    let now_ts = now.timestamp();
+
+    let rec = db
+        .watch_ticker(
+            &TickerMetadata {
+                symbol: "TRIA".into(),
+                name: "Triage Parity Corp".into(),
+                cik: Some("0000888888".into()),
+                wiki_slug: None,
+                added_at: now_ts,
+            },
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+
+    // Seed a quiet truncated_head filing diff with zero empirical flags.
+    db.upsert_filing_text_diffs(&[FilingTextDiffRecord {
+        symbol: "TRIA".into(),
+        form: "10-K".into(),
+        period_key: "FY2025".into(),
+        item_code: "risk_factors".into(),
+        accession_no: "0000888888-26-000001".into(),
+        prev_accession: Some("0000888888-25-000001".into()),
+        filing_date: today_str.clone(),
+        added_paragraphs: 0,
+        removed_paragraphs: 0,
+        jaccard_churn: Some(0.0),
+        risk_keywords: None,
+        excerpt: None,
+        extraction_confidence: "truncated_head".into(),
+        provenance_json: r#"{"extractor_version":2,"is_material":false}"#.into(),
+        modal_hardening_count: 0,
+        priority_score: 0.0,
+        thesis_drift_excerpt: None,
+        updated_at: now_ts,
+    }])
+    .await
+    .unwrap();
+
+    let scan = svc.scan_watchlist("flag_count", 25).await.unwrap();
+    let scan_row = scan
+        .iter()
+        .find(|r| r.symbol == "TRIA")
+        .expect("TRIA present in scan");
+    assert!(
+        scan_row.empirical_flags.is_empty(),
+        "fixture must isolate non-flag triage parity: {:?}",
+        scan_row.empirical_flags
+    );
+    let dossier = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+    assert_eq!(scan_row.triage_bucket, TriageBucket::ActionReviewRequired);
+    assert_eq!(dossier.triage_bucket, TriageBucket::ActionReviewRequired);
+
+    // Seed one current 8-K (today) and one beyond MAX_FUTURE_SKEW_DAYS (+3d).
+    db.upsert_sec_acute_events(&[
+        SecAcuteEventRecord {
+            symbol: "TRIA".into(),
+            accession_no: "0000888888-26-000002".into(),
+            event_kind: SecAcuteEventKind::Item402NonRelianceRestatement,
+            form: "8-K".into(),
+            item_code: Some("4.02".into()),
+            filing_date: today_str.clone(),
+            acceptance_datetime: None,
+            updated_at: now_ts,
+        },
+        SecAcuteEventRecord {
+            symbol: "TRIA".into(),
+            accession_no: "0000888888-26-000003".into(),
+            event_kind: SecAcuteEventKind::Item402NonRelianceRestatement,
+            form: "8-K".into(),
+            item_code: Some("4.02".into()),
+            filing_date: (today + Duration::days(3)).format("%Y-%m-%d").to_string(),
+            acceptance_datetime: None,
+            updated_at: now_ts,
+        },
+    ])
+    .await
+    .unwrap();
+
+    let (_, diffs, acute_events, _) = svc
+        .read_cached_filing_diffs("TRIA", None, 10)
+        .await
+        .unwrap()
+        .expect("TRIA cached diffs present");
+    assert_eq!(diffs.len(), 1);
+    assert!(diffs[0].is_material);
+    assert_eq!(
+        acute_events
+            .iter()
+            .map(|e| e.accession_no.as_str())
+            .collect::<Vec<_>>(),
+        vec!["0000888888-26-000002"]
+    );
+}
+
+#[tokio::test]
+async fn analyze_and_sync_single_ticker_cache_without_enrolling_and_watch_lifecycle_works() {
+    use crowd_vs_cash::error::CvcError;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                let (status, content_type, body) = if path
+                    .starts_with("/files/company_tickers.json")
+                {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"0":{"cik_str":123456,"ticker":"FOO","title":"FOO CORP"}}"#.to_string(),
+                    )
+                } else if path.contains("action=query") && path.contains("GHOST") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"batchcomplete":true,"query":{"pages":[{"pageid":1,"title":"GHOST","missing":true}]}}"#
+                            .to_string(),
+                    )
+                } else if path.contains("action=query") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"batchcomplete":true,"query":{"pages":[{"pageid":2,"title":"Foo Corp","description":"American technology company"}]}}"#
+                            .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "text/plain", "not found".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let db = common::db().await;
+    let config = AppConfig {
+        url_rewrites: vec![
+            ("https://www.sec.gov".to_string(), base_url.clone()),
+            ("https://en.wikipedia.org".to_string(), base_url),
+        ],
+        retry_max_attempts: Some(0),
+        crowd_timeout_ms: Some(150),
+        core_timeout_ms: Some(150),
+        ..AppConfig::default()
+    };
+    let svc = common::svc_with_config(config, db.clone());
+
+    // 1. analyze_ticker caches FOO without enrolling it in the watchlist.
+    let dossier = svc.analyze_ticker("FOO", false).await.unwrap();
+    assert_eq!(dossier.symbol, "FOO");
+    let cached = db.get_ticker("FOO").await.unwrap().unwrap();
+    assert_eq!(cached.watched_at, None);
+    assert!(svc.list_watchlist().await.unwrap().is_empty());
+    assert!(
+        svc.scan_watchlist("flag_count", 25)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(svc.get_watchlist_diff(None).await.unwrap().is_empty());
+    assert_eq!(
+        svc.sync_and_status(None, true)
+            .await
+            .unwrap()
+            .tracked_tickers,
+        0
+    );
+
+    // 2. sync_single_ticker keeps watched_at == None and stores a snapshot.
+    let (synced_rec, _) = svc.sync_single_ticker("FOO", false).await.unwrap();
+    assert_eq!(synced_rec.watched_at, None);
+    assert!(svc.list_watchlist().await.unwrap().is_empty());
+    assert!(db.get_latest_snapshot("FOO").await.unwrap().is_some());
+
+    // 3. Explicit watch add promotes FOO -> watched and preserves timestamp across re-analyze & slug update.
+    let watched = svc.add_or_update_ticker("FOO", None).await.unwrap();
+    let watched_ts = watched.watched_at.clone().expect("watched_at populated");
+    assert_eq!(svc.list_watchlist().await.unwrap().len(), 1);
+    assert_eq!(svc.scan_watchlist("flag_count", 25).await.unwrap().len(), 1);
+
+    svc.analyze_ticker("FOO", false).await.unwrap();
+    assert_eq!(
+        db.get_ticker("FOO")
+            .await
+            .unwrap()
+            .unwrap()
+            .watched_at
+            .as_deref(),
+        Some(watched_ts.as_str())
+    );
+
+    let re_watched = svc
+        .add_or_update_ticker("FOO", Some("Foo_Inc.".into()))
+        .await
+        .unwrap();
+    assert_eq!(re_watched.wiki_slug.as_deref(), Some("Foo_Inc."));
+    assert_eq!(
+        re_watched.watched_at.as_deref(),
+        Some(watched_ts.as_str()),
+        "updating --wiki-slug must preserve original watched_at"
+    );
+
+    // 4. remove_ticker demotes cleanly while keeping cached snapshots.
+    assert!(svc.remove_ticker("FOO").await.unwrap());
+    assert!(!svc.remove_ticker("FOO").await.unwrap());
+    assert!(svc.list_watchlist().await.unwrap().is_empty());
+    assert!(
+        svc.scan_watchlist("flag_count", 25)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        db.get_ticker("FOO").await.unwrap().unwrap().watched_at,
+        None
+    );
+    assert!(db.get_latest_snapshot("FOO").await.unwrap().is_some());
+
+    // 5. Pre-existing unconfirmed ghost row cannot be promoted without --wiki-slug.
+    db.upsert_cached_ticker(&TickerMetadata {
+        symbol: "GHOST".into(),
+        name: "GHOST".into(),
+        cik: None,
+        wiki_slug: None,
+        added_at: 1_700_000_000,
+    })
+    .await
+    .unwrap();
+    let err = svc.add_or_update_ticker("GHOST", None).await.unwrap_err();
+    assert!(
+        matches!(err, CvcError::UnresolvedSymbol { ref symbol } if symbol == "GHOST"),
+        "expected UnresolvedSymbol for GHOST, got {err}"
+    );
+    assert_eq!(
+        db.get_ticker("GHOST").await.unwrap().unwrap().watched_at,
+        None
+    );
+
+    server.abort();
 }

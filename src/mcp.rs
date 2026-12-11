@@ -85,7 +85,7 @@ pub(crate) struct GetMacroRegimeArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct SyncTickerArgs {
-    /// Ticker to add/sync (omit with include_macro=false to sync watchlist)
+    /// Ticker to cache/sync without altering the watchlist (omit with include_macro=false to sync watchlist)
     #[serde(default, alias = "symbol")]
     pub ticker: Option<String>,
     /// Also sync US macro series, COT, odds, and headlines (default false)
@@ -3480,7 +3480,9 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_dossier_exposes_leases_apewisdom_status_pm_basis_and_enhancers() {
-        use crate::db::repo::{LinkBasis, RetailChatterRecord, SecXbrlQuarterRecord, TickerRecord};
+        use crate::db::repo::{
+            LinkBasis, RetailChatterRecord, SecXbrlQuarterRecord, TickerMetadata,
+        };
 
         let db = Db::open_in_memory().await.unwrap();
         let config = AppConfig::default();
@@ -3490,7 +3492,7 @@ mod tests {
         let today = now.date_naive();
         let now_ts = now.timestamp();
 
-        db.upsert_ticker(&TickerRecord {
+        db.upsert_cached_ticker(&TickerMetadata {
             symbol: "RETL".into(),
             name: "Retailer Co".into(),
             cik: Some("0000123456".into()),
@@ -3789,7 +3791,7 @@ mod tests {
     async fn dossier_precomputed_metrics_edge_cases_and_section_value_trap_lock() {
         use crate::db::repo::{
             CompanyValuationRecord, InsiderSyncMetaRecord, InsiderTxRecord, MarketQuoteRecord,
-            SecXbrlQuarterRecord, TickerRecord,
+            SecXbrlQuarterRecord, TickerMetadata,
         };
 
         let db = Db::open_in_memory().await.unwrap();
@@ -3809,7 +3811,7 @@ mod tests {
             .format("%Y-%m-%d")
             .to_string();
 
-        db.upsert_ticker(&TickerRecord {
+        db.upsert_cached_ticker(&TickerMetadata {
             symbol: "TRAP".into(),
             name: "Trap Inc".into(),
             cik: Some("0000777777".into()),
@@ -3940,7 +3942,7 @@ mod tests {
         assert_eq!(all_json["positioning"]["ins_net_90d_usd"], 300_000.0);
 
         // Edge case: pb >= 1.0 omits pb_discount_to_book_pct; fcf <= 0 omits sbc_pct_fcf.
-        db.upsert_ticker(&TickerRecord {
+        db.upsert_cached_ticker(&TickerMetadata {
             symbol: "NEG".into(),
             name: "Negative FCF Co".into(),
             cik: Some("0000888888".into()),
@@ -3996,7 +3998,7 @@ mod tests {
         assert!(neg_json["forensics"].get("sbc_pct_fcf").is_none());
 
         // Ticker with no market/sec cache timestamps emits stale_cache=missing.
-        db.upsert_ticker(&TickerRecord {
+        db.upsert_cached_ticker(&TickerMetadata {
             symbol: "STLE".into(),
             name: "Stale Ticker".into(),
             cik: None,
@@ -4014,5 +4016,94 @@ mod tests {
             disclosures.iter().any(|v| v == "stale_cache=missing"),
             "{disclosures:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_sync_ticker_and_get_dossier_do_not_enroll_into_scan_watchlist() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let body = if path.starts_with("/files/company_tickers.json") {
+                        r#"{"0":{"cik_str":999111,"ticker":"FOO","title":"Foo Holdings Inc."}}"#
+                            .to_string()
+                    } else if path.contains("action=query") {
+                        r#"{"batchcomplete":true,"query":{"pages":[{"pageid":10,"title":"Foo Holdings","description":"American technology company"}]}}"#
+                            .to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = Db::open_in_memory().await.unwrap();
+        let config = AppConfig {
+            url_rewrites: vec![
+                ("https://www.sec.gov".to_string(), base_url.clone()),
+                ("https://en.wikipedia.org".to_string(), base_url),
+            ],
+            retry_max_attempts: Some(0),
+            crowd_timeout_ms: Some(200),
+            core_timeout_ms: Some(200),
+            ..AppConfig::default()
+        };
+        let clients = SourceClients::new(&config).unwrap();
+        let svc = CvcService::from_parts(config, db.clone(), clients);
+        let mcp = CvcMcpServer::new(svc.clone());
+
+        let sync_res = mcp
+            .sync_ticker(Parameters(SyncTickerArgs {
+                ticker: Some("FOO".to_string()),
+                include_macro: Some(false),
+                force_refresh: Some(false),
+            }))
+            .await;
+        assert_eq!(sync_res.is_error, Some(false));
+        let sync_json: Value =
+            serde_json::from_str(&sync_res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(sync_json["synced_symbols"], json!(["FOO"]));
+        assert_eq!(sync_json["tracked_tickers"], 0);
+
+        let cached = db.get_ticker("FOO").await.unwrap().unwrap();
+        assert_eq!(cached.watched_at, None);
+
+        let dos_res =
+            invoke_get_dossier_for_test(svc.clone(), "FOO", Some("summary"), Some(true)).await;
+        assert_eq!(dos_res.is_error, Some(false));
+        let dos_json: Value =
+            serde_json::from_str(&dos_res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(dos_json["symbol"], "FOO");
+
+        let scan_res = invoke_scan_watchlist_for_test(svc, "flag_count", 25, Some(true)).await;
+        assert_eq!(scan_res.is_error, Some(false));
+        let scan_json: Value =
+            serde_json::from_str(&scan_res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(scan_json["rows"]["rows"], json!([]));
+
+        server.abort();
     }
 }

@@ -193,13 +193,15 @@ fn split_jump_restricts_cagr_window() {
 #[test]
 fn split_jump_detects_small_integer_ratios() {
     use super::is_unadjusted_split_jump;
-    // Sub-2x forward splits and >0.5x reverse splits must be detected.
+    // Canonical sub-2x forward splits, >0.5x reverse splits, and >=2x extremes must be detected.
     for (curr, prev) in [
         (150.0, 100.0),  // 3-for-2
         (125.0, 100.0),  // 5-for-4
         (133.33, 100.0), // 4-for-3 (rounded filing counts)
-        (142.86, 100.0), // 10-for-7
+        (166.67, 100.0), // 5-for-3
+        (175.0, 100.0),  // 7-for-4
         (100.0, 150.0),  // 2-for-3 reverse
+        (75.0, 100.0),   // 3-for-4 reverse
         (200.0, 100.0),  // 2-for-1 (legacy extreme)
         (50.0, 100.0),   // 1-for-2 reverse (legacy extreme)
     ] {
@@ -208,12 +210,23 @@ fn split_jump_detects_small_integer_ratios() {
             "expected split jump for {curr}/{prev}"
         );
     }
-    // Organic growth and non-rational jumps must not be treated as splits.
+    // Normal buybacks, organic dilution <= 20%, non-canonical jumps, and invalid inputs must return false.
     for (curr, prev) in [
         (100.0, 100.0), // unchanged
+        (90.0, 100.0),  // 10% annual buyback
+        (85.0, 100.0),  // 15% annual buyback
+        (80.0, 100.0),  // 20% annual buyback
         (108.0, 100.0), // 8% organic dilution
-        (110.0, 100.0), // 10% organic (11/10 outside small-integer range)
-        (190.0, 100.0), // 1.9x non-rational
+        (110.0, 100.0), // 10% organic dilution
+        (111.1, 100.0), // 11.1% organic dilution (formerly matched 10/9)
+        (120.0, 100.0), // 20% organic dilution (formerly matched 6/5)
+        (190.0, 100.0), // 1.9x non-canonical
+        (0.0, 0.0),
+        (0.0, 100.0),
+        (-10.0, 100.0),
+        (f64::INFINITY, 100.0),
+        (100.0, f64::INFINITY),
+        (f64::NAN, 100.0),
     ] {
         assert!(
             !is_unadjusted_split_jump(curr, prev),

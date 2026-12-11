@@ -399,11 +399,15 @@ pub fn compute_earnings_stats(rows: &[EarningsRecord], as_of_date: Option<&str>)
     }
 
     // Use UTC-5 (US Eastern standard) so same-day US `amc` releases stay visible past 00:00 UTC.
-    let today = as_of_date.map(str::to_string).unwrap_or_else(|| {
-        (Utc::now() - Duration::hours(5))
-            .format("%Y-%m-%d")
-            .to_string()
-    });
+    let today = as_of_date
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            (Utc::now() - Duration::hours(5))
+                .format("%Y-%m-%d")
+                .to_string()
+        });
 
     let upcoming = rows
         .iter()

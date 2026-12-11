@@ -20,7 +20,8 @@ use crate::db::repo::{
     get_snapshot_on_or_before_conn, get_ticker_conn, get_wiki_spike_audit_conn,
     list_all_active_market_titles_conn, list_degraded_sources_conn,
     list_degraded_sources_for_all_symbols_conn, list_event_links_conn, list_filing_text_diffs_conn,
-    list_sec_acute_events_conn, list_tickers_conn, query_text_evidence_conn, upsert_snapshot_conn,
+    list_sec_acute_events_conn, list_watched_tickers_conn, query_text_evidence_conn,
+    upsert_snapshot_conn,
 };
 use crate::error::{CvcError, Result, SourceErrorRecord};
 use crate::sources::{clean_snippet, headline_matches_ticker};
@@ -376,9 +377,7 @@ fn compute_equity_divergence_context(
             | EmpiricalFlag::ValuationDislocationPositiveRevisions
             | EmpiricalFlag::ValuationCheapFallingEstimates
             | EmpiricalFlag::ValuationRichFallingEstimates
-            | EmpiricalFlag::ContrarianNeglect => {
-                ctx.valuation_consensus_flags.push(flag.clone())
-            }
+            | EmpiricalFlag::ContrarianNeglect => ctx.valuation_consensus_flags.push(flag.clone()),
             EmpiricalFlag::SloanAccrualsHigh
             | EmpiricalFlag::SloanAccrualsElevated
             | EmpiricalFlag::BeneishMManipulationWindow
@@ -411,7 +410,10 @@ fn triage_bucket_for(
         || value_trap_gate_active
         || filing_text_diffs.iter().any(|d| {
             d.is_material
-                && (d.has_risk_keywords || d.is_high_churn || d.modal_hardening_count > 0)
+                && (d.has_risk_keywords
+                    || d.is_high_churn
+                    || d.modal_hardening_count > 0
+                    || d.extraction_confidence == "truncated_head")
         })
     {
         TriageBucket::ActionReviewRequired
@@ -724,7 +726,7 @@ impl CvcService {
         let symbol = normalize_symbol(raw_symbol)?;
         let mut ticker = match self.db.get_ticker(&symbol).await? {
             Some(t) if t.cik.is_some() && t.wiki_slug.is_some() => t,
-            Some(_) | None => self.add_or_update_ticker(&symbol, None).await?,
+            Some(_) | None => self.ensure_cached_ticker(&symbol).await?,
         };
 
         let mut errors: Vec<SourceErrorRecord> = Vec::new();
@@ -868,7 +870,7 @@ impl CvcService {
         let pairs = self
             .db
             .with_conn(move |conn| {
-                let tickers = list_tickers_conn(conn)?;
+                let tickers = list_watched_tickers_conn(conn)?;
                 let mut out = Vec::with_capacity(tickers.len());
                 if matches!(baseline, SnapshotSince::Last) {
                     let mut map = get_all_latest_two_snapshots_conn(conn)?;
@@ -952,12 +954,12 @@ impl CvcService {
         let spread_since = (today - Duration::days(21)).format("%Y-%m-%d").to_string();
         let news_sources = ALL_NEWS_SOURCES;
         let rss_sources = RSS_NEWS_SOURCES;
-        let load_as_of = today_str.clone();
+        let earnings_as_of = earnings_reference_date(now);
 
         let loaded = self
             .db
             .with_conn(move |conn| {
-                let tickers: Vec<TickerRecord> = list_tickers_conn(conn)?
+                let tickers: Vec<TickerRecord> = list_watched_tickers_conn(conn)?
                     .into_iter()
                     .filter(|t| !t.symbol.starts_with("__"))
                     .collect();
@@ -975,7 +977,7 @@ impl CvcService {
                         rss_sources,
                         true,
                         false,
-                        Some(&load_as_of),
+                        Some(&earnings_as_of),
                     )?;
                     per_ticker.push((t, inputs));
                 }
@@ -1131,7 +1133,7 @@ impl CvcService {
         let insider_since_date = (now - Duration::days(90)).format("%Y-%m-%d").to_string();
         let since_90d_ts = now_ts - 90 * 86_400;
         let spread_since = (today - Duration::days(21)).format("%Y-%m-%d").to_string();
-        let load_as_of = today_str.clone();
+        let earnings_as_of = earnings_reference_date(now);
         let ticker_clone = ticker.clone();
         let owned_shared;
         let (mut inputs, degraded_sources, shared_ref) = if let Some(s) = shared {
@@ -1145,7 +1147,7 @@ impl CvcService {
                         &insider_since_date,
                         since_90d_ts,
                         include_dossier_extras,
-                        Some(&load_as_of),
+                        Some(&earnings_as_of),
                     )
                 })
                 .await?;
@@ -1161,7 +1163,7 @@ impl CvcService {
                         &insider_since_date,
                         since_90d_ts,
                         include_dossier_extras,
-                        Some(&load_as_of),
+                        Some(&earnings_as_of),
                     )?;
                     let loaded_shared =
                         load_shared_ticker_state_conn(conn, &since_date, &spread_since)?;
@@ -1600,9 +1602,10 @@ impl CvcService {
         )>,
     > {
         let symbol = normalize_symbol(raw_symbol)?;
-        let acute_since = (Utc::now().date_naive() - Duration::days(90))
-            .format("%Y-%m-%d")
-            .to_string();
+        let today = Utc::now().date_naive();
+        let acute_window_start = today - Duration::days(90);
+        let acute_window_end = today + Duration::days(crate::stats::MAX_FUTURE_SKEW_DAYS);
+        let acute_since = acute_window_start.format("%Y-%m-%d").to_string();
         let sym_q = symbol.clone();
         let loaded = self
             .db
@@ -1645,6 +1648,10 @@ impl CvcService {
 
         let mut acute_summaries: Vec<AcuteSecEventSummary> = acute_events
             .into_iter()
+            .filter(|e| {
+                NaiveDate::parse_from_str(e.filing_date.trim(), "%Y-%m-%d")
+                    .is_ok_and(|d| d >= acute_window_start && d <= acute_window_end)
+            })
             .map(|e| AcuteSecEventSummary {
                 event_kind: e.event_kind,
                 form: e.form,
@@ -1665,6 +1672,12 @@ impl CvcService {
 
         Ok(Some((ticker, diffs, acute_summaries, total_matching)))
     }
+}
+
+/// UTC-5 (US Eastern standard) reference date for earnings calendar filtering so
+/// same-day US `amc` releases stay visible past 00:00 UTC.
+fn earnings_reference_date(now: DateTime<Utc>) -> String {
+    (now - Duration::hours(5)).format("%Y-%m-%d").to_string()
 }
 
 fn age_hours_from_ts(now_ts: i64, ts: i64) -> f64 {
@@ -1704,7 +1717,7 @@ fn evaluate_ticker_freshness(
 fn watchlist_cache_timestamps_conn(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Vec<(Option<i64>, Option<i64>)>> {
-    let tickers = list_tickers_conn(conn)?
+    let tickers = list_watched_tickers_conn(conn)?
         .into_iter()
         .filter(|t| !t.symbol.starts_with("__"))
         .collect::<Vec<_>>();
@@ -3030,6 +3043,33 @@ mod tests {
             triage_bucket_for(&[], false, std::slice::from_ref(&non_material)),
             TriageBucket::QuietThesisIntact,
             "non-material diffs must not force review"
+        );
+
+        let mut quiet_truncated = non_material;
+        quiet_truncated.is_material = true;
+        quiet_truncated.has_risk_keywords = false;
+        quiet_truncated.extraction_confidence = "truncated_head".into();
+        assert_eq!(
+            triage_bucket_for(&[], false, std::slice::from_ref(&quiet_truncated)),
+            TriageBucket::ActionReviewRequired,
+            "quiet truncated_head diff must force review fail-closed"
+        );
+    }
+
+    #[test]
+    fn earnings_reference_date_preserves_eastern_amc_window_past_utc_midnight() {
+        use chrono::{TimeZone, Utc};
+
+        let just_after_utc_midnight = Utc.with_ymd_and_hms(2026, 8, 2, 1, 0, 0).unwrap();
+        assert_eq!(
+            super::earnings_reference_date(just_after_utc_midnight),
+            "2026-08-01"
+        );
+
+        let after_eastern_midnight = Utc.with_ymd_and_hms(2026, 8, 2, 6, 0, 0).unwrap();
+        assert_eq!(
+            super::earnings_reference_date(after_eastern_midnight),
+            "2026-08-02"
         );
     }
 

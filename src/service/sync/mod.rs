@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use crate::config::DEFAULT_DB_FILENAME;
 use crate::db::cache::{cache_stats_conn, quota_list_conn};
-use crate::db::repo::{list_degraded_sources_conn, list_tickers_conn};
+use crate::db::repo::{list_degraded_sources_conn, list_watched_tickers_conn};
 use crate::error::Result;
 
 use super::{CvcService, SyncStatusReport, normalize_symbol};
@@ -60,10 +60,7 @@ impl CvcService {
         let (tracked_tickers, (cache_total, cache_active), quota_ledger, degraded_sources) = self
             .db
             .with_conn(|conn| {
-                let tickers = list_tickers_conn(conn)?
-                    .into_iter()
-                    .filter(|t| !t.symbol.starts_with("__"))
-                    .count();
+                let tickers = list_watched_tickers_conn(conn)?.len();
                 let stats = cache_stats_conn(conn)?;
                 let quotas = quota_list_conn(conn)?;
                 let degraded = list_degraded_sources_conn(conn, None)?;

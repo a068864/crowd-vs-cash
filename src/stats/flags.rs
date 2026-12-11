@@ -589,16 +589,20 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
     }
 }
 
-/// The 30-day selling window is stale when it closed >14 days before the reference date.
+/// The 30-day selling window is stale when it closed >14 days before `as_of`,
+/// lies beyond `MAX_FUTURE_SKEW_DAYS` in the future, or fails to parse when `as_of` is given.
 fn selling_window_stale(window_end: Option<&str>, as_of: Option<&str>) -> bool {
-    window_end
-        .zip(as_of)
-        .and_then(|(end, as_of)| {
-            let end = NaiveDate::parse_from_str(end, "%Y-%m-%d").ok()?;
-            let as_of = NaiveDate::parse_from_str(as_of, "%Y-%m-%d").ok()?;
-            Some((as_of - end).num_days() > 14)
-        })
-        .unwrap_or(false)
+    let Some((end, as_of)) = window_end.zip(as_of) else {
+        return false;
+    };
+    let (Ok(end), Ok(as_of)) = (
+        NaiveDate::parse_from_str(end.trim(), "%Y-%m-%d"),
+        NaiveDate::parse_from_str(as_of.trim(), "%Y-%m-%d"),
+    ) else {
+        return true;
+    };
+    let age = (as_of - end).num_days();
+    !(-MAX_FUTURE_SKEW_DAYS..=14).contains(&age)
 }
 
 #[must_use]
@@ -1714,7 +1718,7 @@ mod tests {
 
     #[test]
     fn regime_selling_leg_mirrors_heavy_selling_guards_and_cluster_floor() {
-        use crate::stats::{compute_insider_stats, DiscretionaryClusterBuy30d};
+        use crate::stats::{DiscretionaryClusterBuy30d, compute_insider_stats};
 
         let compressed_val = ValuationStats {
             status: MetricStatus::Ok,
@@ -1811,9 +1815,10 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(res.regime, Some(ContrarianRegime::CrowdedValueTrap));
-        assert!(res
-            .reasons
-            .contains(&"discretionary_insider_selling_or_144_supply".to_string()));
+        assert!(
+            res.reasons
+                .contains(&"discretionary_insider_selling_or_144_supply".to_string())
+        );
 
         // A stale 30d window (>14d before as_of) suppresses the leg, as in the flag.
         sells.net_30d_window_end = Some("2026-11-01".into());
@@ -1825,7 +1830,46 @@ mod tests {
             as_of: Some("2026-12-11"),
             ..Default::default()
         });
-        assert_eq!(res.regime, None, "stale selling window must not feed the trap");
+        assert_eq!(
+            res.regime, None,
+            "stale selling window must not feed the trap"
+        );
+
+        // A future-dated 30d window (>1d past as_of) or malformed date is also rejected.
+        sells.net_30d_window_end = Some("2026-12-16".into());
+        let res = classify_contrarian_regime(&EmpiricalFlagInputs {
+            valuation: Some(&compressed_val),
+            forensics: Some(&clean),
+            retail_chatter: Some(&elevated_chatter),
+            insiders: Some(&sells),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        });
+        assert_eq!(
+            res.regime, None,
+            "future-dated selling window beyond +1d skew must not feed the trap"
+        );
+        assert!(
+            !evaluate_empirical_flags(&EmpiricalFlagInputs {
+                insiders: Some(&sells),
+                as_of: Some("2026-12-11"),
+                ..Default::default()
+            })
+            .contains(&"insider_heavy_selling".to_string()),
+            "future-dated selling window must not emit insider_heavy_selling"
+        );
+
+        // +1d UTC skew stays within tolerance.
+        sells.net_30d_window_end = Some("2026-12-12".into());
+        let res = classify_contrarian_regime(&EmpiricalFlagInputs {
+            valuation: Some(&compressed_val),
+            forensics: Some(&clean),
+            retail_chatter: Some(&elevated_chatter),
+            insiders: Some(&sells),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        });
+        assert_eq!(res.regime, Some(ContrarianRegime::CrowdedValueTrap));
 
         // Single-insider 30d buy cluster must not elevate ContrarianNeglect.
         let mut buys = compute_insider_stats(&[], true, 0);
@@ -1855,7 +1899,10 @@ mod tests {
             Some(ContrarianConvictionTier::Standard),
             "single-insider cluster must not reach Elevated (flag floor is >=2)"
         );
-        buys.discretionary_cluster_buy_30d.as_mut().unwrap().distinct_insiders = 2;
+        buys.discretionary_cluster_buy_30d
+            .as_mut()
+            .unwrap()
+            .distinct_insiders = 2;
         let res = classify_contrarian_regime(&EmpiricalFlagInputs {
             valuation: Some(&compressed_val),
             forensics: Some(&clean),
@@ -1864,7 +1911,10 @@ mod tests {
             as_of: Some("2026-12-11"),
             ..Default::default()
         });
-        assert_eq!(res.conviction_tier, Some(ContrarianConvictionTier::Elevated));
+        assert_eq!(
+            res.conviction_tier,
+            Some(ContrarianConvictionTier::Elevated)
+        );
     }
 
     #[test]

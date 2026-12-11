@@ -44,6 +44,6 @@ pub(crate) use sync_health::{
 pub(crate) use tickers::{
     clear_wiki_history_tx, get_daily_metrics_conn, get_issuer_class_conn,
     get_retail_chatter_daily_conn, get_retail_chatter_sync_dates_conn, get_ticker_conn,
-    get_wiki_spike_audit_conn, list_tickers_conn, set_issuer_class_conn, upsert_ticker_conn,
-    upsert_wiki_views_tx,
+    get_wiki_spike_audit_conn, list_watched_tickers_conn, set_issuer_class_conn,
+    upsert_cached_ticker_conn, upsert_wiki_views_tx, watch_ticker_conn,
 };

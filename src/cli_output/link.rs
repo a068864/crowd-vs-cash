@@ -141,7 +141,7 @@ pub(crate) fn render_watch_added(record: &TickerRecord, theme: &Theme) -> String
         &mut out,
         "  ",
         "Added",
-        &fmt_unix_timestamp(record.added_at),
+        &fmt_watched_timestamp(record),
         Tone::Muted,
         theme,
     );
@@ -161,7 +161,9 @@ pub(crate) fn render_watch_removed(symbol: &str, removed: bool, theme: &Theme) -
     if removed {
         format!(
             "{}\n",
-            theme.positive(&format!("Removed {symbol} and its local history."))
+            theme.positive(&format!(
+                "Removed {symbol} from your watchlist (cached data preserved)."
+            ))
         )
     } else {
         format!(
@@ -171,6 +173,13 @@ pub(crate) fn render_watch_removed(symbol: &str, removed: bool, theme: &Theme) -
             ))
         )
     }
+}
+
+fn fmt_watched_timestamp(record: &TickerRecord) -> String {
+    record
+        .watched_at
+        .as_deref()
+        .map_or_else(|| fmt_unix_timestamp(record.added_at), fmt_timestamp)
 }
 
 pub(crate) fn render_unlink(link: Option<&EventLinkRecord>, theme: &Theme) -> String {
@@ -224,7 +233,7 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
             } else {
                 Tone::Warning
             };
-            let added_text = fmt_unix_timestamp(t.added_at);
+            let added_text = fmt_watched_timestamp(t);
             let card_items = vec![
                 theme.symbol(&t.symbol),
                 format!("{} {}", theme.muted("SEC"), theme.paint(cik_tone, cik_text)),
@@ -277,7 +286,7 @@ pub(crate) fn render_watchlist(list: &[TickerRecord], theme: &Theme) -> String {
         } else {
             Tone::Warning
         };
-        let added_text = fmt_unix_timestamp(t.added_at);
+        let added_text = fmt_watched_timestamp(t);
         if company_on_line1 {
             append_table_row(
                 &mut out,
@@ -391,6 +400,7 @@ mod tests {
                 cik: Some("0001046179".into()),
                 wiki_slug: Some("Taiwan_Semiconductor_Manufacturing".into()),
                 added_at: 1_796_604_240,
+                watched_at: Some("2026-12-01T00:00:00Z".into()),
             },
             TickerRecord {
                 symbol: "NEW".into(),
@@ -398,6 +408,7 @@ mod tests {
                 cik: None,
                 wiki_slug: None,
                 added_at: 1_796_604_240,
+                watched_at: Some("2026-12-01T00:00:00Z".into()),
             },
         ];
 
@@ -428,7 +439,7 @@ mod tests {
 
         assert_eq!(
             render_watch_removed("TSM", true, &Theme::plain()),
-            "Removed TSM and its local history.\n"
+            "Removed TSM from your watchlist (cached data preserved).\n"
         );
         assert_eq!(
             render_watch_removed("TSM", false, &Theme::plain()),

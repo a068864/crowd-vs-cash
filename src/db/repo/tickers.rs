@@ -5,7 +5,9 @@ use crate::db::Db;
 use crate::error::Result;
 use crate::sources::finra::FinraShortRow;
 
-use super::{DailyMetricRow, RetailChatterRecord, TickerRecord, WikiSpikeAuditRecord};
+use super::{
+    DailyMetricRow, RetailChatterRecord, TickerMetadata, TickerRecord, WikiSpikeAuditRecord,
+};
 
 pub(crate) fn set_issuer_class_conn(
     conn: &Connection,
@@ -27,11 +29,14 @@ pub(crate) fn get_issuer_class_conn(
         .map(|opt: Option<Option<String>>| opt.flatten())
 }
 
-pub(crate) fn upsert_ticker_conn(conn: &Connection, t: &TickerRecord) -> rusqlite::Result<()> {
+pub(crate) fn upsert_cached_ticker_conn(
+    conn: &Connection,
+    t: &TickerMetadata,
+) -> rusqlite::Result<()> {
     conn.prepare_cached(
         r"
-        INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at)
-        VALUES (?1, ?2, ?3, ?4, ?5)
+        INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at, watched_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, NULL)
         ON CONFLICT(symbol) DO UPDATE SET
             name = excluded.name,
             cik = COALESCE(excluded.cik, tickers.cik),
@@ -42,20 +47,68 @@ pub(crate) fn upsert_ticker_conn(conn: &Connection, t: &TickerRecord) -> rusqlit
     Ok(())
 }
 
+pub(crate) fn watch_ticker_conn(
+    conn: &Connection,
+    t: &TickerMetadata,
+    watched_at_utc: &str,
+) -> rusqlite::Result<TickerRecord> {
+    conn.prepare_cached(
+        r"
+        INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at, watched_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(symbol) DO UPDATE SET
+            name = excluded.name,
+            cik = COALESCE(excluded.cik, tickers.cik),
+            wiki_slug = COALESCE(excluded.wiki_slug, tickers.wiki_slug),
+            watched_at = COALESCE(tickers.watched_at, excluded.watched_at)
+        ",
+    )?
+    .execute(params![
+        t.symbol,
+        t.name,
+        t.cik,
+        t.wiki_slug,
+        t.added_at,
+        watched_at_utc
+    ])?;
+    get_ticker_conn(conn, &t.symbol)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+pub(crate) fn unwatch_ticker_conn(conn: &Connection, symbol: &str) -> rusqlite::Result<bool> {
+    let updated = conn
+        .prepare_cached(
+            "UPDATE tickers SET watched_at = NULL WHERE symbol = ?1 AND watched_at IS NOT NULL",
+        )?
+        .execute(params![symbol])?;
+    Ok(updated > 0)
+}
+
 pub(crate) fn get_ticker_conn(
     conn: &Connection,
     symbol: &str,
 ) -> rusqlite::Result<Option<TickerRecord>> {
     conn.prepare_cached(
-        "SELECT symbol, name, cik, wiki_slug, added_at FROM tickers WHERE symbol = ?1",
+        "SELECT symbol, name, cik, wiki_slug, added_at, watched_at FROM tickers WHERE symbol = ?1",
     )?
     .query_row(params![symbol], row_to_ticker)
     .optional()
 }
 
-pub(crate) fn list_tickers_conn(conn: &Connection) -> rusqlite::Result<Vec<TickerRecord>> {
+pub(crate) fn list_watched_tickers_conn(conn: &Connection) -> rusqlite::Result<Vec<TickerRecord>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT symbol, name, cik, wiki_slug, added_at FROM tickers ORDER BY symbol ASC",
+        r"
+        SELECT symbol, name, cik, wiki_slug, added_at, watched_at
+        FROM tickers
+        WHERE watched_at IS NOT NULL AND symbol NOT LIKE '\_\_%' ESCAPE '\'
+        ORDER BY symbol ASC
+        ",
+    )?;
+    stmt.query_map([], row_to_ticker)?.collect()
+}
+
+pub(crate) fn list_cached_tickers_conn(conn: &Connection) -> rusqlite::Result<Vec<TickerRecord>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT symbol, name, cik, wiki_slug, added_at, watched_at FROM tickers ORDER BY symbol ASC",
     )?;
     stmt.query_map([], row_to_ticker)?.collect()
 }
@@ -281,9 +334,26 @@ impl Db {
             .await
     }
 
-    pub async fn upsert_ticker(&self, t: &TickerRecord) -> Result<()> {
+    pub async fn upsert_cached_ticker(&self, t: &TickerMetadata) -> Result<()> {
         let t = t.clone();
-        self.with_conn(move |conn| upsert_ticker_conn(conn, &t))
+        self.with_conn(move |conn| upsert_cached_ticker_conn(conn, &t))
+            .await
+    }
+
+    pub async fn watch_ticker(
+        &self,
+        t: &TickerMetadata,
+        watched_at_utc: &str,
+    ) -> Result<TickerRecord> {
+        let t = t.clone();
+        let watched_at_utc = watched_at_utc.to_string();
+        self.with_conn(move |conn| watch_ticker_conn(conn, &t, &watched_at_utc))
+            .await
+    }
+
+    pub async fn unwatch_ticker(&self, symbol: &str) -> Result<bool> {
+        let symbol = symbol.to_string();
+        self.with_conn(move |conn| unwatch_ticker_conn(conn, &symbol))
             .await
     }
 
@@ -293,8 +363,12 @@ impl Db {
             .await
     }
 
-    pub async fn list_tickers(&self) -> Result<Vec<TickerRecord>> {
-        self.with_conn(|c| list_tickers_conn(c)).await
+    pub async fn list_watched_tickers(&self) -> Result<Vec<TickerRecord>> {
+        self.with_conn(|c| list_watched_tickers_conn(c)).await
+    }
+
+    pub async fn list_cached_tickers(&self) -> Result<Vec<TickerRecord>> {
+        self.with_conn(|c| list_cached_tickers_conn(c)).await
     }
 
     pub async fn delete_ticker(&self, symbol: &str) -> Result<bool> {
@@ -448,5 +522,6 @@ fn row_to_ticker(r: &rusqlite::Row<'_>) -> rusqlite::Result<TickerRecord> {
         cik: r.get(2)?,
         wiki_slug: r.get(3)?,
         added_at: r.get(4)?,
+        watched_at: r.get(5)?,
     })
 }

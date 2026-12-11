@@ -387,28 +387,27 @@ pub(crate) fn provenance(
     Provenance::merge(&parts)
 }
 
+/// Canonical sub-2x forward and >0.5x reverse stock-split ratios (numerator, denominator)
+/// with denominator <= 4 so organic buybacks/dilution <= 20% never collide.
+const CANONICAL_SUB_2X_SPLIT_RATIOS: &[(u32, u32)] =
+    &[(3, 2), (4, 3), (5, 4), (5, 3), (7, 4), (2, 3), (3, 4)];
+
 /// True when consecutive share counts jump by a split-like ratio: any >= 2x /
-/// <= 0.5x extreme, or a clean small-integer ratio p/q (p, q in 1..=10, e.g.
-/// 3-for-2, 5-for-4, 2-for-3 reverse) within 0.5%, indicating an unadjusted
-/// split or reverse-split boundary. Organic dilution landing exactly on a
-/// small ratio (e.g. 25% = 5/4) is indistinguishable without price history;
-/// fail closed by treating it as a split boundary.
+/// <= 0.5x extreme, or a canonical sub-2x split ratio (3:2, 4:3, 5:4, 5:3, 7:4,
+/// 2:3, 3:4) within 0.5%, indicating an unadjusted split or reverse-split
+/// boundary. Organic buybacks/dilution <= 20% never match; organic dilution
+/// landing on a canonical split ratio >= 25% is treated fail-closed as a split.
 pub(crate) fn is_unadjusted_split_jump(curr: f64, prev: f64) -> bool {
-    if curr >= prev * 2.0 || curr <= prev / 2.0 {
-        return true;
-    }
     if !(curr.is_finite() && prev.is_finite() && prev > 0.0 && curr > 0.0) {
         return false;
     }
+    if curr >= prev * 2.0 || curr <= prev / 2.0 {
+        return true;
+    }
     let ratio = curr / prev;
-    (2..=10u32).any(|p| {
-        (1..=10u32).any(|q| {
-            if p == q {
-                return false;
-            }
-            let target = f64::from(p) / f64::from(q);
-            (ratio - target).abs() <= target * 0.005
-        })
+    CANONICAL_SUB_2X_SPLIT_RATIOS.iter().any(|&(p, q)| {
+        let target = f64::from(p) / f64::from(q);
+        (ratio - target).abs() <= target * 0.005
     })
 }
 

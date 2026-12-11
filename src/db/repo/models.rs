@@ -232,12 +232,47 @@ pub struct TickerRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wiki_slug: Option<String>,
     pub added_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watched_at: Option<String>,
 }
 
 impl TickerRecord {
     #[must_use]
     pub fn is_incomplete(&self) -> bool {
         self.cik.is_none() || self.wiki_slug.is_none()
+    }
+
+    #[must_use]
+    pub fn is_watched(&self) -> bool {
+        self.watched_at.is_some()
+    }
+
+    #[must_use]
+    pub fn metadata(&self) -> TickerMetadata {
+        TickerMetadata::from(self)
+    }
+}
+
+/// Entity metadata for a `tickers` row, omitting `watched_at` so cache writes
+/// cannot mutate watchlist membership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TickerMetadata {
+    pub symbol: String,
+    pub name: String,
+    pub cik: Option<String>,
+    pub wiki_slug: Option<String>,
+    pub added_at: i64,
+}
+
+impl From<&TickerRecord> for TickerMetadata {
+    fn from(record: &TickerRecord) -> Self {
+        Self {
+            symbol: record.symbol.clone(),
+            name: record.name.clone(),
+            cik: record.cik.clone(),
+            wiki_slug: record.wiki_slug.clone(),
+            added_at: record.added_at,
+        }
     }
 }
 

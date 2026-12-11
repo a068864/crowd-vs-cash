@@ -7,9 +7,9 @@ use crate::db::repo::{
     TickerRecord, clear_wiki_history_tx, get_daily_metrics_conn, record_source_failure_conn,
     record_source_success_conn, replace_insider_transactions_for_symbol_tx,
     replace_upcoming_earnings_records_tx, set_issuer_class_conn, upsert_analyst_recommendations_tx,
-    upsert_company_valuation_conn, upsert_earnings_records_tx, upsert_eps_estimate_snapshots_tx,
-    upsert_insider_sync_meta_conn, upsert_market_quote_conn, upsert_sec_acute_events_tx,
-    upsert_text_evidence_tx, upsert_ticker_conn, upsert_wiki_views_tx,
+    upsert_cached_ticker_conn, upsert_company_valuation_conn, upsert_earnings_records_tx,
+    upsert_eps_estimate_snapshots_tx, upsert_insider_sync_meta_conn, upsert_market_quote_conn,
+    upsert_sec_acute_events_tx, upsert_text_evidence_tx, upsert_wiki_views_tx,
 };
 use crate::error::{Result, SourceErrorRecord};
 use crate::service::SourceFailureKind;
@@ -67,7 +67,7 @@ impl CvcService {
                             if let Some(t) = self.db.get_ticker(&sym).await? {
                                 Ok(t)
                             } else {
-                                self.add_or_update_ticker(&sym, None).await
+                                self.ensure_cached_ticker(&sym).await
                             }
                         }))
                         .buffered(SYNC_TICKER_CONCURRENCY)
@@ -189,7 +189,7 @@ impl CvcService {
         let symbol = normalize_symbol(raw_symbol)?;
         let mut ticker = match self.db.get_ticker(&symbol).await? {
             Some(t) if t.cik.is_some() && t.wiki_slug.is_some() => t,
-            Some(_) | None => self.add_or_update_ticker(&symbol, None).await?,
+            Some(_) | None => self.ensure_cached_ticker(&symbol).await?,
         };
         let mut errors = Vec::new();
         self.sync_ticker_sources(&mut ticker, force_refresh, &mut errors)
@@ -557,7 +557,7 @@ impl CvcService {
                 .db
                 .with_conn(move |conn| {
                     let tx = conn.transaction()?;
-                    upsert_ticker_conn(&tx, &updated)?;
+                    upsert_cached_ticker_conn(&tx, &updated.metadata())?;
                     clear_wiki_history_tx(&tx, &updated.symbol)?;
                     tx.commit()?;
                     Ok(())

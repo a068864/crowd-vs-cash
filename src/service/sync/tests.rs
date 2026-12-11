@@ -8,7 +8,7 @@ use crate::config::AppConfig;
 use crate::db::Db;
 use crate::db::repo::{
     AnalystRecommendationRecord, CompanyValuationRecord, EarningsRecord, EpsEstimateSnapshotRecord,
-    InsiderSyncMetaRecord, InsiderTxRecord, MarketQuoteRecord, TextEvidenceRecord, TickerRecord,
+    InsiderSyncMetaRecord, InsiderTxRecord, MarketQuoteRecord, TextEvidenceRecord, TickerMetadata,
 };
 use crate::error::{CvcError, SourceErrorRecord};
 use crate::service::{CvcService, SourceFailureKind};
@@ -25,7 +25,7 @@ async fn persist_helpers_and_cached_sync_write_domain_tables() {
     let now = Utc::now().timestamp();
     let today = Utc::now().format("%Y-%m-%d").to_string();
 
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "ACME".into(),
         name: "Acme Corp".into(),
         cik: Some("0000123456".into()),

@@ -483,7 +483,7 @@ impl CvcService {
         let (venue, initial_quote) = self.resolve_contract_quote(contract_id).await?;
 
         if self.db.get_ticker(&symbol).await?.is_none() {
-            self.add_or_update_ticker(&symbol, None).await?;
+            self.ensure_cached_ticker(&symbol).await?;
         }
 
         let raw_title = initial_quote.title.as_deref().unwrap_or(contract_id).trim();

@@ -521,21 +521,26 @@ mod tests {
     use super::*;
     use crate::config::AppConfig;
     use crate::db::Db;
-    use crate::db::repo::TickerRecord;
+    use crate::db::repo::TickerMetadata;
     use crate::service::{CvcService, SourceFailureKind};
     use crate::sources::SourceClients;
     use crate::stats::RedlineToken;
 
     async fn base_dossier(symbol: &str, name: &str) -> TickerDossier {
         let db = Db::open_in_memory().await.unwrap();
-        let rec = TickerRecord {
-            symbol: symbol.into(),
-            name: name.into(),
-            cik: Some("0000320193".into()),
-            wiki_slug: None,
-            added_at: 1_796_000_000,
-        };
-        db.upsert_ticker(&rec).await.unwrap();
+        let rec = db
+            .watch_ticker(
+                &TickerMetadata {
+                    symbol: symbol.into(),
+                    name: name.into(),
+                    cik: Some("0000320193".into()),
+                    wiki_slug: None,
+                    added_at: 1_796_000_000,
+                },
+                "2026-12-01T00:00:00Z",
+            )
+            .await
+            .unwrap();
         let cfg = AppConfig::default();
         let clients = SourceClients::new(&cfg).unwrap();
         let svc = CvcService::from_parts(cfg, db, clients);

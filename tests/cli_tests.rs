@@ -149,7 +149,7 @@ fn redirected_removal_requires_yes_and_preserves_ticker_history() {
 
     let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
     conn.execute(
-        "INSERT INTO tickers (symbol, name, added_at) VALUES ('FOO', 'Foo', 1)",
+        "INSERT INTO tickers (symbol, name, added_at, watched_at) VALUES ('FOO', 'Foo', 1, '2026-12-01T00:00:00Z')",
         [],
     )
     .unwrap();
@@ -354,7 +354,7 @@ fn broken_pipe_after_10_bytes_on_large_output_exits_zero_without_panic() {
 
     let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
     let mut insert = conn
-        .prepare("INSERT INTO tickers (symbol, name, cik, added_at) VALUES (?1, ?2, ?3, 1)")
+        .prepare("INSERT INTO tickers (symbol, name, cik, added_at, watched_at) VALUES (?1, ?2, ?3, 1, '2026-12-01T00:00:00Z')")
         .unwrap();
     for i in 0..80 {
         let sym = format!("T{i:03}");
@@ -425,7 +425,7 @@ fn zero_cache_age_ttl_renders_stale_indicators_across_status_scan_and_analyze() 
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
     conn.execute(
-        "INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at) VALUES ('AAPL', 'Apple', '0000320193', 'Apple_Inc.', ?1)",
+        "INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at, watched_at) VALUES ('AAPL', 'Apple', '0000320193', 'Apple_Inc.', ?1, '2026-12-01T00:00:00Z')",
         [now_ts],
     )
     .unwrap();
@@ -834,7 +834,7 @@ fn narrow_columns_40_and_60_scan_and_analyze_do_not_overflow() {
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
     conn.execute(
-        "INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at) VALUES ('AAPL', 'Apple Incorporated Long Name', '0000320193', 'Apple_Inc.', ?1)",
+        "INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at, watched_at) VALUES ('AAPL', 'Apple Incorporated Long Name', '0000320193', 'Apple_Inc.', ?1, '2026-12-01T00:00:00Z')",
         [now_ts],
     )
     .unwrap();
@@ -915,14 +915,14 @@ fn unlink_nonexistent_contract_exits_nonzero_with_clear_error() {
         .unwrap();
     rt.block_on(async {
         let db = crowd_vs_cash::db::Db::open(&dir.db_path()).await.unwrap();
-        let rec = crowd_vs_cash::db::repo::TickerRecord {
+        let rec = crowd_vs_cash::db::repo::TickerMetadata {
             symbol: "NVDA".to_string(),
             name: "Nvidia Corp".to_string(),
             cik: Some("0001045810".to_string()),
             wiki_slug: None,
             added_at: 1_700_000_000,
         };
-        db.upsert_ticker(&rec).await.unwrap();
+        db.upsert_cached_ticker(&rec).await.unwrap();
         db.upsert_event_link(
             "NVDA",
             "kalshi",
@@ -983,4 +983,120 @@ fn status_normalizes_mixed_path_separators() {
         !(path_part.contains('/') && path_part.contains('\\')),
         "Database path mixed separators: {path_part:?}"
     );
+}
+
+#[test]
+fn cli_cached_only_ticker_excluded_from_watch_list_and_scan_until_watched() {
+    let dir = TestDir::new("cached-only-watchlist");
+    init_db(&dir);
+    let proxy = RejectProxy::start();
+
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    conn.execute(
+        "INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at, watched_at)
+         VALUES ('CACH', 'Cached Corp', '0000320193', 'Apple_Inc.', ?1, NULL)",
+        [now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO market_quotes (symbol, source, price, updated_at) VALUES ('CACH', 'finnhub', 150.0, ?1)",
+        [now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO ticker_snapshots (symbol, snapshot_date, captured_at, schema_version, active_flags_json, metrics_json, fingerprint)
+         VALUES ('CACH', '2026-12-01', '2026-12-01T00:00:00Z', 1, '[]', '{}', 'fp')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // 1. Offline analyze succeeds on cached-only ticker, while watch list and scan stay empty.
+    let mut analyze_cmd = cvc(&dir);
+    proxy.apply(&mut analyze_cmd);
+    let analyze_out = analyze_cmd.args(["analyze", "CACH"]).output().unwrap();
+    assert_eq!(analyze_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&analyze_out.stdout).contains("CACH"));
+
+    let list_empty = cvc(&dir)
+        .args(["watch", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(list_empty.status.code(), Some(0));
+    let list_json: serde_json::Value = serde_json::from_slice(&list_empty.stdout).unwrap();
+    assert_eq!(list_json, serde_json::json!([]));
+
+    let scan_empty = cvc(&dir).args(["scan"]).output().unwrap();
+    assert_eq!(scan_empty.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&scan_empty.stdout).contains("watchlist is empty"));
+
+    let rm_unwatched = cvc(&dir)
+        .args(["watch", "remove", "CACH", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(rm_unwatched.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rm_unwatched.stderr).contains("not on your watchlist"));
+
+    // 2. Promoting to watched makes it visible to watch list and scan.
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    conn.execute(
+        "UPDATE tickers SET watched_at = '2026-12-01T12:00:00Z' WHERE symbol = 'CACH'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let list_one = cvc(&dir)
+        .args(["watch", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(list_one.status.code(), Some(0));
+    let list_one_json: serde_json::Value = serde_json::from_slice(&list_one.stdout).unwrap();
+    assert_eq!(list_one_json.as_array().unwrap().len(), 1);
+    assert_eq!(list_one_json[0]["symbol"], "CACH");
+    assert_eq!(list_one_json[0]["watched_at"], "2026-12-01T12:00:00Z");
+
+    let scan_one = cvc(&dir).args(["scan", "--json"]).output().unwrap();
+    assert_eq!(scan_one.status.code(), Some(0));
+    let scan_one_json: serde_json::Value = serde_json::from_slice(&scan_one.stdout).unwrap();
+    assert_eq!(scan_one_json.as_array().unwrap().len(), 1);
+    assert_eq!(scan_one_json[0]["symbol"], "CACH");
+
+    // 3. Removing unwatches cleanly while preserving cached snapshot history.
+    let rm_ok = cvc(&dir)
+        .args(["watch", "remove", "CACH", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(rm_ok.status.code(), Some(0));
+
+    let list_after = cvc(&dir)
+        .args(["watch", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&list_after.stdout).unwrap(),
+        serde_json::json!([])
+    );
+
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    let snaps: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ticker_snapshots WHERE symbol = 'CACH' AND snapshot_date = '2026-12-01'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let watched_at: Option<String> = conn
+        .query_row(
+            "SELECT watched_at FROM tickers WHERE symbol = 'CACH'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(snaps, 1);
+    assert_eq!(watched_at, None);
 }

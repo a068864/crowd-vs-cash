@@ -5,8 +5,8 @@ use crowd_vs_cash::config::AppConfig;
 use crowd_vs_cash::db::repo::{
     AnalystRecommendationRecord, CompanyValuationRecord, EarningsRecord, EpsEstimateSnapshotRecord,
     FilingTextDiffRecord, InsiderSyncMetaRecord, InsiderTxRecord, MacroSeriesObservationRecord,
-    MarketQuoteRecord, RetailChatterRecord, SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord,
-    WikiSpikeAuditRecord,
+    MarketQuoteRecord, RetailChatterRecord, SecXbrlQuarterRecord, TextEvidenceRecord,
+    TickerMetadata, WikiSpikeAuditRecord,
 };
 use crowd_vs_cash::service::{
     DossierCompleteness, FundamentalContext, MacroDataCompleteness, TickerDossier, WatchlistScanRow,
@@ -166,12 +166,12 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_TickerDossier",
             hash_json(&serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap()),
-            "61e213b9fe3fe2ddb51bc5055ec810e9eb3453490f711b3444dfc6fc8ef4ad5a",
+            "a2a0d7aaa519de1d83747c4877c26f3400e267133477baf4b5a4f01efc607cbc",
         ),
         (
             "schema_FundamentalContext",
             hash_json(&serde_json::to_value(schemars::schema_for!(FundamentalContext)).unwrap()),
-            "25782b0f79723d3edd8e70e0d097361363e018361b5cf0e442a201d2c801d191",
+            "3ab9e4e4898f1fd32029debcb7c7188ed20915f7927dac2af1f90ed9a81b5b6b",
         ),
         (
             "schema_WatchlistScanRow",
@@ -225,14 +225,19 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     let fixed_ts = today.and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp();
     let now_ts = now.timestamp();
 
-    let acme = TickerRecord {
-        symbol: "ACME".into(),
-        name: "Acme Corp".into(),
-        cik: Some("0000123456".into()),
-        wiki_slug: Some("Acme_Corp".into()),
-        added_at: fixed_ts,
-    };
-    db.upsert_ticker(&acme).await.unwrap();
+    let acme = db
+        .watch_ticker(
+            &TickerMetadata {
+                symbol: "ACME".into(),
+                name: "Acme Corp".into(),
+                cik: Some("0000123456".into()),
+                wiki_slug: Some("Acme_Corp".into()),
+                added_at: fixed_ts,
+            },
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
     db.set_issuer_class("ACME", Some("general_corporate"))
         .await
         .unwrap();
@@ -538,7 +543,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_build_ticker_dossier",
         &hash_json(&d1_val),
-        "914cf01d4ce40d935125711ebe8c90ff2e27321cc85f8fe8a0b0558a57251be9",
+        "733dd1c86af1783a3c16beecdb4c20e5b06f1385e717b8aef77ae1fcd5f6c3fa",
     );
 
     let forensics_ctx = svc.get_fundamental_forensics("ACME").await.unwrap();
@@ -617,14 +622,19 @@ async fn presentation_parity_cli_publisher_and_mcp_emit_identical_flags() {
         db.cache_put(&cache_key, "__HOLIDAY__", 3600).await.unwrap();
     }
     let now_ts = Utc::now().timestamp();
-    let ticker = TickerRecord {
-        symbol: "PRTY".into(),
-        name: "Parity Corp".into(),
-        cik: Some("0000999999".into()),
-        wiki_slug: Some("Parity_Corp".into()),
-        added_at: now_ts,
-    };
-    db.upsert_ticker(&ticker).await.unwrap();
+    let ticker = db
+        .watch_ticker(
+            &TickerMetadata {
+                symbol: "PRTY".into(),
+                name: "Parity Corp".into(),
+                cik: Some("0000999999".into()),
+                wiki_slug: Some("Parity_Corp".into()),
+                added_at: now_ts,
+            },
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
 
     // Seed XBRL quarters that trigger sloan_accruals_high, buyback_mirage, and refinancing_cliff.
     let mut quarters: Vec<SecXbrlQuarterRecord> = [
@@ -898,39 +908,50 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
     let now_ts = now.timestamp();
 
     // 1. Seed rich ACME (GeneralCorporate) + BANK (BankOrInsurer) + 23 extra watchlist tickers
-    let acme = TickerRecord {
-        symbol: "ACME".into(),
-        name: "Acme Corp".into(),
-        cik: Some("0000123456".into()),
-        wiki_slug: Some("Acme_Corp".into()),
-        added_at: now_ts,
-    };
-    db.upsert_ticker(&acme).await.unwrap();
+    db.watch_ticker(
+        &TickerMetadata {
+            symbol: "ACME".into(),
+            name: "Acme Corp".into(),
+            cik: Some("0000123456".into()),
+            wiki_slug: Some("Acme_Corp".into()),
+            added_at: now_ts,
+        },
+        "2026-12-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
     db.set_issuer_class("ACME", Some("general_corporate"))
         .await
         .unwrap();
 
-    let bank = TickerRecord {
-        symbol: "BANK".into(),
-        name: "First Bank Corp".into(),
-        cik: Some("0000654321".into()),
-        wiki_slug: Some("First_Bank".into()),
-        added_at: now_ts,
-    };
-    db.upsert_ticker(&bank).await.unwrap();
+    db.watch_ticker(
+        &TickerMetadata {
+            symbol: "BANK".into(),
+            name: "First Bank Corp".into(),
+            cik: Some("0000654321".into()),
+            wiki_slug: Some("First_Bank".into()),
+            added_at: now_ts,
+        },
+        "2026-12-01T00:00:00Z",
+    )
+    .await
+    .unwrap();
     db.set_issuer_class("BANK", Some("bank_or_insurer"))
         .await
         .unwrap();
 
     for idx in 1..=23 {
         let sym = format!("T{idx:02}");
-        db.upsert_ticker(&TickerRecord {
-            symbol: sym.clone(),
-            name: format!("Ticker {idx} Corp"),
-            cik: (idx != 1).then(|| format!("0000900{idx:03}")),
-            wiki_slug: None,
-            added_at: now_ts,
-        })
+        db.watch_ticker(
+            &TickerMetadata {
+                symbol: sym.clone(),
+                name: format!("Ticker {idx} Corp"),
+                cik: (idx != 1).then(|| format!("0000900{idx:03}")),
+                wiki_slug: None,
+                added_at: now_ts,
+            },
+            "2026-12-01T00:00:00Z",
+        )
         .await
         .unwrap();
         db.upsert_market_quote(&MarketQuoteRecord {
@@ -1427,13 +1448,16 @@ async fn mcp_staleness_gate_returns_is_error_and_allows_stale_override() {
     assert!(miss_msg.contains("allow_stale=true"), "{miss_msg}");
 
     // 2. Stale market cache (36h > 24h) -> isError: true when allow_stale=false, ok + is_stale=true when true
-    db.upsert_ticker(&TickerRecord {
-        symbol: "OLD".into(),
-        name: "Old Corp".into(),
-        cik: Some("0000111111".into()),
-        wiki_slug: None,
-        added_at: stale_mkt_ts,
-    })
+    db.watch_ticker(
+        &TickerMetadata {
+            symbol: "OLD".into(),
+            name: "Old Corp".into(),
+            cik: Some("0000111111".into()),
+            wiki_slug: None,
+            added_at: stale_mkt_ts,
+        },
+        "2026-12-01T00:00:00Z",
+    )
     .await
     .unwrap();
     db.upsert_market_quote(&MarketQuoteRecord {
@@ -1464,13 +1488,16 @@ async fn mcp_staleness_gate_returns_is_error_and_allows_stale_override() {
     assert!(old_val["cache_age_hours"].as_f64().unwrap() >= 35.0);
 
     // 3. Stale SEC cache (>7d) even with fresh quote -> isError: true
-    db.upsert_ticker(&TickerRecord {
-        symbol: "SECO".into(),
-        name: "Sec Old Corp".into(),
-        cik: Some("0000222222".into()),
-        wiki_slug: None,
-        added_at: stale_sec_ts,
-    })
+    db.watch_ticker(
+        &TickerMetadata {
+            symbol: "SECO".into(),
+            name: "Sec Old Corp".into(),
+            cik: Some("0000222222".into()),
+            wiki_slug: None,
+            added_at: stale_sec_ts,
+        },
+        "2026-12-01T00:00:00Z",
+    )
     .await
     .unwrap();
     db.upsert_market_quote(&MarketQuoteRecord {
@@ -1562,13 +1589,16 @@ async fn mcp_staleness_gate_returns_is_error_and_allows_stale_override() {
     assert_eq!(macro_val["is_stale"], true);
 
     // 5. Mixed-freshness watchlist (1 fresh ticker + OLD/SECO stale tickers) must fail with allow_stale=false
-    db.upsert_ticker(&TickerRecord {
-        symbol: "FRESH".into(),
-        name: "Fresh Corp".into(),
-        cik: Some("0000333333".into()),
-        wiki_slug: None,
-        added_at: now_ts,
-    })
+    db.watch_ticker(
+        &TickerMetadata {
+            symbol: "FRESH".into(),
+            name: "Fresh Corp".into(),
+            cik: Some("0000333333".into()),
+            wiki_slug: None,
+            added_at: now_ts,
+        },
+        "2026-12-01T00:00:00Z",
+    )
     .await
     .unwrap();
     db.upsert_market_quote(&MarketQuoteRecord {
@@ -1623,7 +1653,7 @@ async fn mcp_retailer_leases_emits_lease_adjusted_net_cash() {
         manifest_dir.join("tests/fixtures/xbrl/retailer_leases/companyfacts.json"),
     )
     .unwrap();
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "RETL".into(),
         name: "Retailer Leases Corp".into(),
         cik: Some("0000444444".into()),
@@ -1728,7 +1758,7 @@ async fn mcp_retailer_leases_emits_lease_adjusted_net_cash() {
         manifest_dir.join("tests/fixtures/xbrl/industrial/companyfacts.json"),
     )
     .unwrap();
-    db.upsert_ticker(&TickerRecord {
+    db.upsert_cached_ticker(&TickerMetadata {
         symbol: "INDU".into(),
         name: "Industrial Corp".into(),
         cik: Some("0000555555".into()),

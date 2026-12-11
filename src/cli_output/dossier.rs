@@ -937,7 +937,8 @@ pub(super) fn render_filing_text_diffs_section(
                 && (d.added_paragraphs > 0
                     || d.removed_paragraphs > 0
                     || d.has_risk_keywords
-                    || d.modal_hardening_count > 0)
+                    || d.modal_hardening_count > 0
+                    || d.extraction_confidence == "truncated_head")
         })
         .collect();
     let suppressed_count = group.len().saturating_sub(material.len());
@@ -993,7 +994,14 @@ pub(super) fn render_filing_text_diffs_section(
         if let Some(kw) = diff.risk_keywords.as_deref() {
             summary.push_str(&format!(" [{}]", capitalize_first(kw)));
         }
-        let tone = if diff.modal_hardening_count > 0 || diff.has_risk_keywords || diff.is_high_churn
+        let is_truncated_head = diff.extraction_confidence == "truncated_head";
+        if is_truncated_head {
+            summary.push_str(" · truncated head (tail unexamined)");
+        }
+        let tone = if diff.modal_hardening_count > 0
+            || diff.has_risk_keywords
+            || diff.is_high_churn
+            || is_truncated_head
         {
             Tone::Warning
         } else {
@@ -2018,6 +2026,24 @@ mod tests {
         assert!(out.contains("As of September 26, 2026, senior notes totaled $4.75 billion."));
         assert!(!out.contains("Legal"));
         for line in out.lines() {
+            assert!(visible_width(line) <= theme.max_width(), "overflow: {line}");
+        }
+
+        // Quiet truncated_head diff must surface as material with an explicit warning, never suppressed.
+        let mut quiet_truncated = diffs[1].clone();
+        quiet_truncated.item_code = "risk_factors".into();
+        quiet_truncated.extraction_confidence = "truncated_head".into();
+        quiet_truncated.is_material = true;
+        quiet_truncated.suppressed_reason = None;
+        let mut out_trunc = String::new();
+        render_filing_text_diffs_section(&mut out_trunc, &[quiet_truncated], &theme);
+        assert!(
+            out_trunc.contains("10-Q TEXT DIFFS [OK] · Q3'26 vs Q2'26 · 1 material"),
+            "{out_trunc}"
+        );
+        assert!(!out_trunc.contains("suppressed"), "{out_trunc}");
+        assert!(out_trunc.contains("truncated head"), "{out_trunc}");
+        for line in out_trunc.lines() {
             assert!(visible_width(line) <= theme.max_width(), "overflow: {line}");
         }
     }
