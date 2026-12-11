@@ -1016,10 +1016,14 @@ fn snapshot_diff_handles_availability_zero_baselines_and_minor_changes() {
     );
     let diff = diff_snapshots(&previous, &current);
     assert!(
+        diff.material_metric_moves.iter().any(|change| {
+            change.metric == "pe_ttm"
+                && change.kind == MetricMoveKind::Absolute
+                && change.delta == Some(100.0)
+                && change.relative_change_pct.is_none()
+        }),
+        "a zero valuation baseline must fall back to an absolute move, never an infinite relative move: {:?}",
         diff.material_metric_moves
-            .iter()
-            .all(|change| change.metric != "pe_ttm"),
-        "a zero valuation baseline must not produce an infinite relative move"
     );
     assert!(diff.material_metric_moves.iter().any(|change| {
         change.metric == "ev_ebitda" && change.kind == MetricMoveKind::Unavailable
@@ -1112,6 +1116,65 @@ fn snapshot_diff_handles_availability_zero_baselines_and_minor_changes() {
     assert_eq!(
         small_diff.material_metric_moves,
         [] as [crowd_vs_cash::stats::MetricMove; 0]
+    );
+}
+
+#[test]
+fn snapshot_diff_guards_negative_sign_flip_and_near_zero_relative_bases() {
+    let mk_snap = |date: &str, pe: Option<f64>, ev: Option<f64>| {
+        TickerSnapshot::new(
+            "ACME".into(),
+            date.into(),
+            format!("{date}T08:00:00Z"),
+            Default::default(),
+            SnapshotMetrics {
+                pe_ttm: pe,
+                ev_ebitda: ev,
+                ..SnapshotMetrics::default()
+            },
+        )
+    };
+
+    // Near-zero negative -> small positive (-0.001 -> 0.5) & near-zero positive (0.1 -> 0.3)
+    // must be suppressed rather than exploding into +50,000% / +200% relative moves.
+    let near_zero_diff = diff_snapshots(
+        &mk_snap("2026-12-03", Some(-0.001), Some(0.1)),
+        &mk_snap("2026-12-04", Some(0.5), Some(0.3)),
+    );
+    assert!(
+        near_zero_diff.material_metric_moves.is_empty(),
+        "near-zero valuation moves below 1.0x floor must not emit relative explosions: {:?}",
+        near_zero_diff.material_metric_moves
+    );
+
+    // Negative base (-50 -> -20) and sign-flip (-10 -> +15) must fall back to Absolute
+    // with relative_change_pct = None instead of misleading +60% or -250%.
+    let neg_and_flip = diff_snapshots(
+        &mk_snap("2026-12-03", Some(-50.0), Some(-10.0)),
+        &mk_snap("2026-12-04", Some(-20.0), Some(15.0)),
+    );
+    assert_eq!(
+        neg_and_flip.material_metric_moves,
+        vec![
+            crowd_vs_cash::stats::MetricMove {
+                metric: "pe_ttm".into(),
+                kind: MetricMoveKind::Absolute,
+                previous_value: Some(-50.0),
+                current_value: Some(-20.0),
+                delta: Some(30.0),
+                relative_change_pct: None,
+                unit: crowd_vs_cash::stats::MetricUnit::Ratio,
+            },
+            crowd_vs_cash::stats::MetricMove {
+                metric: "ev_ebitda".into(),
+                kind: MetricMoveKind::Absolute,
+                previous_value: Some(-10.0),
+                current_value: Some(15.0),
+                delta: Some(25.0),
+                relative_change_pct: None,
+                unit: crowd_vs_cash::stats::MetricUnit::Ratio,
+            },
+        ]
     );
 }
 
@@ -3727,7 +3790,7 @@ fn empirical_flags_doc_parity_is_exact() {
     }
     assert_eq!(
         emitted.len(),
-        39,
+        40,
         "EmpiricalFlag count changed ({}); update describe_flag and this expectation",
         emitted.len()
     );
@@ -4177,7 +4240,10 @@ fn implied_fed_path_normalizes_cut_hold_hike_and_merges_cross_venue_spreads() {
     let merged = merge_cross_venue_macro_markets(&poly, &kalshi);
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].spread_pp, Some(6.0));
-    assert!((merged[0].consensus_prob_pct - 32.0).abs() < 1e-6);
+    assert!((merged[0].consensus_prob_pct - 31.0).abs() < 1e-6);
+    assert_eq!(merged[0].polymarket_volume_usd, Some(1_000_000.0));
+    assert_eq!(merged[0].kalshi_notional_volume_usd, Some(500_000.0));
+    assert_eq!(merged[0].total_volume_usd, None);
     assert_eq!(merged[0].venues, vec!["polymarket", "kalshi"]);
 }
 
@@ -4438,7 +4504,9 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
         spread_pp: Some(4.0),
         polymarket_prob_pct: Some(38.0),
         kalshi_prob_pct: Some(34.0),
-        total_volume_usd: Some(500_000.0),
+        polymarket_volume_usd: Some(300_000.0),
+        kalshi_notional_volume_usd: Some(200_000.0),
+        total_volume_usd: None,
         end_date: None,
         venues: vec!["polymarket".into(), "kalshi".into()],
         urls: vec![],
@@ -5366,9 +5434,9 @@ fn review_regressions_fed_path_venues_utc_expiry_2s10s_sofr_stale_shares_and_cft
     let path = compute_implied_fed_path_as_of(&multi_venue, Some(as_of));
     assert_eq!(path.len(), 1);
     assert_eq!(path[0].meeting, "Mar 2027");
-    // Volume-weighted: (0.60 * 300k + 0.20 * 100k) / 400k = 50.0% cut, 50.0% hold.
-    assert_eq!(path[0].cut_prob_pct, 50.0);
-    assert_eq!(path[0].hold_prob_pct, 50.0);
+    // Equal-weighted across venues: (0.60 + 0.20) / 2 = 40.0% cut, (0.40 + 0.80) / 2 = 60.0% hold.
+    assert_eq!(path[0].cut_prob_pct, 40.0);
+    assert_eq!(path[0].hold_prob_pct, 60.0);
     assert_eq!(path[0].hike_prob_pct, 0.0);
 
     // 3. Stale cached `days_to_close` must NOT bypass an expired `end_date`.
@@ -7867,4 +7935,89 @@ fn valuation_normalizes_negative_outflow_buybacks_usd() {
         crowd_vs_cash::stats::IssuerClass::GeneralCorporate,
     );
     assert_eq!(stats.gross_buyback_yield_pct, Some(10.0));
+}
+
+#[test]
+fn legacy_cached_json_round_trips_backward_compat_and_corrupt_series_note() {
+    use crowd_vs_cash::db::repo::FilingTextDiffRecord;
+    use crowd_vs_cash::service::FilingTextDiffSummary;
+    use crowd_vs_cash::sources::finnhub::FinnhubMetricSeries;
+    use crowd_vs_cash::sources::kalshi::KalshiSeriesEntry;
+
+    // 1. Legacy SnapshotMetrics missing `prediction_probabilities` (pre-v2 rows).
+    let legacy_snap_metrics: SnapshotMetrics =
+        serde_json::from_str("{}").expect("SnapshotMetrics {{}}");
+    assert!(legacy_snap_metrics.prediction_probabilities.is_empty());
+
+    // 2. FinnhubMetricSeries partial / empty JSON + corrupt series_json surfaces note in reason.
+    let empty_series: FinnhubMetricSeries =
+        serde_json::from_str("{}").expect("empty FinnhubMetricSeries");
+    assert!(empty_series.pe.is_empty());
+    let partial_series: FinnhubMetricSeries =
+        serde_json::from_str(r#"{"pe":[["2025-01-01",15.0]]}"#)
+            .expect("partial FinnhubMetricSeries");
+    assert_eq!(partial_series.pe.len(), 1);
+
+    let corrupt_val = CompanyValuationRecord {
+        symbol: "CORR".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: None,
+        market_cap_usd: Some(1_000.0),
+        shares_outstanding: Some(100.0),
+        pe_ttm: Some(15.0),
+        forward_pe: None,
+        pb_annual: None,
+        equity_p_fcf_ttm: None,
+        ev_to_ebitda_ttm: None,
+        operating_margin_ttm_pct: None,
+        week_52_high: None,
+        week_52_low: None,
+        series_json: Some("{corrupt-json".into()),
+        updated_at: 1_796_300_000,
+    };
+    let val_stats = crowd_vs_cash::stats::compute_valuation_stats_for_issuer(
+        None,
+        Some(&corrupt_val),
+        &[],
+        crowd_vs_cash::stats::IssuerClass::GeneralCorporate,
+    );
+    assert!(
+        val_stats
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("series_json malformed")),
+        "corrupt series_json must surface in ValuationStats.reason: {:?}",
+        val_stats.reason
+    );
+
+    // 3. Legacy FilingTextDiffRecord provenance_json without extractor_version or redline_truncated.
+    let legacy_diff = FilingTextDiffRecord {
+        symbol: "TEST".into(),
+        form: "10-K".into(),
+        period_key: "FY2025".into(),
+        item_code: "risk_factors".into(),
+        accession_no: "0001-25-000001".into(),
+        prev_accession: None,
+        filing_date: "2025-02-01".into(),
+        added_paragraphs: 1,
+        removed_paragraphs: 0,
+        jaccard_churn: Some(0.1),
+        risk_keywords: None,
+        excerpt: Some("Legacy risk excerpt.".into()),
+        extraction_confidence: "full".into(),
+        provenance_json: r#"{"redline_tokens":[{"kind":"added","text":"Legacy token"}]}"#.into(),
+        modal_hardening_count: 0,
+        priority_score: 1.0,
+        thesis_drift_excerpt: None,
+        updated_at: 0,
+    };
+    let summary = FilingTextDiffSummary::from(legacy_diff);
+    assert_eq!(summary.redline_tokens.len(), 1);
+    assert!(!summary.redline_truncated);
+
+    // 4. Minimal KalshiSeriesEntry JSON.
+    let kalshi_entry: KalshiSeriesEntry =
+        serde_json::from_str(r#"{"ticker":"KXFED","title":"Fed"}"#).expect("KalshiSeriesEntry");
+    assert_eq!(kalshi_entry.ticker, "KXFED");
 }

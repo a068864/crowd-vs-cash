@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::db::repo::{DailyMetricRow, MarketQuoteRecord, WikiSpikeAuditRecord};
 
 use super::{
-    MetricStatus, NewsVelocityStats, PercentileBand, WIKI_MIN_SAMPLE_DAYS,
-    classify_percentile_band, empirical_percentile, log_mad_z, mean, median, rolling_dated_means,
-    round2,
+    MetricStatus, NEWS_CORROBORATION_PCTL, NEWS_HARD_CATALYST_MIN_SHARE_PCT, NewsVelocityStats,
+    PercentileBand, WIKI_MIN_SAMPLE_DAYS, classify_percentile_band, empirical_percentile,
+    log_mad_z, mean, median, rolling_dated_means, round2,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -330,9 +330,11 @@ pub fn compute_wiki_stats(
     }
 }
 
-/// Checks whether a Wikipedia pageview spike is corroborated by financial co-movement
+/// Checks whether a Wikipedia pageview spike coincides with financial co-movement
 /// (FINRA volume surge, price volatility, catalyst-driven news spike, material 8-K, or imminent earnings)
 /// within the spike's anchor date window.
+///
+/// This is a same-ticker co-movement filter over shared ticker feeds (not independent confirmation).
 #[must_use]
 pub fn detect_financial_co_movement(
     daily: &[DailyMetricRow],
@@ -376,9 +378,13 @@ pub fn detect_financial_co_movement(
     }
 
     // 3. Elevated catalyst-driven financial news velocity (ignore pure obituary/cultural or non-catalyst chatter)
-    if news_vel.percentile_90d.is_some_and(|p| p >= 85.0)
+    if news_vel
+        .percentile_90d
+        .is_some_and(|p| p >= NEWS_CORROBORATION_PCTL)
         && news_vel.dominant_event_type.as_deref() != Some("executive_obituary_cultural")
-        && news_vel.catalyst_share_pct.unwrap_or(0.0) >= 40.0 // zero-fill: missing share -> no catalyst
+        && news_vel
+            .catalyst_share_pct
+            .is_some_and(|s| s.is_finite() && s >= NEWS_HARD_CATALYST_MIN_SHARE_PCT)
         && news_vel
             .as_of
             .as_deref()
@@ -477,4 +483,285 @@ pub fn apply_wiki_spike_filter(
     }
 
     wiki.spike_context = Some(WikiSpikeContext::ConfirmedFinancial);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stats::is_wiki_spiking;
+
+    fn daily_row(date: &str, finra_total_vol: Option<f64>) -> DailyMetricRow {
+        DailyMetricRow {
+            symbol: "ACME".to_string(),
+            trade_date: date.to_string(),
+            wiki_views: None,
+            finra_short_vol: None,
+            finra_total_vol,
+            finra_short_ratio: None,
+            updated_at: 0,
+        }
+    }
+
+    fn base_news_velocity(as_of: Option<&str>) -> NewsVelocityStats {
+        NewsVelocityStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: as_of.map(str::to_string),
+            baseline_source: Some("finnhub".to_string()),
+            sample_days: 45,
+            confidence_flag: Some("high".to_string()),
+            unique_clusters_3d: Some(5),
+            raw_articles_3d: Some(8),
+            syndication_ratio_3d: Some(1.6),
+            distinct_publishers_3d: Some(3),
+            median_90d_3d_clusters: Some(1.0),
+            ratio_3d_to_90d_median: Some(5.0),
+            percentile_90d: None,
+            log_mad_z: None,
+            poisson_tail_p: None,
+            dominant_event_type: None,
+            catalyst_share_pct: None,
+            event_breakdown_3d: None,
+            percentile_band: None,
+        }
+    }
+
+    fn base_wiki(pctl: Option<f64>, ratio: Option<f64>) -> WikiStats {
+        WikiStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-10".to_string()),
+            slug: Some("Acme_Corp".to_string()),
+            slug_verified: true,
+            spike_context: None,
+            avg_7d_views_per_day: Some(1000.0),
+            median_90d_views_per_day: Some(500.0),
+            ratio_7d_to_90d_median: ratio,
+            percentile_90d: pctl,
+            log_mad_z: None,
+            sample_days: 60,
+            percentile_band: None,
+            is_possible_redirect: false,
+        }
+    }
+
+    fn ts_for(date: &str) -> i64 {
+        NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .expect("valid date")
+            .and_hms_opt(12, 0, 0)
+            .expect("valid time")
+            .and_utc()
+            .timestamp()
+    }
+
+    #[test]
+    fn is_wiki_spiking_respects_exact_pctl_and_ratio_boundaries() {
+        assert!(!is_wiki_spiking(&base_wiki(None, None)));
+        assert!(!is_wiki_spiking(&base_wiki(Some(89.9), Some(1.74))));
+        assert!(is_wiki_spiking(&base_wiki(Some(90.0), None)));
+        assert!(is_wiki_spiking(&base_wiki(None, Some(1.75))));
+        assert!(is_wiki_spiking(&base_wiki(Some(89.9), Some(1.75))));
+        assert!(is_wiki_spiking(&base_wiki(Some(90.0), Some(1.74))));
+    }
+
+    #[test]
+    fn detect_financial_co_movement_covers_each_slot_and_boundary() {
+        let anchor = "2026-12-10";
+        let empty_news = base_news_velocity(Some(anchor));
+
+        // Missing or invalid wiki_as_of -> false.
+        assert!(!detect_financial_co_movement(
+            &[daily_row(anchor, Some(1_000.0))],
+            None,
+            &empty_news,
+            &[],
+            None,
+            None,
+        ));
+        assert!(!detect_financial_co_movement(
+            &[],
+            None,
+            &empty_news,
+            &[],
+            None,
+            Some("not-a-date"),
+        ));
+
+        // Slot 1: FINRA volume surge >= 1.5x median within ±3d.
+        let mut finra_below = vec![
+            daily_row("2026-12-01", Some(100.0)),
+            daily_row("2026-12-02", Some(100.0)),
+            daily_row(anchor, Some(149.0)),
+        ];
+        assert!(!detect_financial_co_movement(
+            &finra_below,
+            None,
+            &empty_news,
+            &[],
+            None,
+            Some(anchor),
+        ));
+        finra_below[2].finra_total_vol = Some(150.0);
+        assert!(detect_financial_co_movement(
+            &finra_below,
+            None,
+            &empty_news,
+            &[],
+            None,
+            Some(anchor),
+        ));
+        // Stale FINRA row (>3d from anchor) does not corroborate.
+        finra_below[2].trade_date = "2026-12-06".to_string();
+        assert!(!detect_financial_co_movement(
+            &finra_below,
+            None,
+            &empty_news,
+            &[],
+            None,
+            Some(anchor),
+        ));
+
+        // Slot 2: Price move |change_pct| >= 3.0% within ±3d.
+        let mut quote = MarketQuoteRecord {
+            symbol: "ACME".to_string(),
+            source: "finnhub".to_string(),
+            price: 100.0,
+            change: Some(-2.99),
+            change_pct: Some(-2.99),
+            high: None,
+            low: None,
+            open: None,
+            prev_close: None,
+            quote_ts: Some(ts_for("2026-12-07")),
+            updated_at: 0,
+        };
+        assert!(!detect_financial_co_movement(
+            &[],
+            Some(&quote),
+            &empty_news,
+            &[],
+            None,
+            Some(anchor),
+        ));
+        quote.change_pct = Some(-3.0);
+        assert!(detect_financial_co_movement(
+            &[],
+            Some(&quote),
+            &empty_news,
+            &[],
+            None,
+            Some(anchor),
+        ));
+        quote.quote_ts = Some(ts_for("2026-12-06")); // 4d away -> stale
+        assert!(!detect_financial_co_movement(
+            &[],
+            Some(&quote),
+            &empty_news,
+            &[],
+            None,
+            Some(anchor),
+        ));
+
+        // Slot 3: News velocity >= 85.0 pctl, catalyst >= 40.0%, non-obituary, within ±3d.
+        let mut news = base_news_velocity(Some("2026-12-08"));
+        news.percentile_90d = Some(84.9);
+        news.catalyst_share_pct = Some(40.0);
+        assert!(!detect_financial_co_movement(
+            &[],
+            None,
+            &news,
+            &[],
+            None,
+            Some(anchor),
+        ));
+        news.percentile_90d = Some(85.0);
+        news.catalyst_share_pct = Some(39.9);
+        assert!(!detect_financial_co_movement(
+            &[],
+            None,
+            &news,
+            &[],
+            None,
+            Some(anchor),
+        ));
+        news.catalyst_share_pct = Some(40.0);
+        news.dominant_event_type = Some("executive_obituary_cultural".to_string());
+        assert!(!detect_financial_co_movement(
+            &[],
+            None,
+            &news,
+            &[],
+            None,
+            Some(anchor),
+        ));
+        news.dominant_event_type = Some("earnings_guidance".to_string());
+        assert!(detect_financial_co_movement(
+            &[],
+            None,
+            &news,
+            &[],
+            None,
+            Some(anchor),
+        ));
+
+        // Slot 4: Material 8-K within ±3d (10-Q ignored, 4d away ignored).
+        assert!(!detect_financial_co_movement(
+            &[],
+            None,
+            &empty_news,
+            &[
+                ("2026-12-10".to_string(), "10-Q quarterly".to_string()),
+                ("2026-12-06".to_string(), "8-K Item 2.02".to_string()),
+            ],
+            None,
+            Some(anchor),
+        ));
+        assert!(detect_financial_co_movement(
+            &[],
+            None,
+            &empty_news,
+            &[("2026-12-13".to_string(), "8-K Item 2.02".to_string())],
+            None,
+            Some(anchor),
+        ));
+
+        // Slot 5: Upcoming earnings within 0..=7d.
+        assert!(!detect_financial_co_movement(
+            &[],
+            None,
+            &empty_news,
+            &[],
+            Some("2026-12-09"),
+            Some(anchor),
+        ));
+        assert!(!detect_financial_co_movement(
+            &[],
+            None,
+            &empty_news,
+            &[],
+            Some("2026-12-18"),
+            Some(anchor),
+        ));
+        assert!(detect_financial_co_movement(
+            &[],
+            None,
+            &empty_news,
+            &[],
+            Some("2026-12-17"),
+            Some(anchor),
+        ));
+
+        // Multi-slot combination still returns true.
+        assert!(detect_financial_co_movement(
+            &[
+                daily_row("2026-12-01", Some(100.0)),
+                daily_row(anchor, Some(200.0)),
+            ],
+            None,
+            &news,
+            &[("2026-12-10".to_string(), "8-K".to_string())],
+            Some("2026-12-12"),
+            Some(anchor),
+        ));
+    }
 }

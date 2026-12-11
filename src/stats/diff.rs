@@ -314,6 +314,14 @@ fn push_primary_event(
     }
 }
 
+/// Minimum strictly positive baseline required before emitting a percentage relative move.
+/// Smaller or negative bases fall back to an absolute delta check so multiples near zero
+/// never explode into spurious five-figure percentage swings.
+const MIN_RELATIVE_BASE: f64 = 0.5;
+/// Minimum absolute delta (in multiple units) required when falling back from relative to
+/// absolute moves for non-positive, sign-flipped, or near-zero valuation baselines.
+const VALUATION_ABSOLUTE_FALLBACK_FLOOR: f64 = 1.0;
+
 fn push_relative_move(
     diff: &mut SnapshotDiff,
     metric: &str,
@@ -325,19 +333,31 @@ fn push_relative_move(
         Some(values) => values,
         None => return,
     };
-    if (current - previous) == 0.0 || previous.abs() <= 1e-9 {
+    let delta = current - previous;
+    if delta == 0.0 {
         return;
     }
-    let delta = current - previous;
-    let relative_change_pct = delta / previous.abs() * 100.0;
-    if relative_change_pct.abs() >= threshold_pct {
+    if previous >= MIN_RELATIVE_BASE && current > 0.0 {
+        let relative_change_pct = delta / previous * 100.0;
+        if relative_change_pct.abs() >= threshold_pct {
+            diff.material_metric_moves.push(MetricMove {
+                metric: metric.to_string(),
+                kind: MetricMoveKind::Relative,
+                previous_value: Some(previous),
+                current_value: Some(current),
+                delta: Some(delta),
+                relative_change_pct: Some(relative_change_pct),
+                unit: metric_unit_for(metric),
+            });
+        }
+    } else if delta.abs() >= VALUATION_ABSOLUTE_FALLBACK_FLOOR {
         diff.material_metric_moves.push(MetricMove {
             metric: metric.to_string(),
-            kind: MetricMoveKind::Relative,
+            kind: MetricMoveKind::Absolute,
             previous_value: Some(previous),
             current_value: Some(current),
             delta: Some(delta),
-            relative_change_pct: Some(relative_change_pct),
+            relative_change_pct: None,
             unit: metric_unit_for(metric),
         });
     }

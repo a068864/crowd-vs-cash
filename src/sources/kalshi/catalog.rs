@@ -50,10 +50,15 @@ pub(super) async fn load_series_catalog(
     clients: &SourceClients,
     db: &Db,
 ) -> Result<Vec<KalshiSeriesEntry>> {
-    if let Some(hit) = db.cache_get(SERIES_CATALOG_CACHE_KEY, false).await?
-        && let Ok(entries) = serde_json::from_str::<Vec<KalshiSeriesEntry>>(&hit.body_text)
-    {
-        return Ok(entries);
+    if let Some(hit) = db.cache_get(SERIES_CATALOG_CACHE_KEY, false).await? {
+        match serde_json::from_str::<Vec<KalshiSeriesEntry>>(&hit.body_text) {
+            Ok(entries) => return Ok(entries),
+            Err(err) => tracing::warn!(
+                error = %err,
+                cache_key = SERIES_CATALOG_CACHE_KEY,
+                "failed to deserialize cached Kalshi series catalog"
+            ),
+        }
     }
 
     let _guard = SERIES_CATALOG_LOCK
@@ -62,10 +67,15 @@ pub(super) async fn load_series_catalog(
         .await;
 
     // Double-check cache after acquiring lock so concurrent queries share one refresh.
-    if let Some(hit) = db.cache_get(SERIES_CATALOG_CACHE_KEY, false).await?
-        && let Ok(entries) = serde_json::from_str::<Vec<KalshiSeriesEntry>>(&hit.body_text)
-    {
-        return Ok(entries);
+    if let Some(hit) = db.cache_get(SERIES_CATALOG_CACHE_KEY, false).await? {
+        match serde_json::from_str::<Vec<KalshiSeriesEntry>>(&hit.body_text) {
+            Ok(entries) => return Ok(entries),
+            Err(err) => tracing::warn!(
+                error = %err,
+                cache_key = SERIES_CATALOG_CACHE_KEY,
+                "failed to deserialize cached Kalshi series catalog"
+            ),
+        }
     }
 
     let fetched = join_all(SERIES_CATALOG_CATEGORIES.iter().map(|cat| async move {
@@ -116,10 +126,15 @@ pub(super) async fn load_series_catalog(
     }
 
     if !any_ok {
-        if let Some(stale) = db.cache_get(SERIES_CATALOG_CACHE_KEY, true).await?
-            && let Ok(entries) = serde_json::from_str::<Vec<KalshiSeriesEntry>>(&stale.body_text)
-        {
-            return Ok(entries);
+        if let Some(stale) = db.cache_get(SERIES_CATALOG_CACHE_KEY, true).await? {
+            match serde_json::from_str::<Vec<KalshiSeriesEntry>>(&stale.body_text) {
+                Ok(entries) => return Ok(entries),
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    cache_key = SERIES_CATALOG_CACHE_KEY,
+                    "failed to deserialize stale cached Kalshi series catalog"
+                ),
+            }
         }
         return Err(last_err.unwrap_or_else(|| {
             CvcError::source("kalshi", "failed loading Kalshi series catalog")

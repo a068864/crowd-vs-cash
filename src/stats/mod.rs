@@ -44,9 +44,10 @@ pub use expectations::{
     ExpectationsStats, ImpliedGrowthCell, compute_expectations, implied_fcf_cagr,
 };
 pub use filing_diff::{
-    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, QUARTERLY_REPORT_SECTIONS, RedlineKind,
-    RedlineToken, SectionSpec, classify_diff_excerpt_noise, compute_filing_text_diffs,
-    detect_modal_hardening, format_diff_baseline, new_priority_8k_items,
+    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, QUARTERLY_REPORT_SECTIONS,
+    RedlineComputation, RedlineKind, RedlineToken, SectionSpec, classify_diff_excerpt_noise,
+    compute_filing_text_diffs, detect_modal_hardening, format_diff_baseline, new_priority_8k_items,
+    parse_redline_from_provenance, parse_redline_from_provenance_value,
     parse_redline_tokens_from_provenance, strip_date_rollforwards,
 };
 pub(crate) use flags::evaluate_empirical_flags_with_regime;
@@ -124,6 +125,15 @@ pub(crate) const ANALYST_MIN_COUNT: i64 = 5;
 pub(crate) const PREDICTION_MIN_LIQUIDITY_USD: f64 = 10_000.0;
 pub(crate) const PREDICTION_MAX_SPREAD_PP: f64 = 10.0;
 pub(crate) const NEWS_VELOCITY_MIN_SAMPLE_DAYS: usize = 30;
+/// Standalone `news_volume_spike` 90-day empirical percentile gate; requires stronger
+/// anomaly evidence than `NEWS_CORROBORATION_PCTL` because it fires unassisted.
+pub(crate) const NEWS_SPIKE_STANDALONE_PCTL: f64 = 95.0;
+/// Softer 90-day empirical percentile gate used only by `detect_financial_co_movement`
+/// when already paired with a concurrent Wikipedia pageview spike (`NEWS_SPIKE_STANDALONE_PCTL` = 95.0).
+pub(crate) const NEWS_CORROBORATION_PCTL: f64 = 85.0;
+/// Minimum share (%) of 3-day news clusters referencing hard corporate/regulatory/analyst
+/// catalysts to classify a spike as catalyst-backed rather than narrative-only.
+pub(crate) const NEWS_HARD_CATALYST_MIN_SHARE_PCT: f64 = 40.0;
 pub(crate) const RETAIL_CHATTER_MIN_SAMPLE_DAYS: usize = 30;
 pub(crate) const EPS_REVISION_MIN_SPAN_DAYS: usize = 23;
 pub(crate) const VALUATION_MIN_HISTORY_POINTS: usize = 4;

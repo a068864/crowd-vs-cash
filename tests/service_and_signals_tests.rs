@@ -3022,3 +3022,89 @@ async fn polymarket_fetch_market_quote_uses_data_api_v2_prices_history() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn future_daily_metric_date_does_not_shift_insider_flag_reference() {
+    let db = common::db().await;
+    let svc = common::svc_with_db(db.clone());
+    let now = Utc::now();
+    let today = now.date_naive();
+    let now_ts = now.timestamp();
+
+    let rec = TickerRecord {
+        symbol: "FUTD".into(),
+        name: "Future Date Corp".into(),
+        cik: Some("0000777777".into()),
+        wiki_slug: None,
+        added_at: now_ts,
+    };
+    db.upsert_ticker(&rec).await.unwrap();
+
+    // 20 historical FINRA rows (satisfies post-IPO guard) plus 1 corrupted/future
+    // daily_metrics row 30 days ahead of wall-clock today.
+    let mut finra_rows: Vec<(String, String, f64, f64, f64)> = (1..=20)
+        .map(|d| {
+            (
+                "FUTD".to_string(),
+                (today - Duration::days(d)).format("%Y-%m-%d").to_string(),
+                10_000.0,
+                50_000.0,
+                0.20,
+            )
+        })
+        .collect();
+    finra_rows.push((
+        "FUTD".to_string(),
+        (today + Duration::days(30)).format("%Y-%m-%d").to_string(),
+        10_000.0,
+        50_000.0,
+        0.20,
+    ));
+    db.upsert_finra_short_rows(&finra_rows).await.unwrap();
+
+    // Recent discretionary sells 2 days ago should NOT be suppressed as stale (>14d)
+    // by the bogus future daily_metrics date.
+    let trade_date = (today - Duration::days(2)).format("%Y-%m-%d").to_string();
+    let txs: Vec<InsiderTxRecord> = (0..3)
+        .map(|i| InsiderTxRecord {
+            accession_no: format!("0000777777-26-00000{i}"),
+            line_idx: 0,
+            symbol: "FUTD".into(),
+            filing_date: trade_date.clone(),
+            trade_date: trade_date.clone(),
+            insider_name: format!("Exec {i}"),
+            insider_title: "SVP".into(),
+            tx_code: "S".into(),
+            shares: 1_000.0,
+            price: 50.0,
+            usd_value: 50_000.0,
+            is_10b5_1: false,
+            aff_10b5_1: Some(false),
+            is_corporate_insider: true,
+            is_officer: true,
+            is_ten_pct_owner: false,
+            ownership_type: "D".into(),
+            nature_of_ownership: None,
+            post_tx_shares: Some(9_000.0),
+            pre_tx_shares: Some(10_000.0),
+            rpt_owner_cik: None,
+            is_amendment: false,
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
+            tx_class: crowd_vs_cash::db::repo::Form4TxClass::DiscretionaryOpenMarketSell,
+        })
+        .collect();
+    db.replace_insider_transactions_for_symbol("FUTD", "2020-01-01", &txs)
+        .await
+        .unwrap();
+
+    let dossier = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+    assert!(
+        dossier
+            .empirical_flags
+            .contains(&"insider_heavy_selling".to_string()),
+        "future daily_metrics row must not age out recent insider sales: {:?}",
+        dossier.empirical_flags
+    );
+}

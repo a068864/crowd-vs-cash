@@ -21,7 +21,7 @@ use crate::stats::{
     SuppressedMetric, TriageBucket, ValuationStats, ValueTrapFlag, WikiStats, YieldCurveState,
     classify_diff_excerpt_noise, classify_fred_level_band, classify_percentile_band,
     classify_signed_tone, empirical_percentile, format_diff_baseline,
-    parse_redline_tokens_from_provenance, round4,
+    parse_redline_from_provenance_value, round4,
 };
 
 pub const TICKER_DOSSIER_SCHEMA: &str = "cvc.ticker_dossier";
@@ -69,6 +69,174 @@ impl SourceFailureKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceCategory {
+    CoreFundamental,
+    RetailAttention,
+    NewsAndSocial,
+    MarketFundamentals,
+    PredictionMarket,
+    MacroCore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseUpstreamSourceError(String);
+
+impl std::fmt::Display for ParseUpstreamSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown upstream source '{}'", self.0)
+    }
+}
+
+impl std::error::Error for ParseUpstreamSourceError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UpstreamSource {
+    Edgar,
+    EdgarXbrl,
+    EdgarFilingDiff,
+    Finra,
+    ApeWisdom,
+    Wikipedia,
+    GoogleNews,
+    Yahoo,
+    SeekingAlpha,
+    Finnhub,
+    FinnhubQuote,
+    FinnhubNews,
+    FinnhubRatings,
+    FinnhubEarnings,
+    FinnhubCalendar,
+    FinnhubProfile2,
+    FinnhubMetrics,
+    Fred,
+    Treasury,
+    CftcCot,
+    CftcDetailed,
+    Polymarket,
+    Kalshi,
+}
+
+impl UpstreamSource {
+    pub const ALL: &'static [Self] = &[
+        Self::Edgar,
+        Self::EdgarXbrl,
+        Self::EdgarFilingDiff,
+        Self::Finra,
+        Self::ApeWisdom,
+        Self::Wikipedia,
+        Self::GoogleNews,
+        Self::Yahoo,
+        Self::SeekingAlpha,
+        Self::Finnhub,
+        Self::FinnhubQuote,
+        Self::FinnhubNews,
+        Self::FinnhubRatings,
+        Self::FinnhubEarnings,
+        Self::FinnhubCalendar,
+        Self::FinnhubProfile2,
+        Self::FinnhubMetrics,
+        Self::Fred,
+        Self::Treasury,
+        Self::CftcCot,
+        Self::CftcDetailed,
+        Self::Polymarket,
+        Self::Kalshi,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Edgar => "edgar",
+            Self::EdgarXbrl => "edgar_xbrl",
+            Self::EdgarFilingDiff => "edgar_filing_diff",
+            Self::Finra => "finra",
+            Self::ApeWisdom => "apewisdom",
+            Self::Wikipedia => "wikipedia",
+            Self::GoogleNews => "google_news",
+            Self::Yahoo => "yahoo",
+            Self::SeekingAlpha => "seeking_alpha",
+            Self::Finnhub => "finnhub",
+            Self::FinnhubQuote => "finnhub_quote",
+            Self::FinnhubNews => "finnhub_news",
+            Self::FinnhubRatings => "finnhub_ratings",
+            Self::FinnhubEarnings => "finnhub_earnings",
+            Self::FinnhubCalendar => "finnhub_calendar",
+            Self::FinnhubProfile2 => "finnhub_profile2",
+            Self::FinnhubMetrics => "finnhub_metrics",
+            Self::Fred => "fred",
+            Self::Treasury => "treasury",
+            Self::CftcCot => "cftc_cot",
+            Self::CftcDetailed => "cftc_detailed",
+            Self::Polymarket => "polymarket",
+            Self::Kalshi => "kalshi",
+        }
+    }
+
+    #[must_use]
+    pub const fn category(self) -> SourceCategory {
+        match self {
+            Self::Edgar | Self::EdgarXbrl | Self::EdgarFilingDiff | Self::Finra => {
+                SourceCategory::CoreFundamental
+            }
+            Self::ApeWisdom | Self::Wikipedia => SourceCategory::RetailAttention,
+            Self::GoogleNews | Self::Yahoo | Self::SeekingAlpha | Self::FinnhubNews => {
+                SourceCategory::NewsAndSocial
+            }
+            Self::Finnhub
+            | Self::FinnhubQuote
+            | Self::FinnhubRatings
+            | Self::FinnhubEarnings
+            | Self::FinnhubCalendar
+            | Self::FinnhubProfile2
+            | Self::FinnhubMetrics => SourceCategory::MarketFundamentals,
+            Self::Polymarket | Self::Kalshi => SourceCategory::PredictionMarket,
+            Self::Fred | Self::Treasury | Self::CftcCot | Self::CftcDetailed => {
+                SourceCategory::MacroCore
+            }
+        }
+    }
+
+    /// True for retail-attention telemetry feeds gated by `ContrarianNeglect` (`apewisdom`, `wikipedia`).
+    #[must_use]
+    pub const fn is_retail_attention_telemetry(self) -> bool {
+        matches!(self.category(), SourceCategory::RetailAttention)
+    }
+}
+
+impl std::str::FromStr for UpstreamSource {
+    type Err = ParseUpstreamSourceError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "edgar" => Ok(Self::Edgar),
+            "edgar_xbrl" => Ok(Self::EdgarXbrl),
+            "edgar_filing_diff" => Ok(Self::EdgarFilingDiff),
+            "finra" => Ok(Self::Finra),
+            "apewisdom" => Ok(Self::ApeWisdom),
+            "wikipedia" => Ok(Self::Wikipedia),
+            "google_news" => Ok(Self::GoogleNews),
+            "yahoo" => Ok(Self::Yahoo),
+            "seeking_alpha" => Ok(Self::SeekingAlpha),
+            "finnhub" => Ok(Self::Finnhub),
+            "finnhub_quote" => Ok(Self::FinnhubQuote),
+            "finnhub_news" => Ok(Self::FinnhubNews),
+            "finnhub_ratings" => Ok(Self::FinnhubRatings),
+            "finnhub_earnings" => Ok(Self::FinnhubEarnings),
+            "finnhub_calendar" => Ok(Self::FinnhubCalendar),
+            "finnhub_profile2" => Ok(Self::FinnhubProfile2),
+            "finnhub_metrics" => Ok(Self::FinnhubMetrics),
+            "fred" => Ok(Self::Fred),
+            "treasury" => Ok(Self::Treasury),
+            "cftc_cot" => Ok(Self::CftcCot),
+            "cftc_detailed" => Ok(Self::CftcDetailed),
+            "polymarket" => Ok(Self::Polymarket),
+            "kalshi" => Ok(Self::Kalshi),
+            other => Err(ParseUpstreamSourceError(other.to_string())),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(
     description = "Typed upstream degradation metadata surfacing source failures and last known good sync time."
@@ -83,6 +251,13 @@ pub struct DegradedSource {
         description = "Typed failure classification (timeout, rate_limited, upstream_http_error, etc.)."
     )]
     pub failure_kind: SourceFailureKind,
+}
+
+impl DegradedSource {
+    #[must_use]
+    pub fn known_source(&self) -> Option<UpstreamSource> {
+        self.source_name.parse().ok()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -427,6 +602,10 @@ pub struct TickerDossier {
 
 /// Compact projection of one `edgar_filing_text_diffs` row for dossier/MCP consumers.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat wire DTO preserving independent filing-diff boolean flags"
+)]
 #[schemars(
     description = "Section-level YoY filing text diff (10-K/DEF 14A), proxy excerpt, or new-priority 8-K item event."
 )]
@@ -492,6 +671,11 @@ pub struct FilingTextDiffSummary {
         description = "Word-level contract-style redline tokens highlighting additions and removals."
     )]
     pub redline_tokens: Vec<RedlineToken>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(
+        description = "True when word-level redline tokens were truncated by the excerpt character cap or 80-word LCS limit."
+    )]
+    pub redline_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "ISO period-end date (YYYY-MM-DD) of the filing when available.")]
     pub period_end: Option<String>,
@@ -521,7 +705,20 @@ pub struct FilingTextDiffSummary {
 
 impl From<FilingTextDiffRecord> for FilingTextDiffSummary {
     fn from(r: FilingTextDiffRecord) -> Self {
-        let prov_val = serde_json::from_str::<serde_json::Value>(&r.provenance_json).ok();
+        let prov_val = match serde_json::from_str::<serde_json::Value>(&r.provenance_json) {
+            Ok(val) => Some(val),
+            Err(err) => {
+                if !r.provenance_json.trim().is_empty() {
+                    tracing::warn!(
+                        accession_no = %r.accession_no,
+                        item_code = %r.item_code,
+                        error = %err,
+                        "failed to parse filing diff provenance_json"
+                    );
+                }
+                None
+            }
+        };
         let extractor_version = prov_val
             .as_ref()
             .and_then(|v| v.get("extractor_version"))
@@ -570,7 +767,12 @@ impl From<FilingTextDiffRecord> for FilingTextDiffSummary {
         let clean_excerpt = r.excerpt.map(|s| decode_html_entities(&s));
         let clean_drift = r.thesis_drift_excerpt.map(|s| decode_html_entities(&s));
 
-        let mut redline_tokens = parse_redline_tokens_from_provenance(&r.provenance_json);
+        let redline = prov_val
+            .as_ref()
+            .map(parse_redline_from_provenance_value)
+            .unwrap_or_default();
+        let mut redline_tokens = redline.tokens;
+        let redline_truncated = redline.truncated;
         if redline_tokens.is_empty()
             && let Some(ex) = clean_excerpt.as_deref()
             && !ex.trim().is_empty()
@@ -645,6 +847,7 @@ impl From<FilingTextDiffRecord> for FilingTextDiffSummary {
             priority_score: r.priority_score,
             thesis_drift_excerpt: clean_drift,
             redline_tokens,
+            redline_truncated,
             period_end,
             prev_filing_date,
             diff_baseline,
@@ -690,6 +893,7 @@ pub struct FundamentalContext {
 pub(super) const TICKER_SNAPSHOT_SCHEMA_VERSION: i64 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct SnapshotMetrics {
     pub pe_ttm: Option<f64>,
     pub ev_ebitda: Option<f64>,
@@ -1285,4 +1489,21 @@ pub struct SyncStatusReport {
     pub source_errors: Vec<SourceErrorRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_sources: Vec<DegradedSource>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_source_round_trips_and_classifies_exhaustively() {
+        for &src in UpstreamSource::ALL {
+            let parsed: UpstreamSource = src.as_str().parse().expect("known source parses");
+            assert_eq!(parsed, src);
+            let expected_retail =
+                matches!(src, UpstreamSource::ApeWisdom | UpstreamSource::Wikipedia);
+            assert_eq!(src.is_retail_attention_telemetry(), expected_retail);
+        }
+        assert!("unknown_feed".parse::<UpstreamSource>().is_err());
+    }
 }

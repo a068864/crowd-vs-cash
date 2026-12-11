@@ -751,11 +751,23 @@ pub fn compute_valuation_stats_for_issuer(
     };
 
     // 5-year historical medians & percentiles from Finnhub series (guarded by >= 4 points)
-    let series: FinnhubMetricSeries = val_cache
-        .and_then(|v| v.series_json.as_deref())
-        .and_then(|s| serde_json::from_str(s).ok())
-        // zero-fill: unparseable series history renders as empty history
-        .unwrap_or_default();
+    let series: FinnhubMetricSeries = match val_cache.and_then(|v| v.series_json.as_deref()) {
+        Some(s) => match serde_json::from_str::<FinnhubMetricSeries>(s) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to deserialize cached valuation series_json"
+                );
+                notes.push(
+                    "cached valuation series_json malformed; 5y percentiles unavailable"
+                        .to_string(),
+                );
+                FinnhubMetricSeries::default()
+            }
+        },
+        None => FinnhubMetricSeries::default(),
+    };
 
     let (pe_ttm_5y_median, pe_ttm_5y_pctl) =
         compute_series_5y_stats(&series.pe, finnhub_pe.filter(|_| !non_pos_xbrl_ni));

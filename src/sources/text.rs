@@ -163,6 +163,13 @@ pub fn clean_prose_excerpt(raw: &str, max_chars: usize) -> String {
     truncate_prose_safe(&clean_plain_text(raw), max_chars)
 }
 
+#[must_use]
+pub fn clean_prose_excerpt_checked(raw: &str, max_chars: usize) -> (String, bool) {
+    let cleaned = clean_plain_text(raw);
+    let truncated = cleaned.chars().count() > max_chars;
+    (truncate_prose_safe(&cleaned, max_chars), truncated)
+}
+
 /// Strips `[Publisher] `, trailing ` - Publisher`, and optional wire prefixes,
 /// returning normalized text and token set for deduplication/clustering.
 #[must_use]

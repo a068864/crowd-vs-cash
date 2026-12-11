@@ -212,12 +212,18 @@ pub(super) fn format_metric_move(
             "{metric}: unavailable (was {})",
             fmt_snapshot_value(change.unit, change.previous_value)
         ),
-        MetricMoveKind::Relative => format!(
-            "{metric}: {} → {} ({:+.1}%)",
-            fmt_snapshot_value(change.unit, change.previous_value),
-            fmt_snapshot_value(change.unit, change.current_value),
-            change.relative_change_pct.unwrap_or(0.0)
-        ),
+        MetricMoveKind::Relative => match change.relative_change_pct {
+            Some(pct) => format!(
+                "{metric}: {} → {} ({pct:+.1}%)",
+                fmt_snapshot_value(change.unit, change.previous_value),
+                fmt_snapshot_value(change.unit, change.current_value),
+            ),
+            None => format!(
+                "{metric}: {} → {}",
+                fmt_snapshot_value(change.unit, change.previous_value),
+                fmt_snapshot_value(change.unit, change.current_value),
+            ),
+        },
         MetricMoveKind::Absolute => {
             let delta = change.delta.unwrap_or(0.0);
             let delta_text = match change.unit {
@@ -391,5 +397,21 @@ mod tests {
         // Unknown markets keep the shortened-id fallback.
         let fallback = render_snapshot_diff(&changes, &Theme::plain(), &BTreeMap::new());
         assert!(fallback.contains("Kalshi market …KX1: newly available (3.5%)"));
+    }
+
+    #[test]
+    fn relative_move_without_percentage_never_renders_zero_percent() {
+        let change = MetricMove {
+            metric: "pe_ttm".into(),
+            kind: MetricMoveKind::Relative,
+            previous_value: Some(-50.0),
+            current_value: Some(-20.0),
+            delta: Some(30.0),
+            relative_change_pct: None,
+            unit: MetricUnit::Ratio,
+        };
+        let rendered = format_metric_move(&change, &BTreeMap::new());
+        assert_eq!(rendered, "Trailing P/E: -50.00 → -20.00");
+        assert!(!rendered.contains("0.0%"));
     }
 }

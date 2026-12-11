@@ -4,6 +4,7 @@ use super::super::issuers::{IssuerClass, MetricValue, PeriodBasis};
 use super::accruals::{compute_dilution, compute_sbc_fcf};
 use super::balance_sheet::compute_piotroski;
 use super::compute_forensics;
+use super::refinancing::compute_refinancing_cliff;
 use super::types::{
     ForensicsInput, ForensicsStats, PiotroskiComponents, PiotroskiProfile, SbcFcfProfile,
 };
@@ -608,4 +609,78 @@ fn exact_2x_and_halfx_splits_yield_none_in_piotroski_and_unavailable_in_short_ta
             missing_inputs: vec!["split_consistent_shares".to_string()],
         }
     );
+}
+
+#[test]
+fn refinancing_cliff_handles_missing_and_explicit_zero_debt_across_4q_and_fy() {
+    // 1. FY path with total_debt_usd = None -> Unavailable (never debt-free).
+    let mut fy_missing_debt = rec("2025-12-31", "FY");
+    fy_missing_debt.operating_income_usd = Some(100.0);
+    fy_missing_debt.interest_expense_usd = Some(5.0);
+    fy_missing_debt.total_debt_usd = None;
+    let fy_res = compute_refinancing_cliff(ForensicsInput {
+        rows: &[fy_missing_debt.clone()],
+        issuer: IssuerClass::GeneralCorporate,
+        ..Default::default()
+    });
+    assert_eq!(
+        fy_res,
+        MetricValue::Unavailable {
+            missing_inputs: vec!["us-gaap:LongTermDebtNoncurrent".to_string()],
+        }
+    );
+
+    // 2. FY path with explicit total_debt_usd = Some(0.0) -> NotApplicable("debt-free").
+    let mut fy_zero_debt = fy_missing_debt;
+    fy_zero_debt.interest_expense_usd = None;
+    fy_zero_debt.total_debt_usd = Some(0.0);
+    assert!(matches!(
+        compute_refinancing_cliff(ForensicsInput {
+            rows: &[fy_zero_debt],
+            issuer: IssuerClass::GeneralCorporate,
+            ..Default::default()
+        }),
+        MetricValue::NotApplicable { .. }
+    ));
+
+    // 3. 4Q path with total_debt_usd = None -> Unavailable.
+    let q_missing_debt: Vec<SecXbrlQuarterRecord> = [
+        ("2025-03-31", "Q1"),
+        ("2025-06-30", "Q2"),
+        ("2025-09-30", "Q3"),
+        ("2025-12-31", "Q4"),
+    ]
+    .into_iter()
+    .map(|(pe, fp)| {
+        let mut q = rec(pe, fp);
+        q.form = "10-Q".into();
+        q.operating_income_usd = Some(25.0);
+        q.interest_expense_usd = Some(1.0);
+        q.total_debt_usd = None;
+        q
+    })
+    .collect();
+    assert!(matches!(
+        compute_refinancing_cliff(ForensicsInput {
+            rows: &q_missing_debt,
+            issuer: IssuerClass::GeneralCorporate,
+            ..Default::default()
+        }),
+        MetricValue::Unavailable { .. }
+    ));
+
+    // 4. 4Q path with explicit total_debt_usd = Some(0.0) and omitted interest_expense -> NotApplicable("debt-free").
+    let mut q_zero_debt = q_missing_debt;
+    for q in &mut q_zero_debt {
+        q.interest_expense_usd = None;
+        q.total_debt_usd = Some(0.0);
+    }
+    assert!(matches!(
+        compute_refinancing_cliff(ForensicsInput {
+            rows: &q_zero_debt,
+            issuer: IssuerClass::GeneralCorporate,
+            ..Default::default()
+        }),
+        MetricValue::NotApplicable { .. }
+    ));
 }

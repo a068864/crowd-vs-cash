@@ -248,20 +248,51 @@ pub(crate) fn render_macro_with_options(
                         theme,
                         Tone::Symbol,
                     );
-                    let detail = if let Some(spread) = m.spread_pp {
+                    let first_prefix = theme.detail_line(4, "");
+                    if let Some(spread) = m.spread_pp {
                         let spread_s = format!("{spread:.1} pp");
                         let spread_styled = if m.is_wide_spread {
                             theme.warning(&spread_s)
                         } else {
                             theme.muted(&spread_s)
                         };
-                        format!(
-                            "Consensus YES {} · venue spread {spread_styled} · Polymarket {:.1}% / Kalshi {:.1}% · volume {}",
-                            theme.symbol(&format!("{:.1}%", m.consensus_prob_pct)),
-                            m.polymarket_prob_pct.unwrap_or(0.0),
-                            m.kalshi_prob_pct.unwrap_or(0.0),
-                            fmt_opt_compact_usd(m.total_volume_usd)
-                        )
+                        let vol_str = match (m.polymarket_volume_usd, m.kalshi_notional_volume_usd)
+                        {
+                            (Some(pm), Some(km)) => format!(
+                                "Poly {} / Kalshi {} notional",
+                                fmt_opt_compact_usd(Some(pm)),
+                                fmt_opt_compact_usd(Some(km))
+                            ),
+                            (Some(pm), None) => format!("Poly {}", fmt_opt_compact_usd(Some(pm))),
+                            (None, Some(km)) => {
+                                format!("Kalshi {} notional", fmt_opt_compact_usd(Some(km)))
+                            }
+                            (None, None) => {
+                                format!("volume {}", fmt_opt_compact_usd(m.total_volume_usd))
+                            }
+                        };
+                        let items = [
+                            format!(
+                                "Consensus YES {}",
+                                theme.symbol(&format!("{:.1}%", m.consensus_prob_pct))
+                            ),
+                            format!("venue spread {spread_styled}"),
+                            format!(
+                                "Polymarket {:.1}% / Kalshi {:.1}%",
+                                m.polymarket_prob_pct.unwrap_or(0.0),
+                                m.kalshi_prob_pct.unwrap_or(0.0)
+                            ),
+                            vol_str,
+                        ];
+                        for line in wrap_styled_items(
+                            &items,
+                            " · ",
+                            &first_prefix,
+                            "       ",
+                            theme.max_width(),
+                        ) {
+                            let _ = writeln!(out, "{line}");
+                        }
                     } else {
                         let venues = m
                             .venues
@@ -269,14 +300,29 @@ pub(crate) fn render_macro_with_options(
                             .map(|v| human_venue(v))
                             .collect::<Vec<_>>()
                             .join("/");
-                        format!(
-                            "{} · YES {} · volume {}",
+                        let vol_str = if let Some(km) = m.kalshi_notional_volume_usd {
+                            format!("{} notional", fmt_opt_compact_usd(Some(km)))
+                        } else {
+                            fmt_opt_compact_usd(m.polymarket_volume_usd.or(m.total_volume_usd))
+                        };
+                        let items = [
                             theme.muted(&venues),
-                            theme.symbol(&format!("{:.1}%", m.consensus_prob_pct)),
-                            fmt_opt_compact_usd(m.total_volume_usd)
-                        )
-                    };
-                    let _ = writeln!(out, "{}", theme.detail_line(4, &detail));
+                            format!(
+                                "YES {}",
+                                theme.symbol(&format!("{:.1}%", m.consensus_prob_pct))
+                            ),
+                            format!("volume {vol_str}"),
+                        ];
+                        for line in wrap_styled_items(
+                            &items,
+                            " · ",
+                            &first_prefix,
+                            "       ",
+                            theme.max_width(),
+                        ) {
+                            let _ = writeln!(out, "{line}");
+                        }
+                    }
                     for url in &m.urls {
                         append_url_line(&mut out, "      ", Some(url.as_str()), show_urls, theme);
                     }
@@ -1132,7 +1178,9 @@ mod tests {
                 spread_pp: Some(4.5),
                 polymarket_prob_pct: Some(34.0),
                 kalshi_prob_pct: Some(29.5),
-                total_volume_usd: Some(500_000.0),
+                polymarket_volume_usd: Some(300_000.0),
+                kalshi_notional_volume_usd: Some(200_000.0),
+                total_volume_usd: None,
                 end_date: None,
                 venues: vec!["polymarket".into(), "kalshi".into()],
                 urls: vec![],
@@ -1935,7 +1983,9 @@ mod tests {
                 spread_pp: Some(0.55),
                 polymarket_prob_pct: Some(2.1),
                 kalshi_prob_pct: Some(1.5),
-                total_volume_usd: Some(5_000_000.0),
+                polymarket_volume_usd: Some(3_000_000.0),
+                kalshi_notional_volume_usd: Some(2_000_000.0),
+                total_volume_usd: None,
                 end_date: Some("2027-01-31".into()),
                 venues: vec!["polymarket".into(), "kalshi".into()],
                 urls: vec![],
@@ -1948,6 +1998,8 @@ mod tests {
                 spread_pp: None,
                 polymarket_prob_pct: None,
                 kalshi_prob_pct: Some(30.5),
+                polymarket_volume_usd: None,
+                kalshi_notional_volume_usd: Some(200_000.0),
                 total_volume_usd: Some(200_000.0),
                 end_date: Some("2028-01-31".into()),
                 venues: vec!["kalshi".into()],
@@ -1961,6 +2013,8 @@ mod tests {
                 spread_pp: None,
                 polymarket_prob_pct: Some(90.0),
                 kalshi_prob_pct: None,
+                polymarket_volume_usd: Some(1_000_000.0),
+                kalshi_notional_volume_usd: None,
                 total_volume_usd: Some(1_000_000.0),
                 end_date: Some("2026-06-30".into()),
                 venues: vec!["polymarket".into()],

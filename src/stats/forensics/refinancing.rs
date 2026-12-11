@@ -111,14 +111,25 @@ pub fn compute_refinancing_cliff(
     fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
     let fq = quarterly_rows(input.rows);
 
+    if let Some(latest_q) = fq.last().copied().filter(|_| fq.len() == 4)
+        && let Some(q_debt) = latest_q.total_debt_usd.filter(|v| v.is_finite())
+        && q_debt <= 0.0
+    {
+        return MetricValue::NotApplicable {
+            reason: "No financial debt on balance sheet (debt-free).".to_string(),
+        };
+    }
+
     let q_attempt = if fq.len() == 4 {
         let ebit = sum_4q_field(&fq, |r| r.operating_income_usd);
         let interest = sum_4q_field(&fq, |r| r.interest_expense_usd.map(f64::abs));
         let latest = fq.last().copied();
         let fcf = ttm_fcf_from_quarters(&fq);
         match (ebit, interest, latest) {
-            (Some(e), Some(i), Some(bs)) if bs.total_debt_usd.is_some_and(f64::is_finite) => {
-                Some((e, i, fcf, bs, PeriodBasis::Ttm4Q))
+            (Some(e), Some(i), Some(bs))
+                if let Some(debt) = bs.total_debt_usd.filter(|v| v.is_finite() && *v > 0.0) =>
+            {
+                Some((e, i, fcf, debt, bs, PeriodBasis::Ttm4Q))
             }
             _ => None,
         }
@@ -126,47 +137,45 @@ pub fn compute_refinancing_cliff(
         None
     };
 
-    let (ebit_ttm, interest_ttm, fcf_ttm, latest_bs, period_basis) = if let Some(q) = q_attempt {
-        q
-    } else {
-        let Some(latest) = fy(&fy_rows, 0) else {
-            return unavailable_fields(&["operating_income", "interest_expense", "total_debt"]);
-        };
-        let Some(total_debt) = latest.total_debt_usd.filter(|v| v.is_finite()) else {
-            return unavailable_fields(&["total_debt"]);
-        };
-        if total_debt <= 0.0 {
-            return MetricValue::NotApplicable {
-                reason: "No financial debt on balance sheet (debt-free).".to_string(),
+    let (ebit_ttm, interest_ttm, fcf_ttm, total_debt, latest_bs, period_basis) =
+        if let Some(q) = q_attempt {
+            q
+        } else {
+            let Some(latest) = fy(&fy_rows, 0) else {
+                return unavailable_fields(&["operating_income", "interest_expense", "total_debt"]);
             };
-        }
-        let Some(interest) = latest
-            .interest_expense_usd
-            .filter(|v| v.is_finite())
-            .map(f64::abs)
-        else {
-            return unavailable_fields(&["interest_expense"]);
+            let Some(total_debt) = latest.total_debt_usd.filter(|v| v.is_finite()) else {
+                return unavailable_fields(&["total_debt"]);
+            };
+            if total_debt <= 0.0 {
+                return MetricValue::NotApplicable {
+                    reason: "No financial debt on balance sheet (debt-free).".to_string(),
+                };
+            }
+            let Some(interest) = latest
+                .interest_expense_usd
+                .filter(|v| v.is_finite())
+                .map(f64::abs)
+            else {
+                return unavailable_fields(&["interest_expense"]);
+            };
+            let Some(ebit) = latest.operating_income_usd.filter(|v| v.is_finite()) else {
+                return unavailable_fields(&["operating_income"]);
+            };
+            let fcf = latest
+                .ocf_usd
+                .filter(|v| v.is_finite())
+                .zip(latest.capex_usd.filter(|v| v.is_finite()).map(f64::abs))
+                .map(|(o, c)| o - c);
+            (
+                ebit,
+                interest,
+                fcf,
+                total_debt,
+                latest,
+                PeriodBasis::LatestFy,
+            )
         };
-        let Some(ebit) = latest.operating_income_usd.filter(|v| v.is_finite()) else {
-            return unavailable_fields(&["operating_income"]);
-        };
-        let fcf = latest
-            .ocf_usd
-            .filter(|v| v.is_finite())
-            .zip(latest.capex_usd.filter(|v| v.is_finite()).map(f64::abs))
-            .map(|(o, c)| o - c);
-        (ebit, interest, fcf, latest, PeriodBasis::LatestFy)
-    };
-
-    let total_debt = latest_bs
-        .total_debt_usd
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0);
-    if total_debt <= 0.0 {
-        return MetricValue::NotApplicable {
-            reason: "No financial debt on balance sheet (debt-free).".to_string(),
-        };
-    }
     let Some(raw_st_debt) = latest_bs
         .short_term_debt_usd
         .filter(|v| v.is_finite() && *v >= 0.0)

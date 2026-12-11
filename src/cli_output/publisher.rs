@@ -333,6 +333,9 @@ fn append_redline_html(out: &mut String, diff: &FilingTextDiffSummary) {
             }
         }
     }
+    if diff.redline_truncated {
+        out.push_str("<span class=\"muted\"> … [truncated]</span>");
+    }
     out.push_str("</div>\n</div>\n");
 }
 
@@ -416,6 +419,9 @@ fn append_dossier_markdown(out: &mut String, d: &TickerDossier) {
                     let _ = write!(out, "**+{}**", tok.text);
                 }
             }
+        }
+        if diff.redline_truncated {
+            out.push_str(" … *(truncated)*");
         }
         out.push('\n');
     }
@@ -573,6 +579,7 @@ mod tests {
                 RedlineToken { kind: RedlineKind::Removed, text: "effective".into() },
                 RedlineToken { kind: RedlineKind::Added, text: "remediated after <alert> review".into() },
             ],
+            redline_truncated: false,
             period_end: Some("2025-12-31".into()),
             prev_filing_date: Some("2025-02-15".into()),
             diff_baseline: Some("FY25 vs FY24".into()),
@@ -605,5 +612,61 @@ mod tests {
         assert!(md.contains("~~effective~~ **+remediated"));
         assert!(md.contains("`buyback_mirage`"));
         assert!(md.contains("`refinancing_cliff`"));
+    }
+
+    #[tokio::test]
+    async fn briefing_marks_truncated_redlines() {
+        let mut action_d = base_dossier("TRUNC", "Truncated Corp").await;
+        action_d.triage_bucket = TriageBucket::ActionReviewRequired;
+        action_d.fundamental_context.filing_text_diffs = vec![FilingTextDiffSummary {
+            form: "10-Q".into(),
+            period_key: "2026Q1".into(),
+            item_code: "liquidity".into(),
+            filing_date: "2026-05-01".into(),
+            accession_no: "0000320193-26-000002".into(),
+            prev_accession: Some("0000320193-25-000002".into()),
+            added_paragraphs: 1,
+            removed_paragraphs: 1,
+            jaccard_churn: Some(0.15),
+            risk_keywords: None,
+            excerpt: Some("Debt covenant clause expanded".into()),
+            extraction_confidence: "full".into(),
+            has_risk_keywords: false,
+            is_high_churn: false,
+            edgar_url: None,
+            modal_hardening_count: 0,
+            priority_score: 0.0,
+            thesis_drift_excerpt: None,
+            redline_tokens: vec![
+                RedlineToken {
+                    kind: RedlineKind::Unchanged,
+                    text: "Debt covenant".into(),
+                },
+                RedlineToken {
+                    kind: RedlineKind::Added,
+                    text: "expanded".into(),
+                },
+            ],
+            redline_truncated: true,
+            period_end: Some("2026-03-31".into()),
+            prev_filing_date: Some("2025-05-01".into()),
+            diff_baseline: Some("Q1 vs Q1".into()),
+            is_material: true,
+            suppressed_reason: None,
+            raw_added_paragraphs: Some(1),
+            raw_removed_paragraphs: Some(1),
+        }];
+
+        let dossiers = vec![action_d];
+        let html = render_watchlist_briefing_html(&dossiers);
+        assert!(
+            html.contains("[truncated]"),
+            "HTML briefing must indicate truncated redlines: {html}"
+        );
+        let md = render_watchlist_briefing_markdown(&dossiers);
+        assert!(
+            md.contains("*(truncated)*"),
+            "Markdown briefing must indicate truncated redlines: {md}"
+        );
     }
 }

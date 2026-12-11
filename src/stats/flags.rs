@@ -8,8 +8,9 @@ use crate::db::repo::{SecAcuteEventKind, SecAcuteEventRecord};
 use super::{
     AnalystRatingStats, CapitalStats, ContrarianConvictionTier, ContrarianRegime,
     ContrarianRegimeAssessment, EpsRevisionStats, FinraShortStats, ForensicsStats, InsiderStats,
-    MarketQuoteStats, MetricStatus, MetricValue, NewsVelocityStats, PredictionMarketsStats,
-    RetailChatterStats, SignalTone, ValuationStats, WikiSpikeContext, WikiStats,
+    MarketQuoteStats, MetricStatus, MetricValue, NEWS_HARD_CATALYST_MIN_SHARE_PCT,
+    NEWS_SPIKE_STANDALONE_PCTL, NewsVelocityStats, PredictionMarketsStats, RetailChatterStats,
+    SignalTone, ValuationStats, WikiSpikeContext, WikiStats,
 };
 
 #[derive(
@@ -31,6 +32,7 @@ pub enum EmpiricalFlag {
     AnalystCrowdedSellOrHold,
     NewsVolumeSpike,
     NewsNarrativeSpikeNoCatalyst,
+    NewsVolumeSpikeCatalystUnavailable,
     RetailChatterSpike,
     ValuationPeBottomQuintile5y,
     ValuationPeTopQuintile5y,
@@ -74,6 +76,7 @@ impl EmpiricalFlag {
         Self::AnalystCrowdedSellOrHold,
         Self::NewsVolumeSpike,
         Self::NewsNarrativeSpikeNoCatalyst,
+        Self::NewsVolumeSpikeCatalystUnavailable,
         Self::RetailChatterSpike,
         Self::ValuationPeBottomQuintile5y,
         Self::ValuationPeTopQuintile5y,
@@ -118,6 +121,7 @@ impl EmpiricalFlag {
             Self::AnalystCrowdedSellOrHold => "analyst_crowded_sell_or_hold",
             Self::NewsVolumeSpike => "news_volume_spike",
             Self::NewsNarrativeSpikeNoCatalyst => "news_narrative_spike_no_catalyst",
+            Self::NewsVolumeSpikeCatalystUnavailable => "news_volume_spike_catalyst_unavailable",
             Self::RetailChatterSpike => "retail_chatter_spike",
             Self::ValuationPeBottomQuintile5y => "valuation_pe_bottom_quintile_5y",
             Self::ValuationPeTopQuintile5y => "valuation_pe_top_quintile_5y",
@@ -174,6 +178,9 @@ impl std::str::FromStr for EmpiricalFlag {
             "analyst_crowded_sell_or_hold" => Ok(Self::AnalystCrowdedSellOrHold),
             "news_volume_spike" => Ok(Self::NewsVolumeSpike),
             "news_narrative_spike_no_catalyst" => Ok(Self::NewsNarrativeSpikeNoCatalyst),
+            "news_volume_spike_catalyst_unavailable" => {
+                Ok(Self::NewsVolumeSpikeCatalystUnavailable)
+            }
             "retail_chatter_spike" => Ok(Self::RetailChatterSpike),
             "valuation_pe_bottom_quintile_5y" => Ok(Self::ValuationPeBottomQuintile5y),
             "valuation_pe_top_quintile_5y" => Ok(Self::ValuationPeTopQuintile5y),
@@ -227,7 +234,7 @@ pub struct EmpiricalFlagInputs<'a> {
     /// Reference date (YYYY-MM-DD, typically the latest market-data date) used
     /// to suppress stale-window insider flags; `None` keeps legacy behavior.
     pub as_of: Option<&'a str>,
-    /// True when crowd telemetry (`apewisdom`, `wikipedia`, or social RSS feeds) is degraded
+    /// True when retail attention telemetry (`apewisdom`, `wikipedia`) is degraded
     /// in `source_sync_health` (e.g. `CircuitOpen` / stale `last_good` fallback).
     pub crowd_telemetry_degraded: bool,
 }
@@ -255,6 +262,9 @@ pub fn fred_series_max_age_days(series_id: &str) -> i64 {
     }
 }
 
+/// Maximum future timestamp tolerance (calendar days) for UTC/timezone skew across feeds.
+const MAX_FUTURE_SKEW_DAYS: i64 = 1;
+
 fn is_date_within_age(date_str: &str, as_of: Option<NaiveDate>, max_age_days: i64) -> bool {
     let Some(today) = as_of else {
         return true;
@@ -263,7 +273,15 @@ fn is_date_within_age(date_str: &str, as_of: Option<NaiveDate>, max_age_days: i6
         return false;
     };
     let age = (today - obs).num_days();
-    (-7..=max_age_days).contains(&age)
+    (-MAX_FUTURE_SKEW_DAYS..=max_age_days).contains(&age)
+}
+
+/// Fail-closed freshness gate for optional `as_of` / `window_end` timestamps whenever `as_of` is supplied.
+fn is_optional_date_fresh(date: Option<&str>, as_of: Option<NaiveDate>, max_age_days: i64) -> bool {
+    if as_of.is_none() {
+        return true;
+    }
+    date.is_some_and(|d| is_date_within_age(d, as_of, max_age_days))
 }
 
 fn is_fred_series_fresh(s: &crate::service::FredSeriesSummary, as_of: Option<NaiveDate>) -> bool {
@@ -275,12 +293,7 @@ fn is_fred_series_fresh(s: &crate::service::FredSeriesSummary, as_of: Option<Nai
 }
 
 fn is_cot_series_fresh(c: &super::CftcCotStats, as_of: Option<NaiveDate>) -> bool {
-    if as_of.is_none() {
-        return true;
-    }
-    c.as_of
-        .as_deref()
-        .is_some_and(|d| is_date_within_age(d, as_of, COT_MAX_AGE_DAYS))
+    is_optional_date_fresh(c.as_of.as_deref(), as_of, COT_MAX_AGE_DAYS)
 }
 
 #[must_use]
@@ -325,6 +338,24 @@ fn is_high_sbc_burn(v: &super::SbcFcfProfile) -> bool {
             && v.sbc_ttm_usd > 0.0
             // Cash-burning issuer: SBC >= 50% of the burn magnitude.
             && v.sbc_ttm_usd >= 0.5 * v.ocf_ttm_usd.abs())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalystShareAssessment {
+    ConfirmedCatalyst,
+    NarrativeNoCatalyst,
+    Unavailable,
+}
+
+#[must_use]
+fn classify_catalyst_share(share_pct: Option<f64>) -> CatalystShareAssessment {
+    match share_pct.filter(|v| v.is_finite()) {
+        Some(share) if share < NEWS_HARD_CATALYST_MIN_SHARE_PCT => {
+            CatalystShareAssessment::NarrativeNoCatalyst
+        }
+        Some(_) => CatalystShareAssessment::ConfirmedCatalyst,
+        None => CatalystShareAssessment::Unavailable,
+    }
 }
 
 fn is_exercise_financed_selling(insiders: &super::InsiderStats) -> bool {
@@ -467,14 +498,10 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
             .filter(|w| w.status == MetricStatus::Ok)
             .is_some_and(|w| !suppressed_wiki && is_wiki_spiking(w));
     let chatter_fresh = inputs.retail_chatter.is_some_and(|c| {
-        c.as_of
-            .as_deref()
-            .is_none_or(|d| is_date_within_age(d, as_of_date, CROWD_TELEMETRY_MAX_AGE_DAYS))
+        is_optional_date_fresh(c.as_of.as_deref(), as_of_date, CROWD_TELEMETRY_MAX_AGE_DAYS)
     });
     let wiki_fresh = inputs.wiki.is_some_and(|w| {
-        w.as_of
-            .as_deref()
-            .is_none_or(|d| is_date_within_age(d, as_of_date, CROWD_TELEMETRY_MAX_AGE_DAYS))
+        is_optional_date_fresh(w.as_of.as_deref(), as_of_date, CROWD_TELEMETRY_MAX_AGE_DAYS)
     });
     let muted_retail = !elevated_retail
         && !inputs.crowd_telemetry_degraded
@@ -534,9 +561,7 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
             .and_then(|i| i.discretionary_cluster_buy_30d.as_ref())
             .is_some_and(|c| {
                 c.distinct_insiders >= 1
-                    && c.window_end
-                        .as_deref()
-                        .is_none_or(|end| is_date_within_age(end, as_of_date, 30))
+                    && is_optional_date_fresh(c.window_end.as_deref(), as_of_date, 30)
             });
         let mut reasons = vec![
             "compressed_or_depressed_valuation".to_string(),
@@ -653,10 +678,20 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
         let pctl = news_vel.percentile_90d.unwrap_or(0.0); // zero-fill: 0 pctl never fires
         let z = news_vel.log_mad_z.unwrap_or(0.0); // zero-fill: 0 z never fires
         let pois = news_vel.poisson_tail_p.unwrap_or(1.0); // zero-fill: tail 1.0 = no surprise
-        if clusters >= 4 && pubs >= 2 && pctl >= 95.0 && (z >= 2.5 || pois <= 0.005) {
+        if clusters >= 4
+            && pubs >= 2
+            && pctl >= NEWS_SPIKE_STANDALONE_PCTL
+            && (z >= 2.5 || pois <= 0.005)
+        {
             push(EmpiricalFlag::NewsVolumeSpike);
-            if news_vel.catalyst_share_pct.unwrap_or(100.0) < 40.0 {
-                push(EmpiricalFlag::NewsNarrativeSpikeNoCatalyst);
+            match classify_catalyst_share(news_vel.catalyst_share_pct) {
+                CatalystShareAssessment::ConfirmedCatalyst => {}
+                CatalystShareAssessment::NarrativeNoCatalyst => {
+                    push(EmpiricalFlag::NewsNarrativeSpikeNoCatalyst);
+                }
+                CatalystShareAssessment::Unavailable => {
+                    push(EmpiricalFlag::NewsVolumeSpikeCatalystUnavailable);
+                }
             }
         }
     }
@@ -835,7 +870,7 @@ pub fn describe_flag(code: &str) -> FlagDescriptor {
         "wiki_attention_spike" => FlagDescriptor {
             code: "wiki_attention_spike",
             label: "Wikipedia attention spike",
-            plain_english: "Retail curiosity surged sharply above the 90-day baseline without a verified corporate-only catalyst.",
+            plain_english: "Wikipedia pageviews surged sharply above the 90-day baseline alongside concurrent market, news, or filing co-movement.",
             tone: SignalTone::Warning,
         },
         "finra_short_top_decile" => FlagDescriptor {
@@ -896,6 +931,12 @@ pub fn describe_flag(code: &str) -> FlagDescriptor {
             code: "news_narrative_spike_no_catalyst",
             label: "News spike without a clear catalyst",
             plain_english: "Media coverage spiked sharply while fewer than 40% of stories referenced hard corporate catalysts.",
+            tone: SignalTone::Warning,
+        },
+        "news_volume_spike_catalyst_unavailable" => FlagDescriptor {
+            code: "news_volume_spike_catalyst_unavailable",
+            label: "News spike with unavailable catalyst share",
+            plain_english: "Media coverage spiked sharply, but catalyst-share classification data is unavailable to confirm or rule out a hard corporate catalyst.",
             tone: SignalTone::Warning,
         },
         "retail_chatter_spike" => FlagDescriptor {
@@ -1969,6 +2010,8 @@ mod tests {
             spread_pp: None,
             polymarket_prob_pct: Some(90.0),
             kalshi_prob_pct: None,
+            polymarket_volume_usd: Some(5_000_000.0),
+            kalshi_notional_volume_usd: None,
             total_volume_usd: Some(5_000_000.0),
             end_date: Some("2026-06-30".into()),
             venues: vec!["polymarket".into()],
@@ -1982,6 +2025,8 @@ mod tests {
             spread_pp: None,
             polymarket_prob_pct: None,
             kalshi_prob_pct: Some(20.0),
+            polymarket_volume_usd: None,
+            kalshi_notional_volume_usd: Some(200_000.0),
             total_volume_usd: Some(200_000.0),
             end_date: Some("2028-01-31".into()),
             venues: vec!["kalshi".into()],
@@ -2014,6 +2059,8 @@ mod tests {
             spread_pp: None,
             polymarket_prob_pct: None,
             kalshi_prob_pct: Some(35.0),
+            polymarket_volume_usd: None,
+            kalshi_notional_volume_usd: Some(200_000.0),
             total_volume_usd: Some(200_000.0),
             end_date: Some("2028-01-31".into()),
             venues: vec!["kalshi".into()],
@@ -2037,6 +2084,391 @@ mod tests {
                 .any(|f| f.contains("Narrative vs. labor")),
             "active 2027 contract >=30% should trigger Narrative vs. labor: {:?}",
             synth_high.divergence_flags
+        );
+    }
+
+    #[test]
+    fn news_spike_with_missing_catalyst_share_emits_explicit_unavailable_flag() {
+        let news = NewsVelocityStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-11".into()),
+            baseline_source: Some("finnhub".into()),
+            sample_days: 45,
+            confidence_flag: Some("high".into()),
+            unique_clusters_3d: Some(6),
+            raw_articles_3d: Some(10),
+            syndication_ratio_3d: Some(1.67),
+            distinct_publishers_3d: Some(3),
+            median_90d_3d_clusters: Some(1.0),
+            ratio_3d_to_90d_median: Some(6.0),
+            percentile_90d: Some(97.0),
+            log_mad_z: Some(3.1),
+            poisson_tail_p: Some(0.0001),
+            dominant_event_type: None,
+            catalyst_share_pct: None,
+            event_breakdown_3d: None,
+            percentile_band: None,
+        };
+        let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+            news_velocity: Some(&news),
+            ..Default::default()
+        });
+        assert!(flags.contains(&"news_volume_spike".to_string()));
+        assert!(
+            flags.contains(&"news_volume_spike_catalyst_unavailable".to_string()),
+            "missing catalyst_share_pct must emit explicit unavailable flag: {flags:?}"
+        );
+        assert!(
+            !flags.contains(&"news_narrative_spike_no_catalyst".to_string()),
+            "missing catalyst_share_pct must not claim narrative without catalyst: {flags:?}"
+        );
+    }
+
+    #[test]
+    fn wiki_attention_spike_description_accurately_states_co_movement() {
+        let desc = describe_flag("wiki_attention_spike");
+        assert!(
+            !desc
+                .plain_english
+                .contains("without a verified corporate-only catalyst"),
+            "wiki_attention_spike prose inverted co-movement gate: {}",
+            desc.plain_english
+        );
+        assert!(
+            desc.plain_english.contains("co-movement"),
+            "wiki_attention_spike prose should describe concurrent co-movement: {}",
+            desc.plain_english
+        );
+    }
+
+    #[test]
+    fn is_date_within_age_rejects_future_dates_beyond_one_day() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 11);
+        assert!(is_date_within_age("2026-12-12", today, 7));
+        assert!(is_date_within_age("2026-12-11", today, 7));
+        assert!(is_date_within_age("2026-12-04", today, 7));
+        assert!(!is_date_within_age("2026-12-03", today, 7));
+        assert!(!is_date_within_age("2026-12-13", today, 7));
+        assert!(!is_date_within_age("2026-12-18", today, 7));
+    }
+
+    #[test]
+    fn contrarian_neglect_fails_closed_when_as_of_or_cluster_window_end_missing() {
+        use super::super::{DiscretionaryClusterBuy30d, compute_insider_stats};
+
+        let rows = vec![
+            fy_row("2024-12-31", 90.0, 120.0, 1000.0, 950.0),
+            fy_row("2025-12-31", 100.0, 130.0, 1000.0, 1000.0),
+        ];
+        let forensics = crate::stats::compute_forensics(ForensicsInput {
+            rows: &rows,
+            issuer: IssuerClass::GeneralCorporate,
+            cik: None,
+            ..Default::default()
+        });
+        let valuation = ValuationStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-10".into()),
+            sources: vec!["finnhub".into()],
+            confidence_flag: None,
+            market_cap_usd: None,
+            enterprise_value_usd: None,
+            pe_ttm: Some(10.0),
+            pe_ttm_5y_median: Some(20.0),
+            pe_ttm_5y_pctl: Some(15.0),
+            forward_pe: None,
+            pb: None,
+            pb_5y_median: None,
+            pb_5y_pctl: None,
+            ev_ebitda: None,
+            ev_ebitda_5y_median: None,
+            ev_ebitda_5y_pctl: None,
+            fcf_yield_pct: None,
+            operating_margin_ttm_pct: None,
+            net_cash_pct_mcap: None,
+            gross_buyback_yield_pct: None,
+            net_diluted_share_chg_yoy_pct: None,
+            week_52_high_usd: None,
+            week_52_low_usd: None,
+            ev_components: None,
+            fcf_yield_basis: None,
+            suppressed_multiples: Vec::new(),
+            pe_5y_band: None,
+            pb_5y_band: None,
+            ev_ebitda_5y_band: None,
+            fcf_yield_tone: None,
+            buyback_yield_tone: None,
+        };
+        let muted_chatter_no_as_of = RetailChatterStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: None,
+            source: Some("apewisdom".into()),
+            sample_days: 30,
+            rank: None,
+            rank_24h_ago: None,
+            mentions_24h: Some(0),
+            mentions_24h_ago: None,
+            upvotes_24h: None,
+            percentile_90d: Some(15.0),
+            mentions_log_mad_z: None,
+            percentile_band: None,
+            mentions_24h_ratio: None,
+        };
+        assert_eq!(
+            classify_contrarian_regime(&EmpiricalFlagInputs {
+                valuation: Some(&valuation),
+                forensics: Some(&forensics),
+                retail_chatter: Some(&muted_chatter_no_as_of),
+                as_of: Some("2026-12-11"),
+                ..Default::default()
+            })
+            .regime,
+            None,
+            "missing retail_chatter.as_of must fail closed"
+        );
+
+        let muted_wiki_no_as_of = WikiStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: None,
+            slug: Some("Test".into()),
+            slug_verified: true,
+            spike_context: None,
+            avg_7d_views_per_day: Some(100.0),
+            median_90d_views_per_day: Some(150.0),
+            ratio_7d_to_90d_median: Some(0.67),
+            percentile_90d: Some(20.0),
+            log_mad_z: None,
+            sample_days: 40,
+            percentile_band: None,
+            is_possible_redirect: false,
+        };
+        assert_eq!(
+            classify_contrarian_regime(&EmpiricalFlagInputs {
+                valuation: Some(&valuation),
+                forensics: Some(&forensics),
+                wiki: Some(&muted_wiki_no_as_of),
+                as_of: Some("2026-12-11"),
+                ..Default::default()
+            })
+            .regime,
+            None,
+            "missing wiki.as_of must fail closed"
+        );
+
+        let fresh_wiki = WikiStats {
+            as_of: Some("2026-12-10".into()),
+            ..muted_wiki_no_as_of
+        };
+        let mut insiders_missing_window_end = compute_insider_stats(&[], true, 0);
+        insiders_missing_window_end.status = MetricStatus::Ok;
+        insiders_missing_window_end.discretionary_cluster_buy_30d =
+            Some(DiscretionaryClusterBuy30d {
+                distinct_insiders: 1,
+                c_suite_insiders: 1,
+                officer_insiders: 0,
+                tx_count: 1,
+                total_usd: 50_000.0,
+                role_weighted_usd: 150_000.0,
+                median_stake_increase_pct: None,
+                window_start: Some("2026-11-11".into()),
+                window_end: None,
+            });
+        let res = classify_contrarian_regime(&EmpiricalFlagInputs {
+            valuation: Some(&valuation),
+            forensics: Some(&forensics),
+            wiki: Some(&fresh_wiki),
+            insiders: Some(&insiders_missing_window_end),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        });
+        assert_eq!(res.regime, Some(ContrarianRegime::ContrarianNeglect));
+        assert_eq!(
+            res.conviction_tier,
+            Some(ContrarianConvictionTier::Standard),
+            "missing discretionary_cluster_buy_30d.window_end must fail closed on Elevated tier"
+        );
+    }
+
+    #[test]
+    fn macro_divergence_flags_cot_split_and_credit_funding_boundaries() {
+        use super::super::CftcCotStats;
+        use crate::service::FredSeriesSummary;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 11);
+        let mk_cot = |as_of: &str, status: MetricStatus, div_pp: f64| CftcCotStats {
+            status,
+            reason: None,
+            as_of: Some(as_of.into()),
+            contract_code: "13874A".into(),
+            market_name: "E-MINI S&P 500".into(),
+            open_interest_contracts: Some(1_000_000.0),
+            noncomm_long_contracts: None,
+            noncomm_short_contracts: None,
+            noncomm_net_contracts: None,
+            noncomm_net_pct_oi: Some(2.0),
+            noncomm_net_4w_change_contracts: None,
+            percentile_52w: Some(50.0),
+            sample_weeks: if status == MetricStatus::Ok { 26 } else { 25 },
+            report_type: Some("tff".into()),
+            fast_money_label: Some("Leveraged Money".into()),
+            slow_money_label: Some("Asset Managers".into()),
+            fast_money_net_contracts: None,
+            fast_money_net_pct_oi: Some(-8.0),
+            fast_money_percentile_52w: Some(40.0),
+            slow_money_net_contracts: None,
+            slow_money_net_pct_oi: Some(7.0),
+            slow_money_percentile_52w: Some(60.0),
+            fast_vs_slow_divergence_pp: Some(div_pp),
+            percentile_band: None,
+            fast_slow_divergence_elevated: false,
+        };
+
+        // 14.9pp below threshold, Thin (<26w) blocked, 22d stale blocked; 15.0pp + Ok + 21d fires.
+        let s_below = evaluate_macro_regime_synthesis_as_of(
+            &[],
+            &[mk_cot("2026-11-20", MetricStatus::Ok, 14.9)],
+            &[],
+            None,
+            &[],
+            &[],
+            None,
+            today,
+        );
+        assert!(!s_below.divergence_flags.iter().any(|f| f.contains("split")));
+
+        let s_thin = evaluate_macro_regime_synthesis_as_of(
+            &[],
+            &[mk_cot("2026-11-20", MetricStatus::Thin, 20.0)],
+            &[],
+            None,
+            &[],
+            &[],
+            None,
+            today,
+        );
+        assert!(!s_thin.divergence_flags.iter().any(|f| f.contains("split")));
+
+        let s_stale = evaluate_macro_regime_synthesis_as_of(
+            &[],
+            &[mk_cot("2026-11-19", MetricStatus::Ok, 20.0)], // 22 days old
+            &[],
+            None,
+            &[],
+            &[],
+            None,
+            today,
+        );
+        assert!(!s_stale.divergence_flags.iter().any(|f| f.contains("split")));
+
+        let s_fire = evaluate_macro_regime_synthesis_as_of(
+            &[],
+            &[mk_cot("2026-11-20", MetricStatus::Ok, 15.0)], // exactly 21 days old
+            &[],
+            None,
+            &[],
+            &[],
+            None,
+            today,
+        );
+        assert!(
+            s_fire.divergence_flags.iter().any(|f| f.contains("split")),
+            "15.0pp + Ok + 21d should trigger COT split: {:?}",
+            s_fire.divergence_flags
+        );
+
+        // Credit vs funding boundaries: HY <= 20th pctl AND (SOFR-IORB >= 10bps OR >= 85th pctl).
+        let mk_fred = |id: &str, val: f64, pctl: f64| FredSeriesSummary {
+            series_id: id.into(),
+            label: id.into(),
+            category: "Credit".into(),
+            unit: "bps".into(),
+            observation_date: "2026-12-10".into(),
+            latest_value: val,
+            percentile_52w: Some(pctl),
+            ..Default::default()
+        };
+        let cf_no_hy = evaluate_macro_regime_synthesis_as_of(
+            &[
+                mk_fred("BAMLH0A0HYM2", 3.0, 20.1),
+                mk_fred("DERIVED_SOFR_IORB_BPS", 12.0, 90.0),
+            ],
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            None,
+            today,
+        );
+        assert!(
+            !cf_no_hy
+                .divergence_flags
+                .iter()
+                .any(|f| f.contains("Credit vs. funding"))
+        );
+
+        let cf_no_fund = evaluate_macro_regime_synthesis_as_of(
+            &[
+                mk_fred("BAMLH0A0HYM2", 3.0, 20.0),
+                mk_fred("DERIVED_SOFR_IORB_BPS", 9.9, 84.9),
+            ],
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            None,
+            today,
+        );
+        assert!(
+            !cf_no_fund
+                .divergence_flags
+                .iter()
+                .any(|f| f.contains("Credit vs. funding"))
+        );
+
+        let cf_pctl_fire = evaluate_macro_regime_synthesis_as_of(
+            &[
+                mk_fred("BAMLH0A0HYM2", 3.0, 20.0),
+                mk_fred("DERIVED_SOFR_IORB_BPS", 5.0, 85.0),
+            ],
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            None,
+            today,
+        );
+        assert!(
+            cf_pctl_fire
+                .divergence_flags
+                .iter()
+                .any(|f| f.contains("Credit vs. funding"))
+        );
+
+        let cf_bps_fire = evaluate_macro_regime_synthesis_as_of(
+            &[
+                mk_fred("BAMLH0A0HYM2", 3.0, 15.0),
+                mk_fred("DERIVED_SOFR_IORB_BPS", 10.0, 60.0),
+            ],
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            None,
+            today,
+        );
+        assert!(
+            cf_bps_fire
+                .divergence_flags
+                .iter()
+                .any(|f| f.contains("Credit vs. funding"))
         );
     }
 }

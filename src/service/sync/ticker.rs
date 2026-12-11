@@ -16,19 +16,19 @@ use crate::service::SourceFailureKind;
 use crate::sources::{apewisdom, edgar, finnhub, finra, social, wikipedia};
 use crate::stats::{IssuerClass, MetricStatus, compute_wiki_stats};
 
-use super::super::{CvcService, normalize_symbol};
+use super::super::{CvcService, UpstreamSource, normalize_symbol};
 use super::circuit::{SourceClass, classify_message};
 use super::normalize_unique_symbols;
 
 const SYNC_TICKER_CONCURRENCY: usize = 4;
 const FINNHUB_SUBSOURCES: [&str; 7] = [
-    "finnhub_quote",
-    "finnhub_news",
-    "finnhub_ratings",
-    "finnhub_earnings",
-    "finnhub_calendar",
-    "finnhub_profile2",
-    "finnhub_metrics",
+    UpstreamSource::FinnhubQuote.as_str(),
+    UpstreamSource::FinnhubNews.as_str(),
+    UpstreamSource::FinnhubRatings.as_str(),
+    UpstreamSource::FinnhubEarnings.as_str(),
+    UpstreamSource::FinnhubCalendar.as_str(),
+    UpstreamSource::FinnhubProfile2.as_str(),
+    UpstreamSource::FinnhubMetrics.as_str(),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -505,8 +505,8 @@ impl CvcService {
                     .filter(|sub| !failed_fh.contains(sub))
                     .collect()
             };
-            if !failed_fh.contains("finnhub") && !successes.is_empty() {
-                successes.insert(0, "finnhub");
+            if !failed_fh.contains(UpstreamSource::Finnhub.as_str()) && !successes.is_empty() {
+                successes.insert(0, UpstreamSource::Finnhub.as_str());
             }
             for &src in &successes {
                 self.circuit_breaker.record_success(src);

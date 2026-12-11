@@ -274,8 +274,6 @@ pub fn compute_implied_fed_path_as_of(
         hike_sum: f64,
         buckets_mask: u8,
         contract_count: usize,
-        volume_usd: f64,
-        has_volume: bool,
     }
 
     #[derive(Default)]
@@ -339,10 +337,6 @@ pub fn compute_implied_fed_path_as_of(
             }
         }
         venue_entry.contract_count += 1;
-        if let Some(v) = m.volume_usd.filter(|v| v.is_finite() && *v > 0.0) {
-            venue_entry.volume_usd += v;
-            venue_entry.has_volume = true;
-        }
     }
 
     let mut out = Vec::new();
@@ -368,15 +362,14 @@ pub fn compute_implied_fed_path_as_of(
             continue;
         }
 
-        let all_have_volume = valid_venues
-            .iter()
-            .all(|(_, v, _)| v.has_volume && v.volume_usd > 0.0);
+        // Equal-weight valid venues so Kalshi payout notional ($1/contract) cannot
+        // outweigh Polymarket cash USD volume on incommensurable units.
         let mut weight_sum = 0.0;
         let mut norm_cut = 0.0;
         let mut norm_hold = 0.0;
         let mut norm_hike = 0.0;
         for (_, v, v_total) in &valid_venues {
-            let w = if all_have_volume { v.volume_usd } else { 1.0 };
+            let w = 1.0;
             weight_sum += w;
             norm_cut += w * (v.cut_sum / v_total);
             norm_hold += w * (v.hold_sum / v_total);
@@ -630,13 +623,13 @@ fn month_short_name(month: u32) -> &'static str {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
-    description = "Macro prediction-market row merging equivalent Kalshi and Polymarket contracts to show consensus probability and cross-venue spread."
+    description = "Macro prediction-market row merging equivalent Kalshi and Polymarket contracts to show equal-weighted consensus probability and cross-venue spread."
 )]
 pub struct CrossVenueMacroMarket {
     pub category: String,
     pub title: String,
     #[schemars(
-        description = "Consensus YES probability (0..100%), volume-weighted across venues when merged."
+        description = "Consensus YES probability (0..100%), equal-weighted across venues when merged."
     )]
     pub consensus_prob_pct: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -648,9 +641,17 @@ pub struct CrossVenueMacroMarket {
     pub polymarket_prob_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kalshi_prob_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Polymarket cumulative USD cash traded, when present.")]
+    pub polymarket_volume_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Kalshi cumulative payout notional USD ($1/contract on standard binaries), when present."
+    )]
+    pub kalshi_notional_volume_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Combined reported volume across matched venues (Polymarket: USD traded; Kalshi: payout notional, $1/contract on standard binaries)."
+        description = "Reported single-venue volume (Polymarket USD traded or Kalshi payout notional); omitted on cross-venue rows so distinct units are never summed."
     )]
     pub total_volume_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -660,6 +661,35 @@ pub struct CrossVenueMacroMarket {
     pub urls: Vec<String>,
     #[serde(default)]
     pub is_wide_spread: bool,
+}
+
+/// Estimates comparable cash-equivalent volume for sort ordering only, scaling Kalshi
+/// $1-payout notional by its implied YES probability so low-probability notional does
+/// not outrank higher-cash Polymarket contracts.
+fn cross_venue_sort_volume(m: &CrossVenueMacroMarket) -> f64 {
+    let pm_cash = m
+        .polymarket_volume_usd
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        // zero-fill: sort-ordering only; missing volume sorts last
+        .unwrap_or(0.0);
+    let km_cash = m
+        .kalshi_notional_volume_usd
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map_or(0.0, |notional| {
+            let price = m
+                .kalshi_prob_pct
+                .filter(|p| p.is_finite())
+                .map_or(0.5, |p| (p / 100.0).clamp(0.05, 0.95));
+            notional * price
+        });
+    if pm_cash > 0.0 || km_cash > 0.0 {
+        pm_cash + km_cash
+    } else {
+        m.total_volume_usd
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            // zero-fill: sort-ordering only; missing volume sorts last
+            .unwrap_or(0.0)
+    }
 }
 
 /// Merges equivalent Kalshi and Polymarket macro contracts into single rows displaying the
@@ -715,23 +745,18 @@ pub fn merge_cross_venue_macro_markets(
 
         if let Some((idx, _, km_prob, km)) = best_match {
             used_kalshi[idx] = true;
-            let pm_vol = pm.volume_usd.filter(|v| v.is_finite() && *v > 0.0);
-            let km_vol = km.volume_usd.filter(|v| v.is_finite() && *v > 0.0);
-            // Volume-weight only when both venues report positive volume; otherwise equal-weight
-            // so a missing volume on one venue does not collapse its weight to 1/(vol+1).
-            let consensus = match (pm_vol, km_vol) {
-                (Some(w_pm), Some(w_km)) => ((pm_prob * w_pm) + (km_prob * w_km)) / (w_pm + w_km),
-                _ => (pm_prob + km_prob) / 2.0,
-            };
+            let pm_vol = pm
+                .volume_usd
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(round2);
+            let km_vol = km
+                .volume_usd
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(round2);
+            // Equal-weight across Polymarket and Kalshi because Polymarket reports USD cash
+            // traded while Kalshi reports $1-payout notional, which are incommensurable.
+            let consensus = (pm_prob + km_prob) / 2.0;
             let spread_pp = round2((pm_prob - km_prob).abs() * 100.0);
-            let total_vol = match (
-                pm.volume_usd.filter(|v| v.is_finite() && *v >= 0.0),
-                km.volume_usd.filter(|v| v.is_finite() && *v >= 0.0),
-            ) {
-                (Some(a), Some(b)) => Some(round2(a + b)),
-                (Some(a), None) | (None, Some(a)) => Some(round2(a)),
-                (None, None) => None,
-            };
             let mut urls = Vec::new();
             if let Some(u) = pm.url.clone() {
                 urls.push(u);
@@ -746,13 +771,19 @@ pub fn merge_cross_venue_macro_markets(
                 spread_pp: Some(spread_pp),
                 polymarket_prob_pct: Some(round2(pm_prob * 100.0)),
                 kalshi_prob_pct: Some(round2(km_prob * 100.0)),
-                total_volume_usd: total_vol,
+                polymarket_volume_usd: pm_vol,
+                kalshi_notional_volume_usd: km_vol,
+                total_volume_usd: None,
                 end_date: pm.end_date.clone().or_else(|| km.end_date.clone()),
                 venues: vec!["polymarket".to_string(), "kalshi".to_string()],
                 urls,
                 is_wide_spread: spread_pp >= 5.0,
             });
         } else {
+            let pm_vol = pm
+                .volume_usd
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(round2);
             out.push(CrossVenueMacroMarket {
                 category: pm_cat.to_string(),
                 title: pm.title.clone(),
@@ -760,10 +791,9 @@ pub fn merge_cross_venue_macro_markets(
                 spread_pp: None,
                 polymarket_prob_pct: Some(round2(pm_prob * 100.0)),
                 kalshi_prob_pct: None,
-                total_volume_usd: pm
-                    .volume_usd
-                    .filter(|v| v.is_finite() && *v >= 0.0)
-                    .map(round2),
+                polymarket_volume_usd: pm_vol,
+                kalshi_notional_volume_usd: None,
+                total_volume_usd: pm_vol,
                 end_date: pm.end_date.clone(),
                 venues: vec!["polymarket".to_string()],
                 urls: pm.url.clone().into_iter().collect(),
@@ -783,6 +813,10 @@ pub fn merge_cross_venue_macro_markets(
             continue;
         };
         let km_cat = km.matched_query.as_deref().unwrap_or("Macro");
+        let km_vol = km
+            .volume_usd
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(round2);
         out.push(CrossVenueMacroMarket {
             category: km_cat.to_string(),
             title: km.title.clone(),
@@ -790,10 +824,9 @@ pub fn merge_cross_venue_macro_markets(
             spread_pp: None,
             polymarket_prob_pct: None,
             kalshi_prob_pct: Some(round2(km_prob * 100.0)),
-            total_volume_usd: km
-                .volume_usd
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .map(round2),
+            polymarket_volume_usd: None,
+            kalshi_notional_volume_usd: km_vol,
+            total_volume_usd: km_vol,
             end_date: km.end_date.clone(),
             venues: vec!["kalshi".to_string()],
             urls: km.url.clone().into_iter().collect(),
@@ -801,13 +834,7 @@ pub fn merge_cross_venue_macro_markets(
         });
     }
 
-    out.sort_by(|a, b| {
-        // zero-fill: sort-ordering only; missing volume sorts last
-        b.total_volume_usd
-            // zero-fill: same, comparison side
-            .unwrap_or(0.0)
-            .total_cmp(&a.total_volume_usd.unwrap_or(0.0))
-    });
+    out.sort_by(|a, b| cross_venue_sort_volume(b).total_cmp(&cross_venue_sort_volume(a)));
     out
 }
 
@@ -925,5 +952,359 @@ fn macro_event_match_score(a: &MacroEventSignature, b: &MacroEventSignature) -> 
         Some(jaccard.max(containment * 0.9))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sources::polymarket::MarketSignals;
+
+    fn mk_candidate(
+        venue: &str,
+        id: &str,
+        title: &str,
+        prob: f64,
+        vol: Option<f64>,
+        end_date: Option<&str>,
+    ) -> PredictionMarketCandidate {
+        PredictionMarketCandidate {
+            venue: venue.to_string(),
+            external_id: id.to_string(),
+            title: title.to_string(),
+            yes_prob: Some(prob),
+            volume_usd: vol,
+            end_date: end_date.map(str::to_string),
+            url: None,
+            matched_query: Some("Macro".to_string()),
+            signals: MarketSignals::default(),
+            sibling_count: 0,
+        }
+    }
+
+    #[test]
+    fn classify_fed_action_adversarial_table_and_year_boundaries() {
+        let cases: &[(&str, &str, Option<FedActionBucket>)] = &[
+            (
+                "Fed cuts rates by 25 bps in June 2026?",
+                "pm-c25",
+                Some(FedActionBucket::Cut),
+            ),
+            (
+                "FOMC decrease by 50 bps",
+                "pm-dec",
+                Some(FedActionBucket::Cut),
+            ),
+            (
+                "Fed to lower rate in Sept 2026",
+                "pm-low",
+                Some(FedActionBucket::Cut),
+            ),
+            (
+                "Fed to lower interest rates",
+                "pm-low-int",
+                Some(FedActionBucket::Cut),
+            ),
+            ("FOMC reduce rates", "pm-red", Some(FedActionBucket::Cut)),
+            (
+                "Fed rate decision",
+                "KXFEDDECISION-26JUN-C25",
+                Some(FedActionBucket::Cut),
+            ),
+            (
+                "Fed rate decision",
+                "KXFEDDECISION-26JUN-C50",
+                Some(FedActionBucket::Cut),
+            ),
+            (
+                "Fed hike in July 2026?",
+                "pm-hike",
+                Some(FedActionBucket::Hike),
+            ),
+            (
+                "Fed to increase rates by 25 bps",
+                "pm-inc",
+                Some(FedActionBucket::Hike),
+            ),
+            ("FOMC raise rates", "pm-raise", Some(FedActionBucket::Hike)),
+            (
+                "Fed rate decision",
+                "KXFEDDECISION-26JUN-H25",
+                Some(FedActionBucket::Hike),
+            ),
+            (
+                "Fed rate decision",
+                "KXFEDDECISION-26JUN-H50",
+                Some(FedActionBucket::Hike),
+            ),
+            (
+                "Fed no change in June 2026?",
+                "pm-nc",
+                Some(FedActionBucket::Hold),
+            ),
+            (
+                "Fed no cut in June 2026?",
+                "pm-nocut",
+                Some(FedActionBucket::Hold),
+            ),
+            ("0 cut at June FOMC", "pm-0cut", Some(FedActionBucket::Hold)),
+            ("0 bps move at FOMC", "pm-0bps", Some(FedActionBucket::Hold)),
+            (
+                "Fed 0bps change",
+                "pm-0bps-nospace",
+                Some(FedActionBucket::Hold),
+            ),
+            (
+                "Rates unchanged in June 2026",
+                "pm-unch",
+                Some(FedActionBucket::Hold),
+            ),
+            (
+                "Fed hold rates in June 2026",
+                "pm-hold",
+                Some(FedActionBucket::Hold),
+            ),
+            (
+                "FOMC hold interest rates",
+                "pm-hi",
+                Some(FedActionBucket::Hold),
+            ),
+            (
+                "Fed leave rates steady",
+                "pm-leave",
+                Some(FedActionBucket::Hold),
+            ),
+            (
+                "Fed maintain target",
+                "pm-maint",
+                Some(FedActionBucket::Hold),
+            ),
+            ("FOMC pause", "pm-pause", Some(FedActionBucket::Hold)),
+            (
+                "Fed decision",
+                "KXFEDDECISION-26JUN-HOLD",
+                Some(FedActionBucket::Hold),
+            ),
+            (
+                "Fed decision",
+                "KXFEDDECISION-26JUN-H0",
+                Some(FedActionBucket::Hold),
+            ),
+            // Malformed or ambiguous contracts must return None.
+            ("Fed decision in June 2026", "pm-ambig", None),
+            ("", "", None),
+            ("US CPI YoY above 3.0%", "pm-cpi", None),
+        ];
+        for (title, id, expected) in cases {
+            assert_eq!(
+                classify_fed_action(title, id),
+                *expected,
+                "classify_fed_action({title:?}, {id:?})"
+            );
+        }
+
+        // Non-decision contracts must be rejected by is_fomc_rate_decision_contract,
+        // and duplicate month names across year boundaries (Jan 2026 vs Jan 2027) must stay distinct.
+        let as_of = NaiveDate::from_ymd_opt(2025, 12, 1);
+        let candidates = vec![
+            // Non-decision contracts (should all be skipped):
+            mk_candidate(
+                "polymarket",
+                "how-many",
+                "How many Fed rate cuts in 2026?",
+                0.50,
+                Some(500_000.0),
+                Some("2026-12-31T23:59:00Z"),
+            ),
+            mk_candidate(
+                "polymarket",
+                "by-end",
+                "Fed rate cut by end of 2026?",
+                0.80,
+                Some(500_000.0),
+                Some("2026-12-31T23:59:00Z"),
+            ),
+            mk_candidate(
+                "polymarket",
+                "range",
+                "Fed target range 4.00-4.25% in Jan 2026?",
+                0.60,
+                Some(500_000.0),
+                Some("2026-01-31T23:59:00Z"),
+            ),
+            mk_candidate(
+                "polymarket",
+                "term",
+                "Fed terminal rate below 3.5%?",
+                0.40,
+                Some(500_000.0),
+                Some("2026-12-31T23:59:00Z"),
+            ),
+            mk_candidate(
+                "polymarket",
+                "emerg",
+                "Emergency Fed rate cut before Jan 2026?",
+                0.05,
+                Some(500_000.0),
+                Some("2026-01-31T23:59:00Z"),
+            ),
+            // Valid Jan 2026 meeting:
+            mk_candidate(
+                "polymarket",
+                "jan26-cut",
+                "Fed cuts rates in January 2026?",
+                0.20,
+                Some(100_000.0),
+                Some("2026-01-29T19:00:00Z"),
+            ),
+            mk_candidate(
+                "polymarket",
+                "jan26-hold",
+                "Fed no change in January 2026?",
+                0.80,
+                Some(100_000.0),
+                Some("2026-01-29T19:00:00Z"),
+            ),
+            // Valid Jan 2027 meeting (same month name across year boundary):
+            mk_candidate(
+                "polymarket",
+                "jan27-cut",
+                "Fed cuts rates in January 2027?",
+                0.70,
+                Some(100_000.0),
+                Some("2027-01-28T19:00:00Z"),
+            ),
+            mk_candidate(
+                "polymarket",
+                "jan27-hold",
+                "Fed no change in January 2027?",
+                0.30,
+                Some(100_000.0),
+                Some("2027-01-28T19:00:00Z"),
+            ),
+        ];
+        let path = compute_implied_fed_path_as_of(&candidates, as_of);
+        assert_eq!(
+            path.len(),
+            2,
+            "Jan 2026 and Jan 2027 must remain separate: {path:?}"
+        );
+        assert_eq!(path[0].meeting, "Jan 2026");
+        assert_eq!(path[0].cut_prob_pct, 20.0);
+        assert_eq!(path[1].meeting, "Jan 2027");
+        assert_eq!(path[1].cut_prob_pct, 70.0);
+    }
+
+    #[test]
+    fn cross_venue_consensus_and_sort_are_not_skewed_by_kalshi_payout_notional() {
+        // Polymarket ($100k cash traded, p=0.10) vs Kalshi ($1M payout notional, p=0.20):
+        // Equal-weight consensus must be 15.0%, NOT Kalshi-notional-weighted ~19.09%.
+        let poly = vec![
+            mk_candidate(
+                "polymarket",
+                "pm-rec",
+                "US Recession in 2026?",
+                0.10,
+                Some(100_000.0),
+                Some("2026-12-31T23:59:00Z"),
+            ),
+            mk_candidate(
+                "polymarket",
+                "pm-cpi",
+                "US CPI above 3% in 2026?",
+                0.40,
+                Some(200_000.0),
+                Some("2026-12-31T23:59:00Z"),
+            ),
+        ];
+        let kalshi = vec![
+            mk_candidate(
+                "kalshi",
+                "KXREC-26",
+                "Will the US enter a recession in 2026?",
+                0.20,
+                Some(1_000_000.0),
+                Some("2026-12-31T23:59:00Z"),
+            ),
+            // Low-probability (5%) Kalshi contract with $500k payout notional (~$25k cash)
+            // must sort BELOW the $200k Polymarket contract.
+            mk_candidate(
+                "kalshi",
+                "KXHIKE-26",
+                "Fed hike above 6% in 2026?",
+                0.05,
+                Some(500_000.0),
+                Some("2026-12-31T23:59:00Z"),
+            ),
+        ];
+        let merged = merge_cross_venue_macro_markets(&poly, &kalshi);
+        let rec = merged
+            .iter()
+            .find(|m| m.title.contains("Recession"))
+            .expect("recession row");
+        assert!(
+            (rec.consensus_prob_pct - 15.0).abs() < 1e-6,
+            "expected equal-weight 15.0%, got {}",
+            rec.consensus_prob_pct
+        );
+        assert_eq!(rec.polymarket_volume_usd, Some(100_000.0));
+        assert_eq!(rec.kalshi_notional_volume_usd, Some(1_000_000.0));
+        assert_eq!(rec.total_volume_usd, None);
+
+        let cpi_pos = merged
+            .iter()
+            .position(|m| m.title.contains("CPI"))
+            .expect("cpi row");
+        let hike_pos = merged
+            .iter()
+            .position(|m| m.title.contains("Fed hike"))
+            .expect("kalshi hike row");
+        assert!(
+            cpi_pos < hike_pos,
+            "$200k cash Polymarket contract should sort ahead of 5%-prob $500k payout-notional Kalshi contract: {merged:?}"
+        );
+    }
+
+    #[test]
+    fn implied_fed_path_equal_weights_polymarket_and_kalshi_venues() {
+        let as_of = NaiveDate::from_ymd_opt(2026, 1, 1);
+        let candidates = vec![
+            mk_candidate(
+                "polymarket",
+                "pm-c",
+                "Fed cuts rates in June 2026?",
+                0.80,
+                Some(100_000.0),
+                Some("2026-06-17T18:00:00Z"),
+            ),
+            mk_candidate(
+                "polymarket",
+                "pm-h",
+                "Fed no change in June 2026?",
+                0.20,
+                Some(100_000.0),
+                Some("2026-06-17T18:00:00Z"),
+            ),
+            mk_candidate(
+                "kalshi",
+                "KXFEDDECISION-26JUN-C25",
+                "Fed cut 25bps?",
+                0.20,
+                Some(10_000_000.0),
+                Some("2026-06-17T18:00:00Z"),
+            ),
+            mk_candidate(
+                "kalshi",
+                "KXFEDDECISION-26JUN-H0",
+                "Fed no change?",
+                0.80,
+                Some(10_000_000.0),
+                Some("2026-06-17T18:00:00Z"),
+            ),
+        ];
+        let path = compute_implied_fed_path_as_of(&candidates, as_of);
+        assert_eq!(path.len(), 1);
+        assert_eq!(path[0].cut_prob_pct, 50.0);
+        assert_eq!(path[0].hold_prob_pct, 50.0);
     }
 }

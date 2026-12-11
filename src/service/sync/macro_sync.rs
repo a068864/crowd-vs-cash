@@ -36,7 +36,8 @@ const MACRO_ODDS_SNAPSHOT_TTL_SECS: i64 = 7 * 86_400;
 pub const MACRO_RELEASES_CACHE_KEY: &str = "macro:fred_release_dates";
 const MACRO_RELEASES_SNAPSHOT_TTL_SECS: i64 = 30 * 86_400;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct MacroOddsSnapshot {
     polymarket: Vec<PredictionMarketCandidate>,
     kalshi: Vec<PredictionMarketCandidate>,
@@ -332,17 +333,24 @@ impl CvcService {
         let (derived_specs, _) = summarize_derived_fred_from_cache(&mut series_cache);
         fred_macro.extend(derived_specs);
 
-        let (polymarket_macro, kalshi_macro) = self
-            .db
-            .cache_get(MACRO_ODDS_CACHE_KEY, true)
-            .await?
-            .and_then(|hit| serde_json::from_str::<MacroOddsSnapshot>(&hit.body_text).ok())
-            .map_or((Vec::new(), Vec::new()), |snap| {
-                (
+        let cached_odds = self.db.cache_get(MACRO_ODDS_CACHE_KEY, true).await?;
+        let (polymarket_macro, kalshi_macro) = match cached_odds {
+            Some(hit) => match serde_json::from_str::<MacroOddsSnapshot>(&hit.body_text) {
+                Ok(snap) => (
                     filter_macro_market_candidates(snap.polymarket, now_ts),
                     filter_macro_market_candidates(snap.kalshi, now_ts),
-                )
-            });
+                ),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        cache_key = MACRO_ODDS_CACHE_KEY,
+                        "failed to deserialize cached MacroOddsSnapshot"
+                    );
+                    (Vec::new(), Vec::new())
+                }
+            },
+            None => (Vec::new(), Vec::new()),
+        };
         let combined: Vec<_> = polymarket_macro
             .iter()
             .chain(kalshi_macro.iter())
@@ -948,8 +956,16 @@ impl CvcService {
         let Some(hit) = self.db.cache_get(MACRO_RELEASES_CACHE_KEY, true).await? else {
             return Ok(BTreeMap::new());
         };
-        let Ok(raw_map) = serde_json::from_str::<BTreeMap<String, String>>(&hit.body_text) else {
-            return Ok(BTreeMap::new());
+        let raw_map = match serde_json::from_str::<BTreeMap<String, String>>(&hit.body_text) {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    cache_key = MACRO_RELEASES_CACHE_KEY,
+                    "failed to deserialize cached FRED release dates"
+                );
+                return Ok(BTreeMap::new());
+            }
         };
         let mut out = BTreeMap::new();
         for (k, v) in raw_map {
@@ -1039,4 +1055,16 @@ fn summarize_derived_fred_from_cache(
         to_persist.push(rows);
     }
     (derived_summaries, to_persist)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MacroOddsSnapshot;
+
+    #[test]
+    fn legacy_macro_odds_snapshot_missing_venue_arrays_deserializes() {
+        let empty: MacroOddsSnapshot = serde_json::from_str("{}").expect("empty MacroOddsSnapshot");
+        assert!(empty.polymarket.is_empty());
+        assert!(empty.kalshi.is_empty());
+    }
 }

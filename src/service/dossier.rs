@@ -351,6 +351,7 @@ fn compute_equity_divergence_context(
             "wiki_attention_spike"
             | "news_volume_spike"
             | "news_narrative_spike_no_catalyst"
+            | "news_volume_spike_catalyst_unavailable"
             | "retail_chatter_spike" => ctx.crowd_attention_flags.push(flag.clone()),
             "finra_short_top_decile"
             | "finra_short_bottom_decile"
@@ -2311,9 +2312,10 @@ fn load_ticker_inputs_conn(
 
 #[must_use]
 fn is_crowd_telemetry_degraded(degraded_sources: &[DegradedSource]) -> bool {
-    degraded_sources
-        .iter()
-        .any(|d| matches!(d.source_name.as_str(), "apewisdom" | "wikipedia"))
+    degraded_sources.iter().any(|d| {
+        d.known_source()
+            .is_some_and(super::UpstreamSource::is_retail_attention_telemetry)
+    })
 }
 
 fn assemble_ticker_state(
@@ -2418,12 +2420,6 @@ fn assemble_ticker_state(
     );
     apply_wiki_spike_filter(&mut wiki, inputs.wiki_audit.as_ref(), has_fin_comove);
 
-    let insider_flag_reference = inputs
-        .daily
-        .last()
-        .map(|row| row.trade_date.as_str())
-        .map(|d| if d > today_str { d } else { today_str })
-        .unwrap_or(today_str);
     let flag_inputs = EmpiricalFlagInputs {
         wiki: Some(&wiki),
         finra: Some(&short_volume),
@@ -2438,7 +2434,7 @@ fn assemble_ticker_state(
         capital: Some(&capital),
         acute_events: Some(&inputs.acute_events),
         quote: Some(&quote),
-        as_of: Some(insider_flag_reference),
+        as_of: Some(today_str),
         crowd_telemetry_degraded: is_crowd_telemetry_degraded(degraded_sources),
     };
     let contrarian_regime = classify_contrarian_regime(&flag_inputs);
@@ -2944,7 +2940,8 @@ fn sort_rows_by_f64(
 
 #[cfg(test)]
 mod tests {
-    use super::evaluate_ticker_freshness;
+    use super::{evaluate_ticker_freshness, is_crowd_telemetry_degraded};
+    use crate::service::{DegradedSource, SourceFailureKind, UpstreamSource};
 
     #[test]
     fn zero_ttl_marks_fresh_timestamps_stale() {
@@ -2956,5 +2953,27 @@ mod tests {
         let (_, _, _, is_sec_stale) =
             evaluate_ticker_freshness(Some(now_ts), Some(now_ts), now_ts, 24.0, 0.0);
         assert!(is_sec_stale, "0h SEC TTL must mark cached entries stale");
+    }
+
+    #[test]
+    fn crowd_telemetry_degradation_uses_exhaustive_retail_attention_classification() {
+        let mk = |name: &str| DegradedSource {
+            source_name: name.to_string(),
+            last_good_sync_utc: None,
+            failure_kind: SourceFailureKind::CircuitOpen,
+        };
+        assert!(is_crowd_telemetry_degraded(&[mk(
+            UpstreamSource::ApeWisdom.as_str()
+        )]));
+        assert!(is_crowd_telemetry_degraded(&[mk(
+            UpstreamSource::Wikipedia.as_str()
+        )]));
+        assert!(!is_crowd_telemetry_degraded(&[
+            mk(UpstreamSource::SeekingAlpha.as_str()),
+            mk(UpstreamSource::GoogleNews.as_str()),
+            mk(UpstreamSource::FinnhubNews.as_str()),
+            mk(UpstreamSource::Edgar.as_str()),
+            mk("unknown_legacy_source"),
+        ]));
     }
 }

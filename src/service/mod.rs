@@ -23,9 +23,10 @@ pub use models::{
     EquityDivergenceContext, EvidenceItem, FilingTextDiffSummary, ForensicSummary,
     FredSeriesSummary, FundamentalContext, MacroCacheFreshness, MacroDataCompleteness,
     MacroRegimeOptions, MacroRegimeReport, MacroSection, MarketContext, NarrativeDimension,
-    SnapshotMetrics, SourceFailureKind, SyncStatusReport, TICKER_DOSSIER_SCHEMA,
+    SnapshotMetrics, SourceCategory, SourceFailureKind, SyncStatusReport, TICKER_DOSSIER_SCHEMA,
     TickerCacheFreshness, TickerDossier, TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY,
-    UntrustedTextBlock, WatchlistCacheFreshness, WatchlistScanRow, summarize_fred_series,
+    UntrustedTextBlock, UpstreamSource, WatchlistCacheFreshness, WatchlistScanRow,
+    summarize_fred_series,
 };
 pub use sync::MACRO_RELEASES_CACHE_KEY;
 

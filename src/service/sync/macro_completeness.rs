@@ -367,6 +367,8 @@ mod tests {
             spread_pp: None,
             polymarket_prob_pct: Some(20.0),
             kalshi_prob_pct: None,
+            polymarket_volume_usd: Some(100_000.0),
+            kalshi_notional_volume_usd: None,
             total_volume_usd: Some(100_000.0),
             end_date: Some("2027-12-31".into()),
             venues: vec!["polymarket".into()],

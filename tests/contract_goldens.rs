@@ -166,12 +166,12 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_TickerDossier",
             hash_json(&serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap()),
-            "727da48fa1ad697381ab84453990eb7f88ea07f43733e155582a60bf0c6f8908",
+            "61e213b9fe3fe2ddb51bc5055ec810e9eb3453490f711b3444dfc6fc8ef4ad5a",
         ),
         (
             "schema_FundamentalContext",
             hash_json(&serde_json::to_value(schemars::schema_for!(FundamentalContext)).unwrap()),
-            "51103df32375c3df4a4219c5ed6d117649020a6dd169dc05cd293232d78dfd88",
+            "25782b0f79723d3edd8e70e0d097361363e018361b5cf0e442a201d2c801d191",
         ),
         (
             "schema_WatchlistScanRow",
@@ -181,7 +181,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_SnapshotDiffReport",
             hash_json(&serde_json::to_value(schemars::schema_for!(SnapshotDiffReport)).unwrap()),
-            "183aad811b1fd2acfcba7c6514515f0a88a3546c9af494006d323c8973ce5415",
+            "966e4ef60bb32d170cd92ec266d8c050b2fa5131b4fb5dd8bd1522082424893c",
         ),
         (
             "schema_DossierCompleteness",

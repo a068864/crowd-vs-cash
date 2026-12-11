@@ -8,7 +8,8 @@ use crate::db::repo::SecXbrlQuarterRecord;
 use super::super::issuers::{MetricValue, Provenance};
 use super::super::round4;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 struct FactMetaLite {
     accession_no: String,
     form: String,
@@ -355,8 +356,19 @@ pub(crate) fn provenance(
     fields: &[&str],
     cik: Option<&str>,
 ) -> Option<Provenance> {
-    let map: HashMap<String, FactMetaLite> =
-        serde_json::from_str(rec.fact_provenance_json.as_deref()?).ok()?;
+    let raw_provenance = rec.fact_provenance_json.as_deref()?;
+    let map: HashMap<String, FactMetaLite> = match serde_json::from_str(raw_provenance) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            tracing::warn!(
+                accession_no = ?rec.accession_no,
+                form = ?rec.form,
+                error = %err,
+                "failed to deserialize XBRL fact_provenance_json"
+            );
+            return None;
+        }
+    };
     let built: Vec<Option<Provenance>> = fields
         .iter()
         .filter_map(|f| map.get(*f))
@@ -393,4 +405,19 @@ pub(crate) fn sum_4q_field(
         .map(|r| get(r).filter(|v| v.is_finite()))
         .sum::<Option<f64>>()
         .filter(|v| v.is_finite())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FactMetaLite;
+
+    #[test]
+    fn fact_meta_lite_partial_json_deserializes_with_defaults() {
+        let meta: FactMetaLite = serde_json::from_str(r#"{"accession_no":"0001-26-000001"}"#)
+            .expect("partial FactMetaLite");
+        assert_eq!(meta.accession_no, "0001-26-000001");
+        assert_eq!(meta.form, "");
+        assert_eq!(meta.filed, "");
+        assert_eq!(meta.concept, "");
+    }
 }

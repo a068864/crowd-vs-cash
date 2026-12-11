@@ -11,7 +11,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::db::repo::FilingTextDiffRecord;
-use crate::sources::{clean_prose_excerpt, decode_html_entities, edgar};
+use crate::sources::{
+    clean_prose_excerpt, clean_prose_excerpt_checked, decode_html_entities, edgar,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -31,26 +33,46 @@ pub struct RedlineToken {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RedlineComputation {
+    pub tokens: Vec<RedlineToken>,
+    pub truncated: bool,
+}
+
 /// Computes merged word-level LCS redline tokens between `removed` and `added` text.
 #[must_use]
-pub(super) fn compute_redline_tokens(removed: &str, added: &str) -> Vec<RedlineToken> {
+pub(super) fn compute_redline_tokens(removed: &str, added: &str) -> RedlineComputation {
     const MAX_WORDS: usize = 80;
-    let a: Vec<&str> = removed.split_whitespace().take(MAX_WORDS).collect();
-    let b: Vec<&str> = added.split_whitespace().take(MAX_WORDS).collect();
+    let mut a: Vec<&str> = removed.split_whitespace().take(MAX_WORDS + 1).collect();
+    let a_truncated = a.len() > MAX_WORDS;
+    a.truncate(MAX_WORDS);
+    let mut b: Vec<&str> = added.split_whitespace().take(MAX_WORDS + 1).collect();
+    let b_truncated = b.len() > MAX_WORDS;
+    b.truncate(MAX_WORDS);
+    let truncated = a_truncated || b_truncated;
     if a.is_empty() && b.is_empty() {
-        return Vec::new();
+        return RedlineComputation {
+            tokens: Vec::new(),
+            truncated,
+        };
     }
     if a.is_empty() {
-        return vec![RedlineToken {
-            kind: RedlineKind::Added,
-            text: b.join(" "),
-        }];
+        return RedlineComputation {
+            tokens: vec![RedlineToken {
+                kind: RedlineKind::Added,
+                text: b.join(" "),
+            }],
+            truncated,
+        };
     }
     if b.is_empty() {
-        return vec![RedlineToken {
-            kind: RedlineKind::Removed,
-            text: a.join(" "),
-        }];
+        return RedlineComputation {
+            tokens: vec![RedlineToken {
+                kind: RedlineKind::Removed,
+                text: a.join(" "),
+            }],
+            truncated,
+        };
     }
 
     let n = a.len();
@@ -104,17 +126,53 @@ pub(super) fn compute_redline_tokens(removed: &str, added: &str) -> Vec<RedlineT
             });
         }
     }
-    merged
+    RedlineComputation {
+        tokens: merged,
+        truncated,
+    }
+}
+
+#[must_use]
+pub fn parse_redline_from_provenance_value(val: &serde_json::Value) -> RedlineComputation {
+    let tokens = match val.get("redline_tokens") {
+        Some(arr) => match serde_json::from_value(arr.clone()) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to deserialize redline_tokens from provenance_json"
+                );
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    let truncated = val
+        .get("redline_truncated")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    RedlineComputation { tokens, truncated }
+}
+
+#[must_use]
+pub fn parse_redline_from_provenance(provenance_json: &str) -> RedlineComputation {
+    match serde_json::from_str::<serde_json::Value>(provenance_json) {
+        Ok(val) => parse_redline_from_provenance_value(&val),
+        Err(err) => {
+            if !provenance_json.trim().is_empty() {
+                tracing::warn!(
+                    error = %err,
+                    "failed to parse filing diff provenance_json"
+                );
+            }
+            RedlineComputation::default()
+        }
+    }
 }
 
 #[must_use]
 pub fn parse_redline_tokens_from_provenance(provenance_json: &str) -> Vec<RedlineToken> {
-    serde_json::from_str::<serde_json::Value>(provenance_json)
-        .ok()
-        .and_then(|v| v.get("redline_tokens").cloned())
-        .and_then(|arr| serde_json::from_value(arr).ok())
-        // zero-fill: absent or invalid redline_tokens in stored provenance JSON defaults to empty
-        .unwrap_or_default()
+    parse_redline_from_provenance(provenance_json).tokens
 }
 
 /// One named section of a filing, identified by case-insensitive heading prefixes.
@@ -343,6 +401,8 @@ pub(super) struct SectionDiff {
     pub priority_score: f64,
     /// Word-level redline tokens pairing the closest removed & added paragraphs.
     pub redline_tokens: Vec<RedlineToken>,
+    /// True if excerpt length or the 80-word LCS cap clipped the redline input.
+    pub redline_truncated: bool,
     /// Unfiltered added paragraph count before table/cross-ref/artifact suppression.
     pub raw_added_paragraphs: usize,
     /// Unfiltered removed paragraph count before table/cross-ref/artifact suppression.
@@ -1050,12 +1110,14 @@ pub(super) fn diff_section(
     });
     let added_orig: Vec<&String> = added.iter().map(|(_, orig)| *orig).collect();
     let removed_orig: Vec<&String> = removed.iter().map(|(_, orig)| *orig).collect();
-    let redline_tokens = match best_candidate {
+    let redline = match best_candidate {
         Some((score, a_orig, Some(r_orig))) if score > 0.5 => {
-            let ca = clean_prose_excerpt(a_orig, 320);
-            let cr = clean_prose_excerpt(r_orig, 320);
+            let (ca, ca_trunc) = clean_prose_excerpt_checked(a_orig, 320);
+            let (cr, cr_trunc) = clean_prose_excerpt_checked(r_orig, 320);
             if !ca.is_empty() && !cr.is_empty() {
-                compute_redline_tokens(&cr, &ca)
+                let mut res = compute_redline_tokens(&cr, &ca);
+                res.truncated |= ca_trunc || cr_trunc;
+                res
             } else {
                 pick_best_redline(&removed_orig, &added_orig)
             }
@@ -1081,42 +1143,55 @@ pub(super) fn diff_section(
         thesis_drift_excerpt,
         modal_hardening_count,
         priority_score,
-        redline_tokens,
+        redline_tokens: redline.tokens,
+        redline_truncated: redline.truncated,
         raw_added_paragraphs,
         raw_removed_paragraphs,
         suppressed_paragraphs,
     }
 }
 
-fn pick_best_redline(removed: &[&String], added: &[&String]) -> Vec<RedlineToken> {
-    let clean_r: Vec<String> = removed
+fn pick_best_redline(removed: &[&String], added: &[&String]) -> RedlineComputation {
+    let clean_r: Vec<(String, bool)> = removed
         .iter()
-        .map(|p| clean_prose_excerpt(p, 320))
-        .filter(|s| !s.is_empty())
+        .map(|p| clean_prose_excerpt_checked(p, 320))
+        .filter(|(s, _)| !s.is_empty())
         .collect();
-    let clean_a: Vec<String> = added
+    let clean_a: Vec<(String, bool)> = added
         .iter()
-        .map(|p| clean_prose_excerpt(p, 320))
-        .filter(|s| !s.is_empty())
+        .map(|p| clean_prose_excerpt_checked(p, 320))
+        .filter(|(s, _)| !s.is_empty())
         .collect();
     match (clean_r.first(), clean_a.first()) {
-        (None, None) => Vec::new(),
-        (None, Some(a)) => compute_redline_tokens("", a),
-        (Some(r), None) => compute_redline_tokens(r, ""),
+        (None, None) => RedlineComputation::default(),
+        (None, Some((a, a_trunc))) => {
+            let mut res = compute_redline_tokens("", a);
+            res.truncated |= *a_trunc;
+            res
+        }
+        (Some((r, r_trunc)), None) => {
+            let mut res = compute_redline_tokens(r, "");
+            res.truncated |= *r_trunc;
+            res
+        }
         (Some(_), Some(_)) => {
-            let mut best: Option<(usize, &str, &str)> = None;
-            for r in clean_r.iter().take(8) {
+            let mut best: Option<(usize, &str, bool, &str, bool)> = None;
+            for (r, r_trunc) in clean_r.iter().take(8) {
                 let r_words: BTreeSet<&str> = r.split_whitespace().collect();
-                for a in clean_a.iter().take(8) {
+                for (a, a_trunc) in clean_a.iter().take(8) {
                     let overlap = a.split_whitespace().filter(|w| r_words.contains(w)).count();
-                    if best.is_none_or(|(score, _, _)| overlap > score) {
-                        best = Some((overlap, r.as_str(), a.as_str()));
+                    if best.is_none_or(|(score, ..)| overlap > score) {
+                        best = Some((overlap, r.as_str(), *r_trunc, a.as_str(), *a_trunc));
                     }
                 }
             }
             match best {
-                Some((_, r, a)) => compute_redline_tokens(r, a),
-                None => Vec::new(),
+                Some((_, r, r_trunc, a, a_trunc)) => {
+                    let mut res = compute_redline_tokens(r, a);
+                    res.truncated |= r_trunc || a_trunc;
+                    res
+                }
+                None => RedlineComputation::default(),
             }
         }
     }
@@ -1198,6 +1273,7 @@ pub fn compute_filing_text_diffs(
             "modal_hardening_count": diff.modal_hardening_count,
             "priority_score": diff.priority_score,
             "redline_tokens": diff.redline_tokens,
+            "redline_truncated": diff.redline_truncated,
         })
         .to_string();
         rows.push(FilingTextDiffRecord {
@@ -1555,5 +1631,93 @@ mod tests {
         );
         assert!(excerpt.contains("$4.75 billion"), "{excerpt}");
         assert!(!excerpt.contains("1,837"));
+    }
+
+    #[test]
+    fn new_priority_8k_items_filters_trims_and_dedups_against_history() {
+        let current = vec![
+            " 2.03 ".to_string(),
+            "7.01".to_string(), // non-priority Regulation FD
+            "4.02".to_string(),
+            "9.01".to_string(),  // non-priority exhibits
+            " 4.02".to_string(), // duplicate after trim
+            "1.05".to_string(),
+        ];
+        let hist_1 = vec!["1.05".to_string(), "7.01".to_string()];
+        let hist_2 = vec![" 2.03".to_string()];
+        let new_items = new_priority_8k_items(&current, &[&hist_1, &hist_2]);
+        assert_eq!(new_items, vec!["4.02".to_string()]);
+    }
+
+    #[test]
+    fn redline_tokens_track_80_word_and_320_char_truncation_and_legacy_provenance() {
+        let short = compute_redline_tokens("alpha beta gamma", "alpha delta gamma");
+        assert!(!short.truncated);
+        assert!(
+            short
+                .tokens
+                .iter()
+                .any(|t| t.kind == RedlineKind::Removed && t.text == "beta")
+        );
+        assert!(
+            short
+                .tokens
+                .iter()
+                .any(|t| t.kind == RedlineKind::Added && t.text == "delta")
+        );
+
+        let words_90: String = (0..90)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let over_80 = compute_redline_tokens("alpha beta", &words_90);
+        assert!(
+            over_80.truncated,
+            "redline >80 words on added side must flag truncated"
+        );
+
+        // Over 320 chars but well under 80 words triggers excerpt clipping in diff_section.
+        let long_words_prev = (0..18)
+            .map(|i| format!("regulatorycomplianceword{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let long_words_curr = (0..18)
+            .map(|i| {
+                if i == 17 {
+                    format!("modifiedcomplianceword{i:02}")
+                } else {
+                    format!("regulatorycomplianceword{i:02}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let section_diff = diff_section(
+            "risk_factors",
+            &["Item 1A. Risk Factors".to_string(), long_words_prev],
+            &["Item 1A. Risk Factors".to_string(), long_words_curr],
+        );
+        assert!(
+            section_diff.redline_truncated,
+            "320-char excerpt clipping must propagate into SectionDiff.redline_truncated"
+        );
+
+        // Legacy cached provenance JSON omitting `redline_truncated` defaults to `false`.
+        let legacy_prov = r#"{"redline_tokens":[{"kind":"added","text":"Added clause."}]}"#;
+        let parsed_legacy = parse_redline_from_provenance(legacy_prov);
+        assert!(!parsed_legacy.truncated);
+        assert_eq!(parsed_legacy.tokens.len(), 1);
+        assert_eq!(parsed_legacy.tokens[0].text, "Added clause.");
+
+        // New cached provenance JSON with `redline_truncated: true` preserves the flag.
+        let truncated_prov =
+            r#"{"redline_truncated":true,"redline_tokens":[{"kind":"unchanged","text":"Base"}]}"#;
+        let parsed_truncated = parse_redline_from_provenance(truncated_prov);
+        assert!(parsed_truncated.truncated);
+        assert_eq!(parsed_truncated.tokens.len(), 1);
+
+        // Malformed JSON falls back safely to empty & non-truncated.
+        let malformed = parse_redline_from_provenance("{not valid json");
+        assert!(!malformed.truncated);
+        assert!(malformed.tokens.is_empty());
     }
 }
