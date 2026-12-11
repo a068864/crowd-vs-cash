@@ -124,6 +124,7 @@ const LT_DEBT_NONCURRENT_CONCEPTS: &[&str] = &[
     "LongTermNotesPayable",
     "NoncurrentPortionOfNoncurrentBorrowings",
     "LongtermBorrowings",
+    "ConvertibleDebtNoncurrent",
 ];
 // Total LT-debt tags that often already include current maturities; pair only with short-term borrowings.
 const LT_DEBT_INCLUSIVE_CONCEPTS: &[&str] = &[
@@ -146,6 +147,7 @@ const ST_DEBT_CURR_LT_CONCEPTS: &[&str] = &[
     "NotesPayableCurrent",
     "NotesAndLoansPayableCurrent",
     "CurrentPortionOfLongtermBorrowings",
+    "ConvertibleDebtCurrent",
 ];
 const ST_DEBT_BORROWINGS_CONCEPTS: &[&str] = &[
     "ShortTermBorrowings",
@@ -267,6 +269,8 @@ const KNOWN_CONCEPTS: &[&str] = &[
     "CashCashEquivalentsAndShortTermInvestments",
     "CashFlowsFromUsedInOperatingActivities",
     "CommercialPaper",
+    "ConvertibleDebtCurrent",
+    "ConvertibleDebtNoncurrent",
     "CostOfGoodsAndServicesSold",
     "CostOfGoodsSold",
     "CostOfRevenue",
@@ -1492,5 +1496,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parses_convertible_debt_current_and_noncurrent_for_refinancing_cliff() {
+        let json = r#"{
+          "cik": 1640147,
+          "entityName": "SNOWFLAKE INC.",
+          "facts": {
+            "us-gaap": {
+              "OperatingIncomeLoss": {
+                "units": {
+                  "USD": [
+                    { "start": "2025-02-01", "end": "2026-01-31", "val": 500000000.0, "accn": "0001640147-26-000008", "fy": 2026, "fp": "FY", "form": "10-K", "filed": "2026-03-20" }
+                  ]
+                }
+              },
+              "InterestExpense": {
+                "units": {
+                  "USD": [
+                    { "start": "2025-02-01", "end": "2026-01-31", "val": 100000000.0, "accn": "0001640147-26-000008", "fy": 2026, "fp": "FY", "form": "10-K", "filed": "2026-03-20" }
+                  ]
+                }
+              },
+              "ConvertibleDebtCurrent": {
+                "units": {
+                  "USD": [
+                    { "end": "2026-01-31", "val": 884756000.0, "accn": "0001640147-26-000008", "fy": 2026, "fp": "FY", "form": "10-K", "filed": "2026-03-20" }
+                  ]
+                }
+              },
+              "ConvertibleDebtNoncurrent": {
+                "units": {
+                  "USD": [
+                    { "end": "2026-01-31", "val": 5386516000.0, "accn": "0001640147-26-000008", "fy": 2026, "fp": "FY", "form": "10-K", "filed": "2026-03-20" }
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let rows = parse_xbrl_company_facts_json(json, "SNOW").unwrap();
+        let fy = rows.iter().find(|r| r.fiscal_period == "FY").unwrap();
+        assert_eq!(fy.short_term_debt_usd, Some(884_756_000.0));
+        assert_eq!(fy.total_debt_usd, Some(6_271_272_000.0));
+        let cliff = crate::stats::compute_refinancing_cliff(crate::stats::ForensicsInput {
+            rows: &rows,
+            issuer: crate::stats::IssuerClass::GeneralCorporate,
+            cik: Some("0001640147"),
+            ..Default::default()
+        });
+        assert!(matches!(cliff, crate::stats::MetricValue::Computed { .. }));
     }
 }

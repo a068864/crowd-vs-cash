@@ -221,6 +221,9 @@ pub struct EmpiricalFlagInputs<'a> {
     /// Reference date (YYYY-MM-DD, typically the latest market-data date) used
     /// to suppress stale-window insider flags; `None` keeps legacy behavior.
     pub as_of: Option<&'a str>,
+    /// True when crowd telemetry (`apewisdom`, `wikipedia`, or social RSS feeds) is degraded
+    /// in `source_sync_health` (e.g. `CircuitOpen` / stale `last_good` fallback).
+    pub crowd_telemetry_degraded: bool,
 }
 
 /// Unified entry point for emitting purely factual, sample-guarded empirical flags across
@@ -230,6 +233,9 @@ pub const ANALYST_CROWDED_SELL_HOLD_PCT: f64 = 25.0;
 pub const COT_SPLIT_MIN_DIV_PP: f64 = 15.0;
 /// Maximum observation age (calendar days) for weekly CFTC COT reports (Tuesday as-of, Friday release).
 pub const COT_MAX_AGE_DAYS: i64 = 21;
+/// Maximum observation age (calendar days) for crowd attention feeds (`apewisdom`, `wikipedia`)
+/// to count as fresh muted coverage for `ContrarianNeglect` (absorbs weekends and 1–2 day Wiki lag).
+pub const CROWD_TELEMETRY_MAX_AGE_DAYS: i64 = 7;
 
 /// Cadence-aware freshness cutoff (calendar days) for FRED / Cboe / Treasury macro series.
 /// Accounts for FRED dating monthly releases to the 1st of the reference month (`SAHMREALTIME`)
@@ -421,17 +427,30 @@ pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> Contraria
             .wiki
             .filter(|w| w.status == MetricStatus::Ok)
             .is_some_and(|w| !suppressed_wiki && is_wiki_spiking(w));
+    let chatter_fresh = inputs.retail_chatter.is_some_and(|c| {
+        c.as_of
+            .as_deref()
+            .is_none_or(|d| is_date_within_age(d, as_of_date, CROWD_TELEMETRY_MAX_AGE_DAYS))
+    });
+    let wiki_fresh = inputs.wiki.is_some_and(|w| {
+        w.as_of
+            .as_deref()
+            .is_none_or(|d| is_date_within_age(d, as_of_date, CROWD_TELEMETRY_MAX_AGE_DAYS))
+    });
     let muted_retail = !elevated_retail
-        && (inputs
-            .retail_chatter
-            .filter(|c| c.status == MetricStatus::Ok)
-            .is_some_and(|c| {
-                c.percentile_90d.is_some_and(|p| p <= 40.0) || c.mentions_24h == Some(0)
-            })
-            || inputs
-                .wiki
-                .filter(|w| w.status == MetricStatus::Ok)
-                .is_some_and(|w| w.percentile_90d.is_some_and(|p| p <= 40.0)));
+        && !inputs.crowd_telemetry_degraded
+        && ((chatter_fresh
+            && inputs
+                .retail_chatter
+                .filter(|c| c.status == MetricStatus::Ok)
+                .is_some_and(|c| {
+                    c.percentile_90d.is_some_and(|p| p <= 40.0) || c.mentions_24h == Some(0)
+                }))
+            || (wiki_fresh
+                && inputs
+                    .wiki
+                    .filter(|w| w.status == MetricStatus::Ok)
+                    .is_some_and(|w| w.percentile_90d.is_some_and(|p| p <= 40.0))));
 
     let mut disconfirmation_legs = Vec::new();
     if forensics_deteriorating {
@@ -1113,6 +1132,106 @@ mod tests {
         };
         let flags = evaluate_empirical_flags(&inputs);
         assert!(flags.is_empty(), "got {flags:?}");
+    }
+
+    #[test]
+    fn degraded_or_stale_crowd_telemetry_blocks_contrarian_neglect() {
+        let rows = vec![
+            fy_row("2024-12-31", 90.0, 120.0, 1000.0, 950.0),
+            fy_row("2025-12-31", 100.0, 130.0, 1000.0, 1000.0),
+        ];
+        let forensics = crate::stats::compute_forensics(ForensicsInput {
+            rows: &rows,
+            issuer: IssuerClass::GeneralCorporate,
+            cik: None,
+            ..Default::default()
+        });
+        let valuation = ValuationStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-10".into()),
+            sources: vec!["finnhub".into()],
+            confidence_flag: None,
+            market_cap_usd: None,
+            enterprise_value_usd: None,
+            pe_ttm: Some(10.0),
+            pe_ttm_5y_median: Some(20.0),
+            pe_ttm_5y_pctl: Some(15.0),
+            forward_pe: None,
+            pb: None,
+            pb_5y_median: None,
+            pb_5y_pctl: None,
+            ev_ebitda: None,
+            ev_ebitda_5y_median: None,
+            ev_ebitda_5y_pctl: None,
+            fcf_yield_pct: None,
+            operating_margin_ttm_pct: None,
+            net_cash_pct_mcap: None,
+            gross_buyback_yield_pct: None,
+            net_diluted_share_chg_yoy_pct: None,
+            week_52_high_usd: None,
+            week_52_low_usd: None,
+            ev_components: None,
+            fcf_yield_basis: None,
+            suppressed_multiples: Vec::new(),
+            pe_5y_band: None,
+            pb_5y_band: None,
+            ev_ebitda_5y_band: None,
+            fcf_yield_tone: None,
+            buyback_yield_tone: None,
+        };
+        let fresh_chatter = RetailChatterStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-10".into()),
+            source: Some("apewisdom".into()),
+            sample_days: 30,
+            rank: None,
+            rank_24h_ago: None,
+            mentions_24h: Some(0),
+            mentions_24h_ago: None,
+            upvotes_24h: None,
+            percentile_90d: Some(15.0),
+            mentions_log_mad_z: None,
+            percentile_band: None,
+            mentions_24h_ratio: None,
+        };
+
+        let ok_inputs = EmpiricalFlagInputs {
+            valuation: Some(&valuation),
+            forensics: Some(&forensics),
+            retail_chatter: Some(&fresh_chatter),
+            as_of: Some("2026-12-11"),
+            crowd_telemetry_degraded: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_contrarian_regime(&ok_inputs).regime,
+            Some(ContrarianRegime::ContrarianNeglect)
+        );
+        assert!(evaluate_empirical_flags(&ok_inputs).contains(&"contrarian_neglect".to_string()));
+
+        let degraded_inputs = EmpiricalFlagInputs {
+            crowd_telemetry_degraded: true,
+            ..ok_inputs
+        };
+        assert_eq!(classify_contrarian_regime(&degraded_inputs).regime, None);
+        assert!(
+            !evaluate_empirical_flags(&degraded_inputs).contains(&"contrarian_neglect".to_string())
+        );
+
+        let stale_chatter = RetailChatterStats {
+            as_of: Some("2026-11-01".into()),
+            ..fresh_chatter.clone()
+        };
+        let stale_inputs = EmpiricalFlagInputs {
+            retail_chatter: Some(&stale_chatter),
+            ..ok_inputs
+        };
+        assert_eq!(classify_contrarian_regime(&stale_inputs).regime, None);
+        assert!(
+            !evaluate_empirical_flags(&stale_inputs).contains(&"contrarian_neglect".to_string())
+        );
     }
 }
 

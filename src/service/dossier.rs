@@ -58,6 +58,7 @@ struct CachedTickerBundle {
     raw_headlines: Vec<TextEvidenceRecord>,
     diff_rows: Vec<FilingTextDiffRecord>,
     txs: Vec<InsiderTxRecord>,
+    degraded_sources: Vec<DegradedSource>,
 }
 
 struct FundamentalContextInputs<'a> {
@@ -977,17 +978,6 @@ impl CvcService {
                     build_cached_link_stats_from_snaps(link, snaps, now_ts)
                 })
                 .collect();
-            let st =
-                assemble_ticker_state(&t, inputs, &shared, linked_market_rows, now_ts, &today_str);
-            let insider_data_available = st.insiders.status != MetricStatus::Missing;
-
-            let pe_valuation_band = st.valuation.pe_5y_band;
-            let analyst_crowding = st.analyst_ratings.crowding;
-            let wiki_percentile_band = st.wiki.percentile_band;
-            let news_vel_percentile_band = st.news_velocity.percentile_band;
-            let finra_short_percentile_band = st.short_volume.percentile_band;
-            let insider_regime = st.insiders.signal_regime;
-            let acute_shock_count_90d = st.forensics.acute_sec_shocks_90d.len();
             let mut degraded_sources: Vec<DegradedSource> =
                 by_symbol_degraded.remove(&t.symbol).unwrap_or_default();
             for m in &market_degraded {
@@ -999,6 +989,24 @@ impl CvcService {
                 }
             }
             degraded_sources.sort_by(|a, b| a.source_name.cmp(&b.source_name));
+            let st = assemble_ticker_state(
+                &t,
+                inputs,
+                &shared,
+                linked_market_rows,
+                now_ts,
+                &today_str,
+                &degraded_sources,
+            );
+            let insider_data_available = st.insiders.status != MetricStatus::Missing;
+
+            let pe_valuation_band = st.valuation.pe_5y_band;
+            let analyst_crowding = st.analyst_ratings.crowding;
+            let wiki_percentile_band = st.wiki.percentile_band;
+            let news_vel_percentile_band = st.news_velocity.percentile_band;
+            let finra_short_percentile_band = st.short_volume.percentile_band;
+            let insider_regime = st.insiders.signal_regime;
+            let acute_shock_count_90d = st.forensics.acute_sec_shocks_90d.len();
             let triage_bucket = if !st.empirical_flags.is_empty() {
                 TriageBucket::ActionReviewRequired
             } else {
@@ -1090,7 +1098,7 @@ impl CvcService {
         let ticker_clone = ticker.clone();
         let need_shared = shared.is_none();
 
-        let (mut inputs, owned_shared) = self
+        let (mut inputs, owned_shared, degraded_sources) = self
             .db
             .with_conn(move |conn| {
                 let inputs = load_ticker_inputs_conn(
@@ -1113,7 +1121,9 @@ impl CvcService {
                 } else {
                     None
                 };
-                Ok((inputs, loaded_shared))
+                let degraded_sources =
+                    list_degraded_sources_conn(conn, Some(&ticker_clone.symbol))?;
+                Ok((inputs, loaded_shared, degraded_sources))
             })
             .await?;
 
@@ -1157,6 +1167,7 @@ impl CvcService {
             linked_market_rows,
             now_ts,
             &today_str,
+            &degraded_sources,
         );
         Ok(CachedTickerBundle {
             state,
@@ -1164,6 +1175,7 @@ impl CvcService {
             raw_headlines,
             diff_rows,
             txs,
+            degraded_sources,
         })
     }
 
@@ -1258,31 +1270,28 @@ impl CvcService {
         self.assemble_dossier_from_state(
             ticker,
             as_of_utc,
-            bundle.state,
-            bundle.q_rows,
-            bundle.raw_headlines,
-            bundle.diff_rows,
+            bundle,
             changes_since_last_scan,
             errors,
         )
-        .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared dossier assembly between live build and offline cache read"
-    )]
-    async fn assemble_dossier_from_state(
+    fn assemble_dossier_from_state(
         &self,
         ticker: &TickerRecord,
         as_of_utc: String,
-        st: ComputedTickerState,
-        q_rows: Vec<SecXbrlQuarterRecord>,
-        raw_headlines_all: Vec<TextEvidenceRecord>,
-        diff_rows: Vec<FilingTextDiffRecord>,
+        bundle: CachedTickerBundle,
         changes_since_last_scan: Option<SnapshotDiff>,
         errors: Vec<SourceErrorRecord>,
     ) -> Result<TickerDossier> {
+        let CachedTickerBundle {
+            state: st,
+            q_rows,
+            raw_headlines: raw_headlines_all,
+            diff_rows,
+            degraded_sources,
+            ..
+        } = bundle;
         // Dimension 2 (metadata) + Untrusted Text block (placed last)
         let raw_headlines: Vec<TextEvidenceRecord> = raw_headlines_all
             .into_iter()
@@ -1344,11 +1353,6 @@ impl CvcService {
             empirical_flags: &st.empirical_flags,
             filing_text_diffs: &filing_text_diffs,
         });
-        let sym_degraded = ticker.symbol.clone();
-        let degraded_sources = self
-            .db
-            .with_conn(move |conn| list_degraded_sources_conn(conn, Some(&sym_degraded)))
-            .await?;
 
         let data_completeness = compute_dossier_completeness(
             &st,
@@ -1542,24 +1546,20 @@ impl CvcService {
         };
 
         let mut errors = Vec::new();
-        let bundle = self
+        let mut bundle = self
             .compute_cached_ticker_state(&ticker, false, false, true, &mut errors, None)
             .await?;
 
         let ttm_ebit_usd = ttm_xbrl_sum(&bundle.q_rows, |r| r.operating_income_usd).map(|(v, _)| v);
-        let dossier = self
-            .assemble_dossier_from_state(
-                &ticker,
-                as_of_utc,
-                bundle.state,
-                bundle.q_rows,
-                bundle.raw_headlines,
-                bundle.diff_rows,
-                changes_since_last_scan,
-                errors,
-            )
-            .await?;
-        Ok(Some((dossier, bundle.txs, ttm_ebit_usd)))
+        let txs = std::mem::take(&mut bundle.txs);
+        let dossier = self.assemble_dossier_from_state(
+            &ticker,
+            as_of_utc,
+            bundle,
+            changes_since_last_scan,
+            errors,
+        )?;
+        Ok(Some((dossier, txs, ttm_ebit_usd)))
     }
 
     /// Strictly offline, read-only SEC filing diff & 90d acute event reader with optional filter.
@@ -2284,6 +2284,13 @@ fn load_ticker_inputs_conn(
     })
 }
 
+#[must_use]
+fn is_crowd_telemetry_degraded(degraded_sources: &[DegradedSource]) -> bool {
+    degraded_sources
+        .iter()
+        .any(|d| matches!(d.source_name.as_str(), "apewisdom" | "wikipedia"))
+}
+
 fn assemble_ticker_state(
     ticker: &TickerRecord,
     inputs: TickerDbInputs,
@@ -2291,6 +2298,7 @@ fn assemble_ticker_state(
     linked_market_rows: Vec<LinkedMarketStats>,
     now_ts: i64,
     today_str: &str,
+    degraded_sources: &[DegradedSource],
 ) -> ComputedTickerState {
     let mut wiki = compute_wiki_stats(
         &inputs.daily,
@@ -2402,6 +2410,7 @@ fn assemble_ticker_state(
         acute_events: Some(&inputs.acute_events),
         quote: Some(&quote),
         as_of: Some(insider_flag_reference),
+        crowd_telemetry_degraded: is_crowd_telemetry_degraded(degraded_sources),
     };
     let contrarian_regime = classify_contrarian_regime(&flag_inputs);
     let empirical_flags = evaluate_empirical_flags(&flag_inputs);

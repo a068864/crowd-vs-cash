@@ -2826,12 +2826,24 @@ mod tests {
             triage_bucket: "action_review_required".into(),
             confidence_cap: "low".into(),
             cap_reasons: vec![
-                "valuation is missing".into(),
-                "3 persisted degraded sources".into(),
+                "5 persisted degraded sources".into(),
                 "FINNHUB_API_KEY not configured".into(),
             ],
             enhancers_inactive: vec!["finnhub".into(), "fred".into()],
-            empirical_flags: vec!["sloan_accruals_high".into()],
+            empirical_flags: vec![
+                "wiki_attention_spike".into(),
+                "finra_short_top_decile".into(),
+                "insider_heavy_selling".into(),
+                "sloan_accruals_high".into(),
+                "beneish_m_manipulation_window".into(),
+                "piotroski_weak".into(),
+                "high_sbc_burn".into(),
+                "chronic_dilution".into(),
+                "ar_outpacing_revenue".into(),
+                "buyback_mirage".into(),
+                "refinancing_cliff".into(),
+                "crowded_value_trap".into(),
+            ],
             contrarian_regime: Some("crowded_value_trap".into()),
             not_applicable: vec![
                 "ev_ebitda: excluded".into(),
@@ -2840,13 +2852,55 @@ mod tests {
                 "refinancing_cliff: excluded".into(),
             ],
             allowed_verdicts: vec!["Value Trap".into()],
-            mandatory_disclosures: vec!["confidence_cap=low".into()],
-            falsification_anchors: vec!["value_trap_gate_active=true".into()],
-            valuation: None,
+            mandatory_disclosures: Vec::new(),
+            falsification_anchors: vec![
+                "value_trap_gate_active=true".into(),
+                "ins_regime=heavy_selling".into(),
+                "sbc_adj_fcf_ttm_usd<=0".into(),
+                "refinancing_tier=stressed".into(),
+            ],
+            valuation: Some(McpValuation {
+                price_usd: Some(42.5),
+                market_cap_usd: Some(4_250_000_000.0),
+                enterprise_value_usd: Some(6_100_000_000.0),
+                net_debt_mrq_usd: Some(1_850_000_000.0),
+                net_cash_pct_mcap: Some(-43.5),
+                operating_lease_mrq_usd: Some(900_000_000.0),
+                net_cash_lease_adjusted_usd: Some(-2_750_000_000.0),
+                pe_ttm_x: Some(18.4),
+                pe_5y_pctl: Some(14.0),
+                forward_pe_x: Some(22.1),
+                pb_mrq_x: Some(3.2),
+                pb_discount_to_book_pct: None,
+                pb_5y_pctl: Some(19.0),
+                ev_ebitda_ttm_x: Some(12.3),
+                ev_ebitda_5y_pctl: Some(21.0),
+                ev_ebit_ttm_x: Some(19.8),
+                ev_to_mcap_x: Some(1.44),
+                fcf_yield_ttm_pct: Some(2.1),
+                fcf_yield_basis: Some("equity_fcf".into()),
+                operating_margin_ttm_pct: Some(11.4),
+                gross_buyback_yield_ttm_pct: Some(1.5),
+                analyst_buy_pct: Some(35.0),
+                analyst_count: Some(18),
+                eps_rev_30d_pct: Some(-6.5),
+                next_earnings_date: Some("2027-02-15".into()),
+                rev_latest_q_usd: Some(950_000_000.0),
+                rev_yoy_pct: Some(3.2),
+                eps_diluted_latest_q_usd: Some(0.42),
+            }),
             forensics: Some(McpForensics {
                 value_trap_gate_active: true,
-                value_trap_signals: vec![ValueTrapFlag::SloanAccrualsHigh],
-                filing_diff_risk_keywords: vec![],
+                value_trap_signals: vec![
+                    ValueTrapFlag::SloanAccrualsHigh,
+                    ValueTrapFlag::BeneishMManipulationWindow,
+                    ValueTrapFlag::PiotroskiWeak,
+                ],
+                filing_diff_risk_keywords: vec![
+                    "going concern".into(),
+                    "material weakness".into(),
+                    "covenant violation".into(),
+                ],
                 max_filing_jaccard_churn: Some(0.35),
                 ocf_ttm_usd: Some(100.0),
                 capex_ttm_usd: Some(20.0),
@@ -2961,12 +3015,21 @@ mod tests {
                     edgar_url: Some(format!("https://www.sec.gov/Archives/edgar/data/123456/0000123456-26-3000{i:02}-index.htm")),
                 })
                 .collect(),
-            changes_since_last_scan: None,
+            changes_since_last_scan: Some(McpSnapshotDiffCompact {
+                baseline_date: "2026-12-04".into(),
+                current_date: "2026-12-10".into(),
+                severity: "high".into(),
+                added_flags: vec!["refinancing_cliff".into(), "crowded_value_trap".into()],
+                removed_flags: Vec::new(),
+                top_moves: (0..6)
+                    .map(|i| json!({"metric": format!("metric_{i}"), "delta": 25.0 + i as f64}))
+                    .collect(),
+            }),
             degraded_sources: vec![
                 DegradedSource {
                     source_name: "apewisdom".into(),
-                    last_good_sync_utc: None,
-                    failure_kind: crate::service::SourceFailureKind::UpstreamHttpError,
+                    last_good_sync_utc: Some("2026-12-08T00:00:00Z".into()),
+                    failure_kind: crate::service::SourceFailureKind::CircuitOpen,
                 },
                 DegradedSource {
                     source_name: "finnhub".into(),
@@ -2977,6 +3040,16 @@ mod tests {
                     source_name: "google_news".into(),
                     last_good_sync_utc: None,
                     failure_kind: crate::service::SourceFailureKind::CircuitOpen,
+                },
+                DegradedSource {
+                    source_name: "wikipedia".into(),
+                    last_good_sync_utc: Some("2026-12-09T00:00:00Z".into()),
+                    failure_kind: crate::service::SourceFailureKind::UpstreamHttpError,
+                },
+                DegradedSource {
+                    source_name: "yahoo".into(),
+                    last_good_sync_utc: None,
+                    failure_kind: crate::service::SourceFailureKind::NetworkError,
                 },
             ],
             truncated: false,
@@ -2998,6 +3071,19 @@ mod tests {
                 ),
             }),
         };
+        sync_dossier_disclosures(&mut payload);
+
+        let before_bytes = serde_json::to_string(&payload).unwrap().len();
+        assert!(
+            before_bytes > MAX_SUMMARY_PAYLOAD_BYTES,
+            "expected oversized dossier > {MAX_SUMMARY_PAYLOAD_BYTES}, got {before_bytes}"
+        );
+
+        let orig_flags = payload.empirical_flags.clone();
+        let orig_regime = payload.contrarian_regime.clone();
+        let orig_verdicts = payload.allowed_verdicts.clone();
+        let orig_triage = payload.triage_bucket.clone();
+        let orig_cap = payload.confidence_cap.clone();
         let orig_caps = payload.cap_reasons.clone();
         let orig_degraded = payload.degraded_sources.len();
         let orig_na = payload.not_applicable.clone();
@@ -3011,6 +3097,11 @@ mod tests {
         );
         assert!(payload.truncated);
         assert!(!payload.truncated_fields.is_empty());
+        assert_eq!(payload.empirical_flags, orig_flags);
+        assert_eq!(payload.contrarian_regime, orig_regime);
+        assert_eq!(payload.allowed_verdicts, orig_verdicts);
+        assert_eq!(payload.triage_bucket, orig_triage);
+        assert_eq!(payload.confidence_cap, orig_cap);
         assert_eq!(payload.cap_reasons, orig_caps);
         assert_eq!(payload.degraded_sources.len(), orig_degraded);
         assert_eq!(payload.not_applicable, orig_na);

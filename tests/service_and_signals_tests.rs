@@ -2282,3 +2282,194 @@ async fn unconfirmed_symbol_with_fuzzy_wikipedia_slug_is_rejected_while_etf_reso
 
     server.abort();
 }
+
+#[tokio::test]
+async fn degraded_crowd_telemetry_blocks_contrarian_neglect_in_dossier_and_scan() {
+    use crowd_vs_cash::db::repo::RetailChatterRecord;
+    use crowd_vs_cash::stats::ContrarianRegime;
+
+    let db = common::db().await;
+    let config = AppConfig {
+        finnhub_api_key: Some("test-fh".into()),
+        ..AppConfig::default()
+    };
+    let svc = common::svc_with_config(config, db.clone());
+    let now = Utc::now();
+    let today = now.date_naive();
+    let now_ts = now.timestamp();
+
+    let rec = TickerRecord {
+        symbol: "NEGL".into(),
+        name: "Neglect Corp".into(),
+        cik: Some("0000123456".into()),
+        wiki_slug: Some("Neglect_Corp".into()),
+        added_at: now_ts,
+    };
+    db.upsert_ticker(&rec).await.unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "NEGL".into(),
+        source: "finnhub".into(),
+        price: 50.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_company_valuation(&CompanyValuationRecord {
+        symbol: "NEGL".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: Some("Machinery".into()),
+        market_cap_usd: Some(5_000_000_000.0),
+        shares_outstanding: Some(100_000_000.0),
+        pe_ttm: Some(10.0),
+        forward_pe: None,
+        pb_annual: Some(1.5),
+        equity_p_fcf_ttm: None,
+        ev_to_ebitda_ttm: None,
+        operating_margin_ttm_pct: Some(15.0),
+        week_52_high: Some(100.0),
+        week_52_low: Some(45.0),
+        series_json: None,
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_sec_xbrl_quarters(&[
+        SecXbrlQuarterRecord {
+            symbol: "NEGL".into(),
+            period_end: "2024-12-31".into(),
+            fiscal_period: "FY".into(),
+            form: "10-K".into(),
+            revenue_usd: Some(950_000_000.0),
+            ocf_usd: Some(120_000_000.0),
+            net_income_usd: Some(90_000_000.0),
+            total_assets_usd: Some(1_000_000_000.0),
+            equity_usd: Some(500_000_000.0),
+            updated_at: now_ts,
+            ..Default::default()
+        },
+        SecXbrlQuarterRecord {
+            symbol: "NEGL".into(),
+            period_end: "2025-12-31".into(),
+            fiscal_period: "FY".into(),
+            form: "10-K".into(),
+            revenue_usd: Some(1_000_000_000.0),
+            ocf_usd: Some(130_000_000.0),
+            net_income_usd: Some(100_000_000.0),
+            total_assets_usd: Some(1_000_000_000.0),
+            equity_usd: Some(500_000_000.0),
+            updated_at: now_ts,
+            ..Default::default()
+        },
+    ])
+    .await
+    .unwrap();
+    let chatter: Vec<RetailChatterRecord> = (0..32)
+        .map(|i| RetailChatterRecord {
+            symbol: "NEGL".into(),
+            trade_date: (today - Duration::days(31 - i))
+                .format("%Y-%m-%d")
+                .to_string(),
+            source: "apewisdom".into(),
+            rank: Some(180),
+            rank_24h_ago: Some(175),
+            mentions_24h: Some(if i < 20 { 50 } else { 1 }),
+            mentions_24h_ago: Some(1),
+            upvotes_24h: Some(5),
+            updated_at: now_ts,
+        })
+        .collect();
+    db.upsert_retail_chatter_daily(&chatter).await.unwrap();
+
+    // Baseline: healthy ApeWisdom -> ContrarianNeglect fires in both dossier and scan.
+    let dossier_ok = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+    assert_eq!(
+        dossier_ok
+            .divergence_context
+            .contrarian_regime
+            .as_ref()
+            .and_then(|r| r.regime),
+        Some(ContrarianRegime::ContrarianNeglect)
+    );
+    assert!(
+        dossier_ok
+            .empirical_flags
+            .contains(&"contrarian_neglect".to_string())
+    );
+    let scan_ok = svc.scan_watchlist("flag_count", 25).await.unwrap();
+    let row_ok = scan_ok.iter().find(|r| r.symbol == "NEGL").unwrap();
+    assert_eq!(
+        row_ok.contrarian_regime,
+        Some(ContrarianRegime::ContrarianNeglect)
+    );
+    assert!(
+        row_ok
+            .empirical_flags
+            .contains(&"contrarian_neglect".to_string())
+    );
+
+    // Unrelated RSS failure (seeking_alpha) must NOT block ContrarianNeglect.
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO source_sync_health (
+                 scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail
+             ) VALUES ('NEGL', 'seeking_alpha', NULL, '2026-12-11T00:00:00Z', 'upstream_http_error', 'HTTP 403')",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let dossier_rss = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+    assert_eq!(
+        dossier_rss
+            .divergence_context
+            .contrarian_regime
+            .as_ref()
+            .and_then(|r| r.regime),
+        Some(ContrarianRegime::ContrarianNeglect)
+    );
+
+    // Market-wide ApeWisdom CircuitOpen failure MUST block ContrarianNeglect in both paths.
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO source_sync_health (
+                 scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail
+             ) VALUES ('__MARKET__', 'apewisdom', '2026-12-10T00:00:00Z', '2026-12-11T00:00:00Z', 'circuit_open', 'circuit open')",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let dossier_deg = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+    assert_eq!(dossier_deg.divergence_context.contrarian_regime, None);
+    assert!(
+        !dossier_deg
+            .empirical_flags
+            .contains(&"contrarian_neglect".to_string())
+    );
+    assert!(
+        dossier_deg
+            .degraded_sources
+            .iter()
+            .any(|d| d.source_name == "apewisdom")
+    );
+
+    let scan_deg = svc.scan_watchlist("flag_count", 25).await.unwrap();
+    let row_deg = scan_deg.iter().find(|r| r.symbol == "NEGL").unwrap();
+    assert_eq!(row_deg.contrarian_regime, None);
+    assert!(
+        !row_deg
+            .empirical_flags
+            .contains(&"contrarian_neglect".to_string())
+    );
+}
