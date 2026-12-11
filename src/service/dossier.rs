@@ -26,7 +26,7 @@ use crate::error::{CvcError, Result, SourceErrorRecord};
 use crate::sources::{clean_snippet, headline_matches_ticker};
 use crate::stats::{
     AcuteSecEventSummary, AnalystRatingStats, CapitalInput, CapitalStats, CompactTable,
-    ContrarianRegimeAssessment, DataReadiness, EarningsStats, EmpiricalFlagInputs,
+    ContrarianRegimeAssessment, DataReadiness, EarningsStats, EmpiricalFlag, EmpiricalFlagInputs,
     EpsRevisionStats, ExpectationsStats, FinraShortStats, ForensicsInput, ForensicsStats,
     InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats, MetricStatus, MetricValue,
     NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats, RefinancingTier,
@@ -347,45 +347,54 @@ fn compute_equity_divergence_context(
 ) -> EquityDivergenceContext {
     let mut ctx = EquityDivergenceContext::default();
     for flag in empirical_flags {
-        match flag.as_str() {
-            "wiki_attention_spike"
-            | "news_volume_spike"
-            | "news_narrative_spike_no_catalyst"
-            | "news_volume_spike_catalyst_unavailable"
-            | "retail_chatter_spike" => ctx.crowd_attention_flags.push(flag.clone()),
-            "finra_short_top_decile"
-            | "finra_short_bottom_decile"
-            | "insider_cluster_buying"
-            | "insider_heavy_selling"
-            | "insider_exercise_financed_selling"
-            | "form_144_supply_cluster"
-            | "odds_sharp_move" => ctx.positioning_flags.push(flag.clone()),
-            "analyst_crowded_buy"
-            | "analyst_crowded_sell_or_hold"
-            | "valuation_pe_bottom_quintile_5y"
-            | "valuation_pe_top_quintile_5y"
-            | "valuation_pb_bottom_quintile_5y"
-            | "valuation_pb_top_quintile_5y"
-            | "valuation_ev_ebitda_bottom_quintile_5y"
-            | "valuation_ev_ebitda_top_quintile_5y"
-            | "valuation_dislocation_positive_revisions"
-            | "valuation_cheap_falling_estimates"
-            | "valuation_rich_falling_estimates"
-            | "contrarian_neglect" => ctx.valuation_consensus_flags.push(flag.clone()),
-            "sloan_accruals_high"
-            | "sloan_accruals_elevated"
-            | "beneish_m_manipulation_window"
-            | "beneish_m_grey_zone"
-            | "piotroski_weak"
-            | "high_sbc_burn"
-            | "chronic_dilution"
-            | "ar_outpacing_revenue"
-            | "inventory_outpacing_revenue"
-            | "sec_acute_distress_shock"
-            | "sec_debt_obligation_event"
-            | "crowded_value_trap" => ctx.forensic_trap_flags.push(flag.clone()),
-            "compounding_moat" => ctx.quality_moat_flags.push(flag.clone()),
-            _ => {}
+        // Typed exhaustive match: a new EmpiricalFlag variant fails compilation here
+        // instead of being silently dropped by a wildcard arm.
+        let Ok(typed) = flag.parse::<EmpiricalFlag>() else {
+            continue;
+        };
+        match typed {
+            EmpiricalFlag::WikiAttentionSpike
+            | EmpiricalFlag::NewsVolumeSpike
+            | EmpiricalFlag::NewsNarrativeSpikeNoCatalyst
+            | EmpiricalFlag::NewsVolumeSpikeCatalystUnavailable
+            | EmpiricalFlag::RetailChatterSpike => ctx.crowd_attention_flags.push(flag.clone()),
+            EmpiricalFlag::FinraShortTopDecile
+            | EmpiricalFlag::FinraShortBottomDecile
+            | EmpiricalFlag::InsiderClusterBuying
+            | EmpiricalFlag::InsiderHeavySelling
+            | EmpiricalFlag::InsiderExerciseFinancedSelling
+            | EmpiricalFlag::Form144SupplyCluster
+            | EmpiricalFlag::OddsSharpMove => ctx.positioning_flags.push(flag.clone()),
+            EmpiricalFlag::AnalystCrowdedBuy
+            | EmpiricalFlag::AnalystCrowdedSellOrHold
+            | EmpiricalFlag::ValuationPeBottomQuintile5y
+            | EmpiricalFlag::ValuationPeTopQuintile5y
+            | EmpiricalFlag::ValuationPbBottomQuintile5y
+            | EmpiricalFlag::ValuationPbTopQuintile5y
+            | EmpiricalFlag::ValuationEvEbitdaBottomQuintile5y
+            | EmpiricalFlag::ValuationEvEbitdaTopQuintile5y
+            | EmpiricalFlag::ValuationDislocationPositiveRevisions
+            | EmpiricalFlag::ValuationCheapFallingEstimates
+            | EmpiricalFlag::ValuationRichFallingEstimates
+            | EmpiricalFlag::ContrarianNeglect => {
+                ctx.valuation_consensus_flags.push(flag.clone())
+            }
+            EmpiricalFlag::SloanAccrualsHigh
+            | EmpiricalFlag::SloanAccrualsElevated
+            | EmpiricalFlag::BeneishMManipulationWindow
+            | EmpiricalFlag::BeneishMGreyZone
+            | EmpiricalFlag::PiotroskiWeak
+            | EmpiricalFlag::HighSbcBurn
+            | EmpiricalFlag::ChronicDilution
+            | EmpiricalFlag::ArOutpacingRevenue
+            | EmpiricalFlag::InventoryOutpacingRevenue
+            | EmpiricalFlag::SecAcuteDistressShock
+            | EmpiricalFlag::SecDebtObligationEvent
+            | EmpiricalFlag::CrowdedValueTrap
+            | EmpiricalFlag::BuybackMirage
+            | EmpiricalFlag::UncoveredPayout
+            | EmpiricalFlag::RefinancingCliff => ctx.forensic_trap_flags.push(flag.clone()),
+            EmpiricalFlag::CompoundingMoat => ctx.quality_moat_flags.push(flag.clone()),
         }
     }
     ctx.contrarian_regime = contrarian_regime.filter(|a| a.regime.is_some());
@@ -2942,6 +2951,37 @@ fn sort_rows_by_f64(
 mod tests {
     use super::{evaluate_ticker_freshness, is_crowd_telemetry_degraded};
     use crate::service::{DegradedSource, SourceFailureKind, UpstreamSource};
+
+    #[test]
+    fn equity_divergence_context_buckets_every_empirical_flag() {
+        use super::compute_equity_divergence_context;
+        use crate::stats::EmpiricalFlag;
+
+        let flags: Vec<String> = EmpiricalFlag::ALL
+            .iter()
+            .map(|f| f.as_str().to_string())
+            .collect();
+        let ctx = compute_equity_divergence_context(&flags, None);
+        let bucketed = ctx
+            .crowd_attention_flags
+            .iter()
+            .chain(ctx.positioning_flags.iter())
+            .chain(ctx.valuation_consensus_flags.iter())
+            .chain(ctx.forensic_trap_flags.iter())
+            .chain(ctx.quality_moat_flags.iter())
+            .count();
+        assert_eq!(
+            bucketed,
+            flags.len(),
+            "every empirical flag must land in a divergence bucket"
+        );
+        for f in ["buyback_mirage", "uncovered_payout", "refinancing_cliff"] {
+            assert!(
+                ctx.forensic_trap_flags.iter().any(|s| s == f),
+                "{f} must be surfaced as a forensic trap flag"
+            );
+        }
+    }
 
     #[test]
     fn zero_ttl_marks_fresh_timestamps_stale() {
