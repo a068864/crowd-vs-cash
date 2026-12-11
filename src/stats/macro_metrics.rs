@@ -1933,7 +1933,8 @@ mod tests {
     }
 
     #[test]
-    fn recession_selection_prefers_dated_forward_contract_over_undated_and_falls_back_when_only_undated() {
+    fn recession_selection_prefers_dated_forward_contract_over_undated_and_falls_back_when_only_undated()
+     {
         use super::select_diagnostic_recession_market;
         use crate::stats::CrossVenueMacroMarket;
         use chrono::NaiveDate;

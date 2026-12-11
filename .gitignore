@@ -11,6 +11,7 @@ Thumbs.db
 .vscode/
 .idea/
 reports/
+/cvc/
 openwiki/
 AGENTS.md
 .github/workflows/openwiki-update.yml

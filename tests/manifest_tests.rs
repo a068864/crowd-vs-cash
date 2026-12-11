@@ -91,7 +91,7 @@ fn skill_manifests_and_report_persistence_parity() {
         ["contrarian", "scan"].join("-"),
         ["macro", "explain"].join("-"),
     ];
-    const REPORT_PATTERN: &str = "docs/YYYY-MM-DD/<report-slug>.md";
+    const REPORT_PATTERN: &str = "cvc/YYYY-MM-DD/<report-slug>.md";
 
     let assert_no_stale = |label: &str, text: &str| {
         for stale in &stale_names {

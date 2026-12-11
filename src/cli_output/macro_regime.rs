@@ -1675,7 +1675,9 @@ mod tests {
                     },
                     labor_demand: TransmissionLink {
                         state: "cooling".into(),
-                        summary: "Sahm 0.56 pp · ICSA 212,000 (47th pctl) · CCSA 1,810,000 (60th pctl)".into(),
+                        summary:
+                            "Sahm 0.56 pp · ICSA 212,000 (47th pctl) · CCSA 1,810,000 (60th pctl)"
+                                .into(),
                         series_used: vec![],
                     },
                     market_pricing_vs_data: TransmissionLink {
@@ -2136,8 +2138,7 @@ mod tests {
         };
         let full_no_fred = render_macro_with_options(&no_fred_report, false, None, false, &theme);
         no_fred_report.apply_view_filter(None, true);
-        let compact_no_fred =
-            render_macro_with_options(&no_fred_report, false, None, true, &theme);
+        let compact_no_fred = render_macro_with_options(&no_fred_report, false, None, true, &theme);
         for rendered in [&full_no_fred, &compact_no_fred] {
             let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(
