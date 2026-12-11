@@ -69,17 +69,19 @@ pub(super) fn forward_dcf(
 }
 
 /// Solves for the FCF CAGR the market is implicitly paying for: the growth `g`
-/// at which the forward DCF reproduces `ev_usd` exactly.
+/// at which the forward DCF reproduces `target_value_usd` exactly. The target
+/// is frame-neutral: the production caller passes equity market cap matched to
+/// SBC-adjusted levered equity FCF.
 #[must_use]
 pub fn implied_fcf_cagr(
-    ev_usd: Option<f64>,
+    target_value_usd: Option<f64>,
     base_fcf_usd: Option<f64>,
     years: u32,
     hurdle_rate: f64,
     terminal: &TerminalValue,
 ) -> MetricValue<f64> {
-    let Some(ev) = ev_usd.filter(|v| v.is_finite()) else {
-        return MetricValue::unavailable(&["enterprise_value_usd"]);
+    let Some(ev) = target_value_usd.filter(|v| v.is_finite()) else {
+        return MetricValue::unavailable(&["target_value_usd"]);
     };
     let Some(base_fcf) = base_fcf_usd.filter(|v| v.is_finite()) else {
         return MetricValue::unavailable(&["base_fcf_usd"]);
@@ -87,7 +89,7 @@ pub fn implied_fcf_cagr(
     if ev <= 0.0 || base_fcf <= 0.0 {
         return MetricValue::NotApplicable {
             reason: if ev <= 0.0 {
-                "enterprise value is not positive".into()
+                "target valuation is not positive".into()
             } else {
                 "base free cash flow is not positive".into()
             },
@@ -159,10 +161,10 @@ pub struct ImpliedGrowthCell {
 /// Reverse-DCF expectations profile: sensitivity matrix plus the historical gap.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
-    description = "Reverse DCF: equity FCF growth implied by current market cap (matched to levered OCF - |CapEx| and equity hurdle rates) across a small sensitivity grid, compared with realized 5-year FCF growth."
+    description = "Reverse DCF: equity FCF growth implied by current market cap (matched to SBC-adjusted levered equity FCF, OCF - |CapEx| - SBC, and equity hurdle rates) across a small sensitivity grid, compared with realized 5-year FCF growth."
 )]
 pub struct ExpectationsStats {
-    #[schemars(description = "TTM base FCF (OCF minus |CapEx|) feeding the DCF (USD).")]
+    #[schemars(description = "TTM SBC-adjusted base FCF (OCF minus |CapEx| minus SBC) feeding the DCF (USD).")]
     pub base_fcf_usd: MetricValue<f64>,
     #[schemars(description = "Realized 5-year FCF CAGR used as the historical anchor (fraction).")]
     pub historical_fcf_cagr_5y: MetricValue<f64>,
@@ -212,7 +214,7 @@ const PROJECTION_YEARS: u32 = 10;
 /// so those issuers get a typed `NotApplicable` rather than a number.
 #[must_use]
 pub fn compute_expectations(
-    ev_usd: Option<f64>,
+    market_cap_usd: Option<f64>,
     base_fcf_usd: Option<f64>,
     historical_fcf_cagr_5y: Option<f64>,
     issuer: IssuerClass,
@@ -237,7 +239,7 @@ pub fn compute_expectations(
             reason: "base free cash flow is not positive".into(),
         };
     }
-    let Some(ev) = ev_usd.filter(|v| v.is_finite()) else {
+    let Some(ev) = market_cap_usd.filter(|v| v.is_finite()) else {
         return MetricValue::unavailable(&["market_cap_usd"]);
     };
     if ev <= 0.0 {

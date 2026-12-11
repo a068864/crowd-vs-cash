@@ -3588,7 +3588,7 @@ fn cftc_analyst_and_earnings_date_and_empty_surprise_guards() {
         hour: Some("amc".into()),
         updated_at: 1_796_300_000,
     }];
-    let er_upcoming = compute_earnings_stats(&upcoming_only);
+    let er_upcoming = compute_earnings_stats(&upcoming_only, None);
     assert_eq!(er_upcoming.beats_count, None);
     assert_eq!(er_upcoming.misses_count, None);
 
@@ -3607,7 +3607,7 @@ fn cftc_analyst_and_earnings_date_and_empty_surprise_guards() {
         hour: None,
         updated_at: 1_796_300_000,
     }];
-    let er_derived = compute_earnings_stats(&derived_surprise);
+    let er_derived = compute_earnings_stats(&derived_surprise, None);
     assert_eq!(er_derived.beats_count, Some(1));
     assert_eq!(er_derived.misses_count, Some(0));
 
@@ -3615,9 +3615,52 @@ fn cftc_analyst_and_earnings_date_and_empty_surprise_guards() {
         estimate_eps: None,
         ..derived_surprise[0].clone()
     }];
-    let er_unscored = compute_earnings_stats(&unscored_surprise);
+    let er_unscored = compute_earnings_stats(&unscored_surprise, None);
     assert_eq!(er_unscored.beats_count, None);
     assert_eq!(er_unscored.misses_count, None);
+}
+
+#[test]
+fn earnings_upcoming_filter_honors_as_of_reference_date() {
+    let base = EarningsRecord {
+        symbol: "ACME".into(),
+        period: "2026-08-01".into(),
+        record_type: "upcoming".into(),
+        quarter: Some(2),
+        year: Some(2026),
+        actual_eps: None,
+        estimate_eps: Some(1.0),
+        surprise: None,
+        surprise_pct: None,
+        revenue_estimate: None,
+        revenue_actual: None,
+        hour: None,
+        updated_at: 1_796_300_000,
+    };
+    let later = EarningsRecord {
+        period: "2026-11-01".into(),
+        quarter: Some(3),
+        ..base.clone()
+    };
+    let rows = vec![base, later];
+
+    // As of 2026-06-30 both releases are upcoming; the nearest one wins.
+    let st = compute_earnings_stats(&rows, Some("2026-06-30"));
+    assert_eq!(
+        st.upcoming.as_ref().map(|u| u.date.as_str()),
+        Some("2026-08-01")
+    );
+
+    // As of 2026-09-01 the August release is past: only November remains.
+    let st = compute_earnings_stats(&rows, Some("2026-09-01"));
+    assert_eq!(
+        st.upcoming.as_ref().map(|u| u.date.as_str()),
+        Some("2026-11-01")
+    );
+
+    // As of 2026-12-01 nothing is upcoming.
+    let st = compute_earnings_stats(&rows, Some("2026-12-01"));
+    assert!(st.upcoming.is_none());
 }
 
 #[tokio::test]
@@ -3951,7 +3994,7 @@ fn earnings_surprise_uses_absolute_estimate_and_nulls_penny_estimates() {
         // the signed surprise still counts as a miss.
         mk("2025-03-31", Some(-0.05), Some(0.005)),
     ];
-    let stats = compute_earnings_stats(&rows);
+    let stats = compute_earnings_stats(&rows, None);
     assert_eq!(stats.beats_count, Some(1));
     assert_eq!(stats.misses_count, Some(1));
 }
@@ -4978,7 +5021,7 @@ fn earnings_negative_eps_sign_convention_and_newer_fy_balance_sheet_selection() 
             updated_at: 1_796_300_000,
         },
     ];
-    let st = compute_earnings_stats(&rows);
+    let st = compute_earnings_stats(&rows, None);
     assert_eq!(st.beats_count, Some(2));
     assert_eq!(st.misses_count, Some(0));
     let tbl = st.recent_surprises.unwrap();

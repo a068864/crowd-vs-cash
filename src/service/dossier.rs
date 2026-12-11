@@ -952,6 +952,7 @@ impl CvcService {
         let spread_since = (today - Duration::days(21)).format("%Y-%m-%d").to_string();
         let news_sources = ALL_NEWS_SOURCES;
         let rss_sources = RSS_NEWS_SOURCES;
+        let load_as_of = today_str.clone();
 
         let loaded = self
             .db
@@ -974,6 +975,7 @@ impl CvcService {
                         rss_sources,
                         true,
                         false,
+                        Some(&load_as_of),
                     )?;
                     per_ticker.push((t, inputs));
                 }
@@ -1129,6 +1131,7 @@ impl CvcService {
         let insider_since_date = (now - Duration::days(90)).format("%Y-%m-%d").to_string();
         let since_90d_ts = now_ts - 90 * 86_400;
         let spread_since = (today - Duration::days(21)).format("%Y-%m-%d").to_string();
+        let load_as_of = today_str.clone();
         let ticker_clone = ticker.clone();
         let owned_shared;
         let (mut inputs, degraded_sources, shared_ref) = if let Some(s) = shared {
@@ -1142,6 +1145,7 @@ impl CvcService {
                         &insider_since_date,
                         since_90d_ts,
                         include_dossier_extras,
+                        Some(&load_as_of),
                     )
                 })
                 .await?;
@@ -1157,6 +1161,7 @@ impl CvcService {
                         &insider_since_date,
                         since_90d_ts,
                         include_dossier_extras,
+                        Some(&load_as_of),
                     )?;
                     let loaded_shared =
                         load_shared_ticker_state_conn(conn, &since_date, &spread_since)?;
@@ -2237,6 +2242,7 @@ fn load_ticker_inputs_and_degraded_conn(
     insider_since_date: &str,
     since_90d_ts: i64,
     include_dossier_extras: bool,
+    as_of: Option<&str>,
 ) -> rusqlite::Result<(TickerDbInputs, Vec<DegradedSource>)> {
     let inputs = load_ticker_inputs_conn(
         conn,
@@ -2248,6 +2254,7 @@ fn load_ticker_inputs_and_degraded_conn(
         RSS_NEWS_SOURCES,
         true,
         include_dossier_extras,
+        as_of,
     )?;
     let degraded = list_degraded_sources_conn(conn, Some(&ticker.symbol))?;
     Ok((inputs, degraded))
@@ -2267,6 +2274,7 @@ fn load_ticker_inputs_conn(
     rss_sources: &[&str],
     load_link_snaps: bool,
     include_dossier_extras: bool,
+    as_of: Option<&str>,
 ) -> rusqlite::Result<TickerDbInputs> {
     let daily = get_daily_metrics_conn(conn, &ticker.symbol, since_date)?;
     let wiki_audit = get_wiki_spike_audit_conn(conn, &ticker.symbol)?;
@@ -2283,7 +2291,7 @@ fn load_ticker_inputs_conn(
     let quote_rec = get_market_quote_conn(conn, &ticker.symbol)?;
     let recs = get_analyst_recommendations_conn(conn, &ticker.symbol, 6)?;
     let earn_rows = get_earnings_records_conn(conn, &ticker.symbol)?;
-    let earnings = compute_earnings_stats(&earn_rows);
+    let earnings = compute_earnings_stats(&earn_rows, as_of);
     let target_period = earnings
         .upcoming
         .as_ref()

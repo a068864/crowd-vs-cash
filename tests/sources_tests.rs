@@ -409,7 +409,7 @@ fn parses_finnhub_earnings_calendar_quote_and_news() {
             .is_empty()
     );
 
-    let st = compute_earnings_stats(&rows);
+    let st = compute_earnings_stats(&rows, None);
     assert_eq!(st.beats_count, Some(1));
     assert_eq!(st.misses_count, Some(1));
     let next = st.upcoming.unwrap();
