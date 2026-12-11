@@ -684,3 +684,49 @@ fn refinancing_cliff_handles_missing_and_explicit_zero_debt_across_4q_and_fy() {
         MetricValue::NotApplicable { .. }
     ));
 }
+
+#[test]
+fn acute_event_future_skew_window_matches_empirical_flags() {
+    use crate::db::repo::{SecAcuteEventKind, SecAcuteEventRecord};
+    use crate::stats::{EmpiricalFlagInputs, evaluate_empirical_flags};
+
+    let as_of = "2026-01-10";
+    let ev = |date: &str| SecAcuteEventRecord {
+        symbol: "TEST".into(),
+        accession_no: "0000000000-26-000001".into(),
+        event_kind: SecAcuteEventKind::Item402NonRelianceRestatement,
+        form: "8-K".into(),
+        item_code: Some("4.02".into()),
+        filing_date: date.into(),
+        acceptance_datetime: None,
+        updated_at: 0,
+    };
+    let forensics_counts = |events: &[SecAcuteEventRecord]| {
+        let f = compute_forensics(ForensicsInput {
+            acute_events: events,
+            as_of_date: Some(as_of),
+            ..Default::default()
+        });
+        (f.acute_sec_shocks_90d.len(), f.acute_sec_events_90d.len())
+    };
+    let flag_counts = |events: &[SecAcuteEventRecord]| {
+        evaluate_empirical_flags(&EmpiricalFlagInputs {
+            acute_events: Some(events),
+            as_of: Some(as_of),
+            ..EmpiricalFlagInputs::default()
+        })
+        .iter()
+        .filter(|f| f.starts_with("sec_"))
+        .count()
+    };
+
+    // +3d is beyond the shared skew tolerance: neither consumer may count it.
+    let future = [ev("2026-01-13")];
+    assert_eq!(forensics_counts(&future), (0, 0));
+    assert_eq!(flag_counts(&future), 0);
+
+    // +1d is inside tolerance: both consumers must count it identically.
+    let skew = [ev("2026-01-11")];
+    assert_eq!(forensics_counts(&skew), (1, 1));
+    assert!(flag_counts(&skew) > 0);
+}

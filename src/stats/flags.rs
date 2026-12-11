@@ -263,7 +263,8 @@ pub fn fred_series_max_age_days(series_id: &str) -> i64 {
 }
 
 /// Maximum future timestamp tolerance (calendar days) for UTC/timezone skew across feeds.
-const MAX_FUTURE_SKEW_DAYS: i64 = 1;
+/// Shared by every acute-event/freshness window so forensics and empirical flags agree.
+pub(crate) const MAX_FUTURE_SKEW_DAYS: i64 = 1;
 
 fn is_date_within_age(date_str: &str, as_of: Option<NaiveDate>, max_age_days: i64) -> bool {
     let Some(today) = as_of else {

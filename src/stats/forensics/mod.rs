@@ -62,7 +62,7 @@ pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
         })
         .unwrap_or_else(|| Utc::now().date_naive());
     let window_start = as_of - Duration::days(90);
-    let window_end = as_of + Duration::days(7);
+    let window_end = as_of + Duration::days(super::flags::MAX_FUTURE_SKEW_DAYS);
 
     let mut acute_sec_events_90d: Vec<AcuteSecEventSummary> = input
         .acute_events
