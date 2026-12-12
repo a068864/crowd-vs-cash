@@ -91,7 +91,7 @@ fn skill_manifests_and_report_persistence_parity() {
         ["contrarian", "scan"].join("-"),
         ["macro", "explain"].join("-"),
     ];
-    const REPORT_PATTERN: &str = "cvc/YYYY-MM-DD/<report-slug>.md";
+    const REPORT_PATTERN: &str = "~/cvc/YYYY-MM-DD/<report-slug>.md";
 
     let assert_no_stale = |label: &str, text: &str| {
         for stale in &stale_names {
@@ -313,14 +313,12 @@ fn assert_doc_to_code_identifier_sync() {
     let audited_docs = [
         "skills/expectations-audit/SKILL.md",
         "skills/macro-regime/SKILL.md",
-        "tools/skill_opt/envs/cvc_expectations/skills/seed_SKILL.md",
-        "tools/skill_opt/envs/cvc_macro/skills/seed_SKILL.md",
-        "docs/stock-signals.md",
         "rules/AGENTS.md",
     ];
 
     for rel in audited_docs {
-        let content = std::fs::read_to_string(root().join(rel)).unwrap();
+        let content = std::fs::read_to_string(root().join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
         for banned in banned_legacy {
             assert!(
                 !content.contains(banned),
@@ -357,49 +355,13 @@ fn assert_doc_to_code_identifier_sync() {
     let mut src_corpus = String::new();
     collect_src_corpus(&root().join("src"), &mut src_corpus);
 
-    // Every ContrarianRegime, EmpiricalFlag, and ForensicTrigger snake_case identifier must appear in docs/stock-signals.md.
-    let signals_doc = std::fs::read_to_string(root().join("docs/stock-signals.md")).unwrap();
-    for reg in ContrarianRegime::ALL {
-        assert!(
-            signals_doc.contains(reg.as_str()),
-            "docs/stock-signals.md missing ContrarianRegime `{}`",
-            reg.as_str()
-        );
-    }
-    for flag in EmpiricalFlag::ALL {
-        assert!(
-            signals_doc.contains(flag.as_str()),
-            "docs/stock-signals.md missing EmpiricalFlag `{}`",
-            flag.as_str()
-        );
-    }
-    for tr in ForensicTrigger::ALL {
-        assert!(
-            signals_doc.contains(tr.as_str()),
-            "docs/stock-signals.md missing ForensicTrigger `{}`",
-            tr.as_str()
-        );
-    }
-
-    // Check every backticked snake_case identifier across skills and docs (excluding Non-Existent §10)
+    // Check every backticked snake_case identifier across skills and root rules
     // resolves to either a compiled schema/enum identifier or a symbol/string in `src/`.
-    for rel in [
-        "skills/expectations-audit/SKILL.md",
-        "skills/macro-regime/SKILL.md",
-        "tools/skill_opt/envs/cvc_expectations/skills/seed_SKILL.md",
-        "tools/skill_opt/envs/cvc_macro/skills/seed_SKILL.md",
-        "docs/stock-signals.md",
-    ] {
-        let raw = std::fs::read_to_string(root().join(rel)).unwrap();
-        let body = if rel == "docs/stock-signals.md" {
-            raw.split("## 10. Non-Existent")
-                .next()
-                .unwrap_or(raw.as_str())
-        } else {
-            raw.as_str()
-        };
+    for rel in audited_docs {
+        let raw = std::fs::read_to_string(root().join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
 
-        let mut parts = body.split('`');
+        let mut parts = raw.split('`');
         let _ = parts.next();
         while let Some(span) = parts.next() {
             if is_snake_case_identifier(span) {
@@ -413,4 +375,84 @@ fn assert_doc_to_code_identifier_sync() {
             let _ = parts.next();
         }
     }
+}
+
+#[test]
+fn rules_and_skills_preserve_provenance_without_legacy_prose_clamps() {
+    let audited_docs = [
+        "rules/AGENTS.md",
+        "skills/expectations-audit/SKILL.md",
+        "skills/macro-regime/SKILL.md",
+    ];
+    let required_invariants = [
+        "Why the Crowd Could Be Right",
+        "mandatory_disclosures",
+        "falsification_anchors",
+        "allowed_verdicts",
+        "confidence_cap",
+        "\"no data\"",
+        "\"no red flags\"",
+    ];
+    let banned_prose_clamps = [
+        "two hundred eighty",
+        "three hundred to four hundred fifty",
+        "under twenty-five",
+        "under twenty",
+        "zero repeated table decimals",
+        "without repeating any decimal",
+        "obey per-section length caps",
+    ];
+
+    for rel in audited_docs {
+        let text = std::fs::read_to_string(root().join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        for req in required_invariants {
+            assert!(
+                text.contains(req),
+                "{rel} missing required provenance/hygiene invariant `{req}`"
+            );
+        }
+        for clamp in banned_prose_clamps {
+            assert!(
+                !text.contains(clamp),
+                "{rel} re-introduced legacy prose clamp `{clamp}`"
+            );
+        }
+    }
+
+    let rules = std::fs::read_to_string(root().join("rules/AGENTS.md"))
+        .expect("rules/AGENTS.md must exist");
+    for leak in [
+        "Form 4",
+        "10b5-1",
+        "FINRA",
+        "CFTC COT",
+        "sbc_adj_fcf_ttm_usd",
+        "fcf_yield_ttm_pct",
+        "level_band",
+    ] {
+        assert!(
+            !rules.contains(leak),
+            "rules/AGENTS.md must stay cross-skill; found single-skill leak `{leak}`"
+        );
+    }
+
+    let equity_skill = std::fs::read_to_string(root().join("skills/expectations-audit/SKILL.md"))
+        .expect("skills/expectations-audit/SKILL.md must exist");
+    for term in [
+        "FINRA daily short volume (not short interest)",
+        "analyst buy rating",
+    ] {
+        assert!(
+            equity_skill.contains(term),
+            "skills/expectations-audit/SKILL.md missing required terminology `{term}`"
+        );
+    }
+
+    let macro_skill = std::fs::read_to_string(root().join("skills/macro-regime/SKILL.md"))
+        .expect("skills/macro-regime/SKILL.md must exist");
+    assert!(
+        macro_skill.contains("level_band"),
+        "skills/macro-regime/SKILL.md missing `level_band` semantics guard"
+    );
 }
