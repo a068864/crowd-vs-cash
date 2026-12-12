@@ -625,8 +625,10 @@ pub(super) fn append_earnings_section(
         kv(out, "  ", "History", &history, theme);
     }
     // The earnings note belongs to this section; never orphaned under the
-    // preceding section.
-    append_reason(out, earnings.reason.as_deref(), theme);
+    // preceding section (avoid duplicating identical quarantine notes from Estimates).
+    if earnings.reason.as_deref() != rev.reason.as_deref() {
+        append_reason(out, earnings.reason.as_deref(), theme);
+    }
 }
 
 pub(super) fn render_sec_fundamentals_and_forensics(

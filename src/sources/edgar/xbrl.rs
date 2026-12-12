@@ -21,6 +21,8 @@ struct XbrlFactEntry {
     filed: Option<String>,
 }
 
+const MULTI_CLASS_SHARE_SPREAD_RATIO: f64 = 1.05;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FlowSpan {
     Q3m,
@@ -42,6 +44,7 @@ struct FlowPoint {
     concept: String,
     priority: usize,
     val: f64,
+    multi_class_ambiguous: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +55,7 @@ struct InstantPoint {
     concept: String,
     priority: usize,
     val: f64,
+    multi_class_ambiguous: bool,
 }
 
 const REVENUE_CONCEPTS: &[&str] = &[
@@ -607,6 +611,7 @@ struct ResolvedFlow {
     accn: String,
     concept: String,
     val: f64,
+    multi_class_ambiguous: bool,
 }
 
 #[derive(Debug, Default)]
@@ -679,10 +684,11 @@ pub fn parse_xbrl_company_facts_json(
     let opinc_flows = collect_flow_points(facts, OPINC_CONCEPTS, &ccy_slice, &mut earliest_filed);
     let ni_flows = collect_flow_points(facts, NET_INCOME_CONCEPTS, &ccy_slice, &mut earliest_filed);
     let eps_flows = collect_flow_points(facts, EPS_CONCEPTS, &eps_slice, &mut earliest_filed);
-    let shares_flows = collect_flow_points(
+    let shares_flows = collect_flow_points_inner(
         facts,
         DILUTED_SHARES_CONCEPTS,
         &["shares"],
+        true,
         &mut earliest_filed,
     );
     let tax_flows =
@@ -843,16 +849,29 @@ pub fn parse_xbrl_company_facts_json(
                 } else if b.fiscal_period.is_empty() {
                     b.fiscal_period = fp;
                 }
-                b.$field = Some(rf.val);
-                b.fact_meta.insert(
-                    stringify!($field).to_string(),
-                    FactMeta {
-                        accession_no: rf.accn.clone(),
-                        form: rf.form.clone(),
-                        filed: rf.filed.clone(),
-                        concept: rf.concept.clone(),
-                    },
-                );
+                if rf.multi_class_ambiguous {
+                    b.$field = None;
+                    b.fact_meta.insert(
+                        format!("{}_multi_class", stringify!($field)),
+                        FactMeta {
+                            accession_no: rf.accn.clone(),
+                            form: rf.form.clone(),
+                            filed: rf.filed.clone(),
+                            concept: format!("{}[multi_class_ambiguous]", rf.concept),
+                        },
+                    );
+                } else {
+                    b.$field = Some(rf.val);
+                    b.fact_meta.insert(
+                        stringify!($field).to_string(),
+                        FactMeta {
+                            accession_no: rf.accn.clone(),
+                            form: rf.form.clone(),
+                            filed: rf.filed.clone(),
+                            concept: rf.concept.clone(),
+                        },
+                    );
+                }
                 let newer_filing = b.filed_date.is_empty()
                     || filing_rank(&rf.filed, &rf.form, &rf.accn)
                         > filing_rank(&b.filed_date, &b.form, &b.accession_no);
@@ -993,15 +1012,34 @@ pub fn parse_xbrl_company_facts_json(
             attach_instant_meta(b, "equity", e);
             e.val
         });
-        let basic_pt = basic_shares_by_end.get(end_str).or_else(|| {
-            (!b.accession_no.is_empty())
-                .then(|| basic_shares_by_accn.get(&b.accession_no))
-                .flatten()
-        });
-        b.basic_shares = basic_pt.map(|pt| {
-            attach_instant_meta(b, "basic_shares", pt);
-            normalize_xbrl_share_scale(pt.val, b.net_income, b.eps_diluted)
-        });
+        let accn_basic_pt = (!b.accession_no.is_empty())
+            .then(|| basic_shares_by_accn.get(&b.accession_no))
+            .flatten();
+        let basic_pt = match accn_basic_pt {
+            Some(pt) if pt.multi_class_ambiguous => Some(pt),
+            _ => basic_shares_by_end.get(end_str).or(accn_basic_pt),
+        };
+        if let Some(pt) = basic_pt {
+            if pt.multi_class_ambiguous {
+                b.basic_shares = None;
+                b.fact_meta.insert(
+                    "basic_shares_multi_class".to_string(),
+                    FactMeta {
+                        accession_no: pt.accn.clone(),
+                        form: pt.form.clone(),
+                        filed: pt.filed.clone(),
+                        concept: format!("{}[multi_class_ambiguous]", pt.concept),
+                    },
+                );
+            } else {
+                attach_instant_meta(b, "basic_shares", pt);
+                b.basic_shares = Some(normalize_xbrl_share_scale(
+                    pt.val,
+                    b.net_income,
+                    b.eps_diluted,
+                ));
+            }
+        }
         b.diluted_shares = b
             .diluted_shares
             .map(|sh| normalize_xbrl_share_scale(sh, b.net_income, b.eps_diluted));
@@ -1301,6 +1339,8 @@ fn merge_component_sum(
                         accn: dominant.accn.clone(),
                         concept: format!("{},{}", rf_a.concept, rf_b.concept),
                         val: rf_a.val + rf_b.val,
+                        multi_class_ambiguous: rf_a.multi_class_ambiguous
+                            || rf_b.multi_class_ambiguous,
                     },
                 ),
             );
@@ -1383,9 +1423,25 @@ fn collect_flow_points(
     unit_keys: &[&str],
     earliest_filed: &mut HashMap<(String, bool), String>,
 ) -> Vec<FlowPoint> {
+    collect_flow_points_inner(facts, concepts, unit_keys, false, earliest_filed)
+}
+
+fn collect_flow_points_inner(
+    facts: &[ConceptMap; 3],
+    concepts: &[&str],
+    unit_keys: &[&str],
+    flag_multi_class: bool,
+    earliest_filed: &mut HashMap<(String, bool), String>,
+) -> Vec<FlowPoint> {
+    struct FlowAggregate {
+        pt: FlowPoint,
+        min_val: f64,
+        max_val: f64,
+    }
+
     // Pass 1: Deduplicate within each (concept, start, end, span) by (filed, is_amendment, accn)
     // so restatements and same-day /A amendments win within their own concept.
-    let mut per_concept: HashMap<(usize, NaiveDate, NaiveDate, FlowSpan), FlowPoint> =
+    let mut per_concept: HashMap<(usize, NaiveDate, NaiveDate, FlowSpan), FlowAggregate> =
         HashMap::new();
 
     for (taxonomy, tax_obj) in ["us-gaap", "ifrs-full"].into_iter().zip(facts[..2].iter()) {
@@ -1412,16 +1468,37 @@ fn collect_flow_points(
                     }
                 }
                 let key = (priority, pt.start, pt.end, pt.span);
-                match per_concept.get(&key) {
-                    Some(cur) => {
-                        let better = filing_rank(&pt.filed, &pt.form, &pt.accn)
-                            > filing_rank(&cur.filed, &cur.form, &cur.accn);
-                        if better {
-                            per_concept.insert(key, pt);
+                match per_concept.get_mut(&key) {
+                    Some(agg) => {
+                        let cand_rank = filing_rank(&pt.filed, &pt.form, &pt.accn);
+                        let cur_rank = filing_rank(&agg.pt.filed, &agg.pt.form, &agg.pt.accn);
+                        if cand_rank > cur_rank {
+                            let val = pt.val;
+                            agg.pt = pt;
+                            agg.min_val = val;
+                            agg.max_val = val;
+                        } else if cand_rank == cur_rank
+                            && flag_multi_class
+                            && pt.val > 0.0
+                            && agg.min_val > 0.0
+                        {
+                            agg.min_val = agg.min_val.min(pt.val);
+                            agg.max_val = agg.max_val.max(pt.val);
+                            if (agg.max_val / agg.min_val) > MULTI_CLASS_SHARE_SPREAD_RATIO {
+                                agg.pt.multi_class_ambiguous = true;
+                            }
                         }
                     }
                     None => {
-                        per_concept.insert(key, pt);
+                        let val = pt.val;
+                        per_concept.insert(
+                            key,
+                            FlowAggregate {
+                                pt,
+                                min_val: val,
+                                max_val: val,
+                            },
+                        );
                     }
                 }
             }
@@ -1431,7 +1508,8 @@ fn collect_flow_points(
     // Pass 2: Across concepts for the same (start, end, span), prefer lower `priority`
     // (broadest consolidated primary tag beats narrower footnote tag even if mentioned later).
     let mut best: HashMap<(NaiveDate, NaiveDate, FlowSpan), FlowPoint> = HashMap::new();
-    for pt in per_concept.into_values() {
+    for agg in per_concept.into_values() {
+        let pt = agg.pt;
         let key = (pt.start, pt.end, pt.span);
         match best.get(&key) {
             Some(cur) => {
@@ -1501,6 +1579,7 @@ fn collect_instant_points(
                     concept: format!("{taxonomy}:{concept}"),
                     priority,
                     val,
+                    multi_class_ambiguous: false,
                 };
                 let key = (priority, end_str.to_string());
                 match per_concept.get(&key) {
@@ -1544,8 +1623,8 @@ fn collect_basic_shares_instants(
     facts: &[ConceptMap; 3],
     concepts: &[&str],
 ) -> (HashMap<String, InstantPoint>, HashMap<String, InstantPoint>) {
-    let mut per_concept: HashMap<(usize, String), InstantPoint> = HashMap::new();
-    let mut by_accn: HashMap<String, InstantPoint> = HashMap::new();
+    let mut per_concept: HashMap<(usize, String), (InstantPoint, f64, f64)> = HashMap::new();
+    let mut by_accn: HashMap<String, (InstantPoint, String, f64, f64)> = HashMap::new();
     for (taxonomy, tax_obj) in ["dei", "us-gaap", "ifrs-full"]
         .into_iter()
         .zip([&facts[2], &facts[0], &facts[1]])
@@ -1581,29 +1660,62 @@ fn collect_basic_shares_instants(
                     concept: format!("{taxonomy}:{concept}"),
                     priority,
                     val,
+                    multi_class_ambiguous: false,
                 };
                 if taxonomy == "dei" && !pt.accn.is_empty() {
-                    let replace = by_accn.get(&pt.accn).is_none_or(|cur| {
-                        filing_rank(&pt.filed, &pt.form, &pt.accn)
-                            > filing_rank(&cur.filed, &cur.form, &cur.accn)
-                    });
-                    if replace {
-                        by_accn.insert(pt.accn.clone(), pt.clone());
+                    match by_accn.get_mut(&pt.accn) {
+                        Some((cur, cur_end, min_val, max_val)) => {
+                            let cand_rank = filing_rank(&pt.filed, &pt.form, &pt.accn);
+                            let cur_rank = filing_rank(&cur.filed, &cur.form, &cur.accn);
+                            if cand_rank > cur_rank
+                                || (cand_rank == cur_rank && end_str > cur_end.as_str())
+                            {
+                                *cur = pt.clone();
+                                *cur_end = end_str.to_string();
+                                *min_val = val;
+                                *max_val = val;
+                            } else if cand_rank == cur_rank && end_str == cur_end.as_str() {
+                                *min_val = min_val.min(val);
+                                *max_val = max_val.max(val);
+                                if (*max_val / *min_val) > MULTI_CLASS_SHARE_SPREAD_RATIO {
+                                    cur.multi_class_ambiguous = true;
+                                }
+                            }
+                        }
+                        None => {
+                            by_accn.insert(
+                                pt.accn.clone(),
+                                (pt.clone(), end_str.to_string(), val, val),
+                            );
+                        }
                     }
                 }
                 let key = (priority, end_str.to_string());
-                let replace = per_concept.get(&key).is_none_or(|cur| {
-                    filing_rank(&pt.filed, &pt.form, &pt.accn)
-                        > filing_rank(&cur.filed, &cur.form, &cur.accn)
-                });
-                if replace {
-                    per_concept.insert(key, pt);
+                match per_concept.get_mut(&key) {
+                    Some((cur, min_val, max_val)) => {
+                        let cand_rank = filing_rank(&pt.filed, &pt.form, &pt.accn);
+                        let cur_rank = filing_rank(&cur.filed, &cur.form, &cur.accn);
+                        if cand_rank > cur_rank {
+                            *cur = pt;
+                            *min_val = val;
+                            *max_val = val;
+                        } else if cand_rank == cur_rank {
+                            *min_val = min_val.min(val);
+                            *max_val = max_val.max(val);
+                            if (*max_val / *min_val) > MULTI_CLASS_SHARE_SPREAD_RATIO {
+                                cur.multi_class_ambiguous = true;
+                            }
+                        }
+                    }
+                    None => {
+                        per_concept.insert(key, (pt, val, val));
+                    }
                 }
             }
         }
     }
     let mut best_by_end: HashMap<String, InstantPoint> = HashMap::new();
-    for ((_, end_str), pt) in per_concept {
+    for ((_, end_str), (pt, _, _)) in per_concept {
         let replace = best_by_end.get(&end_str).is_none_or(|cur| {
             cross_concept_beats(
                 (pt.priority, &pt.filed, &pt.form, &pt.accn),
@@ -1614,7 +1726,11 @@ fn collect_basic_shares_instants(
             best_by_end.insert(end_str, pt);
         }
     }
-    (best_by_end, by_accn)
+    let best_by_accn = by_accn
+        .into_iter()
+        .map(|(accn, (pt, _, _, _))| (accn, pt))
+        .collect();
+    (best_by_end, best_by_accn)
 }
 
 /// Resolves standalone `Q1`–`Q4` and `FY` buckets from collected flow points,
@@ -1663,6 +1779,7 @@ fn resolve_flow_series(
                                 accn: p.accn.clone(),
                                 concept: p.concept.clone(),
                                 val,
+                                multi_class_ambiguous: p.multi_class_ambiguous,
                             },
                         ),
                     );
@@ -1689,6 +1806,7 @@ fn resolve_flow_series(
                                 accn: p.accn.clone(),
                                 concept: p.concept.clone(),
                                 val,
+                                multi_class_ambiguous: p.multi_class_ambiguous,
                             },
                         ),
                     );
@@ -1803,6 +1921,7 @@ fn resolve_flow_series(
                         accn: dom_accn,
                         concept: format!("{} - sum(Q1..Q3)", fy.concept),
                         val: clean_diff(raw_diff),
+                        multi_class_ambiguous: fy.multi_class_ambiguous,
                     },
                 ),
             );
@@ -1838,6 +1957,7 @@ fn derived_diff(minuend: &FlowPoint, subtrahend: &FlowPoint, take_abs: bool) -> 
         accn: dominant.accn.clone(),
         concept: format!("{} - {}", minuend.concept, subtrahend.concept),
         val: clean_diff(raw_diff),
+        multi_class_ambiguous: minuend.multi_class_ambiguous || subtrahend.multi_class_ambiguous,
     }
 }
 
@@ -1924,6 +2044,7 @@ fn classify_flow_entry(e: &XbrlFactEntry, priority: usize, concept: String) -> O
         concept,
         priority,
         val,
+        multi_class_ambiguous: false,
     })
 }
 
@@ -2092,5 +2213,121 @@ mod tests {
         assert_eq!(fy.revenue_usd, Some(920_000_000.0));
         assert_eq!(fy.equity_usd, Some(470_000_000.0));
         assert_eq!(fy.form, "10-K/A");
+    }
+
+    #[test]
+    fn multi_class_share_counts_in_same_filing_are_quarantined() {
+        let dual_class_json = r#"{
+          "cik": 1067983,
+          "entityName": "DUAL CLASS CORP",
+          "facts": {
+            "dei": {
+              "EntityCommonStockSharesOutstanding": {
+                "units": {
+                  "shares": [
+                    { "end": "2026-09-30", "val": 540000.0, "accn": "0001067983-26-000010", "fp": "Q3", "form": "10-Q", "filed": "2026-11-02" },
+                    { "end": "2026-09-30", "val": 1330000000.0, "accn": "0001067983-26-000010", "fp": "Q3", "form": "10-Q", "filed": "2026-11-02" }
+                  ]
+                }
+              }
+            },
+            "us-gaap": {
+              "Revenues": {
+                "units": {
+                  "USD": [
+                    { "start": "2026-07-01", "end": "2026-09-30", "val": 90000000000.0, "accn": "0001067983-26-000010", "fp": "Q3", "form": "10-Q", "filed": "2026-11-02" }
+                  ]
+                }
+              },
+              "WeightedAverageNumberOfDilutedSharesOutstanding": {
+                "units": {
+                  "shares": [
+                    { "start": "2026-07-01", "end": "2026-09-30", "val": 1429998.0, "accn": "0001067983-26-000010", "fp": "Q3", "form": "10-Q", "filed": "2026-11-02" },
+                    { "start": "2026-07-01", "end": "2026-09-30", "val": 2144997000.0, "accn": "0001067983-26-000010", "fp": "Q3", "form": "10-Q", "filed": "2026-11-02" }
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let rows = parse_xbrl_company_facts_json(dual_class_json, "DUAL-B").unwrap();
+        let q3 = rows.iter().find(|r| r.period_end == "2026-09-30").unwrap();
+        assert_eq!(q3.basic_shares, None);
+        assert_eq!(q3.diluted_shares, None);
+        let prov = q3.fact_provenance_json.as_deref().unwrap();
+        assert!(prov.contains("basic_shares_multi_class"), "{prov}");
+        assert!(prov.contains("diluted_shares_multi_class"), "{prov}");
+
+        let single_class_json = r#"{
+          "cik": 100001,
+          "entityName": "SINGLE CLASS CORP",
+          "facts": {
+            "dei": {
+              "EntityCommonStockSharesOutstanding": {
+                "units": {
+                  "shares": [
+                    { "end": "2026-09-30", "val": 1000000000.0, "accn": "0000100001-26-000010", "fp": "Q3", "form": "10-Q", "filed": "2026-11-02" }
+                  ]
+                }
+              }
+            },
+            "us-gaap": {
+              "Revenues": {
+                "units": {
+                  "USD": [
+                    { "start": "2026-07-01", "end": "2026-09-30", "val": 10000000000.0, "accn": "0000100001-26-000010", "fp": "Q3", "form": "10-Q", "filed": "2026-11-02" }
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let single_rows = parse_xbrl_company_facts_json(single_class_json, "SNGL").unwrap();
+        let single_q3 = single_rows
+            .iter()
+            .find(|r| r.period_end == "2026-09-30")
+            .unwrap();
+        assert_eq!(single_q3.basic_shares, Some(1_000_000_000.0));
+    }
+
+    #[test]
+    fn cover_page_multi_class_ambiguity_is_not_shadowed_by_single_class_balance_sheet_fact() {
+        let json = r#"{
+          "cik": 1067983,
+          "entityName": "COVER SHADOW CORP",
+          "facts": {
+            "dei": {
+              "EntityCommonStockSharesOutstanding": {
+                "units": {
+                  "shares": [
+                    { "end": "2026-10-24", "val": 1430000.0, "accn": "0001-26-000100", "fp": "Q3", "form": "10-Q", "filed": "2026-11-02" },
+                    { "end": "2026-10-24", "val": 1300000000.0, "accn": "0001-26-000100", "fp": "Q3", "form": "10-Q", "filed": "2026-11-02" }
+                  ]
+                }
+              }
+            },
+            "us-gaap": {
+              "CommonStockSharesOutstanding": {
+                "units": {
+                  "shares": [
+                    { "end": "2026-09-30", "val": 1430000.0, "accn": "0001-26-000100", "fp": "Q3", "form": "10-Q", "filed": "2026-11-02" }
+                  ]
+                }
+              },
+              "Revenues": {
+                "units": {
+                  "USD": [
+                    { "start": "2026-07-01", "end": "2026-09-30", "val": 90000000000.0, "accn": "0001-26-000100", "fp": "Q3", "form": "10-Q", "filed": "2026-11-02" }
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let rows = parse_xbrl_company_facts_json(json, "DUAL-B").unwrap();
+        let q3 = rows.iter().find(|r| r.period_end == "2026-09-30").unwrap();
+        assert_eq!(q3.basic_shares, None);
+        let prov = q3.fact_provenance_json.as_deref().unwrap();
+        assert!(prov.contains("basic_shares_multi_class"), "{prov}");
     }
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::repo::EpsEstimateSnapshotRecord;
 
-use super::{EPS_REVISION_MIN_SPAN_DAYS, MetricStatus, round2, round4};
+use super::{EPS_REVISION_MIN_SPAN_DAYS, MetricStatus, ShareClassAlignment, round2, round4};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
@@ -53,6 +53,21 @@ pub fn compute_eps_revision_stats(
     snapshots: &[EpsEstimateSnapshotRecord],
     target_period: Option<&str>,
 ) -> EpsRevisionStats {
+    compute_eps_revision_stats_with_alignment(
+        snapshots,
+        target_period,
+        ShareClassAlignment::Aligned,
+    )
+}
+
+/// Computes longitudinal consensus EPS revision velocity while quarantining per-share
+/// estimates when Finnhub per-share anchors diverge from the quoted share class.
+#[must_use]
+pub fn compute_eps_revision_stats_with_alignment(
+    snapshots: &[EpsEstimateSnapshotRecord],
+    target_period: Option<&str>,
+    alignment: ShareClassAlignment,
+) -> EpsRevisionStats {
     let resolved_period: Option<String> = target_period
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -98,6 +113,20 @@ pub fn compute_eps_revision_stats(
             snapshot_days: 0,
         };
     };
+
+    if alignment.is_mismatched() {
+        return EpsRevisionStats {
+            status: MetricStatus::Thin,
+            reason: alignment.reason(),
+            as_of: Some(latest.captured_date.clone()),
+            target_period: Some(latest.target_period.clone()),
+            eps_current_usd: None,
+            rev_30d_pct: None,
+            rev_90d_pct: None,
+            confidence_flag: Some("share_class_or_adr_mismatch".to_string()),
+            snapshot_days: deduped.len(),
+        };
+    }
 
     let earliest_date = deduped.first().map_or(latest_date, |(d, _)| *d);
     let span_days =

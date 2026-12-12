@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, NaiveDate};
 use schemars::JsonSchema;
@@ -18,6 +18,89 @@ use super::{
     MetricStatus, PercentileBand, SignalTone, VALUATION_MIN_HISTORY_POINTS,
     classify_percentile_band, empirical_percentile, find_prior_year_period, median, round2,
 };
+
+pub const PER_SHARE_CLASS_DIVERGENCE_RATIO: f64 = 3.0;
+const XBRL_VS_VENDOR_MCAP_TOLERANCE: f64 = 0.15;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShareClassAlignment {
+    Aligned,
+    Mismatched {
+        quote_price_usd: f64,
+        vendor_52w_low_usd: Option<f64>,
+        vendor_52w_high_usd: Option<f64>,
+    },
+}
+
+impl ShareClassAlignment {
+    #[must_use]
+    pub const fn is_mismatched(&self) -> bool {
+        matches!(self, Self::Mismatched { .. })
+    }
+
+    #[must_use]
+    pub fn reason(&self) -> Option<String> {
+        match *self {
+            Self::Aligned => None,
+            Self::Mismatched {
+                quote_price_usd,
+                vendor_52w_low_usd: Some(lo),
+                vendor_52w_high_usd: Some(hi),
+            } => Some(format!(
+                "Finnhub 52w range (${lo}..${hi}) diverges >3x from quote price (${quote_price_usd:.2}); vendor per-share metrics quarantined"
+            )),
+            Self::Mismatched {
+                quote_price_usd,
+                vendor_52w_low_usd,
+                vendor_52w_high_usd,
+            } => match vendor_52w_low_usd.or(vendor_52w_high_usd) {
+                Some(anchor) => Some(format!(
+                    "Finnhub 52w anchor (${anchor}) diverges >3x from quote price (${quote_price_usd:.2}); vendor per-share metrics quarantined"
+                )),
+                None => Some(format!(
+                    "Finnhub per-share anchor diverges >3x from quote price (${quote_price_usd:.2}); vendor per-share metrics quarantined"
+                )),
+            },
+        }
+    }
+}
+
+#[must_use]
+pub fn detect_vendor_per_share_alignment(
+    quote_price: Option<f64>,
+    val_cache: Option<&CompanyValuationRecord>,
+) -> ShareClassAlignment {
+    let Some(px) = quote_price.filter(|v| v.is_finite() && *v > 0.0) else {
+        return ShareClassAlignment::Aligned;
+    };
+    let lo = val_cache
+        .and_then(|v| v.week_52_low)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let hi = val_cache
+        .and_then(|v| v.week_52_high)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    if lo.is_some_and(|l| px * PER_SHARE_CLASS_DIVERGENCE_RATIO < l)
+        || hi.is_some_and(|h| px > h * PER_SHARE_CLASS_DIVERGENCE_RATIO)
+    {
+        ShareClassAlignment::Mismatched {
+            quote_price_usd: px,
+            vendor_52w_low_usd: lo.map(round2),
+            vendor_52w_high_usd: hi.map(round2),
+        }
+    } else {
+        ShareClassAlignment::Aligned
+    }
+}
+
+fn has_xbrl_multi_class_share_ambiguity(row: &SecXbrlQuarterRecord) -> bool {
+    let Some(raw) = row.fact_provenance_json.as_deref() else {
+        return false;
+    };
+    let Ok(map) = serde_json::from_str::<HashMap<String, serde_json::Value>>(raw) else {
+        return false;
+    };
+    map.contains_key("basic_shares_multi_class") || map.contains_key("diluted_shares_multi_class")
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(
@@ -349,6 +432,9 @@ pub fn compute_pit_5y_valuation_percentiles(
     }
 
     let canonical = canonicalize_xbrl_rows(xbrl_rows);
+    if canonical.iter().any(has_xbrl_multi_class_share_ambiguity) {
+        return None;
+    }
     let canonical_with_filed: Vec<(NaiveDate, &SecXbrlQuarterRecord)> = canonical
         .iter()
         .filter_map(|r| pit_filed_date(r).map(|fd| (fd, r)))
@@ -928,17 +1014,40 @@ pub fn compute_valuation_stats_with_history(
         None
     };
 
-    let mut share_class_mismatch = false;
-    if let (Some(fm), Some(px), Some(xsh)) = (
-        finnhub_mcap,
-        quote.map(|q| q.price).filter(|p| p.is_finite() && *p > 0.0),
-        xbrl_shares_for_check,
-    ) {
-        let xbrl_implied = px * xsh;
-        if ((xbrl_implied / fm) - 1.0).abs() > 0.15 {
-            share_class_mismatch = true;
+    let live_px = quote
+        .map(|q| q.price)
+        .filter(|px| px.is_finite() && *px > 0.0);
+    let per_share_alignment = detect_vendor_per_share_alignment(live_px, val_cache);
+    let xbrl_multi_class = latest_share_candidates
+        .into_iter()
+        .flatten()
+        .any(has_xbrl_multi_class_share_ambiguity);
+
+    let mut share_class_mismatch = per_share_alignment.is_mismatched() || xbrl_multi_class;
+    if per_share_alignment.is_mismatched()
+        && let Some(reason) = per_share_alignment.reason()
+    {
+        confidence_flag = Some("share_class_or_adr_mismatch".to_string());
+        notes.push(reason);
+    }
+    if xbrl_multi_class {
+        if confidence_flag.is_none() {
             confidence_flag = Some("share_class_or_adr_mismatch".to_string());
-            notes.push("price*XBRL_shares diverges >15% from consolidated market cap (multi-class or ADR); using consolidated share count".to_string());
+        }
+        notes.push(
+            "SEC XBRL reports multiple share classes in the same filing; refusing cross-class price*XBRL_shares product".to_string(),
+        );
+    }
+    if let (Some(fm), Some(px), Some(xsh)) = (finnhub_mcap, live_px, xbrl_shares_for_check) {
+        let xbrl_implied = px * xsh;
+        if ((xbrl_implied / fm) - 1.0).abs() > XBRL_VS_VENDOR_MCAP_TOLERANCE {
+            share_class_mismatch = true;
+            if confidence_flag.is_none() {
+                confidence_flag = Some("share_class_or_adr_mismatch".to_string());
+            }
+            notes.push(
+                "price*XBRL_shares diverges >15% from consolidated market cap (multi-class or ADR); refusing cross-class multiplication".to_string(),
+            );
         }
     }
 
@@ -949,46 +1058,18 @@ pub fn compute_valuation_stats_with_history(
         ));
     }
 
-    let live_px = quote
-        .map(|q| q.price)
-        .filter(|px| px.is_finite() && *px > 0.0);
-    let consolidated_shares = if share_class_mismatch {
-        vendor_shares
-    } else {
-        xbrl_basic_shares.or(vendor_shares).or(xbrl_diluted_shares)
-    };
-    let live_mcap = if !is_currency_mismatch {
-        live_px.zip(consolidated_shares).map(|(px, sh)| px * sh)
-    } else {
-        None
-    };
-
-    let mcap_drift_scale = match (live_mcap, finnhub_mcap) {
-        (Some(lm), Some(fm)) if lm > 0.0 && fm > 0.0 => {
-            let drift = (fm - lm) / lm;
-            if drift.abs() > 0.015 {
-                notes.push(format!(
-                    "vendor market cap (${:.2}B) drifted {:+.1}% from live price * shares (${:.2}B); using live market cap",
-                    fm / 1e9,
-                    drift * 100.0,
-                    lm / 1e9
-                ));
-                Some(lm / fm)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-
-    if finnhub_mcap.is_none() && live_mcap.is_some() && xbrl_basic_shares.is_none() {
-        if confidence_flag.is_none() {
-            confidence_flag = Some("xbrl_implied_mcap_fallback".to_string());
-        }
-        notes.push("consolidated market cap unavailable; using quote*XBRL_diluted_shares (assumes single share class / 1:1 ADS)".to_string());
-    }
-
-    let market_cap_usd = live_mcap.or(finnhub_mcap);
+    let (market_cap_usd, mcap_drift_scale) = resolve_market_cap(
+        live_px,
+        finnhub_mcap,
+        vendor_shares,
+        xbrl_basic_shares,
+        xbrl_diluted_shares,
+        per_share_alignment,
+        is_currency_mismatch,
+        &mut share_class_mismatch,
+        &mut confidence_flag,
+        &mut notes,
+    );
 
     let is_bank_or_insurer = issuer_class == super::IssuerClass::BankOrInsurer
         || (issuer_class == super::IssuerClass::GeneralCorporate
@@ -1120,6 +1201,8 @@ pub fn compute_valuation_stats_with_history(
         val_cache.and_then(|v| v.forward_pe),
         mcap_drift_scale,
         earnings_records,
+        per_share_alignment,
+        share_class_mismatch,
         &mut notes,
         &mut suppressed_multiples,
     );
@@ -1421,33 +1504,31 @@ pub fn compute_valuation_stats_with_history(
 
     let status = if is_currency_mismatch && val_cache.is_none() {
         MetricStatus::Suspect
-    } else if !has_core_multiple {
+    } else if !has_core_multiple || per_share_alignment.is_mismatched() || xbrl_multi_class {
         MetricStatus::Thin
     } else {
         MetricStatus::Ok
     };
 
-    let week_52_high_usd = val_cache
-        .and_then(|v| v.week_52_high)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(round2);
-    let week_52_low_usd = val_cache
-        .and_then(|v| v.week_52_low)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(round2);
-    if let (Some(px), Some(lo), Some(hi)) = (
-        quote.map(|q| q.price).filter(|v| v.is_finite() && *v > 0.0),
-        week_52_low_usd.filter(|v| *v > 0.0),
-        week_52_high_usd.filter(|v| *v > 0.0),
-    ) && (px * 3.0 < lo || px > hi * 3.0)
-    {
-        if confidence_flag.is_none() {
-            confidence_flag = Some("share_class_or_adr_mismatch".to_string());
-        }
-        notes.push(format!(
-            "Finnhub 52w range (${lo}..${hi}) diverges >3x from quote price (${px:.2}); Finnhub per-share metrics (52w range/EPS) may reflect another share class"
-        ));
-    }
+    let (week_52_high_usd, week_52_low_usd) = if per_share_alignment.is_mismatched() {
+        suppressed_multiples.push(SuppressedMetric {
+            metric: "week_52_range".to_string(),
+            reason: "vendor 52w range diverges >3x from quote price (share-class mismatch)"
+                .to_string(),
+        });
+        (None, None)
+    } else {
+        (
+            val_cache
+                .and_then(|v| v.week_52_high)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(round2),
+            val_cache
+                .and_then(|v| v.week_52_low)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(round2),
+        )
+    };
 
     let as_of = quote
         .and_then(|q| q.quote_ts.or(Some(q.updated_at)))
@@ -1511,14 +1592,117 @@ pub fn compute_valuation_stats_with_history(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper separating market-cap class-alignment gate from main valuation orchestrator"
+)]
+fn resolve_market_cap(
+    live_px: Option<f64>,
+    finnhub_mcap: Option<f64>,
+    vendor_shares: Option<f64>,
+    xbrl_basic_shares: Option<f64>,
+    xbrl_diluted_shares: Option<f64>,
+    per_share_alignment: ShareClassAlignment,
+    is_currency_mismatch: bool,
+    share_class_mismatch: &mut bool,
+    confidence_flag: &mut Option<String>,
+    notes: &mut Vec<String>,
+) -> (Option<f64>, Option<f64>) {
+    if is_currency_mismatch {
+        return (finnhub_mcap, None);
+    }
+
+    if per_share_alignment.is_mismatched() {
+        if finnhub_mcap.is_none() {
+            notes.push(
+                "vendor entity market cap unavailable and quote/52w share-class mismatch blocks price*shares".to_string(),
+            );
+        }
+        return (finnhub_mcap, None);
+    }
+
+    if *share_class_mismatch {
+        if finnhub_mcap.is_none() {
+            notes.push(
+                "vendor entity market cap unavailable and multi-class share ambiguity blocks price*shares".to_string(),
+            );
+        }
+        return (finnhub_mcap, None);
+    }
+
+    let chosen_shares = xbrl_basic_shares.or(vendor_shares).or(xbrl_diluted_shares);
+    let live_mcap = live_px
+        .zip(chosen_shares)
+        .map(|(px, sh)| px * sh)
+        .filter(|lm| lm.is_finite() && *lm > 0.0);
+
+    match (live_mcap, finnhub_mcap) {
+        (Some(lm), Some(fm)) => {
+            if ((lm / fm) - 1.0).abs() > XBRL_VS_VENDOR_MCAP_TOLERANCE {
+                *share_class_mismatch = true;
+                if confidence_flag.is_none() {
+                    *confidence_flag = Some("share_class_or_adr_mismatch".to_string());
+                }
+                notes.push(format!(
+                    "live price*shares (${:.2}B) diverges >15% from vendor entity market cap (${:.2}B); refusing override and using vendor entity market cap",
+                    lm / 1e9,
+                    fm / 1e9
+                ));
+                return (Some(fm), None);
+            }
+            let drift = (fm - lm) / lm;
+            let drift_scale_vs_vendor = if drift.abs() > 0.015 {
+                notes.push(format!(
+                    "vendor market cap (${:.2}B) drifted {:+.1}% from live price * shares (${:.2}B); using live market cap",
+                    fm / 1e9,
+                    drift * 100.0,
+                    lm / 1e9
+                ));
+                Some(lm / fm)
+            } else {
+                None
+            };
+            (Some(lm), drift_scale_vs_vendor)
+        }
+        (Some(lm), None) => {
+            if xbrl_basic_shares.is_none() {
+                if confidence_flag.is_none() {
+                    *confidence_flag = Some("xbrl_implied_mcap_fallback".to_string());
+                }
+                notes.push(
+                    "consolidated market cap unavailable; using quote*XBRL_diluted_shares (assumes single share class / 1:1 ADS)".to_string(),
+                );
+            }
+            (Some(lm), None)
+        }
+        (None, Some(fm)) => (Some(fm), None),
+        (None, None) => (None, None),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper encapsulating forward P/E consensus and class-alignment gating"
+)]
 fn resolve_forward_pe(
     live_px: Option<f64>,
     raw_vendor_fwd_pe: Option<f64>,
     mcap_drift_scale: Option<f64>,
     earnings_records: &[EarningsRecord],
+    per_share_alignment: ShareClassAlignment,
+    share_class_mismatch: bool,
     notes: &mut Vec<String>,
     suppressed_multiples: &mut Vec<SuppressedMetric>,
 ) -> (Option<f64>, Option<f64>, Option<String>) {
+    if per_share_alignment.is_mismatched() {
+        suppressed_multiples.push(SuppressedMetric {
+            metric: "forward_pe".to_string(),
+            reason: "vendor per-share metrics quarantined due to >3x share-class price divergence"
+                .to_string(),
+        });
+        return (None, None, None);
+    }
+
     let mut upcoming: Vec<&EarningsRecord> = earnings_records
         .iter()
         .filter(|r| r.record_type == "upcoming" && r.estimate_eps.is_some_and(|e| e.is_finite()))
@@ -1531,6 +1715,16 @@ fn resolve_forward_pe(
         let ntm_eps: f64 = upcoming[..4].iter().filter_map(|r| r.estimate_eps).sum();
         if ntm_eps.is_finite() && ntm_eps > 0.0 {
             let pe = px / ntm_eps;
+            if share_class_mismatch && pe < 1.0 {
+                notes.push(format!(
+                    "NTM consensus EPS (${ntm_eps:.2}) vs quote price (${px:.2}) implies <1.0x P/E under share-class mismatch; forward P/E suppressed"
+                ));
+                suppressed_multiples.push(SuppressedMetric {
+                    metric: "forward_pe".to_string(),
+                    reason: "NTM consensus EPS reflects another share class".to_string(),
+                });
+                return (None, None, None);
+            }
             if pe.is_finite() && pe > 0.0 {
                 let ep_pct = round_earnings_yield_pct((ntm_eps / px) * 100.0);
                 let display = (pe > 200.0).then(|| ">200x".to_string());

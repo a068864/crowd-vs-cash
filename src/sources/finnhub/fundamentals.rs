@@ -11,7 +11,7 @@ use crate::db::repo::{AnalystRecommendationRecord, CompanyValuationRecord, Marke
 use crate::error::Result;
 use crate::sources::{SourceClients, deserialize_opt_f64, parse_source_json};
 
-use super::client::{FINNHUB_BASE, finnhub_get};
+use super::client::{FINNHUB_BASE, finnhub_get, finnhub_query_symbol};
 
 const TTL_QUOTE_SECS: i64 = 15 * 60;
 const TTL_REC_SECS: i64 = 24 * 3_600;
@@ -66,9 +66,10 @@ pub async fn fetch_quote(
     force_refresh: bool,
 ) -> Result<Option<MarketQuoteRecord>> {
     let sym = symbol.trim().to_uppercase();
-    let encoded = urlencoding::encode(&sym);
+    let query_sym = finnhub_query_symbol(&sym);
+    let encoded = urlencoding::encode(&query_sym);
     let url = format!("{FINNHUB_BASE}/quote?symbol={encoded}");
-    let cache_key = format!("finnhub:quote:{sym}");
+    let cache_key = format!("finnhub:quote:{query_sym}");
     finnhub_get(
         clients,
         db,
@@ -88,9 +89,10 @@ pub async fn fetch_profile2(
     force_refresh: bool,
 ) -> Result<Option<CompanyValuationRecord>> {
     let sym = symbol.trim().to_uppercase();
-    let encoded = urlencoding::encode(&sym);
+    let query_sym = finnhub_query_symbol(&sym);
+    let encoded = urlencoding::encode(&query_sym);
     let url = format!("{FINNHUB_BASE}/stock/profile2?symbol={encoded}");
-    let cache_key = format!("finnhub:profile2:{sym}");
+    let cache_key = format!("finnhub:profile2:{query_sym}");
     finnhub_get(
         clients,
         db,
@@ -110,9 +112,10 @@ pub async fn fetch_basic_financials(
     force_refresh: bool,
 ) -> Result<Option<CompanyValuationRecord>> {
     let sym = symbol.trim().to_uppercase();
-    let encoded = urlencoding::encode(&sym);
+    let query_sym = finnhub_query_symbol(&sym);
+    let encoded = urlencoding::encode(&query_sym);
     let url = format!("{FINNHUB_BASE}/stock/metric?symbol={encoded}&metric=all");
-    let cache_key = format!("finnhub:metric:{sym}");
+    let cache_key = format!("finnhub:metric:{query_sym}");
     finnhub_get(
         clients,
         db,
@@ -132,9 +135,10 @@ pub async fn fetch_recommendations(
     force_refresh: bool,
 ) -> Result<Vec<AnalystRecommendationRecord>> {
     let sym = symbol.trim().to_uppercase();
-    let encoded = urlencoding::encode(&sym);
+    let query_sym = finnhub_query_symbol(&sym);
+    let encoded = urlencoding::encode(&query_sym);
     let url = format!("{FINNHUB_BASE}/stock/recommendation?symbol={encoded}");
-    let cache_key = format!("finnhub:rec:{sym}");
+    let cache_key = format!("finnhub:rec:{query_sym}");
     finnhub_get(
         clients,
         db,

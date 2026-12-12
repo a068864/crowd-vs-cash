@@ -300,6 +300,11 @@ pub(super) const RISK_KEYWORDS: &[&str] = &[
     "receivership",
     "delisting",
     "covenant violation",
+    "covenant breach",
+    "covenant default",
+    "credit facility default",
+    "liquidity crisis",
+    "liquidity shortfall",
     "default",
     "sec investigation",
     "doj investigation",
@@ -314,8 +319,12 @@ const TIER1_CONCRETE_KEYWORDS: &[&str] = &[
     "restatement",
     "non-reliance",
     "covenant violation",
+    "covenant breach",
     "covenant default",
     "covenant waiver",
+    "credit facility default",
+    "liquidity crisis",
+    "liquidity shortfall",
     "bankruptcy",
     "chapter 11",
     "receivership",
@@ -335,19 +344,29 @@ const TIER2_RISK_NOUNS: &[&str] = &[
     "default",
 ];
 
-fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+fn count_ascii_word_occurrences(haystack: &str, phrase: &str) -> usize {
+    if phrase.is_empty() || haystack.len() < phrase.len() {
+        return 0;
+    }
+    let mut count = 0;
     let mut start = 0;
-    while let Some(pos) = haystack[start..].find(word) {
+    while let Some(pos) = haystack[start..].find(phrase) {
         let abs = start + pos;
-        let end = abs + word.len();
+        let end = abs + phrase.len();
         let left_ok = abs == 0 || !haystack.as_bytes()[abs - 1].is_ascii_alphanumeric();
         let right_ok = end == haystack.len() || !haystack.as_bytes()[end].is_ascii_alphanumeric();
         if left_ok && right_ok {
-            return true;
+            count += 1;
+            start = end;
+        } else {
+            start = abs + 1;
         }
-        start = abs + 1;
     }
-    false
+    count
+}
+
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    count_ascii_word_occurrences(haystack, word) > 0
 }
 
 fn is_hypothetical_modal_sentence(low_sentence: &str) -> bool {
@@ -407,24 +426,29 @@ pub fn classify_paragraph_risk_keywords(paragraph: &str) -> (Vec<&'static str>, 
             continue;
         }
         for &kw in TIER1_CONCRETE_KEYWORDS {
-            if sent.contains(kw) {
+            if contains_ascii_word(sent, kw) {
                 push_unique_kw(&mut severe, kw);
             }
         }
         let is_modal = is_hypothetical_modal_sentence(sent);
         for &noun in TIER2_RISK_NOUNS {
-            if !sent.contains(noun) {
+            let noun_present = if noun == "default" {
+                contains_ascii_word(sent, "default") || contains_ascii_word(sent, "defaulted")
+            } else {
+                contains_ascii_word(sent, noun)
+            };
+            if !noun_present {
                 continue;
             }
             if !is_modal {
                 let realized: Option<&'static str> = match noun {
                     "default" => {
-                        if sent.contains("notice of default") {
+                        if contains_ascii_word(sent, "notice of default") {
                             Some("notice of default")
-                        } else if sent.contains("event of default")
-                            || sent.contains("defaulted under")
-                            || sent.contains("defaulted on")
-                            || sent.contains("in default")
+                        } else if contains_ascii_word(sent, "event of default")
+                            || contains_ascii_word(sent, "defaulted under")
+                            || contains_ascii_word(sent, "defaulted on")
+                            || contains_ascii_word(sent, "in default")
                         {
                             Some("event of default")
                         } else {
@@ -432,12 +456,12 @@ pub fn classify_paragraph_risk_keywords(paragraph: &str) -> (Vec<&'static str>, 
                         }
                     }
                     "impairment" => {
-                        if sent.contains("impairment loss") {
+                        if contains_ascii_word(sent, "impairment loss") {
                             Some("impairment loss")
-                        } else if sent.contains("impairment charge")
-                            || sent.contains("recorded an impairment")
-                            || sent.contains("recognized an impairment")
-                            || sent.contains("recorded impairment")
+                        } else if contains_ascii_word(sent, "impairment charge")
+                            || contains_ascii_word(sent, "recorded an impairment")
+                            || contains_ascii_word(sent, "recognized an impairment")
+                            || contains_ascii_word(sent, "recorded impairment")
                         {
                             Some("impairment charge")
                         } else {
@@ -445,10 +469,10 @@ pub fn classify_paragraph_risk_keywords(paragraph: &str) -> (Vec<&'static str>, 
                         }
                     }
                     "ransomware" => {
-                        if sent.contains("realized ransomware")
-                            || sent.contains("experienced a ransomware")
-                            || sent.contains("suffered a ransomware")
-                            || sent.contains("ransomware attack occurred")
+                        if contains_ascii_word(sent, "realized ransomware")
+                            || contains_ascii_word(sent, "experienced a ransomware")
+                            || contains_ascii_word(sent, "suffered a ransomware")
+                            || contains_ascii_word(sent, "ransomware attack occurred")
                         {
                             Some("realized ransomware")
                         } else {
@@ -456,8 +480,8 @@ pub fn classify_paragraph_risk_keywords(paragraph: &str) -> (Vec<&'static str>, 
                         }
                     }
                     "cybersecurity incident" => {
-                        if sent.contains("experienced a cybersecurity incident")
-                            || sent.contains("suffered a cybersecurity incident")
+                        if contains_ascii_word(sent, "experienced a cybersecurity incident")
+                            || contains_ascii_word(sent, "suffered a cybersecurity incident")
                         {
                             Some("realized cybersecurity incident")
                         } else {
@@ -465,8 +489,8 @@ pub fn classify_paragraph_risk_keywords(paragraph: &str) -> (Vec<&'static str>, 
                         }
                     }
                     "data breach" => {
-                        if sent.contains("experienced a data breach")
-                            || sent.contains("suffered a data breach")
+                        if contains_ascii_word(sent, "experienced a data breach")
+                            || contains_ascii_word(sent, "suffered a data breach")
                         {
                             Some("realized data breach")
                         } else {
@@ -485,6 +509,70 @@ pub fn classify_paragraph_risk_keywords(paragraph: &str) -> (Vec<&'static str>, 
     }
 
     (severe, corroborating)
+}
+
+fn normalized_sentence_key(sentence: &str) -> String {
+    sentence.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn risk_tag_occurrence_count(low_text: &str, tag: &str) -> usize {
+    match tag {
+        "default" => {
+            count_ascii_word_occurrences(low_text, "default")
+                + count_ascii_word_occurrences(low_text, "defaulted")
+        }
+        other => count_ascii_word_occurrences(low_text, other),
+    }
+}
+
+/// Classifies only net-newly-introduced risk keywords in `curr` relative to an optional matched
+/// prior paragraph `prev`. Pre-existing distress tokens carried over in modified paragraphs are
+/// suppressed unless their occurrence count increased or a prior modal risk noun hardened into a
+/// realized event disclosure.
+#[must_use]
+pub fn classify_net_added_paragraph_risk_keywords(
+    prev: Option<&str>,
+    curr: &str,
+) -> (Vec<&'static str>, Vec<&'static str>) {
+    let Some(prev_text) = prev else {
+        return classify_paragraph_risk_keywords(curr);
+    };
+
+    let (prev_severe, prev_corr) = classify_paragraph_risk_keywords(prev_text);
+    let prev_low = prev_text.to_lowercase();
+    let curr_low = curr.to_lowercase();
+
+    let prev_sentences: BTreeSet<String> = prev_low
+        .split(['.', ';', '!', '?', '\n'])
+        .map(normalized_sentence_key)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut net_severe = Vec::new();
+    let mut net_corr = Vec::new();
+    for sentence in curr_low.split(['.', ';', '!', '?', '\n']) {
+        let sent_key = normalized_sentence_key(sentence);
+        if sent_key.is_empty() || prev_sentences.contains(&sent_key) {
+            continue;
+        }
+        let (s_sev, s_corr) = classify_paragraph_risk_keywords(sentence);
+        for kw in s_sev {
+            if !prev_severe.contains(&kw) {
+                push_unique_kw(&mut net_severe, kw);
+            }
+        }
+        for kw in s_corr {
+            if !prev_severe.contains(&kw)
+                && !prev_corr.contains(&kw)
+                && risk_tag_occurrence_count(&curr_low, kw)
+                    > risk_tag_occurrence_count(&prev_low, kw)
+            {
+                push_unique_kw(&mut net_corr, kw);
+            }
+        }
+    }
+
+    (net_severe, net_corr)
 }
 
 /// Heading detection heuristic: a heading line is short, starts with the pattern,
@@ -1190,12 +1278,6 @@ pub(super) fn diff_section(
         + raw_removed_paragraphs.saturating_sub(removed_count);
 
     let mut risk_keywords: Vec<&'static str> = Vec::new();
-    for (_, orig) in &added {
-        let (severe, corroborating) = classify_paragraph_risk_keywords(orig);
-        for kw in severe.into_iter().chain(corroborating) {
-            push_unique_kw(&mut risk_keywords, kw);
-        }
-    }
 
     const THESIS_DRIFT_TERMS: &[&str] = &[
         "covenant",
@@ -1261,14 +1343,25 @@ pub(super) fn diff_section(
             }
             let numeric_changed =
                 matched_prev_norm.is_some_and(|r| has_numeric_threshold_change(r, a_norm.as_str()));
-            let kw_hits = RISK_KEYWORDS
+            let (net_severe, net_corr) =
+                classify_net_added_paragraph_risk_keywords(matched_prev_orig, a_orig);
+            let net_kw_count = net_severe.len() + net_corr.len();
+            for kw in net_severe.into_iter().chain(net_corr) {
+                push_unique_kw(&mut risk_keywords, kw);
+            }
+            let prev_low_opt = matched_prev_norm.map(str::to_lowercase);
+            let curr_low = a_norm.to_lowercase();
+            let drift_hits = THESIS_DRIFT_TERMS
                 .iter()
-                .filter(|kw| a_norm.contains(**kw))
-                .count()
-                + THESIS_DRIFT_TERMS
-                    .iter()
-                    .filter(|kw| a_norm.contains(**kw))
-                    .count();
+                .filter(|kw| {
+                    let c = count_ascii_word_occurrences(&curr_low, kw);
+                    let p = prev_low_opt
+                        .as_deref()
+                        .map_or(0, |pl| count_ascii_word_occurrences(pl, kw));
+                    c > p
+                })
+                .count();
+            let kw_hits = net_kw_count + drift_hits;
             let is_new_risk = overlap < 0.25 && a_norm.len() >= 40;
             let raw_signal = 1.0
                 + if modal_hardened { 50.0 } else { 0.0 }
@@ -1957,5 +2050,109 @@ mod tests {
                 "Realized keyword '{kw}' must satisfy is_severe_filing_distress_keyword"
             );
         }
+    }
+
+    #[test]
+    fn modified_paragraph_suppresses_preexisting_distress_and_word_boundary_noise() {
+        // Routine governance wording edit in a paragraph that already contained pre-existing
+        // risk nouns must NOT emit `risk_keywords` or false-positive distress triggers.
+        let prev = FilingText {
+            accession_no: "0001-25-000010".into(),
+            filing_date: "2025-11-01".into(),
+            report_date: Some("2025-09-30".into()),
+            lines: lines(&[
+                "ITEM 1A. RISK FACTORS",
+                "Our decentralized insurance subsidiaries hold statutory reserves against catastrophe default or customer insolvency events, and we may repurchase shares whenever the Chairman of the Board believes the repurchase price is below intrinsic value.",
+            ]),
+        };
+        let curr_benign = FilingText {
+            accession_no: "0001-26-000010".into(),
+            filing_date: "2026-11-01".into(),
+            report_date: Some("2026-09-30".into()),
+            lines: lines(&[
+                "ITEM 1A. RISK FACTORS",
+                "Our decentralized insurance subsidiaries hold statutory reserves against catastrophe default or customer insolvency events, and we may repurchase shares whenever the CEO, in consultation with the Chairman of the Board, believes the repurchase price is below intrinsic value.",
+            ]),
+        };
+        let benign_rows = compute_filing_text_diffs(
+            "TEST",
+            "10-Q",
+            QUARTERLY_REPORT_SECTIONS,
+            &curr_benign,
+            Some(&prev),
+        );
+        assert_eq!(benign_rows.len(), 1);
+        assert_eq!(
+            benign_rows[0].risk_keywords, None,
+            "routine governance edit must not re-trigger pre-existing distress tokens: {:?}",
+            benign_rows[0].risk_keywords
+        );
+
+        // True-positive control: genuinely new distress language added into the modified paragraph.
+        let curr_distress = FilingText {
+            accession_no: "0001-26-000011".into(),
+            filing_date: "2026-11-01".into(),
+            report_date: Some("2026-09-30".into()),
+            lines: lines(&[
+                "ITEM 1A. RISK FACTORS",
+                "Our decentralized insurance subsidiaries hold statutory reserves against catastrophe default or customer insolvency events, and we may repurchase shares whenever the CEO, in consultation with the Chairman of the Board, believes the repurchase price is below intrinsic value. Subsequent to quarter-end, we experienced a covenant breach and liquidity crisis raising substantial doubt about our ability to continue as a going concern.",
+            ]),
+        };
+        let distress_rows = compute_filing_text_diffs(
+            "TEST",
+            "10-Q",
+            QUARTERLY_REPORT_SECTIONS,
+            &curr_distress,
+            Some(&prev),
+        );
+        let kws = distress_rows[0]
+            .risk_keywords
+            .as_deref()
+            .expect("net-newly-added distress language must fire");
+        assert!(kws.contains("going concern"), "{kws}");
+        assert!(kws.contains("covenant breach"), "{kws}");
+        assert!(kws.contains("liquidity crisis"), "{kws}");
+        assert!(
+            !kws.contains("insolvency"),
+            "pre-existing insolvency token must remain suppressed: {kws}"
+        );
+
+        // Word-boundary control: substrings inside unrelated words must not match.
+        let (sev_sub, corr_sub) = classify_paragraph_risk_keywords(
+            "The nondefaulting counterparty avoided prebankruptcy restructuring.",
+        );
+        assert!(sev_sub.is_empty(), "{sev_sub:?}");
+        assert!(corr_sub.is_empty(), "{corr_sub:?}");
+    }
+
+    #[test]
+    fn modal_to_realized_transition_emits_severe_even_with_common_verbs() {
+        let (sev_default, corr_default) = classify_net_added_paragraph_risk_keywords(
+            Some(
+                "If our liquidity deteriorates, we could receive a notice of default from our lenders.",
+            ),
+            "In March 2026, we received a notice of default from our lenders.",
+        );
+        assert!(
+            sev_default.contains(&"notice of default"),
+            "{sev_default:?}"
+        );
+        assert!(corr_default.is_empty(), "{corr_default:?}");
+
+        let (sev_impair, corr_impair) = classify_net_added_paragraph_risk_keywords(
+            Some("If market values decline, we may record an impairment loss on our goodwill."),
+            "During Q3 2026, we recorded an impairment loss on our goodwill.",
+        );
+        assert!(sev_impair.contains(&"impairment loss"), "{sev_impair:?}");
+        assert!(corr_impair.is_empty(), "{corr_impair:?}");
+
+        let (sev_unchanged, corr_unchanged) = classify_net_added_paragraph_risk_keywords(
+            Some(
+                "If our liquidity deteriorates, we could receive a notice of default from our lenders. We may repurchase shares after consulting the Chairman.",
+            ),
+            "If our liquidity deteriorates, we could receive a notice of default from our lenders. We may repurchase shares after the CEO consults the Chairman.",
+        );
+        assert!(sev_unchanged.is_empty(), "{sev_unchanged:?}");
+        assert!(corr_unchanged.is_empty(), "{corr_unchanged:?}");
     }
 }

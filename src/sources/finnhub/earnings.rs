@@ -6,7 +6,7 @@ use crate::db::repo::{EarningsRecord, EpsEstimateSnapshotRecord};
 use crate::error::{CvcError, Result};
 use crate::sources::{SourceClients, parse_source_json};
 
-use super::client::{FINNHUB_BASE, finnhub_get};
+use super::client::{FINNHUB_BASE, finnhub_get, finnhub_query_symbol};
 
 const TTL_EARNINGS_SECS: i64 = 24 * 3_600;
 const TTL_CALENDAR_SECS: i64 = 12 * 3_600;
@@ -57,9 +57,10 @@ pub async fn fetch_earnings_surprises(
     force_refresh: bool,
 ) -> Result<Vec<EarningsRecord>> {
     let sym = symbol.trim().to_uppercase();
-    let encoded = urlencoding::encode(&sym);
+    let query_sym = finnhub_query_symbol(&sym);
+    let encoded = urlencoding::encode(&query_sym);
     let url = format!("{FINNHUB_BASE}/stock/earnings?symbol={encoded}");
-    let cache_key = format!("finnhub:earnings:{sym}");
+    let cache_key = format!("finnhub:earnings:{query_sym}");
     finnhub_get(
         clients,
         db,
@@ -79,7 +80,8 @@ pub async fn fetch_earnings_calendar(
     force_refresh: bool,
 ) -> Result<EarningsCalendarData> {
     let sym = symbol.trim().to_uppercase();
-    let encoded = urlencoding::encode(&sym);
+    let query_sym = finnhub_query_symbol(&sym);
+    let encoded = urlencoding::encode(&query_sym);
     let now_est = Utc::now() - Duration::hours(5);
     let today = now_est.format("%Y-%m-%d").to_string();
     let to_date = (now_est + Duration::days(195))
@@ -87,7 +89,7 @@ pub async fn fetch_earnings_calendar(
         .to_string();
     let url =
         format!("{FINNHUB_BASE}/calendar/earnings?symbol={encoded}&from={today}&to={to_date}");
-    let cache_key = format!("finnhub:cal:{sym}:{today}");
+    let cache_key = format!("finnhub:cal:{query_sym}:{today}");
     let upcoming_records = finnhub_get(
         clients,
         db,
@@ -294,4 +296,61 @@ pub fn parse_market_earnings_calendar_snapshots(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fetch_earnings_surprises;
+    use crate::config::AppConfig;
+    use crate::db::Db;
+    use crate::sources::SourceClients;
+    use crate::sources::finnhub::{fetch_basic_financials, fetch_quote};
+
+    #[tokio::test]
+    async fn finnhub_cached_fetches_key_on_dotted_symbol_and_preserve_canonical_symbol() {
+        let mut clients = SourceClients::new(&AppConfig::default()).unwrap();
+        clients.finnhub_token = Some(reqwest::header::HeaderValue::from_static("test-token"));
+        let db = Db::open_in_memory().await.unwrap();
+
+        db.cache_put(
+            "finnhub:earnings:BRK.B",
+            r#"[{"period":"2026-09-30","quarter":3,"year":2026,"actual":5.1,"estimate":4.9,"surprise":0.2,"surprisePercent":4.08}]"#,
+            3_600,
+        )
+        .await
+        .unwrap();
+        db.cache_put(
+            "finnhub:quote:BRK.B",
+            r#"{"c":560.72,"d":1.2,"dp":0.21,"h":562.0,"l":558.0,"o":559.0,"pc":559.52,"t":1796600000}"#,
+            3_600,
+        )
+        .await
+        .unwrap();
+        db.cache_put(
+            "finnhub:metric:BRK.B",
+            r#"{"metric":{"marketCapitalization":1192270.0,"peTTM":15.55,"52WeekLow":450.0,"52WeekHigh":570.0}}"#,
+            3_600,
+        )
+        .await
+        .unwrap();
+
+        let surprises = fetch_earnings_surprises(&clients, &db, "brk-b", false)
+            .await
+            .unwrap();
+        assert_eq!(surprises.len(), 1);
+        assert_eq!(surprises[0].symbol, "BRK-B");
+
+        let quote = fetch_quote(&clients, &db, "brk-b", false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(quote.symbol, "BRK-B");
+        assert!((quote.price - 560.72).abs() < 1e-6);
+
+        let val = fetch_basic_financials(&clients, &db, "brk-b", false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(val.symbol, "BRK-B");
+    }
 }

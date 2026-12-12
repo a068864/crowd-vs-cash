@@ -9,7 +9,7 @@ use crate::db::repo::{
 
 use super::{
     ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, ANALYST_MIN_COUNT, AnalystCrowding,
-    CompactTable, MetricStatus, round2, round4,
+    CompactTable, MetricStatus, ShareClassAlignment, round2, round4,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -392,6 +392,17 @@ pub fn compute_analyst_rating_stats(rows: &[AnalystRecommendationRecord]) -> Ana
 /// `None` falls back to the wall clock (UTC-5).
 #[must_use]
 pub fn compute_earnings_stats(rows: &[EarningsRecord], as_of_date: Option<&str>) -> EarningsStats {
+    compute_earnings_stats_with_alignment(rows, as_of_date, ShareClassAlignment::Aligned)
+}
+
+/// Computes earnings expectations and recent surprise history while quarantining
+/// vendor per-share EPS values when Finnhub per-share anchors diverge from the quoted share class.
+#[must_use]
+pub fn compute_earnings_stats_with_alignment(
+    rows: &[EarningsRecord],
+    as_of_date: Option<&str>,
+    alignment: ShareClassAlignment,
+) -> EarningsStats {
     if rows.is_empty() {
         return EarningsStats {
             status: MetricStatus::Missing,
@@ -519,7 +530,7 @@ pub fn compute_earnings_stats(rows: &[EarningsRecord], as_of_date: Option<&str>)
         ))
     };
 
-    EarningsStats {
+    let mut stats = EarningsStats {
         status: MetricStatus::Ok,
         reason: None,
         as_of,
@@ -527,7 +538,18 @@ pub fn compute_earnings_stats(rows: &[EarningsRecord], as_of_date: Option<&str>)
         beats_count: (scored_surprises > 0).then_some(beats_count),
         misses_count: (scored_surprises > 0).then_some(misses_count),
         recent_surprises,
+    };
+    if alignment.is_mismatched() {
+        if let Some(ref mut u) = stats.upcoming {
+            u.eps_estimate_usd = None;
+        }
+        stats.beats_count = None;
+        stats.misses_count = None;
+        stats.recent_surprises = None;
+        stats.status = MetricStatus::Thin;
+        stats.reason = alignment.reason();
     }
+    stats
 }
 
 pub fn find_prior_year_period<'a>(

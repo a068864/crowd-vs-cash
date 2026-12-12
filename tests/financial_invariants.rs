@@ -4,19 +4,22 @@
 use chrono::{Duration, NaiveDate};
 
 use crowd_vs_cash::db::repo::{
-    CompanyValuationRecord, DailyMetricRow, EarningsRecord, EquityDailyPriceRecord,
-    MarketQuoteRecord, SecAcuteEventKind, SecAcuteEventRecord, SecXbrlQuarterRecord,
+    CompanyValuationRecord, DailyMetricRow, EarningsRecord, EpsEstimateSnapshotRecord,
+    EquityDailyPriceRecord, MarketQuoteRecord, SecAcuteEventKind, SecAcuteEventRecord,
+    SecXbrlQuarterRecord,
 };
 use crowd_vs_cash::sources::edgar::{
     normalize_xbrl_share_scale, parse_form144_xml_strict, parse_xbrl_company_facts_json,
 };
 use crowd_vs_cash::sources::finnhub;
 use crowd_vs_cash::stats::{
-    EmpiricalFlagInputs, FcfCagrOutcome, ForensicsInput, IssuerClass, MetricStatus,
-    PeSuppressionReason, as_of_filed_xbrl, compute_forensics, compute_valuation_stats,
-    compute_valuation_stats_with_earnings, compute_valuation_stats_with_history,
-    compute_wiki_stats, empirical_percentile, evaluate_empirical_flags, fcf_cagr_5y_detailed,
-    log_mad_z, round2, sbc_adjusted_fcf_cagr_5y_detailed, standard_log_z, standard_z_score,
+    ContrarianRegime, EmpiricalFlagInputs, FcfCagrOutcome, ForensicsInput, IssuerClass,
+    MetricStatus, PeSuppressionReason, as_of_filed_xbrl, classify_contrarian_regime,
+    compute_earnings_stats_with_alignment, compute_eps_revision_stats_with_alignment,
+    compute_forensics, compute_valuation_stats, compute_valuation_stats_with_earnings,
+    compute_valuation_stats_with_history, compute_wiki_stats, detect_vendor_per_share_alignment,
+    empirical_percentile, evaluate_empirical_flags, fcf_cagr_5y_detailed, log_mad_z, round2,
+    sbc_adjusted_fcf_cagr_5y_detailed, standard_log_z, standard_z_score,
     valuation_yield_percentile,
 };
 
@@ -1559,4 +1562,540 @@ fn wc_joint_gate_and_pe_gt_200_display_boundary_grid() {
         v_none.pe_suppression_reason, None,
         "missing earnings must yield None suppression reason"
     );
+}
+
+#[test]
+fn dual_class_1500_to_1_brk_b_geometry_invariants() {
+    let quote = MarketQuoteRecord {
+        symbol: "BRK-B".to_string(),
+        source: "finnhub".to_string(),
+        price: 560.72,
+        change: Some(-1.1),
+        change_pct: Some(-0.2),
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(1_796_600_000),
+        updated_at: 1_796_600_000,
+    };
+
+    // 4 quarters totaling $76.67B TTM net income and $650B book equity, with Class-A-equivalent
+    // 1,429,998 diluted shares (1,500:1 economic ratio vs Class B).
+    let mut xbrl_rows = Vec::new();
+    for (end, fp, filed) in [
+        ("2026-09-30", "Q3", "2026-11-02"),
+        ("2026-06-30", "Q2", "2026-08-03"),
+        ("2026-03-31", "Q1", "2026-05-04"),
+        ("2025-12-31", "Q4", "2026-02-24"),
+    ] {
+        let mut r = blank_xbrl_row(end, fp, filed);
+        r.basic_shares = Some(1_429_998.0);
+        r.diluted_shares = Some(1_429_998.0);
+        r.net_income_usd = Some(19_167_500_000.0); // 4 * 19.1675B = $76.67B TTM
+        r.equity_usd = Some(650_000_000_000.0);
+        xbrl_rows.push(r);
+    }
+
+    // Finnhub entity marketCap ($1,192.27B) with Class-A-contaminated 52w range ($698k..$894,950),
+    // Class-A shareOutstanding (1.429998M), and Class-A forwardPE/series.
+    let metric_body = serde_json::json!({
+        "metric": {
+            "marketCapitalization": 1_192_270.0,
+            "peTTM": 15.55,
+            "pbAnnual": 1.83,
+            "forwardPE": 14.8,
+            "52WeekLow": 698_000.0,
+            "52WeekHigh": 894_950.0
+        },
+        "series": {
+            "annual": {
+                "pe": [
+                    {"period": "2025-12-31", "v": 20.5},
+                    {"period": "2024-12-31", "v": 19.0},
+                    {"period": "2023-12-31", "v": 14.0},
+                    {"period": "2022-12-31", "v": 12.5}
+                ],
+                "pb": [
+                    {"period": "2025-12-31", "v": 1.95},
+                    {"period": "2024-12-31", "v": 1.88},
+                    {"period": "2023-12-31", "v": 1.55},
+                    {"period": "2022-12-31", "v": 1.42}
+                ]
+            }
+        }
+    })
+    .to_string();
+    let mut val_cache = finnhub::parse_basic_financials_json(&metric_body, "BRK-B")
+        .expect("parse")
+        .expect("cache");
+    val_cache.shares_outstanding = Some(1_429_998.0);
+
+    let upcoming_eps = vec![
+        EarningsRecord {
+            symbol: "BRK-B".to_string(),
+            period: "2027-02-28".to_string(),
+            record_type: "upcoming".to_string(),
+            quarter: Some(4),
+            year: Some(2026),
+            actual_eps: None,
+            estimate_eps: Some(8_426.72),
+            surprise: None,
+            surprise_pct: None,
+            revenue_estimate: Some(95_000_000_000.0),
+            revenue_actual: None,
+            hour: Some("bmo".to_string()),
+            updated_at: 1_796_600_000,
+        },
+        EarningsRecord {
+            symbol: "BRK-B".to_string(),
+            period: "2027-05-05".to_string(),
+            record_type: "upcoming".to_string(),
+            quarter: Some(1),
+            year: Some(2027),
+            actual_eps: None,
+            estimate_eps: Some(8_426.72),
+            surprise: None,
+            surprise_pct: None,
+            revenue_estimate: None,
+            revenue_actual: None,
+            hour: None,
+            updated_at: 1_796_600_000,
+        },
+        EarningsRecord {
+            symbol: "BRK-B".to_string(),
+            period: "2027-08-05".to_string(),
+            record_type: "upcoming".to_string(),
+            quarter: Some(2),
+            year: Some(2027),
+            actual_eps: None,
+            estimate_eps: Some(8_426.72),
+            surprise: None,
+            surprise_pct: None,
+            revenue_estimate: None,
+            revenue_actual: None,
+            hour: None,
+            updated_at: 1_796_600_000,
+        },
+        EarningsRecord {
+            symbol: "BRK-B".to_string(),
+            period: "2027-11-05".to_string(),
+            record_type: "upcoming".to_string(),
+            quarter: Some(3),
+            year: Some(2027),
+            actual_eps: None,
+            estimate_eps: Some(8_426.72),
+            surprise: None,
+            surprise_pct: None,
+            revenue_estimate: None,
+            revenue_actual: None,
+            hour: None,
+            updated_at: 1_796_600_000,
+        },
+    ];
+    let eps_snaps = vec![EpsEstimateSnapshotRecord {
+        symbol: "BRK-B".to_string(),
+        target_period: "2026Q4".to_string(),
+        captured_date: "2026-12-10".to_string(),
+        eps_estimate: 8_426.72,
+        revenue_est: Some(95_000_000_000.0),
+    }];
+
+    let val = compute_valuation_stats_with_history(
+        Some(&quote),
+        Some(&val_cache),
+        &xbrl_rows,
+        IssuerClass::BankOrInsurer,
+        &upcoming_eps,
+        &[],
+    );
+
+    // 1. Market cap must NOT collapse to $801.83M ($560.72 * 1.43M); must retain ~$1.19T entity cap.
+    let mcap = val.market_cap_usd.expect("entity market cap retained");
+    assert!(
+        (mcap - 1_192_270_000_000.0).abs() < 1_000_000.0,
+        "market_cap_usd must remain ~$1.19T, got {mcap}"
+    );
+
+    // 2. Entity-level P/E (~15.55x) and P/B (~1.83x) must NEVER collapse to 0.0 / 0.01 / 0th pctl.
+    let pe = val.pe_ttm.expect("entity P/E computed");
+    assert!((pe - 15.55).abs() < 0.05, "expected P/E ~15.55, got {pe}");
+    let pb = val.pb.expect("entity P/B computed");
+    assert!((pb - 1.83).abs() < 0.05, "expected P/B ~1.83, got {pb}");
+    assert!(
+        val.pe_ttm_5y_pctl.is_none_or(|p| p > 0.0),
+        "P/E 5y pctl must not collapse to 0th percentile: {:?}",
+        val.pe_ttm_5y_pctl
+    );
+    assert!(
+        val.pb_5y_pctl.is_none_or(|p| p > 0.0),
+        "P/B 5y pctl must not collapse to 0th percentile: {:?}",
+        val.pb_5y_pctl
+    );
+
+    // 3. Per-share contaminated metrics (52w range, forward_pe, $8,426.72 EPS est) are quarantined.
+    assert_eq!(val.week_52_high_usd, None);
+    assert_eq!(val.week_52_low_usd, None);
+    assert_eq!(val.forward_pe, None);
+    assert_eq!(val.status, MetricStatus::Thin);
+    assert_eq!(
+        val.confidence_flag.as_deref(),
+        Some("share_class_or_adr_mismatch")
+    );
+
+    let alignment = detect_vendor_per_share_alignment(Some(quote.price), Some(&val_cache));
+    assert!(alignment.is_mismatched());
+    let eps_rev = compute_eps_revision_stats_with_alignment(&eps_snaps, Some("2026Q4"), alignment);
+    assert_eq!(eps_rev.eps_current_usd, None);
+    assert_eq!(eps_rev.status, MetricStatus::Thin);
+    assert_eq!(
+        eps_rev.confidence_flag.as_deref(),
+        Some("share_class_or_adr_mismatch")
+    );
+
+    let earnings =
+        compute_earnings_stats_with_alignment(&upcoming_eps, Some("2026-12-10"), alignment);
+    assert_eq!(earnings.status, MetricStatus::Thin);
+    assert_eq!(
+        earnings.upcoming.as_ref().and_then(|u| u.eps_estimate_usd),
+        None
+    );
+    assert_eq!(
+        earnings
+            .upcoming
+            .as_ref()
+            .and_then(|u| u.revenue_estimate_usd),
+        Some(95_000_000_000.0)
+    );
+
+    // 4. Regime must NOT fire ValueTrap.
+    let regime = classify_contrarian_regime(&EmpiricalFlagInputs {
+        valuation: Some(&val),
+        eps_revisions: Some(&eps_rev),
+        ..EmpiricalFlagInputs::default()
+    });
+    assert!(
+        !matches!(
+            regime.regime,
+            Some(ContrarianRegime::ValueTrap | ContrarianRegime::CrowdedValueTrap)
+        ),
+        "dual-class entity must not trigger ValueTrap: {regime:?}"
+    );
+
+    // 5. When vendor entity market cap is absent AND XBRL multi-class ambiguity exists,
+    //    refuse cross-class price * XBRL_shares multiplication.
+    let mut multi_class_row = xbrl_rows[0].clone();
+    multi_class_row.basic_shares = None;
+    multi_class_row.diluted_shares = None;
+    multi_class_row.fact_provenance_json =
+        Some(r#"{"basic_shares_multi_class":{"concept":"dei:EntityCommonStockSharesOutstanding[multi_class_ambiguous]"}}"#.to_string());
+    let val_no_mcap = compute_valuation_stats_with_history(
+        Some(&quote),
+        None,
+        &[multi_class_row],
+        IssuerClass::BankOrInsurer,
+        &[],
+        &[],
+    );
+    assert_eq!(val_no_mcap.market_cap_usd, None);
+    assert_eq!(val_no_mcap.status, MetricStatus::Thin);
+    assert_eq!(
+        val_no_mcap.confidence_flag.as_deref(),
+        Some("share_class_or_adr_mismatch")
+    );
+}
+
+#[test]
+fn dual_class_near_parity_share_prices_preserve_entity_market_cap() {
+    let quote = MarketQuoteRecord {
+        symbol: "GOOGL".to_string(),
+        source: "finnhub".to_string(),
+        price: 180.0,
+        change: None,
+        change_pct: None,
+        high: Some(182.0),
+        low: Some(178.0),
+        open: Some(179.0),
+        prev_close: Some(179.5),
+        quote_ts: Some(1_796_600_000),
+        updated_at: 1_796_600_000,
+    };
+
+    // 52w range is Aligned across classes ($140..$210 vs $180 quote), while Finnhub reports
+    // $2,200B consolidated entity market cap and 5.8B Class-A shares (~47.5% of equity).
+    let metric_body = serde_json::json!({
+        "metric": {
+            "marketCapitalization": 2_200_000.0,
+            "peTTM": 22.0,
+            "pbAnnual": 6.29,
+            "52WeekLow": 140.0,
+            "52WeekHigh": 210.0
+        }
+    })
+    .to_string();
+    let mut val_cache = finnhub::parse_basic_financials_json(&metric_body, "GOOGL")
+        .expect("parse")
+        .expect("cache");
+    val_cache.shares_outstanding = Some(5_800_000_000.0);
+
+    // (a) Latest XBRL row flagged with multi-class ambiguity.
+    let mut xbrl_flagged = Vec::new();
+    for (end, fp, filed) in [
+        ("2026-09-30", "Q3", "2026-10-28"),
+        ("2026-06-30", "Q2", "2026-07-28"),
+        ("2026-03-31", "Q1", "2026-04-28"),
+        ("2025-12-31", "Q4", "2026-02-04"),
+    ] {
+        let mut r = blank_xbrl_row(end, fp, filed);
+        r.net_income_usd = Some(25_000_000_000.0); // $100B TTM
+        r.equity_usd = Some(350_000_000_000.0);
+        if end == "2026-09-30" {
+            r.fact_provenance_json = Some(
+                r#"{"basic_shares_multi_class":{"concept":"dei:EntityCommonStockSharesOutstanding[multi_class_ambiguous]"}}"#
+                    .to_string(),
+            );
+        }
+        xbrl_flagged.push(r);
+    }
+
+    let val_a = compute_valuation_stats_with_history(
+        Some(&quote),
+        Some(&val_cache),
+        &xbrl_flagged,
+        IssuerClass::GeneralCorporate,
+        &[],
+        &[],
+    );
+    let mcap_a = val_a.market_cap_usd.expect("entity market cap kept");
+    assert!(
+        (mcap_a - 2_200_000_000_000.0).abs() < 1_000_000.0,
+        "flagged multi-class issuer must not overwrite $2.2T entity cap with $1.044T single-class cap; got {mcap_a}"
+    );
+    assert!((val_a.pe_ttm.expect("P/E") - 22.0).abs() < 0.05);
+    assert!((val_a.pb.expect("P/B") - 6.29).abs() < 0.05);
+    assert_eq!(
+        val_a.confidence_flag.as_deref(),
+        Some("share_class_or_adr_mismatch")
+    );
+
+    // (b) XBRL has no share counts at all, falling back to single-class vendor_shares (5.8B).
+    let mut xbrl_no_shares = xbrl_flagged;
+    xbrl_no_shares[0].fact_provenance_json = None;
+    let val_b = compute_valuation_stats_with_history(
+        Some(&quote),
+        Some(&val_cache),
+        &xbrl_no_shares,
+        IssuerClass::GeneralCorporate,
+        &[],
+        &[],
+    );
+    let mcap_b = val_b.market_cap_usd.expect("entity market cap kept");
+    assert!(
+        (mcap_b - 2_200_000_000_000.0).abs() < 1_000_000.0,
+        "single-class vendor shares diverging >15% from $2.2T must not override entity cap; got {mcap_b}"
+    );
+    assert!((val_b.pe_ttm.expect("P/E") - 22.0).abs() < 0.05);
+    assert!((val_b.pb.expect("P/B") - 6.29).abs() < 0.05);
+    assert_eq!(
+        val_b.confidence_flag.as_deref(),
+        Some("share_class_or_adr_mismatch")
+    );
+}
+
+#[test]
+fn annual_10k_newer_than_10q_propagates_multi_class_ambiguity() {
+    let quote = MarketQuoteRecord {
+        symbol: "DUAL".to_string(),
+        source: "finnhub".to_string(),
+        price: 100.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(1_772_000_000),
+        updated_at: 1_772_000_000,
+    };
+    let mut fy = blank_xbrl_row("2025-12-31", "FY", "2026-02-20");
+    fy.net_income_usd = Some(10_000_000_000.0);
+    fy.equity_usd = Some(80_000_000_000.0);
+    fy.fact_provenance_json = Some(
+        r#"{"basic_shares_multi_class":{"concept":"dei:EntityCommonStockSharesOutstanding[multi_class_ambiguous]"}}"#
+            .to_string(),
+    );
+    let mut q3 = blank_xbrl_row("2025-09-30", "Q3", "2025-11-01");
+    q3.basic_shares = Some(500_000_000.0);
+    q3.diluted_shares = Some(500_000_000.0);
+    q3.net_income_usd = Some(2_500_000_000.0);
+
+    let val = compute_valuation_stats_with_history(
+        Some(&quote),
+        None,
+        &[fy, q3],
+        IssuerClass::GeneralCorporate,
+        &[],
+        &[],
+    );
+    assert_eq!(val.market_cap_usd, None);
+    assert_eq!(val.status, MetricStatus::Thin);
+    assert_eq!(
+        val.confidence_flag.as_deref(),
+        Some("share_class_or_adr_mismatch")
+    );
+}
+
+#[test]
+fn missing_52w_range_still_suppresses_sub_1x_forward_pe_under_share_class_mismatch() {
+    let quote = MarketQuoteRecord {
+        symbol: "BRK-B".to_string(),
+        source: "finnhub".to_string(),
+        price: 560.72,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(1_796_600_000),
+        updated_at: 1_796_600_000,
+    };
+    let metric_body = serde_json::json!({
+        "metric": {
+            "marketCapitalization": 1_192_270.0,
+            "peTTM": 15.55
+        }
+    })
+    .to_string();
+    let val_cache = finnhub::parse_basic_financials_json(&metric_body, "BRK-B")
+        .expect("parse")
+        .expect("cache");
+    assert_eq!(val_cache.week_52_low, None);
+    assert_eq!(val_cache.week_52_high, None);
+
+    let mut xbrl_rows = Vec::new();
+    for (end, fp, filed) in [
+        ("2026-09-30", "Q3", "2026-11-02"),
+        ("2026-06-30", "Q2", "2026-08-03"),
+        ("2026-03-31", "Q1", "2026-05-04"),
+        ("2025-12-31", "Q4", "2026-02-24"),
+    ] {
+        let mut r = blank_xbrl_row(end, fp, filed);
+        r.basic_shares = Some(1_429_998.0);
+        r.diluted_shares = Some(1_429_998.0);
+        r.net_income_usd = Some(19_167_500_000.0);
+        xbrl_rows.push(r);
+    }
+
+    let upcoming_eps: Vec<EarningsRecord> =
+        ["2027-02-28", "2027-05-05", "2027-08-05", "2027-11-05"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, period)| EarningsRecord {
+                symbol: "BRK-B".to_string(),
+                period: period.to_string(),
+                record_type: "upcoming".to_string(),
+                quarter: Some(((i + 3) % 4 + 1) as i64),
+                year: Some(if i == 0 { 2026 } else { 2027 }),
+                actual_eps: None,
+                estimate_eps: Some(2_106.68), // sums to $8,426.72 NTM EPS -> 0.067x forward P/E
+                surprise: None,
+                surprise_pct: None,
+                revenue_estimate: None,
+                revenue_actual: None,
+                hour: None,
+                updated_at: 1_796_600_000,
+            })
+            .collect();
+
+    let val = compute_valuation_stats_with_history(
+        Some(&quote),
+        Some(&val_cache),
+        &xbrl_rows,
+        IssuerClass::BankOrInsurer,
+        &upcoming_eps,
+        &[],
+    );
+    assert_eq!(val.forward_pe, None);
+    assert!(
+        val.suppressed_multiples
+            .iter()
+            .any(|s| s.metric == "forward_pe"),
+        "expected suppressed forward_pe entry, got {:?}",
+        val.suppressed_multiples
+    );
+}
+
+#[test]
+fn pit_5y_percentiles_suppressed_when_historical_xbrl_row_is_multi_class_ambiguous() {
+    let quote = MarketQuoteRecord {
+        symbol: "HIST".to_string(),
+        source: "finnhub".to_string(),
+        price: 100.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(1_796_600_000),
+        updated_at: 1_796_600_000,
+    };
+    let start = NaiveDate::from_ymd_opt(2021, 1, 15).expect("date");
+    let mut daily_prices = Vec::new();
+    for m in 0..70_i64 {
+        let dt = start + Duration::days(m * 30);
+        daily_prices.push(EquityDailyPriceRecord {
+            symbol: "HIST".to_string(),
+            trade_date: dt.format("%Y-%m-%d").to_string(),
+            close_usd: 90.0 + (m as f64) * 0.2,
+            adj_close_usd: None,
+            split_factor: 1.0,
+            source: "yahoo".to_string(),
+            updated_at: 1_796_600_000,
+        });
+    }
+
+    // Latest rows look clean (so `share_class_mismatch` is false), while an older historical row
+    // carries `basic_shares_multi_class` ambiguity in provenance JSON.
+    let mut xbrl_rows = Vec::new();
+    for (idx, (end, fp, filed)) in [
+        ("2026-09-30", "Q3", "2026-11-01"),
+        ("2026-06-30", "Q2", "2026-08-01"),
+        ("2026-03-31", "Q1", "2026-05-01"),
+        ("2025-12-31", "FY", "2026-02-15"),
+        ("2024-12-31", "FY", "2025-02-15"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = blank_xbrl_row(end, fp, filed);
+        r.net_income_usd = Some(if fp == "FY" {
+            4_000_000_000.0
+        } else {
+            1_000_000_000.0
+        });
+        r.equity_usd = Some(20_000_000_000.0);
+        if idx < 4 {
+            r.basic_shares = Some(1_000_000_000.0);
+            r.diluted_shares = Some(1_000_000_000.0);
+        } else {
+            r.fact_provenance_json = Some(
+                r#"{"basic_shares_multi_class":{"concept":"dei:EntityCommonStockSharesOutstanding[multi_class_ambiguous]"}}"#
+                    .to_string(),
+            );
+        }
+        xbrl_rows.push(r);
+    }
+
+    let val = compute_valuation_stats_with_history(
+        Some(&quote),
+        None,
+        &xbrl_rows,
+        IssuerClass::GeneralCorporate,
+        &[],
+        &daily_prices,
+    );
+    assert_eq!(val.valuation_history_basis, None);
+    assert_eq!(val.pe_ttm_5y_pctl, None);
 }

@@ -38,10 +38,11 @@ use crate::stats::{
     SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus, SuppressedMetric,
     TriageBucket, ValuationStats, WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter,
     classify_contrarian_regime, classify_nt_filing_state, compute_analyst_rating_stats,
-    compute_capital, compute_earnings_stats, compute_eps_revision_stats,
-    compute_expectations_with_cagr_outcome, compute_finra_short_stats, compute_forensics,
-    compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
-    compute_quote_stats, compute_retail_chatter_stats, compute_sec_fundamentals_stats,
+    compute_capital, compute_earnings_stats_with_alignment,
+    compute_eps_revision_stats_with_alignment, compute_expectations_with_cagr_outcome,
+    compute_finra_short_stats, compute_forensics, compute_insider_stats,
+    compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
+    compute_retail_chatter_stats, compute_sec_fundamentals_stats,
     compute_valuation_stats_with_history, compute_wiki_stats, detect_financial_co_movement,
     diff_snapshots, evaluate_empirical_flags_with_regime, evaluate_forensic_gate,
     extract_publisher_name, fiscal_period_label, format_diff_baseline,
@@ -2425,9 +2426,14 @@ fn load_ticker_inputs_conn(
         HashMap::new()
     };
     let quote_rec = get_market_quote_conn(conn, &ticker.symbol)?;
+    let val_cache = get_company_valuation_conn(conn, &ticker.symbol)?;
+    let per_share_alignment = crate::stats::detect_vendor_per_share_alignment(
+        quote_rec.as_ref().map(|q| q.price),
+        val_cache.as_ref(),
+    );
     let recs = get_analyst_recommendations_conn(conn, &ticker.symbol, 6)?;
     let earn_rows = get_earnings_records_conn(conn, &ticker.symbol)?;
-    let earnings = compute_earnings_stats(&earn_rows, as_of);
+    let earnings = compute_earnings_stats_with_alignment(&earn_rows, as_of, per_share_alignment);
     let target_period = earnings
         .upcoming
         .as_ref()
@@ -2446,7 +2452,6 @@ fn load_ticker_inputs_conn(
     };
     let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 64)?;
     let daily_prices = get_equity_daily_prices_conn(conn, &ticker.symbol, 1900)?;
-    let val_cache = get_company_valuation_conn(conn, &ticker.symbol)?;
     let issuer_class = get_issuer_class_conn(conn, &ticker.symbol)?
         .and_then(|label| IssuerClass::from_label(&label))
         .unwrap_or_default();
@@ -2539,8 +2544,15 @@ fn assemble_ticker_state(
     let prediction_markets = compute_prediction_markets_stats(&linked_market_rows);
     let quote = compute_quote_stats(inputs.quote_rec.as_ref());
     let analyst_ratings = compute_analyst_rating_stats(&inputs.recs);
-    let eps_revisions =
-        compute_eps_revision_stats(&inputs.eps_snaps, inputs.target_period.as_deref());
+    let per_share_alignment = crate::stats::detect_vendor_per_share_alignment(
+        inputs.quote_rec.as_ref().map(|q| q.price),
+        inputs.val_cache.as_ref(),
+    );
+    let eps_revisions = compute_eps_revision_stats_with_alignment(
+        &inputs.eps_snaps,
+        inputs.target_period.as_deref(),
+        per_share_alignment,
+    );
     let sec_fundamentals = compute_sec_fundamentals_stats(&inputs.q_rows);
     let valuation = compute_valuation_stats_with_history(
         inputs.quote_rec.as_ref(),

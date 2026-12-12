@@ -8,7 +8,7 @@ use crate::sources::{
     SourceClients, clean_snippet, evidence_id, headline_matches_ticker, parse_source_json,
 };
 
-use super::client::{FINNHUB_BASE, finnhub_get};
+use super::client::{FINNHUB_BASE, finnhub_get, finnhub_query_symbol};
 
 const TTL_NEWS_RECENT_SECS: i64 = 6 * 3_600;
 const TTL_NEWS_HIST_SECS: i64 = 30 * 86_400;
@@ -88,6 +88,7 @@ async fn fetch_company_news_90d_with_base(
     today: NaiveDate,
 ) -> Result<Vec<TextEvidenceRecord>> {
     let sym = symbol.trim().to_uppercase();
+    let query_sym = finnhub_query_symbol(&sym);
     let earliest = today - Duration::days(FINNHUB_NEWS_LOOKBACK_DAYS);
     let windows = build_news_windows(today);
 
@@ -98,7 +99,7 @@ async fn fetch_company_news_90d_with_base(
         .filter(|&&(_, _, is_current)| !is_current)
         .map(|&(start, end, _)| {
             format!(
-                "finnhub:news:{sym}:{}:{}",
+                "finnhub:news:{query_sym}:{}:{}",
                 start.format("%Y-%m-%d"),
                 end.format("%Y-%m-%d")
             )
@@ -124,9 +125,9 @@ async fn fetch_company_news_90d_with_base(
         }
         let from_str = start.format("%Y-%m-%d").to_string();
         let to_str = end.format("%Y-%m-%d").to_string();
-        let encoded = urlencoding::encode(&sym);
+        let encoded = urlencoding::encode(&query_sym);
         let url = format!("{base_url}/company-news?symbol={encoded}&from={from_str}&to={to_str}");
-        let cache_key = format!("finnhub:news:{sym}:{from_str}:{to_str}");
+        let cache_key = format!("finnhub:news:{query_sym}:{from_str}:{to_str}");
         let ttl = if is_current {
             TTL_NEWS_RECENT_SECS
         } else {
@@ -394,6 +395,83 @@ mod tests {
             "warm sync should start with the current half-month window: {warm_paths:?}"
         );
         assert!(warm_paths.len() <= 3, "{warm_paths:?}");
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn share_class_news_queries_dotted_symbol_and_stores_canonical_symbol() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::num::NonZeroU32;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use governor::{Quota, RateLimiter};
+
+        use crate::config::AppConfig;
+
+        let body = r#"[{"id":42,"datetime":1700000000,"headline":"Berkshire Hathaway reports earnings","source":"Reuters","url":"https://example.com/brk"}]"#;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paths_srv = Arc::clone(&paths);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0_u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                paths_srv.lock().unwrap().push(path);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let mut clients = SourceClients::new(&AppConfig::default()).unwrap();
+        clients.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        clients.finnhub_token = Some(reqwest::header::HeaderValue::from_static("test-token"));
+        clients.finnhub_limiter = Arc::new(RateLimiter::direct(Quota::per_second(
+            NonZeroU32::new(1000).unwrap(),
+        )));
+        let db = Db::open_in_memory().await.unwrap();
+        let base_url = format!("http://{addr}");
+        let day = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+
+        let items = fetch_company_news_90d_with_base(
+            &clients,
+            &db,
+            &base_url,
+            "BRK-B",
+            Some("Berkshire Hathaway"),
+            false,
+            day,
+        )
+        .await
+        .unwrap();
+        let req_paths = paths.lock().unwrap().clone();
+        assert!(
+            req_paths.iter().any(|p| p.contains("symbol=BRK.B")),
+            "expected dotted symbol in HTTP query: {req_paths:?}"
+        );
+        assert!(!items.is_empty());
+        assert!(items.iter().all(|item| item.symbol == "BRK-B"));
 
         stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(addr);

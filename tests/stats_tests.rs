@@ -14,16 +14,17 @@ use crowd_vs_cash::service::{
 use crowd_vs_cash::sources::{SourceClients, apewisdom, edgar, finnhub, finra, wikipedia};
 use crowd_vs_cash::stats::{
     ANNUAL_REPORT_SECTIONS, ContrarianConvictionTier, ContrarianRegime, DiffSeverity,
-    EmpiricalFlagInputs, EpsRevisionStats, FilingText, ForensicsStats, InsiderStats,
-    LinkedMarketStats, MarketQuoteStats, MetricMoveKind, MetricStatus, MetricValue,
-    RetailChatterStats, SnapshotDiffStatus, ValuationStats, WikiSpikeContext, WikiStats,
-    apply_insider_sync_meta, apply_wiki_spike_filter, classify_contrarian_regime,
-    classify_headline_event_type, compute_analyst_rating_stats, compute_cftc_cot_stats,
-    compute_earnings_stats, compute_eps_revision_stats, compute_filing_text_diffs,
-    compute_finra_short_stats, compute_insider_stats, compute_news_velocity_stats,
-    compute_prediction_markets_stats, compute_retail_chatter_stats, compute_valuation_stats,
-    compute_wiki_stats, detect_modal_hardening, diff_snapshots, empirical_percentile,
-    evaluate_empirical_flags, median, poisson_upper_tail, rolling_dated_means, round2, round4,
+    EmpiricalFlagInputs, EpsRevisionStats, FilingDiffGateInput, FilingText, ForensicTrigger,
+    ForensicsStats, InsiderStats, LinkedMarketStats, MarketQuoteStats, MetricMoveKind,
+    MetricStatus, MetricValue, QUARTERLY_REPORT_SECTIONS, RegimeThresholds, RetailChatterStats,
+    SnapshotDiffStatus, ValuationStats, WikiSpikeContext, WikiStats, apply_insider_sync_meta,
+    apply_wiki_spike_filter, classify_contrarian_regime, classify_headline_event_type,
+    compute_analyst_rating_stats, compute_cftc_cot_stats, compute_earnings_stats,
+    compute_eps_revision_stats, compute_filing_text_diffs, compute_finra_short_stats,
+    compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
+    compute_retail_chatter_stats, compute_valuation_stats, compute_wiki_stats,
+    detect_modal_hardening, diff_snapshots, empirical_percentile, evaluate_empirical_flags,
+    evaluate_forensic_gate, median, poisson_upper_tail, rolling_dated_means, round2, round4,
     strip_date_rollforwards, verify_wiki_slug,
 };
 
@@ -8263,5 +8264,106 @@ fn test_wiki_stats_unified_7d_window() {
         stats.log_mad_z,
         log_mad_z(&r7, latest_7d).map(round2),
         "log_mad_z must score latest_7d against rolling_7d"
+    );
+}
+
+#[test]
+fn modified_paragraph_governance_edit_does_not_trigger_forensic_distress_gate() {
+    let prev = FilingText {
+        accession_no: "0001-25-000100".into(),
+        filing_date: "2025-11-03".into(),
+        report_date: Some("2025-09-30".into()),
+        lines: vec![
+            "ITEM 1A. RISK FACTORS".to_string(),
+            "Under our share repurchase program, shares may be repurchased when the Chairman of the Board believes the repurchase price is below Berkshire's intrinsic value, conservatively determined, provided consolidated liquidity remains ample and there is no insolvency or default under subsidiary credit agreements.".to_string(),
+        ],
+    };
+    let curr_governance_edit = FilingText {
+        accession_no: "0001-26-000100".into(),
+        filing_date: "2026-11-02".into(),
+        report_date: Some("2026-09-30".into()),
+        lines: vec![
+            "ITEM 1A. RISK FACTORS".to_string(),
+            "Under our share repurchase program, shares may be repurchased when the CEO, in consultation with the Chairman of the Board, believes the repurchase price is below Berkshire's intrinsic value, conservatively determined, provided consolidated liquidity remains ample and there is no insolvency or default under subsidiary credit agreements.".to_string(),
+        ],
+    };
+
+    let diffs_benign = compute_filing_text_diffs(
+        "BRK-B",
+        "10-Q",
+        QUARTERLY_REPORT_SECTIONS,
+        &curr_governance_edit,
+        Some(&prev),
+    );
+    assert_eq!(diffs_benign.len(), 1);
+    assert_eq!(diffs_benign[0].added_paragraphs, 1);
+    assert_eq!(diffs_benign[0].removed_paragraphs, 1);
+    assert_eq!(diffs_benign[0].risk_keywords, None);
+
+    let gate_inputs_benign: Vec<FilingDiffGateInput<'_>> = diffs_benign
+        .iter()
+        .map(|d| FilingDiffGateInput {
+            form: &d.form,
+            item_code: &d.item_code,
+            is_material: true,
+            jaccard_churn: d.jaccard_churn,
+            risk_keywords: d.risk_keywords.as_deref(),
+        })
+        .collect();
+    let gate_benign = evaluate_forensic_gate(
+        &EmpiricalFlagInputs {
+            filing_diffs: Some(&gate_inputs_benign),
+            ..EmpiricalFlagInputs::default()
+        },
+        &RegimeThresholds::DEFAULT,
+    );
+    assert!(
+        !gate_benign.active
+            && !gate_benign
+                .triggers
+                .contains(&ForensicTrigger::SevereFilingDistressKeywords),
+        "routine governance edit must not activate forensic distress gate: {gate_benign:?}"
+    );
+
+    // True-positive control: new genuine distress language in the same modified paragraph.
+    let curr_true_positive = FilingText {
+        accession_no: "0001-26-000101".into(),
+        filing_date: "2026-11-02".into(),
+        report_date: Some("2026-09-30".into()),
+        lines: vec![
+            "ITEM 1A. RISK FACTORS".to_string(),
+            "Under our share repurchase program, shares may be repurchased when the CEO, in consultation with the Chairman of the Board, believes the repurchase price is below Berkshire's intrinsic value, conservatively determined, provided consolidated liquidity remains ample and there is no insolvency or default under subsidiary credit agreements. Following recent operating losses, a credit facility default and liquidity shortfall have created substantial doubt regarding going concern.".to_string(),
+        ],
+    };
+    let diffs_tp = compute_filing_text_diffs(
+        "BRK-B",
+        "10-Q",
+        QUARTERLY_REPORT_SECTIONS,
+        &curr_true_positive,
+        Some(&prev),
+    );
+    let gate_inputs_tp: Vec<FilingDiffGateInput<'_>> = diffs_tp
+        .iter()
+        .map(|d| FilingDiffGateInput {
+            form: &d.form,
+            item_code: &d.item_code,
+            is_material: true,
+            jaccard_churn: d.jaccard_churn,
+            risk_keywords: d.risk_keywords.as_deref(),
+        })
+        .collect();
+    let gate_tp = evaluate_forensic_gate(
+        &EmpiricalFlagInputs {
+            filing_diffs: Some(&gate_inputs_tp),
+            ..EmpiricalFlagInputs::default()
+        },
+        &RegimeThresholds::DEFAULT,
+    );
+    assert!(
+        gate_tp.active
+            && gate_tp
+                .triggers
+                .contains(&ForensicTrigger::SevereFilingDistressKeywords),
+        "newly added genuine distress terms must activate forensic distress gate: {gate_tp:?}"
     );
 }

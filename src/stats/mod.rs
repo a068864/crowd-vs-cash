@@ -41,7 +41,9 @@ pub use diff::{
     DiffSeverity, MetricMove, MetricMoveKind, PrimaryEventChange, SnapshotDiff, SnapshotDiffReport,
     SnapshotDiffStatus, diff_snapshots,
 };
-pub use eps_revisions::{EpsRevisionStats, compute_eps_revision_stats};
+pub use eps_revisions::{
+    EpsRevisionStats, compute_eps_revision_stats, compute_eps_revision_stats_with_alignment,
+};
 pub use expectations::{
     ExpectationsStats, ImpliedGrowthCell, compute_expectations,
     compute_expectations_with_cagr_outcome, implied_fcf_cagr,
@@ -49,10 +51,10 @@ pub use expectations::{
 pub use filing_diff::{
     ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, QUARTERLY_REPORT_SECTIONS,
     RedlineComputation, RedlineKind, RedlineToken, SectionSpec, classify_diff_excerpt_noise,
-    classify_paragraph_risk_keywords, compute_filing_text_diffs, detect_modal_hardening,
-    format_diff_baseline, new_priority_8k_items, parse_redline_from_provenance,
-    parse_redline_from_provenance_value, parse_redline_tokens_from_provenance,
-    strip_date_rollforwards,
+    classify_net_added_paragraph_risk_keywords, classify_paragraph_risk_keywords,
+    compute_filing_text_diffs, detect_modal_hardening, format_diff_baseline, new_priority_8k_items,
+    parse_redline_from_provenance, parse_redline_from_provenance_value,
+    parse_redline_tokens_from_provenance, strip_date_rollforwards,
 };
 pub use flags::{
     ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, COT_MAX_AGE_DAYS, COT_SPLIT_MIN_DIV_PP,
@@ -75,7 +77,8 @@ pub use forensics::{
 pub use fundamentals::{
     AnalystRatingStats, EarningsStats, MarketQuoteStats, RecentFilingsStats, SecFundamentalsStats,
     UpcomingEarningsSummary, compute_analyst_rating_stats, compute_earnings_stats,
-    compute_quote_stats, compute_sec_fundamentals_stats, find_prior_year_period,
+    compute_earnings_stats_with_alignment, compute_quote_stats, compute_sec_fundamentals_stats,
+    find_prior_year_period,
 };
 pub use issuers::{
     IssuerClass, MetricNullReason, MetricValue, PeriodBasis, Provenance, is_retailer_leases,
@@ -128,10 +131,12 @@ pub use regime::{
 pub use retail_chatter::{RetailChatterStats, compute_retail_chatter_stats};
 pub(crate) use valuation::ttm_xbrl_sum;
 pub use valuation::{
-    EvComponents, PeSuppressionReason, PitValuationHistory, SuppressedMetric, ValuationStats,
-    as_of_filed_xbrl, compute_pit_5y_valuation_percentiles, compute_valuation_stats,
+    EvComponents, PER_SHARE_CLASS_DIVERGENCE_RATIO, PeSuppressionReason, PitValuationHistory,
+    ShareClassAlignment, SuppressedMetric, ValuationStats, as_of_filed_xbrl,
+    compute_pit_5y_valuation_percentiles, compute_valuation_stats,
     compute_valuation_stats_for_issuer, compute_valuation_stats_with_earnings,
-    compute_valuation_stats_with_history, valuation_yield_percentile,
+    compute_valuation_stats_with_history, detect_vendor_per_share_alignment,
+    valuation_yield_percentile,
 };
 
 pub(crate) const WIKI_MIN_SAMPLE_DAYS: usize = 30;
