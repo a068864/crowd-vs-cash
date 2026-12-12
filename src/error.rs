@@ -151,7 +151,7 @@ impl CvcError {
                 "The MCP server encountered an error.\n\nHow to fix:\n  Retry the command. If the problem continues, run with CVC_LOG=debug for technical details.".to_string()
             }
             Self::UnresolvedSymbol { symbol } => format!(
-                "No upstream source confirmed symbol '{symbol}'. It was not added to the watchlist.\n\nHow to fix:\n  Check the ticker spelling (e.g., BRK.B instead of BRKB).\n  For non-SEC instruments, pass --wiki-slug <SLUG> with cvc watch add."
+                "No upstream source confirmed symbol '{symbol}'.\n\nHow to fix:\n  Check the ticker spelling (e.g., BRK.B instead of BRKB).\n  For non-SEC instruments, pass --wiki-slug <SLUG> with cvc watch add."
             ),
             Self::SymbolResolutionUnavailable { symbol, .. } => format!(
                 "Could not verify symbol '{symbol}' because upstream symbol lookup is unreachable. Nothing was added to the watchlist.\n\nHow to fix:\n  Check your internet or proxy connection, then retry.\n  If the symbol is already on your watchlist, cvc analyze will use cached data."
@@ -662,5 +662,20 @@ mod tests {
         let msg = err.to_string();
         assert!(!msg.contains("MY_SECRET_123"));
         assert!(msg.contains("api_key=[REDACTED]"));
+    }
+
+    #[test]
+    fn unresolved_symbol_message_omits_watchlist_sentence() {
+        let rendered = render_cli_error(&CvcError::UnresolvedSymbol {
+            symbol: "NVAS2332".into(),
+        });
+        assert!(
+            rendered.starts_with("No upstream source confirmed symbol 'NVAS2332'.\n\n"),
+            "unexpected summary line in: {rendered}"
+        );
+        assert!(
+            !rendered.contains("It was not added to the watchlist."),
+            "second sentence should be removed: {rendered}"
+        );
     }
 }
