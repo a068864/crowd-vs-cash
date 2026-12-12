@@ -98,27 +98,39 @@ pub(crate) fn render_dossier_with_freshness(
     );
     if let Some(assessment) = &d.divergence_context.contrarian_regime
         && let Some(regime) = assessment.regime
+        && let Some(headline) = assessment.display_headline()
     {
-        let (label, tone) = match regime {
-            crate::stats::ContrarianRegime::ContrarianNeglect => {
-                let tier = match assessment.conviction_tier {
-                    Some(crate::stats::ContrarianConvictionTier::Elevated) => {
-                        " (elevated — discretionary insider buying)"
-                    }
-                    _ => " (standard)",
-                };
-                (format!("Contrarian neglect{tier}"), Tone::Positive)
+        let label = match regime {
+            crate::stats::ContrarianRegime::ContrarianNeglect => headline,
+            crate::stats::ContrarianRegime::CrowdedValueTrap
+            | crate::stats::ContrarianRegime::ValueTrap
+            | crate::stats::ContrarianRegime::CrowdedRichDivergence
+            | crate::stats::ContrarianRegime::RichMultipleDivergence
+            | crate::stats::ContrarianRegime::FundamentalDeterioration => {
+                let reasons = assessment.dynamic_reason_labels();
+                if reasons.is_empty() {
+                    headline
+                } else {
+                    format!("{headline} ({})", reasons.join(", "))
+                }
             }
-            crate::stats::ContrarianRegime::CrowdedValueTrap => {
-                let reasons: Vec<&str> = assessment
-                    .reasons
+        };
+        let tone = match regime {
+            crate::stats::ContrarianRegime::ContrarianNeglect => Tone::Positive,
+            crate::stats::ContrarianRegime::CrowdedValueTrap
+            | crate::stats::ContrarianRegime::ValueTrap
+            | crate::stats::ContrarianRegime::CrowdedRichDivergence
+            | crate::stats::ContrarianRegime::FundamentalDeterioration => Tone::Danger,
+            crate::stats::ContrarianRegime::RichMultipleDivergence => {
+                if assessment
+                    .forensic_triggers
                     .iter()
-                    .map(|r| human_trap_reason(r))
-                    .collect();
-                (
-                    format!("Crowded value trap ({})", reasons.join(", ")),
-                    Tone::Danger,
-                )
+                    .any(|t| t.is_hard_gate())
+                {
+                    Tone::Warning
+                } else {
+                    Tone::Muted
+                }
             }
         };
         kv_tone(&mut out, "  ", "Regime", &label, tone, theme);
@@ -128,7 +140,20 @@ pub(crate) fn render_dossier_with_freshness(
         let _ = writeln!(out, "\n{}", theme.header("SIGNAL DETAILS"));
         let avail = theme.max_width().saturating_sub(4).max(1);
         for flag in &d.empirical_flags {
-            let label = human_flag(flag);
+            let label = if flag == "fundamental_deterioration"
+                && d.divergence_context
+                    .contrarian_regime
+                    .as_ref()
+                    .is_some_and(|r| {
+                        r.crowd_state == crate::stats::CrowdState::Elevated
+                            && !r.confidence_capped
+                            && r.regime
+                                == Some(crate::stats::ContrarianRegime::FundamentalDeterioration)
+                    }) {
+                human_flag("crowded_fundamental_deterioration")
+            } else {
+                human_flag(flag)
+            };
             for (idx, part) in wrap_plain_text(&label, avail, avail).iter().enumerate() {
                 let prefix = if idx == 0 { "  - " } else { "    " };
                 let _ = writeln!(out, "{prefix}{}", style_flag(flag, part, theme));
@@ -181,7 +206,20 @@ pub(crate) fn render_dossier_with_freshness(
             ),
             (
                 "P/E",
-                mult_row(v.pe_ttm, v.pe_ttm_5y_median, v.pe_5y_band, v.pe_ttm_5y_pctl),
+                if v.pe_ttm.is_none()
+                    && let Some(sup) = v.pe_suppression_reason
+                {
+                    match sup {
+                        crate::stats::PeSuppressionReason::OutlierGt200 => {
+                            theme.muted(">200x (outlier cap)")
+                        }
+                        crate::stats::PeSuppressionReason::NonPositiveEarnings => {
+                            theme.muted("n/m (negative earnings)")
+                        }
+                    }
+                } else {
+                    mult_row(v.pe_ttm, v.pe_ttm_5y_median, v.pe_5y_band, v.pe_ttm_5y_pctl)
+                },
             ),
             (
                 "Forward P/E",
@@ -357,6 +395,7 @@ pub(crate) fn render_dossier_with_freshness(
             w.ratio_7d_to_90d_median.map(|r| fmt_opt_ratio(Some(r))),
             w.percentile_90d
                 .map(|p| style_attention_band(w.percentile_band, &fmt_pctl(p), theme)),
+            w.log_mad_z.map(|z| format!("z {z:+.2}")),
         ]),
         theme,
     );
@@ -575,18 +614,18 @@ pub(super) fn render_sec_fundamentals_and_forensics(
         IssuerClass::BankOrInsurer => "Bank / insurer",
         IssuerClass::Reit => "REIT",
     };
-    if fc.forensic_summary.value_trap_gate_active {
-        let gate_text = if fc.forensic_summary.value_trap_signals.is_empty() {
-            format!("{issuer_label} · Value-trap gate ACTIVE")
+    if fc.forensic_summary.forensic_gate_active {
+        let gate_text = if fc.forensic_summary.forensic_triggers.is_empty() {
+            format!("{issuer_label} · Forensic gate ACTIVE")
         } else {
             let sigs: Vec<&str> = fc
                 .forensic_summary
-                .value_trap_signals
+                .forensic_triggers
                 .iter()
                 .map(|s| s.as_str())
                 .collect();
             format!(
-                "{issuer_label} · Value-trap gate ACTIVE ({})",
+                "{issuer_label} · Forensic gate ACTIVE ({})",
                 sigs.join(", ")
             )
         };
@@ -596,7 +635,7 @@ pub(super) fn render_sec_fundamentals_and_forensics(
             out,
             "  ",
             "Issuer / gate",
-            &format!("{issuer_label} · Value-trap gate INACTIVE"),
+            &format!("{issuer_label} · Forensic gate INACTIVE"),
             Tone::Positive,
             theme,
         );
@@ -745,12 +784,22 @@ pub(super) fn render_sec_fundamentals_and_forensics(
                 .null_reason(fc.issuer_class)
                 .map(|r| format!("Sloan accruals {}", r.short_label())),
         };
+        let beneish_sgi_suppressed = fc
+            .forensic_summary
+            .suppressed_metrics
+            .iter()
+            .any(|s| s.metric == "forensics.beneish");
         let beneish_leg = match &f.beneish {
             MetricValue::Computed { value: v, .. } => match v.m_score {
-                Some(m) => Some(format!(
-                    "Beneish M {m:.2} (FY YoY){}",
-                    if v.restated_inputs { " [amended]" } else { "" }
-                )),
+                Some(m) => {
+                    let amended = if v.restated_inputs { " [amended]" } else { "" };
+                    let sgi_note = match (beneish_sgi_suppressed, v.m_score_ex_hypergrowth) {
+                        (true, Some(m_ex)) => format!("; ex-SGI {m_ex:.2}, suppressed"),
+                        (true, None) => "; SGI-suppressed".to_string(),
+                        (false, _) => String::new(),
+                    };
+                    Some(format!("Beneish M {m:.2} (FY YoY{sgi_note}){amended}"))
+                }
                 None => {
                     let reason = v
                         .null_reason
@@ -768,10 +817,11 @@ pub(super) fn render_sec_fundamentals_and_forensics(
             let acct_tone = if matches!(
                 &f.sloan_accruals,
                 MetricValue::Computed { value: v, .. } if v.band == AccrualBand::High
-            ) || matches!(
-                &f.beneish,
-                MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::ManipulationWindow
-            ) {
+            ) || (!beneish_sgi_suppressed
+                && matches!(
+                    &f.beneish,
+                    MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::ManipulationWindow
+                )) {
                 Tone::Danger
             } else if matches!(
                 &f.piotroski,
@@ -779,10 +829,12 @@ pub(super) fn render_sec_fundamentals_and_forensics(
             ) || matches!(
                 &f.sloan_accruals,
                 MetricValue::Computed { value: v, .. } if v.band == AccrualBand::Elevated
-            ) || matches!(
-                &f.beneish,
-                MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::GreyZone
-            ) {
+            ) || (!beneish_sgi_suppressed
+                && matches!(
+                    &f.beneish,
+                    MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::GreyZone
+                ))
+            {
                 Tone::Warning
             } else {
                 Tone::Plain
@@ -900,14 +952,11 @@ pub(super) fn render_sec_fundamentals_and_forensics(
         kv_tone(out, "  ", "Refinancing", &tier, tone, theme);
     }
     for shock in &fc.forensics.acute_sec_shocks_90d {
-        kv_tone(
-            out,
-            "  ",
-            "Acute SEC shock",
-            &format!("{} ({}) · {}", shock.form, shock.filing_date, shock.label),
-            Tone::Danger,
-            theme,
-        );
+        let detail = match &shock.cure_annotation {
+            Some(note) => format!("{} ({}; {note})", shock.form, shock.filing_date),
+            None => format!("{} ({}) · {}", shock.form, shock.filing_date, shock.label),
+        };
+        kv_tone(out, "  ", "Acute SEC shock", &detail, Tone::Danger, theme);
     }
 }
 
@@ -991,14 +1040,47 @@ pub(super) fn render_filing_text_diffs_section(
                 diff.modal_hardening_count
             ));
         }
+        let mut has_severe_kw = false;
         if let Some(kw) = diff.risk_keywords.as_deref() {
-            summary.push_str(&format!(" [{}]", capitalize_first(kw)));
+            let mut distress_kws = Vec::new();
+            let mut risk_kws = Vec::new();
+            for term in kw
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let proxy_clawback = diff.form == "DEF 14A"
+                    && diff.item_code == "clawback"
+                    && term.eq_ignore_ascii_case("restatement");
+                if !proxy_clawback && crate::stats::is_severe_filing_distress_keyword(term) {
+                    distress_kws.push(term);
+                } else {
+                    risk_kws.push(term);
+                }
+            }
+            has_severe_kw = !distress_kws.is_empty();
+            if !distress_kws.is_empty() && !risk_kws.is_empty() {
+                summary.push_str(&format!(
+                    " [Distress: {} · Risk terms: {}]",
+                    capitalize_first(&distress_kws.join(", ")),
+                    risk_kws.join(", ")
+                ));
+            } else if !distress_kws.is_empty() {
+                summary.push_str(&format!(
+                    " [Distress: {}]",
+                    capitalize_first(&distress_kws.join(", "))
+                ));
+            } else if !risk_kws.is_empty() {
+                summary.push_str(&format!(" [Risk terms: {}]", risk_kws.join(", ")));
+            }
         }
         let is_truncated_head = diff.extraction_confidence == "truncated_head";
         if is_truncated_head {
             summary.push_str(" · truncated head (tail unexamined)");
         }
-        let tone = if diff.modal_hardening_count > 0
+        let tone = if has_severe_kw {
+            Tone::Danger
+        } else if diff.modal_hardening_count > 0
             || diff.has_risk_keywords
             || diff.is_high_churn
             || is_truncated_head
@@ -1057,16 +1139,6 @@ pub(super) fn append_retail_chatter_section(
         theme,
     );
     append_reason(out, rc.reason.as_deref(), theme);
-}
-
-pub(super) fn human_trap_reason(code: &str) -> &str {
-    match code {
-        "deteriorating_accruals_or_cash_conversion" => "deteriorating accruals/cash",
-        "negative_eps_revisions" => "falling EPS revisions",
-        "discretionary_insider_selling_or_144_supply" => "discretionary insider selling",
-        "acute_sec_debt_or_accounting_shock" => "acute SEC debt/accounting shock",
-        other => other,
-    }
 }
 
 /// Short (<=16 char) filing-diff item label so form + item stays within the
@@ -1338,9 +1410,14 @@ pub(super) fn attention_signal(w: &WikiStats, theme: &Theme) -> String {
                 join_present(&[
                     ratio.map(fmt_ratio),
                     pctl.map(|p| format!("{} (90d)", fmt_pctl(p))),
+                    w.log_mad_z.map(|z| format!("z {z:+.2}")),
                 ])
             );
-            style_attention_band(w.percentile_band, &text, theme)
+            if crate::stats::is_wiki_spiking(w) {
+                theme.warning(&text)
+            } else {
+                style_attention_band(w.percentile_band, &text, theme)
+            }
         }
     }
 }
@@ -1397,18 +1474,41 @@ pub(super) fn valuation_signal(v: &ValuationStats, theme: &Theme) -> String {
     if v.status == MetricStatus::Suspect {
         return theme.warning(&format!("Suspect — {}", unavailable(v.reason.as_deref())));
     }
-    match (v.pe_ttm, v.pe_ttm_5y_pctl) {
-        (None, None) => match v.status {
-            MetricStatus::Thin => theme.warning("Limited — P/E missing"),
-            _ => theme.muted(&unavailable(v.reason.as_deref())),
-        },
-        (pe, pctl) => {
-            let text = join_present(&[
-                pe.map(|x| format!("P/E {}", fmt_f64(x, 1))),
-                pctl.map(|p| format!("{} (5y)", fmt_pctl(p))),
-            ]);
-            style_valuation_band(v.pe_5y_band, &text, theme)
-        }
+    if v.pe_ttm.is_some() || v.pe_ttm_5y_pctl.is_some() {
+        let text = join_present(&[
+            v.pe_ttm.map(|x| format!("P/E {}", fmt_f64(x, 1))),
+            v.pe_ttm_5y_pctl.map(|p| format!("{} (5y)", fmt_pctl(p))),
+        ]);
+        return style_valuation_band(v.pe_5y_band, &text, theme);
+    }
+    if v.ev_ebitda.is_some() || v.ev_ebitda_5y_pctl.is_some() {
+        let text = join_present(&[
+            v.ev_ebitda.map(|x| format!("EV/EBITDA {}", fmt_f64(x, 1))),
+            v.ev_ebitda_5y_pctl.map(|p| format!("{} (5y)", fmt_pctl(p))),
+            v.forward_pe.map(|x| format!("Fwd P/E {}", fmt_f64(x, 1))),
+        ]);
+        return style_valuation_band(v.ev_ebitda_5y_band, &text, theme);
+    }
+    if let Some(fpe) = v.forward_pe {
+        return format!("Forward P/E {}", fmt_f64(fpe, 1));
+    }
+    if v.pb.is_some() || v.pb_5y_pctl.is_some() {
+        let text = join_present(&[
+            v.pb.map(|x| format!("P/B {}", fmt_f64(x, 1))),
+            v.pb_5y_pctl.map(|p| format!("{} (5y)", fmt_pctl(p))),
+        ]);
+        return style_valuation_band(v.pb_5y_band, &text, theme);
+    }
+    if let Some(fcf) = v.fcf_yield_pct {
+        return style_signal(
+            v.fcf_yield_tone,
+            &format!("FCF yield {}", fmt_pct(fcf)),
+            theme,
+        );
+    }
+    match v.status {
+        MetricStatus::Thin => theme.warning("Limited — P/E missing"),
+        _ => theme.muted(&unavailable(v.reason.as_deref())),
     }
 }
 
@@ -1537,6 +1637,7 @@ mod tests {
             ev_ebitda_5y_band: None,
             fcf_yield_tone: None,
             buyback_yield_tone: None,
+            pe_suppression_reason: None,
         };
         assert!(
             valuation_signal(&valuation, &Theme::plain())
@@ -1889,7 +1990,7 @@ mod tests {
             assert!(visible_width(line) <= theme.max_width(), "overflow: {line}");
         }
 
-        use crate::stats::{CapitalStats, ForensicsStats, ValueTrapFlag};
+        use crate::stats::{CapitalStats, ForensicTrigger, ForensicsStats};
         let sec = SecFundamentalsStats {
             status: MetricStatus::Missing,
             reason: None,
@@ -1931,17 +2032,17 @@ mod tests {
             filing_text_diffs: vec![],
             forensic_summary: crate::service::ForensicSummary {
                 archetype_tags: vec!["general_corporate".into()],
-                value_trap_gate_active: true,
-                value_trap_signals: vec![
-                    ValueTrapFlag::SloanAccrualsHigh,
-                    ValueTrapFlag::HighSbcBurn,
+                forensic_gate_active: true,
+                forensic_triggers: vec![
+                    ForensicTrigger::SloanAccrualsHigh,
+                    ForensicTrigger::HighSbcBurn,
                 ],
                 ..Default::default()
             },
         };
         let mut f_out = String::new();
         render_sec_fundamentals_and_forensics(&mut f_out, &sec, &fc, &theme);
-        assert!(f_out.contains("Value-trap gate"));
+        assert!(f_out.contains("Forensic gate"));
         assert!(f_out.contains("ACTIVE (sloan_accruals_high, high_sbc_burn)"));
         assert!(!f_out.contains("Beneish M —"));
         for line in f_out.lines() {

@@ -253,8 +253,15 @@ pub fn compute_wiki_stats(
             .last()
             .copied()
     };
-    // zero-fill: unreachable by construction (vals non-empty, sample guard above)
-    let baseline_90d_median = median(&vals).unwrap_or(0.0);
+    // Use the same rolling-7d smoothed distribution for median, ratio, percentile, and z-score
+    // whenever the 10-window sample guard holds, falling back to daily values only on thin samples.
+    let baseline_90d_median = if rolling_7d.len() >= 10 {
+        median(&rolling_7d)
+    } else {
+        median(&vals)
+    }
+    // zero-fill: unreachable by construction (vals/rolling_7d non-empty, sample guard above)
+    .unwrap_or(0.0);
     let ratio = match (latest_7d_avg, baseline_90d_median > 0.0) {
         (Some(avg), true) => Some(round2(avg / baseline_90d_median)),
         _ => None,

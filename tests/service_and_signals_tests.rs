@@ -705,6 +705,7 @@ fn append_empirical_flags_covers_news_chatter_valuation_and_eps_matrix() {
         ev_ebitda_5y_band: None,
         fcf_yield_tone: None,
         buyback_yield_tone: None,
+        pe_suppression_reason: None,
     };
 
     let falling_eps = EpsRevisionStats {
@@ -1020,6 +1021,7 @@ fn fred_52w_percentile_enforces_calendar_span_and_flags_prevent_contradictions()
         ev_ebitda_5y_band: None,
         fcf_yield_tone: None,
         buyback_yield_tone: None,
+        pe_suppression_reason: None,
     };
     let rebounding_eps = EpsRevisionStats {
         status: MetricStatus::Ok,
@@ -1582,28 +1584,28 @@ async fn dossier_payload_exposes_completeness_value_trap_gate_ev_components_and_
         crowd_vs_cash::stats::MetricValue::NotApplicable { .. }
     ));
 
-    // 4. Forensic summary activates value_trap_gate_active, archetype tags, and filing risk keywords.
+    // 4. Forensic summary activates forensic_gate_active, archetype tags, and filing risk keywords.
     let fs = &dossier.fundamental_context.forensic_summary;
     assert!(
         fs.suppressed_metrics
             .iter()
             .any(|m| m.metric == "expectations")
     );
-    assert!(fs.value_trap_gate_active);
+    assert!(fs.forensic_gate_active);
     assert!(fs.archetype_tags.contains(&"saas_high_sbc".to_string()));
     assert!(fs.archetype_tags.contains(&"retailer_leases".to_string()));
-    use crowd_vs_cash::stats::ValueTrapFlag;
+    use crowd_vs_cash::stats::ForensicTrigger;
     assert!(
-        fs.value_trap_signals
-            .contains(&ValueTrapFlag::SbcTurnsPositiveFcfNegative)
+        fs.forensic_triggers
+            .contains(&ForensicTrigger::SbcTurnsPositiveFcfNegative)
     );
     assert!(
-        fs.value_trap_signals
-            .contains(&ValueTrapFlag::SloanAccrualsHigh)
+        fs.forensic_triggers
+            .contains(&ForensicTrigger::SloanAccrualsHigh)
     );
     assert!(
-        fs.value_trap_signals
-            .contains(&ValueTrapFlag::FilingDiffRiskKeywords)
+        fs.forensic_triggers
+            .contains(&ForensicTrigger::SevereFilingDistressKeywords)
     );
     assert_eq!(
         fs.filing_diff_risk_keywords,
@@ -2174,7 +2176,7 @@ async fn offline_reads_honor_persisted_degraded_sources_and_fred_release_dates()
 #[tokio::test]
 async fn suppressed_high_churn_diff_rows_never_trigger_gate_or_highlights() {
     use crowd_vs_cash::db::repo::{FilingTextDiffRecord, TickerMetadata, TickerSnapshotRecord};
-    use crowd_vs_cash::stats::ValueTrapFlag;
+    use crowd_vs_cash::stats::ForensicTrigger;
 
     let (svc, db) = common::svc().await;
     let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
@@ -2270,9 +2272,9 @@ async fn suppressed_high_churn_diff_rows_never_trigger_gate_or_highlights() {
     );
     assert!(
         !ctx.forensic_summary
-            .value_trap_signals
-            .contains(&ValueTrapFlag::FilingHighRiskChurn),
-        "suppressed rows must never emit FilingHighRiskChurn"
+            .forensic_triggers
+            .contains(&ForensicTrigger::FilingRiskChurn),
+        "suppressed rows must never emit FilingRiskChurn"
     );
     assert_eq!(ctx.forensic_summary.max_filing_jaccard_churn, None);
 
@@ -2409,12 +2411,12 @@ async fn degraded_crowd_telemetry_blocks_contrarian_neglect_in_dossier_and_scan(
         source: "finnhub".into(),
         currency: Some("USD".into()),
         finnhub_industry: Some("Machinery".into()),
-        market_cap_usd: Some(5_000_000_000.0),
-        shares_outstanding: Some(100_000_000.0),
+        market_cap_usd: Some(450_000_000.0),
+        shares_outstanding: Some(9_000_000.0),
         pe_ttm: Some(10.0),
         forward_pe: None,
-        pb_annual: Some(1.5),
-        equity_p_fcf_ttm: None,
+        pb_annual: Some(0.85),
+        equity_p_fcf_ttm: Some(10.0),
         ev_to_ebitda_ttm: None,
         operating_margin_ttm_pct: Some(15.0),
         week_52_high: Some(100.0),
@@ -2470,6 +2472,15 @@ async fn degraded_crowd_telemetry_blocks_contrarian_neglect_in_dossier_and_scan(
         })
         .collect();
     db.upsert_retail_chatter_daily(&chatter).await.unwrap();
+    let finra: Vec<(String, String, f64, f64, f64)> = (0..25)
+        .map(|i| {
+            let d = (today - Duration::days(24 - i))
+                .format("%Y-%m-%d")
+                .to_string();
+            ("NEGL".into(), d, 40_000.0, 100_000.0, 0.40)
+        })
+        .collect();
+    db.upsert_finra_short_rows(&finra).await.unwrap();
 
     // Baseline: healthy ApeWisdom -> ContrarianNeglect fires in both dossier and scan.
     let dossier_ok = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();

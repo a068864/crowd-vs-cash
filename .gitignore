@@ -17,3 +17,6 @@ AGENTS.md
 .github/workflows/openwiki-update.yml
 tools/skill_opt/.venv/
 tools/skill_opt/outputs/
+__pycache__/
+*.pyc
+.pytest_cache/

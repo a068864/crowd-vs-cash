@@ -166,17 +166,17 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_TickerDossier",
             hash_json(&serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap()),
-            "a2a0d7aaa519de1d83747c4877c26f3400e267133477baf4b5a4f01efc607cbc",
+            "1d7149dc93416e280cdd7ef1c1907d4b37844890bf1d467e575c4e8f63544b81",
         ),
         (
             "schema_FundamentalContext",
             hash_json(&serde_json::to_value(schemars::schema_for!(FundamentalContext)).unwrap()),
-            "3ab9e4e4898f1fd32029debcb7c7188ed20915f7927dac2af1f90ed9a81b5b6b",
+            "35bf071d9ee2f48b2998c267ba79d52a4184a00db028014a0a6c7f17df91bb60",
         ),
         (
             "schema_WatchlistScanRow",
             hash_json(&serde_json::to_value(schemars::schema_for!(WatchlistScanRow)).unwrap()),
-            "71dbb7d31e125303f6e509a1e2644f2ce61243c55cc5d0819db58370356d7fb2",
+            "e3c185ae611ee99cb88bc04fee704071bb9d3732c666151d9b8a63a775354c87",
         ),
         (
             "schema_SnapshotDiffReport",
@@ -201,7 +201,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_ForensicsStats",
             hash_json(&serde_json::to_value(schemars::schema_for!(ForensicsStats)).unwrap()),
-            "74f6f2b57d78eacf5c98cd756a48329d8e54cc50d673427b6c7e719bb8e9d1fb",
+            "2374deeeff75524d57513d29f93deb4fdb72d1cc8fac4f5f12624a7e75324981",
         ),
     ];
     for (name, actual, exp) in schemas {
@@ -543,7 +543,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_build_ticker_dossier",
         &hash_json(&d1_val),
-        "733dd1c86af1783a3c16beecdb4c20e5b06f1385e717b8aef77ae1fcd5f6c3fa",
+        "d561555f75a0a62b1df2d4df57f42720fb982b80de156696611298479d3d4b87",
     );
 
     let forensics_ctx = svc.get_fundamental_forensics("ACME").await.unwrap();
@@ -552,7 +552,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_get_fundamental_forensics",
         &hash_json(&f_val),
-        "219ba721b71d1a85fc6cc333933005059b46c3605afcf731b7a8a089301aa0e7",
+        "82f03f9eab44cbc6c1869babdb693b4b63c9e3cf5479a3616e0ef58e74db9506",
     );
 
     let scan = svc.scan_watchlist("flag_count", 25).await.unwrap();
@@ -561,7 +561,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_scan_watchlist",
         &hash_json(&s_val),
-        "e1fd81f6da50c0d1a5d0bc26a4c825e255c347e26649cab2fadb6bdfa07bfbf9",
+        "dbbc1a3c13639914d3fafded1aa156012557e9247855dbff3b0e66a323bffb4f",
     );
 
     // Insert a prior-week snapshot and test diff endpoints.

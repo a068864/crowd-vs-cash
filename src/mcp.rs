@@ -21,9 +21,11 @@ use crate::service::{
     UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, normalize_symbol,
 };
 use crate::stats::{
-    AcuteSecEventSummary, CompactTable, IssuerClass, MacroCatalystDate, MacroDiffWindow,
-    MacroHistoricalDiff, MacroRegimeSynthesis, MetricValue, SahmLaborDecomposition, ValueTrapFlag,
-    fred_level_band_anchors, is_fomc_meeting_past, round1, round2,
+    AcuteSecEventSummary, CompactTable, CrowdState, EmpiricalFlagInputs, ForensicTrigger,
+    IssuerClass, MacroCatalystDate, MacroDiffWindow, MacroHistoricalDiff, MacroRegimeSynthesis,
+    MetricValue, RegimeThresholds, SahmLaborDecomposition, ValuationState, classify_crowd,
+    classify_valuation_with_forensics, fred_level_band_anchors, has_cheap_valuation_anchor,
+    is_fomc_meeting_past, round1, round2,
 };
 
 const MAX_SUMMARY_PAYLOAD_BYTES: usize = 5_800;
@@ -150,6 +152,10 @@ struct McpTickerDossier {
     empirical_flags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     contrarian_regime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    valuation_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crowd_state: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     not_applicable: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -201,6 +207,8 @@ struct McpValuation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pe_ttm_x: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pe_suppression_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pe_5y_pctl: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     forward_pe_x: Option<f64>,
@@ -244,9 +252,9 @@ struct McpValuation {
 
 #[derive(Debug, Serialize)]
 struct McpForensics {
-    value_trap_gate_active: bool,
+    forensic_gate_active: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    value_trap_signals: Vec<ValueTrapFlag>,
+    forensic_triggers: Vec<ForensicTrigger>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     filing_diff_risk_keywords: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,6 +287,8 @@ struct McpForensics {
     piotroski_score_9: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     beneish_m_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    m_score_ex_hypergrowth: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ar_vs_rev_pp: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -324,6 +334,8 @@ struct McpAcuteEvent {
     accession_no: String,
     is_distress_shock: bool,
     label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cure_annotation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     edgar_url: Option<String>,
 }
@@ -409,6 +421,8 @@ struct McpAttention {
     apewisdom_rank: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     apewisdom_mentions_24h: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retail_chatter_status: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -995,6 +1009,8 @@ impl CvcMcpServer {
                 enhancers_inactive: Vec::new(),
                 empirical_flags: Vec::new(),
                 contrarian_regime: None,
+                valuation_state: None,
+                crowd_state: None,
                 not_applicable: Vec::new(),
                 allowed_verdicts: Vec::new(),
                 mandatory_disclosures: vec![
@@ -1367,6 +1383,7 @@ fn project_acute_event(e: AcuteSecEventSummary) -> McpAcuteEvent {
         accession_no: e.accession_no,
         is_distress_shock: e.is_distress_shock,
         label: e.label,
+        cure_annotation: e.cure_annotation,
         edgar_url: e.edgar_url,
     }
 }
@@ -1531,6 +1548,7 @@ fn project_mcp_dossier(
         operating_lease_mrq_usd,
         net_cash_lease_adjusted_usd,
         pe_ttm_x: val.pe_ttm,
+        pe_suppression_reason: val.pe_suppression_reason.map(|r| enum_snake(&r)),
         pe_5y_pctl: val.pe_ttm_5y_pctl,
         forward_pe_x: val.forward_pe,
         pb_mrq_x: val.pb,
@@ -1592,8 +1610,8 @@ fn project_mcp_dossier(
             .or_else(|| metric_provenance_url(&f_ctx.forensics.dilution));
 
         McpForensics {
-            value_trap_gate_active: f_ctx.forensic_summary.value_trap_gate_active,
-            value_trap_signals: f_ctx.forensic_summary.value_trap_signals.clone(),
+            forensic_gate_active: f_ctx.forensic_summary.forensic_gate_active,
+            forensic_triggers: f_ctx.forensic_summary.forensic_triggers.clone(),
             filing_diff_risk_keywords: f_ctx.forensic_summary.filing_diff_risk_keywords.clone(),
             max_filing_jaccard_churn: f_ctx.forensic_summary.max_filing_jaccard_churn,
             ocf_ttm_usd: sbc.map(|s| s.ocf_ttm_usd),
@@ -1613,6 +1631,7 @@ fn project_mcp_dossier(
             sloan_accruals_pct: sloan.map(|s| s.ratio_pct),
             piotroski_score_9: pio.map(|p| p.score),
             beneish_m_score: ben.and_then(|b| b.m_score),
+            m_score_ex_hypergrowth: ben.and_then(|b| b.m_score_ex_hypergrowth),
             ar_vs_rev_pp: wc.map(|w| w.ar_growth_minus_revenue_pp),
             inv_vs_rev_pp: wc.and_then(|w| w.inventory_growth_minus_revenue_pp),
             roic_5y_median_pct: roic.and_then(|r| r.roic_5y_median_pct),
@@ -1749,6 +1768,9 @@ fn project_mcp_dossier(
         apewisdom_status,
         apewisdom_rank: dossier.attention.retail_chatter.rank,
         apewisdom_mentions_24h: dossier.attention.retail_chatter.mentions_24h,
+        retail_chatter_status: (dossier.attention.retail_chatter.status
+            == crate::stats::MetricStatus::Thin)
+            .then(|| "thin".to_string()),
     });
 
     let filing_diffs_preview = if want_for || want_diff {
@@ -1849,18 +1871,85 @@ fn project_mcp_dossier(
         })
         .collect();
 
-    let allowed_verdicts = if f_ctx.forensic_summary.value_trap_gate_active {
-        vec!["Value Trap".to_string()]
+    let valuation_state = dossier
+        .divergence_context
+        .contrarian_regime
+        .as_ref()
+        .map(|r| r.valuation_state)
+        .unwrap_or_else(|| {
+            classify_valuation_with_forensics(
+                Some(val),
+                Some(&dossier.fundamental_context.forensics),
+                &RegimeThresholds::DEFAULT,
+            )
+        });
+    let crowd_state = dossier
+        .divergence_context
+        .contrarian_regime
+        .as_ref()
+        .map(|r| r.crowd_state)
+        .unwrap_or_else(|| {
+            let as_of_date = dossier.as_of_utc.get(..10);
+            let crowd_degraded = dossier.degraded_sources.iter().any(|d| {
+                d.known_source()
+                    .is_some_and(crate::service::UpstreamSource::is_retail_attention_telemetry)
+            });
+            classify_crowd(
+                &EmpiricalFlagInputs {
+                    wiki: Some(&dossier.attention.wikipedia),
+                    news_velocity: Some(&dossier.attention.news_velocity),
+                    retail_chatter: Some(&dossier.attention.retail_chatter),
+                    as_of: as_of_date,
+                    crowd_telemetry_degraded: crowd_degraded,
+                    ..Default::default()
+                },
+                &RegimeThresholds::DEFAULT,
+            )
+        });
+    let has_cheap_anchor = has_cheap_valuation_anchor(val, &RegimeThresholds::DEFAULT);
+
+    let allowed_verdicts = if f_ctx.forensic_summary.forensic_gate_active {
+        match valuation_state {
+            ValuationState::Cheap => vec!["Value Trap".to_string()],
+            ValuationState::Rich => {
+                if crowd_state == CrowdState::Elevated {
+                    vec!["Crowded Popularity Risk".to_string()]
+                } else {
+                    vec![
+                        "Crowded Popularity Risk".to_string(),
+                        "Avoid / Wait".to_string(),
+                    ]
+                }
+            }
+            ValuationState::Neutral => {
+                if has_cheap_anchor {
+                    vec!["Value Trap".to_string()]
+                } else {
+                    vec!["Avoid / Wait".to_string()]
+                }
+            }
+            ValuationState::Unobservable => vec![
+                "Avoid / Wait".to_string(),
+                "Consensus Aligned — No Edge".to_string(),
+            ],
+        }
     } else {
-        vec![
-            "Contrarian Undervalued Divergence".to_string(),
-            "Crowded Popularity Risk".to_string(),
-            "Consensus Aligned — No Edge".to_string(),
-            "Value Trap".to_string(),
-        ]
+        match valuation_state {
+            ValuationState::Rich => vec![
+                "Crowded Popularity Risk".to_string(),
+                "Consensus Aligned — No Edge".to_string(),
+                "Avoid / Wait".to_string(),
+            ],
+            _ => vec![
+                "Contrarian Undervalued Divergence".to_string(),
+                "Crowded Popularity Risk".to_string(),
+                "Consensus Aligned — No Edge".to_string(),
+                "Value Trap".to_string(),
+            ],
+        }
     };
     let mut falsification_anchors = vec![
-        "value_trap_gate_active=true".to_string(),
+        "forensic_gate_active=true".to_string(),
         "ins_regime=heavy_selling".to_string(),
     ];
     if forensics
@@ -1895,7 +1984,9 @@ fn project_mcp_dossier(
         contrarian_regime: dossier
             .divergence_context
             .contrarian_regime
-            .map(|r| enum_snake(&r.regime)),
+            .and_then(|r| r.regime.map(|reg| enum_snake(&reg))),
+        valuation_state: Some(valuation_state.as_str().to_string()),
+        crowd_state: Some(crowd_state.as_str().to_string()),
         not_applicable,
         allowed_verdicts,
         mandatory_disclosures: Vec::new(),
@@ -2856,6 +2947,8 @@ mod tests {
                 "crowded_value_trap".into(),
             ],
             contrarian_regime: Some("crowded_value_trap".into()),
+            valuation_state: Some("cheap".into()),
+            crowd_state: Some("elevated".into()),
             not_applicable: vec![
                 "ev_ebitda: excluded".into(),
                 "fcf_yield: excluded".into(),
@@ -2865,7 +2958,7 @@ mod tests {
             allowed_verdicts: vec!["Value Trap".into()],
             mandatory_disclosures: Vec::new(),
             falsification_anchors: vec![
-                "value_trap_gate_active=true".into(),
+                "forensic_gate_active=true".into(),
                 "ins_regime=heavy_selling".into(),
                 "sbc_adj_fcf_ttm_usd<=0".into(),
                 "refinancing_tier=stressed".into(),
@@ -2879,6 +2972,7 @@ mod tests {
                 operating_lease_mrq_usd: Some(900_000_000.0),
                 net_cash_lease_adjusted_usd: Some(-2_750_000_000.0),
                 pe_ttm_x: Some(18.4),
+                pe_suppression_reason: None,
                 pe_5y_pctl: Some(14.0),
                 forward_pe_x: Some(22.1),
                 pb_mrq_x: Some(3.2),
@@ -2901,11 +2995,11 @@ mod tests {
                 eps_diluted_latest_q_usd: Some(0.42),
             }),
             forensics: Some(McpForensics {
-                value_trap_gate_active: true,
-                value_trap_signals: vec![
-                    ValueTrapFlag::SloanAccrualsHigh,
-                    ValueTrapFlag::BeneishMManipulationWindow,
-                    ValueTrapFlag::PiotroskiWeak,
+                forensic_gate_active: true,
+                forensic_triggers: vec![
+                    ForensicTrigger::SloanAccrualsHigh,
+                    ForensicTrigger::BeneishMManipulationWindow,
+                    ForensicTrigger::PiotroskiWeak,
                 ],
                 filing_diff_risk_keywords: vec![
                     "going concern".into(),
@@ -2927,6 +3021,7 @@ mod tests {
                 sloan_accruals_pct: Some(12.5),
                 piotroski_score_9: Some(3),
                 beneish_m_score: Some(-1.2),
+                m_score_ex_hypergrowth: None,
                 ar_vs_rev_pp: Some(11.0),
                 inv_vs_rev_pp: None,
                 roic_5y_median_pct: Some(8.0),
@@ -2951,6 +3046,7 @@ mod tests {
                         accession_no: format!("0000123456-26-0000{i:02}"),
                         is_distress_shock: false,
                         label: format!("Long acute debt obligation event description #{i} with extensive detail"),
+                        cure_annotation: None,
                         edgar_url: Some(format!("https://www.sec.gov/Archives/edgar/data/123456/0000123456-26-0000{i:02}-index.htm")),
                     })
                     .collect(),
@@ -3007,6 +3103,7 @@ mod tests {
                 apewisdom_status: "ranked".into(),
                 apewisdom_rank: Some(5),
                 apewisdom_mentions_24h: Some(420),
+                retail_chatter_status: None,
             }),
             filing_diffs_preview: (0..4)
                 .map(|i| McpFilingDiffPreview {
@@ -4105,5 +4202,128 @@ mod tests {
         assert_eq!(scan_json["rows"]["rows"], json!([]));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn rich_valuation_with_active_forensic_gate_never_allows_value_trap_verdict() {
+        use crate::db::repo::{
+            CompanyValuationRecord, MarketQuoteRecord, RetailChatterRecord, SecXbrlQuarterRecord,
+            TickerMetadata,
+        };
+
+        let db = Db::open_in_memory().await.unwrap();
+        let config = AppConfig {
+            finnhub_api_key: Some("test-fh".into()),
+            ..AppConfig::default()
+        };
+        let svc = CvcService::from_parts(
+            config,
+            db.clone(),
+            SourceClients::new(&AppConfig::default()).unwrap(),
+        );
+        let now = Utc::now();
+        let now_ts = now.timestamp();
+
+        db.upsert_cached_ticker(&TickerMetadata {
+            symbol: "HYPE".into(),
+            name: "Hype Multiple Inc".into(),
+            cik: Some("0000999999".into()),
+            wiki_slug: None,
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_sec_xbrl_quarters(&[SecXbrlQuarterRecord {
+            symbol: "HYPE".into(),
+            period_end: "2026-09-30".into(),
+            fiscal_period: "FY".into(),
+            form: "10-K".into(),
+            revenue_usd: Some(500_000_000.0),
+            ocf_usd: Some(100_000_000.0),
+            capex_usd: Some(0.0),
+            sbc_usd: Some(120_000_000.0),
+            total_debt_usd: Some(10_000_000.0),
+            cash_st_inv_usd: Some(50_000_000.0),
+            equity_usd: Some(200_000_000.0),
+            updated_at: now_ts,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+        db.upsert_market_quote(&MarketQuoteRecord {
+            symbol: "HYPE".into(),
+            source: "finnhub".into(),
+            price: 100.0,
+            change: None,
+            change_pct: None,
+            high: None,
+            low: None,
+            open: None,
+            prev_close: None,
+            quote_ts: Some(now_ts),
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_company_valuation(&CompanyValuationRecord {
+            symbol: "HYPE".into(),
+            source: "finnhub".into(),
+            currency: Some("USD".into()),
+            finnhub_industry: Some("Automobiles".into()),
+            market_cap_usd: Some(5_000_000_000.0),
+            shares_outstanding: Some(50_000_000.0),
+            pe_ttm: Some(250.0),
+            forward_pe: Some(196.3),
+            pb_annual: Some(15.4),
+            equity_p_fcf_ttm: Some(200.0),
+            ev_to_ebitda_ttm: Some(132.1),
+            operating_margin_ttm_pct: Some(3.4),
+            week_52_high: Some(140.0),
+            week_52_low: Some(70.0),
+            series_json: None,
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        let today_str = now.date_naive().format("%Y-%m-%d").to_string();
+        db.upsert_retail_chatter_daily(&[RetailChatterRecord {
+            symbol: "HYPE".into(),
+            trade_date: today_str,
+            source: "apewisdom".into(),
+            rank: Some(15),
+            rank_24h_ago: Some(7),
+            mentions_24h: Some(36),
+            mentions_24h_ago: Some(67),
+            upvotes_24h: Some(200),
+            updated_at: now_ts,
+        }])
+        .await
+        .unwrap();
+
+        let res = invoke_get_dossier_for_test(svc, "HYPE", Some("all"), Some(true)).await;
+        assert_eq!(res.is_error, Some(false));
+        let payload: Value = serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(payload["forensics"]["forensic_gate_active"], true);
+        assert_eq!(payload["valuation_state"], "rich");
+        assert_eq!(payload["contrarian_regime"], "rich_multiple_divergence");
+        assert_eq!(
+            payload["valuation"]["pe_suppression_reason"],
+            "outlier_gt200"
+        );
+        assert_eq!(payload["attention"]["retail_chatter_status"], "thin");
+        let verdicts = payload["allowed_verdicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            !verdicts.contains(&"Value Trap"),
+            "Rich stock must never allow Value Trap verdict: {verdicts:?}"
+        );
+        assert!(
+            verdicts.contains(&"Crowded Popularity Risk"),
+            "Rich stock with active forensic gate must allow Crowded Popularity Risk: {verdicts:?}"
+        );
     }
 }

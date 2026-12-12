@@ -14,6 +14,7 @@ mod markets;
 mod math;
 mod news_velocity;
 mod positioning;
+mod regime;
 mod retail_chatter;
 mod valuation;
 
@@ -30,10 +31,11 @@ pub use capital::{
     RefinancingTier, WaterfallStep, compute_capital,
 };
 pub use classifications::{
-    AccrualBand, AnalystCrowding, BeneishZone, ContrarianConvictionTier, ContrarianRegime,
-    ContrarianRegimeAssessment, DataReadiness, DilutionBand, ExpectationsStance,
-    FedDominantOutcome, InsiderRegime, MetricUnit, PercentileBand, SignalTone, TriageBucket,
-    ValueTrapFlag, classify_percentile_band, classify_signed_tone,
+    AccrualBand, AnalystCrowding, BeneishZone, ConfidenceCap, ContrarianConvictionTier,
+    ContrarianRegime, ContrarianRegimeAssessment, CrowdState, DataReadiness, DilutionBand,
+    ExpectationsStance, FedDominantOutcome, ForensicTrigger, InsiderRegime, MetricUnit,
+    PercentileBand, SignalTone, TriageBucket, ValuationState, classify_percentile_band,
+    classify_signed_tone,
 };
 pub use diff::{
     DiffSeverity, MetricMove, MetricMoveKind, PrimaryEventChange, SnapshotDiff, SnapshotDiffReport,
@@ -46,9 +48,10 @@ pub use expectations::{
 pub use filing_diff::{
     ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, QUARTERLY_REPORT_SECTIONS,
     RedlineComputation, RedlineKind, RedlineToken, SectionSpec, classify_diff_excerpt_noise,
-    compute_filing_text_diffs, detect_modal_hardening, format_diff_baseline, new_priority_8k_items,
-    parse_redline_from_provenance, parse_redline_from_provenance_value,
-    parse_redline_tokens_from_provenance, strip_date_rollforwards,
+    classify_paragraph_risk_keywords, compute_filing_text_diffs, detect_modal_hardening,
+    format_diff_baseline, new_priority_8k_items, parse_redline_from_provenance,
+    parse_redline_from_provenance_value, parse_redline_tokens_from_provenance,
+    strip_date_rollforwards,
 };
 pub use flags::{
     ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, COT_MAX_AGE_DAYS, COT_SPLIT_MIN_DIV_PP,
@@ -60,11 +63,11 @@ pub use flags::{
 pub(crate) use flags::{MAX_FUTURE_SKEW_DAYS, evaluate_empirical_flags_with_regime};
 pub use forensics::{
     AcuteSecEventSummary, BalanceSheetDeltaProfile, BeneishComponents, BeneishProfile,
-    DilutionProfile, ForensicsInput, ForensicsStats, PiotroskiComponents, PiotroskiProfile,
-    RefinancingCliffProfile, RefinancingRateBasis, RoicProfile, SbcFcfProfile, SloanProfile,
-    WorkingCapitalDivergenceProfile, compute_forensics, compute_refinancing_cliff, fcf_cagr_5y,
-    fcf_provenance, sbc_adjusted_fcf_cagr_5y, sbc_adjusted_fcf_provenance, ttm_fcf_usd,
-    ttm_sbc_adjusted_fcf_usd,
+    DilutionProfile, ForensicsInput, ForensicsStats, PeriodicFilingRef, PiotroskiComponents,
+    PiotroskiProfile, RefinancingCliffProfile, RefinancingRateBasis, RoicProfile, SbcFcfProfile,
+    SloanProfile, WorkingCapitalDivergenceProfile, compute_forensics, compute_refinancing_cliff,
+    fcf_cagr_5y, fcf_provenance, fiscal_period_label, sbc_adjusted_fcf_cagr_5y,
+    sbc_adjusted_fcf_provenance, ttm_fcf_usd, ttm_sbc_adjusted_fcf_usd,
 };
 pub use fundamentals::{
     AnalystRatingStats, EarningsStats, MarketQuoteStats, RecentFilingsStats, SecFundamentalsStats,
@@ -111,10 +114,16 @@ pub use positioning::{
     TenPctOwnerSummary, apply_insider_sync_meta, compute_cftc_cot_stats, compute_finra_short_stats,
     compute_insider_stats, count_14d_clusters,
 };
+pub use regime::{
+    FilingDiffGateInput, ForensicGateAssessment, NtCureOutcome, RegimeThresholds,
+    beneish_hypergrowth_suppression, classify_crowd, classify_nt_filing_cure, classify_regime,
+    classify_valuation, classify_valuation_with_forensics, evaluate_forensic_gate,
+    has_cheap_valuation_anchor, is_severe_filing_distress_keyword,
+};
 pub use retail_chatter::{RetailChatterStats, compute_retail_chatter_stats};
 pub(crate) use valuation::ttm_xbrl_sum;
 pub use valuation::{
-    EvComponents, SuppressedMetric, ValuationStats, compute_valuation_stats,
+    EvComponents, PeSuppressionReason, SuppressedMetric, ValuationStats, compute_valuation_stats,
     compute_valuation_stats_for_issuer,
 };
 

@@ -288,6 +288,7 @@ pub const PROXY_SECTIONS: &[SectionSpec] = &[
 pub(super) const RISK_KEYWORDS: &[&str] = &[
     "going concern",
     "material weakness",
+    "substantial doubt",
     "restatement",
     "non-reliance",
     "impairment",
@@ -301,8 +302,190 @@ pub(super) const RISK_KEYWORDS: &[&str] = &[
     "covenant violation",
     "default",
     "sec investigation",
+    "doj investigation",
+    "wells notice",
     "subpoena",
 ];
+
+const TIER1_CONCRETE_KEYWORDS: &[&str] = &[
+    "going concern",
+    "material weakness",
+    "substantial doubt",
+    "restatement",
+    "non-reliance",
+    "covenant violation",
+    "covenant default",
+    "covenant waiver",
+    "bankruptcy",
+    "chapter 11",
+    "receivership",
+    "delisting",
+    "insolvency",
+    "sec investigation",
+    "doj investigation",
+    "wells notice",
+    "subpoena",
+];
+
+const TIER2_RISK_NOUNS: &[&str] = &[
+    "impairment",
+    "cybersecurity incident",
+    "data breach",
+    "ransomware",
+    "default",
+];
+
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(word) {
+        let abs = start + pos;
+        let end = abs + word.len();
+        let left_ok = abs == 0 || !haystack.as_bytes()[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end == haystack.len() || !haystack.as_bytes()[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn is_hypothetical_modal_sentence(low_sentence: &str) -> bool {
+    const MODAL_WORDS: &[&str] = &[
+        "may",
+        "could",
+        "might",
+        "would",
+        "should",
+        "potential",
+        "potentially",
+        "if",
+        "unless",
+        "hypothetical",
+        "whether",
+    ];
+    const MODAL_PHRASES: &[&str] = &[
+        "risk of",
+        "risks of",
+        "risk that",
+        "risks that",
+        "in the event",
+        "subject to",
+        "unable to",
+        "could result",
+        "may result",
+        "might result",
+        "would result",
+    ];
+    MODAL_WORDS
+        .iter()
+        .any(|w| contains_ascii_word(low_sentence, w))
+        || MODAL_PHRASES.iter().any(|p| low_sentence.contains(p))
+}
+
+fn push_unique_kw(target: &mut Vec<&'static str>, kw: &'static str) {
+    if !target.contains(&kw) {
+        target.push(kw);
+    }
+}
+
+/// Classifies risk keywords in a filing paragraph into `(severe_realized, corroborating_modal)`.
+///
+/// Tier 1 accounting/enforcement disclosures classify into `severe_realized`. Tier 2 context-dependent
+/// risk nouns (`impairment`, `ransomware`, `default`, `cybersecurity incident`, `data breach`) promote
+/// to explicit realized tags only in non-modal sentences with realized event phrasing; hypothetical or
+/// modal risk-factor boilerplate is relegated to `corroborating_modal`.
+#[must_use]
+pub fn classify_paragraph_risk_keywords(paragraph: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+    let low = paragraph.to_lowercase();
+    let mut severe = Vec::new();
+    let mut corroborating = Vec::new();
+
+    for sentence in low.split(['.', ';', '!', '?', '\n']) {
+        let sent = sentence.trim();
+        if sent.is_empty() {
+            continue;
+        }
+        for &kw in TIER1_CONCRETE_KEYWORDS {
+            if sent.contains(kw) {
+                push_unique_kw(&mut severe, kw);
+            }
+        }
+        let is_modal = is_hypothetical_modal_sentence(sent);
+        for &noun in TIER2_RISK_NOUNS {
+            if !sent.contains(noun) {
+                continue;
+            }
+            if !is_modal {
+                let realized: Option<&'static str> = match noun {
+                    "default" => {
+                        if sent.contains("notice of default") {
+                            Some("notice of default")
+                        } else if sent.contains("event of default")
+                            || sent.contains("defaulted under")
+                            || sent.contains("defaulted on")
+                            || sent.contains("in default")
+                        {
+                            Some("event of default")
+                        } else {
+                            None
+                        }
+                    }
+                    "impairment" => {
+                        if sent.contains("impairment loss") {
+                            Some("impairment loss")
+                        } else if sent.contains("impairment charge")
+                            || sent.contains("recorded an impairment")
+                            || sent.contains("recognized an impairment")
+                            || sent.contains("recorded impairment")
+                        {
+                            Some("impairment charge")
+                        } else {
+                            None
+                        }
+                    }
+                    "ransomware" => {
+                        if sent.contains("realized ransomware")
+                            || sent.contains("experienced a ransomware")
+                            || sent.contains("suffered a ransomware")
+                            || sent.contains("ransomware attack occurred")
+                        {
+                            Some("realized ransomware")
+                        } else {
+                            None
+                        }
+                    }
+                    "cybersecurity incident" => {
+                        if sent.contains("experienced a cybersecurity incident")
+                            || sent.contains("suffered a cybersecurity incident")
+                        {
+                            Some("realized cybersecurity incident")
+                        } else {
+                            None
+                        }
+                    }
+                    "data breach" => {
+                        if sent.contains("experienced a data breach")
+                            || sent.contains("suffered a data breach")
+                        {
+                            Some("realized data breach")
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(tag) = realized {
+                    push_unique_kw(&mut severe, tag);
+                    continue;
+                }
+            }
+            push_unique_kw(&mut corroborating, noun);
+        }
+    }
+
+    (severe, corroborating)
+}
 
 /// Heading detection heuristic: a heading line is short, starts with the pattern,
 /// and stays within a small word count so body prose starting with the phrase
@@ -1002,11 +1185,13 @@ pub(super) fn diff_section(
     let suppressed_paragraphs = raw_added_paragraphs.saturating_sub(added.len())
         + raw_removed_paragraphs.saturating_sub(removed_count);
 
-    let risk_keywords: Vec<&'static str> = RISK_KEYWORDS
-        .iter()
-        .filter(|kw| added.iter().any(|(k, _)| k.contains(*kw)))
-        .copied()
-        .collect();
+    let mut risk_keywords: Vec<&'static str> = Vec::new();
+    for (_, orig) in &added {
+        let (severe, corroborating) = classify_paragraph_risk_keywords(orig);
+        for kw in severe.into_iter().chain(corroborating) {
+            push_unique_kw(&mut risk_keywords, kw);
+        }
+    }
 
     const THESIS_DRIFT_TERMS: &[&str] = &[
         "covenant",
@@ -1726,5 +1911,47 @@ mod tests {
         let malformed = parse_redline_from_provenance("{not valid json");
         assert!(!malformed.truncated);
         assert!(malformed.tokens.is_empty());
+    }
+
+    #[test]
+    fn test_modal_vs_realized_filing_risk_keywords() {
+        let modal_only = "A ransomware attack or customer default could result in potential asset impairment across our channels.";
+        let (severe_modal, corr_modal) = classify_paragraph_risk_keywords(modal_only);
+        assert!(
+            severe_modal.is_empty(),
+            "Hypothetical modal boilerplate must emit zero severe keywords: {severe_modal:?}"
+        );
+        assert!(
+            corr_modal.contains(&"ransomware")
+                && corr_modal.contains(&"default")
+                && corr_modal.contains(&"impairment"),
+            "Bare Tier-2 terms must be relegated to corroborating bucket: {corr_modal:?}"
+        );
+        for kw in &corr_modal {
+            assert!(
+                !crate::stats::is_severe_filing_distress_keyword(kw),
+                "Modal keyword '{kw}' must not fire SevereFilingDistressKeywords"
+            );
+        }
+
+        let concrete = "We identified a material weakness in internal control over financial reporting and received an SEC subpoena. Separately, we recorded an impairment charge of $50M and received a notice of default.";
+        let (severe_concrete, corr_concrete) = classify_paragraph_risk_keywords(concrete);
+        assert!(
+            severe_concrete.contains(&"material weakness")
+                && severe_concrete.contains(&"subpoena")
+                && severe_concrete.contains(&"impairment charge")
+                && severe_concrete.contains(&"notice of default"),
+            "Concrete Tier-1 and realized Tier-2 disclosures must classify severe: {severe_concrete:?}"
+        );
+        assert!(
+            corr_concrete.is_empty(),
+            "Realized non-modal sentences should not leak duplicate bare Tier-2 terms: {corr_concrete:?}"
+        );
+        for kw in &severe_concrete {
+            assert!(
+                crate::stats::is_severe_filing_distress_keyword(kw),
+                "Realized keyword '{kw}' must satisfy is_severe_filing_distress_keyword"
+            );
+        }
     }
 }

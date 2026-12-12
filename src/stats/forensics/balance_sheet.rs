@@ -5,7 +5,7 @@ use crate::db::repo::SecXbrlQuarterRecord;
 use super::super::issuers::{IssuerClass, MetricValue};
 use super::super::{median, round2};
 use super::helpers::{
-    consecutive_fy_pair, fy, is_unadjusted_split_jump, provenance, short_period_label,
+    consecutive_fy_pair, fiscal_period_label, fy, is_unadjusted_split_jump, provenance,
     unavailable_fields,
 };
 use super::types::{
@@ -196,6 +196,7 @@ pub(crate) fn compute_piotroski(
 }
 
 pub(crate) fn compute_wc_divergence(
+    all_rows: &[SecXbrlQuarterRecord],
     fy_rows: &[&SecXbrlQuarterRecord],
     issuer: IssuerClass,
     cik: Option<&str>,
@@ -203,15 +204,49 @@ pub(crate) fn compute_wc_divergence(
     if issuer != IssuerClass::GeneralCorporate {
         return MetricValue::not_applicable(issuer, "working-capital divergence");
     }
-    let (Some(t), Some(p)) = (fy(fy_rows, 0), fy(fy_rows, 1)) else {
-        return unavailable_fields(&["accounts_receivable", "revenue"]);
-    };
     let growth = |now: Option<f64>, prior: Option<f64>| match (now, prior) {
         (Some(n), Some(pr)) if pr.is_finite() && pr > 0.0 && n.is_finite() => {
             Some((n - pr) / pr * 100.0)
         }
         _ => None,
     };
+
+    let latest_fy_end = fy(fy_rows, 0).map(|f| f.period_end.as_str());
+    let mut q_candidates: Vec<&SecXbrlQuarterRecord> = all_rows
+        .iter()
+        .filter(|r| {
+            r.fiscal_period != "FY"
+                && latest_fy_end.is_none_or(|fy_end| r.period_end.as_str() > fy_end)
+                && r.accounts_receivable_usd.is_some_and(f64::is_finite)
+                && r.revenue_usd.is_some_and(|v| v.is_finite() && v > 0.0)
+        })
+        .collect();
+    q_candidates.sort_by(|a, b| b.period_end.cmp(&a.period_end));
+
+    let quarterly_pair = q_candidates.into_iter().find_map(|curr_q| {
+        let curr_date = NaiveDate::parse_from_str(&curr_q.period_end, "%Y-%m-%d").ok()?;
+        let prev_q = all_rows
+            .iter()
+            .filter(|r| {
+                r.fiscal_period == curr_q.fiscal_period
+                    && r.accounts_receivable_usd
+                        .is_some_and(|v| v.is_finite() && v > 0.0)
+                    && r.revenue_usd.is_some_and(|v| v.is_finite() && v > 0.0)
+                    && NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d")
+                        .is_ok_and(|pd| (330..=400).contains(&(curr_date - pd).num_days()))
+            })
+            .max_by(|a, b| a.period_end.cmp(&b.period_end))?;
+        Some((curr_q, prev_q))
+    });
+
+    let (t, p) = if let Some(pair) = quarterly_pair {
+        pair
+    } else if let (Some(t), Some(p)) = (fy(fy_rows, 0), fy(fy_rows, 1)) {
+        (t, p)
+    } else {
+        return unavailable_fields(&["accounts_receivable", "revenue"]);
+    };
+
     let ar_g = growth(t.accounts_receivable_usd, p.accounts_receivable_usd);
     let rev_g = growth(t.revenue_usd, p.revenue_usd);
     let inv_g = growth(t.inventory_usd, p.inventory_usd);
@@ -234,7 +269,7 @@ pub(crate) fn compute_wc_divergence(
             is_divergent,
             period_basis: Some(format!(
                 "{} YoY",
-                short_period_label(&t.period_end, &t.fiscal_period)
+                fiscal_period_label(&t.period_end, &t.fiscal_period, all_rows)
             )),
         },
         provenance: provenance(
@@ -446,8 +481,8 @@ pub(crate) fn compute_balance_sheet_delta(
         return unavailable_fields(&["total_debt", "operating_lease_liability"]);
     }
 
-    let current_period_label = short_period_label(&curr.period_end, &curr.fiscal_period);
-    let baseline_period_label = short_period_label(&prev.period_end, &prev.fiscal_period);
+    let current_period_label = fiscal_period_label(&curr.period_end, &curr.fiscal_period, rows);
+    let baseline_period_label = fiscal_period_label(&prev.period_end, &prev.fiscal_period, rows);
     let comparison_label = format!("{current_period_label} vs {baseline_period_label}");
 
     MetricValue::Computed {

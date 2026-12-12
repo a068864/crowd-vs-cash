@@ -129,14 +129,151 @@ pub enum MetricUnit {
     Raw,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(description = "Orthogonal valuation tier derived from multi-metric multiples.")]
+pub enum ValuationState {
+    Cheap,
+    Neutral,
+    Rich,
+    #[default]
+    Unobservable,
+}
+
+impl ValuationState {
+    pub const ALL: &'static [Self] = &[Self::Cheap, Self::Neutral, Self::Rich, Self::Unobservable];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cheap => "cheap",
+            Self::Neutral => "neutral",
+            Self::Rich => "rich",
+            Self::Unobservable => "unobservable",
+        }
+    }
+}
+
+impl std::fmt::Display for ValuationState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Orthogonal crowd-attention tier derived strictly from baseline-relative 90d telemetry."
+)]
+pub enum CrowdState {
+    Elevated,
+    Baseline,
+    Cooling,
+    #[default]
+    Unconfirmed,
+}
+
+impl CrowdState {
+    pub const ALL: &'static [Self] = &[
+        Self::Elevated,
+        Self::Baseline,
+        Self::Cooling,
+        Self::Unconfirmed,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Elevated => "elevated",
+            Self::Baseline => "baseline",
+            Self::Cooling => "cooling",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+}
+
+impl std::fmt::Display for CrowdState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[schemars(description = "Deterministic dossier confidence ceiling.")]
+pub enum ConfidenceCap {
+    Low,
+    Moderate,
+    High,
+}
+
+impl ConfidenceCap {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Moderate => "moderate",
+            Self::High => "high",
+        }
+    }
+}
+
+impl std::fmt::Display for ConfidenceCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ConfidenceCap {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Ok(Self::Low),
+            "moderate" => Ok(Self::Moderate),
+            "high" => Ok(Self::High),
+            other => Err(format!("unknown confidence cap '{other}'")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(
-    description = "Mutually exclusive contrarian regime synthesis distinguishing intact neglect from crowded value traps."
+    description = "Orthogonal contrarian regime synthesis across valuation, crowd attention, and forensic disconfirmation."
 )]
 pub enum ContrarianRegime {
     ContrarianNeglect,
     CrowdedValueTrap,
+    ValueTrap,
+    CrowdedRichDivergence,
+    RichMultipleDivergence,
+    FundamentalDeterioration,
+}
+
+impl ContrarianRegime {
+    pub const ALL: &'static [Self] = &[
+        Self::ContrarianNeglect,
+        Self::CrowdedValueTrap,
+        Self::ValueTrap,
+        Self::CrowdedRichDivergence,
+        Self::RichMultipleDivergence,
+        Self::FundamentalDeterioration,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContrarianNeglect => "contrarian_neglect",
+            Self::CrowdedValueTrap => "crowded_value_trap",
+            Self::ValueTrap => "value_trap",
+            Self::CrowdedRichDivergence => "crowded_rich_divergence",
+            Self::RichMultipleDivergence => "rich_multiple_divergence",
+            Self::FundamentalDeterioration => "fundamental_deterioration",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -150,7 +287,9 @@ pub enum ContrarianConvictionTier {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[schemars(description = "Deterministic assessment of ContrarianNeglect vs CrowdedValueTrap.")]
+#[schemars(
+    description = "Deterministic orthogonal assessment across ValuationState, CrowdState, and ForensicGate."
+)]
 pub struct ContrarianRegimeAssessment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Active contrarian regime classification, if triggered.")]
@@ -160,41 +299,108 @@ pub struct ContrarianRegimeAssessment {
         description = "Conviction tier for contrarian_neglect ('standard' or 'elevated' with 30-day discretionary insider buying)."
     )]
     pub conviction_tier: Option<ContrarianConvictionTier>,
+    #[serde(default)]
+    #[schemars(description = "Orthogonal valuation tier (cheap, neutral, rich, unobservable).")]
+    pub valuation_state: ValuationState,
+    #[serde(default)]
+    #[schemars(
+        description = "Orthogonal baseline-relative crowd tier (elevated, baseline, cooling, unconfirmed)."
+    )]
+    pub crowd_state: CrowdState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(description = "Factual triggers explaining why the contrarian regime fired.")]
+    #[schemars(description = "Exact typed forensic and disconfirmation triggers active.")]
+    pub forensic_triggers: Vec<ForensicTrigger>,
+    #[serde(default)]
+    #[schemars(
+        description = "True when dossier confidence_cap degraded or suppressed a higher-conviction regime label."
+    )]
+    pub confidence_capped: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(description = "Factual trigger codes explaining why the regime fired.")]
     pub reasons: Vec<String>,
 }
 
-/// Exhaustive typed value-trap gate signal emitted by forensic & filing-diff analysis.
+impl ContrarianRegimeAssessment {
+    /// Human-readable regime headline derived deterministically from the typed state.
+    #[must_use]
+    pub fn display_headline(&self) -> Option<String> {
+        let regime = self.regime?;
+        let text = match regime {
+            ContrarianRegime::ContrarianNeglect => match self.conviction_tier {
+                Some(ContrarianConvictionTier::Elevated) => {
+                    "Contrarian neglect (elevated — discretionary insider buying)"
+                }
+                _ => "Contrarian neglect (standard)",
+            },
+            ContrarianRegime::CrowdedValueTrap => "Crowded value trap",
+            ContrarianRegime::ValueTrap => "Value trap",
+            ContrarianRegime::CrowdedRichDivergence => "Crowded hype / fundamental divergence",
+            ContrarianRegime::RichMultipleDivergence => "Rich multiple / fundamental divergence",
+            ContrarianRegime::FundamentalDeterioration => {
+                if self.valuation_state == ValuationState::Unobservable {
+                    "Fundamental deterioration (valuation unconfirmed)"
+                } else if self.crowd_state == CrowdState::Elevated && !self.confidence_capped {
+                    "Crowded fundamental deterioration"
+                } else {
+                    "Fundamental deterioration"
+                }
+            }
+        };
+        Some(text.to_string())
+    }
+
+    /// Dynamic human-readable trigger labels derived solely from active `forensic_triggers`.
+    #[must_use]
+    pub fn dynamic_reason_labels(&self) -> Vec<&'static str> {
+        self.forensic_triggers
+            .iter()
+            .map(|t| t.human_label())
+            .collect()
+    }
+}
+
+/// Exhaustive typed forensic & disconfirmation trigger emitted by accounting, filing, and flow checks.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 #[schemars(
-    description = "Exhaustive typed value-trap gate signal across accounting forensics, dilution, refinancing, and material filing risk diffs."
+    description = "Exhaustive typed forensic gate and disconfirmation trigger across accounting quality, SBC/FCF, dilution, refinancing, SEC filings, and positioning."
 )]
-pub enum ValueTrapFlag {
+pub enum ForensicTrigger {
     SloanAccrualsHigh,
     SloanAccrualsElevated,
     BeneishMManipulationWindow,
     BeneishMGreyZone,
     PiotroskiWeak,
     HighSbcBurn,
+    #[serde(alias = "sbc_flips_fcf_negative")]
+    SbcTurnsPositiveFcfNegative,
     ChronicDilution,
     ArOutpacingRevenue,
     InventoryOutpacingRevenue,
-    ValuationCheapFallingEstimates,
     BuybackMirage,
     UncoveredPayout,
     RefinancingCliff,
-    SbcTurnsPositiveFcfNegative,
     RefinancingStressed,
-    FilingDiffRiskKeywords,
-    FilingHighRiskChurn,
-    SecAcuteDistressShock,
+    #[serde(alias = "sec_acute_distress_shock")]
+    AcuteAccountingOrDistressShock,
+    #[serde(rename = "material_sec_debt_shock")]
+    MaterialDebtShock,
+    #[serde(
+        rename = "filing_diff_distress_keywords",
+        alias = "filing_diff_risk_keywords"
+    )]
+    SevereFilingDistressKeywords,
+    #[serde(rename = "filing_high_risk_churn")]
+    FilingRiskChurn,
+    #[serde(alias = "valuation_cheap_falling_estimates")]
+    NegativeEpsRevisions,
+    #[serde(rename = "discretionary_insider_selling_or_144_supply")]
+    DiscretionaryInsiderSelling,
 }
 
-impl ValueTrapFlag {
+impl ForensicTrigger {
     pub const ALL: &'static [Self] = &[
         Self::SloanAccrualsHigh,
         Self::SloanAccrualsElevated,
@@ -202,18 +408,20 @@ impl ValueTrapFlag {
         Self::BeneishMGreyZone,
         Self::PiotroskiWeak,
         Self::HighSbcBurn,
+        Self::SbcTurnsPositiveFcfNegative,
         Self::ChronicDilution,
         Self::ArOutpacingRevenue,
         Self::InventoryOutpacingRevenue,
-        Self::ValuationCheapFallingEstimates,
         Self::BuybackMirage,
         Self::UncoveredPayout,
         Self::RefinancingCliff,
-        Self::SbcTurnsPositiveFcfNegative,
         Self::RefinancingStressed,
-        Self::FilingDiffRiskKeywords,
-        Self::FilingHighRiskChurn,
-        Self::SecAcuteDistressShock,
+        Self::AcuteAccountingOrDistressShock,
+        Self::MaterialDebtShock,
+        Self::SevereFilingDistressKeywords,
+        Self::FilingRiskChurn,
+        Self::NegativeEpsRevisions,
+        Self::DiscretionaryInsiderSelling,
     ];
 
     #[must_use]
@@ -225,18 +433,46 @@ impl ValueTrapFlag {
             Self::BeneishMGreyZone => "beneish_m_grey_zone",
             Self::PiotroskiWeak => "piotroski_weak",
             Self::HighSbcBurn => "high_sbc_burn",
+            Self::SbcTurnsPositiveFcfNegative => "sbc_turns_positive_fcf_negative",
             Self::ChronicDilution => "chronic_dilution",
             Self::ArOutpacingRevenue => "ar_outpacing_revenue",
             Self::InventoryOutpacingRevenue => "inventory_outpacing_revenue",
-            Self::ValuationCheapFallingEstimates => "valuation_cheap_falling_estimates",
             Self::BuybackMirage => "buyback_mirage",
             Self::UncoveredPayout => "uncovered_payout",
             Self::RefinancingCliff => "refinancing_cliff",
-            Self::SbcTurnsPositiveFcfNegative => "sbc_turns_positive_fcf_negative",
             Self::RefinancingStressed => "refinancing_stressed",
-            Self::FilingDiffRiskKeywords => "filing_diff_risk_keywords",
-            Self::FilingHighRiskChurn => "filing_high_risk_churn",
-            Self::SecAcuteDistressShock => "sec_acute_distress_shock",
+            Self::AcuteAccountingOrDistressShock => "acute_accounting_or_distress_shock",
+            Self::MaterialDebtShock => "material_sec_debt_shock",
+            Self::SevereFilingDistressKeywords => "filing_diff_distress_keywords",
+            Self::FilingRiskChurn => "filing_high_risk_churn",
+            Self::NegativeEpsRevisions => "negative_eps_revisions",
+            Self::DiscretionaryInsiderSelling => "discretionary_insider_selling_or_144_supply",
+        }
+    }
+
+    #[must_use]
+    pub const fn human_label(self) -> &'static str {
+        match self {
+            Self::SloanAccrualsHigh => "high positive accruals",
+            Self::SloanAccrualsElevated => "elevated positive accruals",
+            Self::BeneishMManipulationWindow => "Beneish M-score manipulation flag",
+            Self::BeneishMGreyZone => "Beneish M-score grey zone",
+            Self::PiotroskiWeak => "weak Piotroski F-score",
+            Self::HighSbcBurn => "high SBC burn",
+            Self::SbcTurnsPositiveFcfNegative => "SBC flips FCF negative",
+            Self::ChronicDilution => "chronic share dilution",
+            Self::ArOutpacingRevenue => "receivables outpacing revenue",
+            Self::InventoryOutpacingRevenue => "inventory outpacing revenue",
+            Self::BuybackMirage => "buyback mirage",
+            Self::UncoveredPayout => "uncovered dividend payout",
+            Self::RefinancingCliff => "near-term refinancing cliff",
+            Self::RefinancingStressed => "stressed refinancing coverage",
+            Self::AcuteAccountingOrDistressShock => "acute SEC accounting/distress shock",
+            Self::MaterialDebtShock => "material SEC debt obligation",
+            Self::SevereFilingDistressKeywords => "severe filing distress disclosure",
+            Self::FilingRiskChurn => "elevated filing risk churn",
+            Self::NegativeEpsRevisions => "falling EPS revisions",
+            Self::DiscretionaryInsiderSelling => "discretionary insider selling",
         }
     }
 
@@ -244,18 +480,33 @@ impl ValueTrapFlag {
     pub const fn is_hard_gate(self) -> bool {
         !matches!(
             self,
-            Self::SloanAccrualsElevated | Self::BeneishMGreyZone | Self::FilingHighRiskChurn
+            Self::SloanAccrualsElevated
+                | Self::BeneishMGreyZone
+                | Self::FilingRiskChurn
+                | Self::NegativeEpsRevisions
+                | Self::DiscretionaryInsiderSelling
+        )
+    }
+
+    #[must_use]
+    pub const fn is_quantitative(self) -> bool {
+        !matches!(
+            self,
+            Self::SevereFilingDistressKeywords
+                | Self::FilingRiskChurn
+                | Self::NegativeEpsRevisions
+                | Self::DiscretionaryInsiderSelling
         )
     }
 }
 
-impl std::fmt::Display for ValueTrapFlag {
+impl std::fmt::Display for ForensicTrigger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-impl std::str::FromStr for ValueTrapFlag {
+impl std::str::FromStr for ForensicTrigger {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -266,19 +517,29 @@ impl std::str::FromStr for ValueTrapFlag {
             "beneish_m_grey_zone" => Ok(Self::BeneishMGreyZone),
             "piotroski_weak" => Ok(Self::PiotroskiWeak),
             "high_sbc_burn" => Ok(Self::HighSbcBurn),
+            "sbc_turns_positive_fcf_negative" | "sbc_flips_fcf_negative" => {
+                Ok(Self::SbcTurnsPositiveFcfNegative)
+            }
             "chronic_dilution" => Ok(Self::ChronicDilution),
             "ar_outpacing_revenue" => Ok(Self::ArOutpacingRevenue),
             "inventory_outpacing_revenue" => Ok(Self::InventoryOutpacingRevenue),
-            "valuation_cheap_falling_estimates" => Ok(Self::ValuationCheapFallingEstimates),
             "buyback_mirage" => Ok(Self::BuybackMirage),
             "uncovered_payout" => Ok(Self::UncoveredPayout),
             "refinancing_cliff" => Ok(Self::RefinancingCliff),
-            "sbc_turns_positive_fcf_negative" => Ok(Self::SbcTurnsPositiveFcfNegative),
             "refinancing_stressed" => Ok(Self::RefinancingStressed),
-            "filing_diff_risk_keywords" => Ok(Self::FilingDiffRiskKeywords),
-            "filing_high_risk_churn" => Ok(Self::FilingHighRiskChurn),
-            "sec_acute_distress_shock" => Ok(Self::SecAcuteDistressShock),
-            other => Err(format!("unknown value-trap gate flag '{other}'")),
+            "acute_accounting_or_distress_shock" | "sec_acute_distress_shock" => {
+                Ok(Self::AcuteAccountingOrDistressShock)
+            }
+            "material_sec_debt_shock" => Ok(Self::MaterialDebtShock),
+            "filing_diff_distress_keywords" | "filing_diff_risk_keywords" => {
+                Ok(Self::SevereFilingDistressKeywords)
+            }
+            "filing_high_risk_churn" => Ok(Self::FilingRiskChurn),
+            "negative_eps_revisions" | "valuation_cheap_falling_estimates" => {
+                Ok(Self::NegativeEpsRevisions)
+            }
+            "discretionary_insider_selling_or_144_supply" => Ok(Self::DiscretionaryInsiderSelling),
+            other => Err(format!("unknown forensic trigger '{other}'")),
         }
     }
 }
@@ -315,16 +576,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn value_trap_flag_serde_rejects_unknown_and_legacy_typo_strings() {
-        for &flag in ValueTrapFlag::ALL {
+    fn forensic_trigger_serde_rejects_unknown_and_legacy_typo_strings() {
+        for &flag in ForensicTrigger::ALL {
             let serialized = serde_json::to_string(&flag).unwrap();
             assert_eq!(serialized, format!("\"{}\"", flag.as_str()));
-            let parsed: ValueTrapFlag = serde_json::from_str(&serialized).unwrap();
+            let parsed: ForensicTrigger = serde_json::from_str(&serialized).unwrap();
             assert_eq!(parsed, flag);
-            assert_eq!(flag.as_str().parse::<ValueTrapFlag>().unwrap(), flag);
+            assert_eq!(flag.as_str().parse::<ForensicTrigger>().unwrap(), flag);
         }
-        assert!(serde_json::from_str::<ValueTrapFlag>("\"shrine_dilution\"").is_err());
-        assert!(serde_json::from_str::<ValueTrapFlag>("\"unknown_gate_flag\"").is_err());
-        assert!("shrine_dilution".parse::<ValueTrapFlag>().is_err());
+        assert!(serde_json::from_str::<ForensicTrigger>("\"shrine_dilution\"").is_err());
+        assert!(serde_json::from_str::<ForensicTrigger>("\"unknown_gate_flag\"").is_err());
+        assert!("shrine_dilution".parse::<ForensicTrigger>().is_err());
     }
 }

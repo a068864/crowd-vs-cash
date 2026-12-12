@@ -1,0 +1,50 @@
+model:
+  optimizer_backend: qwen_chat
+  target_backend: qwen_chat
+  optimizer: qwen4-max
+  target: deepseek-v4.1-flash
+
+train:
+  num_epochs: 2
+  steps_per_epoch: 2
+  batch_size: 30
+  accumulation: 1
+  seed: 42
+
+gradient:
+  minibatch_size: 10
+  merge_batch_size: 10
+  analyst_workers: 4
+  failure_only: false
+
+optimizer:
+  learning_rate: 3
+  min_learning_rate: 1
+  lr_scheduler: cosine
+  lr_control_mode: fixed
+  skill_update_mode: patch
+  use_slow_update: true
+  slow_update_samples: 10
+  slow_update_gate_with_selection: true
+  use_meta_skill: false
+
+evaluation:
+  use_gate: true
+  gate_metric: soft
+  sel_env_num: 20
+  test_env_num: 20
+  eval_test: false
+
+env:
+  name: cvc_expectations
+  skill_init: tools/skill_opt/envs/cvc_expectations/skills/seed_SKILL.md
+  split_mode: split_dir
+  split_dir: tools/skill_opt/data/cvc_expectations
+  out_root: tools/skill_opt/outputs/cvc_expectations
+  workers: 10
+  extractor_model: glm-5.2
+  judge_models:
+    - qwen4-max
+    - glm-5.3
+    - glm-5.2
+  median_tokens_y_seed: 1150.0

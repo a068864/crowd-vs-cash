@@ -50,6 +50,16 @@ pub struct SuppressedMetric {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Explicit reason why trailing P/E was suppressed rather than missing from upstream feeds."
+)]
+pub enum PeSuppressionReason {
+    OutlierGt200,
+    NonPositiveEarnings,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
     description = "Valuation multiples, 5-year historical medians/percentiles, and capital-return metrics grounded in SEC EDGAR XBRL and Finnhub free endpoints."
@@ -187,6 +197,11 @@ pub struct ValuationStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Pre-classified semantic tone for gross buyback yield display.")]
     pub buyback_yield_tone: Option<SignalTone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Explicit reason when trailing P/E was suppressed (>200x outlier cap or non-positive earnings) rather than absent upstream."
+    )]
+    pub pe_suppression_reason: Option<PeSuppressionReason>,
 }
 
 fn tone_missing_or_zero_val(value: Option<f64>) -> SignalTone {
@@ -362,6 +377,7 @@ pub fn compute_valuation_stats_for_issuer(
             ev_ebitda_5y_band: None,
             fcf_yield_tone: Some(SignalTone::Muted),
             buyback_yield_tone: Some(SignalTone::Muted),
+            pe_suppression_reason: None,
         };
     }
 
@@ -563,6 +579,7 @@ pub fn compute_valuation_stats_for_issuer(
 
     // Multiples: prefer Finnhub normalized when available or non-USD, else compute entity-level from XBRL
     let non_pos_xbrl_ni = !is_currency_mismatch && ttm_ni.is_some_and(|ni| ni <= 0.0);
+    let mut xbrl_pe_outlier_gt_200 = false;
     let xbrl_pe = if !is_currency_mismatch {
         match (market_cap_usd, ttm_ni) {
             (Some(mc), Some(ni)) if ni.is_finite() && ni > 0.0 => {
@@ -570,6 +587,9 @@ pub fn compute_valuation_stats_for_issuer(
                 if pe.is_finite() && pe > 0.0 && pe <= 200.0 {
                     Some(round2(pe))
                 } else {
+                    if pe.is_finite() && pe > 200.0 {
+                        xbrl_pe_outlier_gt_200 = true;
+                    }
                     None
                 }
             }
@@ -578,19 +598,33 @@ pub fn compute_valuation_stats_for_issuer(
     } else {
         None
     };
+    let finnhub_pe_outlier_gt_200 = val_cache
+        .and_then(|v| v.pe_ttm)
+        .is_some_and(|v| v.is_finite() && v > 200.0);
     let finnhub_pe = val_cache
         .and_then(|v| v.pe_ttm)
         .filter(|v| v.is_finite() && *v > 0.0 && *v <= 200.0)
         .map(round2);
+    let mut pe_suppression_reason = None;
     let pe_ttm = if non_pos_xbrl_ni {
         notes.push("non-positive TTM net income in SEC XBRL; P/E nulled".to_string());
         suppressed_multiples.push(SuppressedMetric {
             metric: "pe_ttm".to_string(),
             reason: "non-positive TTM net income in SEC XBRL".to_string(),
         });
+        pe_suppression_reason = Some(PeSuppressionReason::NonPositiveEarnings);
         None
     } else {
-        finnhub_pe.or(xbrl_pe)
+        let pe = finnhub_pe.or(xbrl_pe);
+        if pe.is_none() && (xbrl_pe_outlier_gt_200 || finnhub_pe_outlier_gt_200) {
+            notes.push("trailing P/E exceeds 200x outlier cap; P/E nulled".to_string());
+            suppressed_multiples.push(SuppressedMetric {
+                metric: "pe_ttm".to_string(),
+                reason: "TTM P/E exceeds 200x outlier cap".to_string(),
+            });
+            pe_suppression_reason = Some(PeSuppressionReason::OutlierGt200);
+        }
+        pe
     };
     if is_reit && pe_ttm.is_some() {
         notes.push(
@@ -784,19 +818,16 @@ pub fn compute_valuation_stats_for_issuer(
         )
     };
 
-    let has_any_multiple = pe_ttm.is_some()
+    let has_core_multiple = pe_ttm.is_some()
         || forward_pe.is_some()
         || pb.is_some()
         || ev_ebitda.is_some()
-        || fcf_yield_pct.is_some()
-        || operating_margin_ttm_pct.is_some();
+        || fcf_yield_pct.is_some();
 
-    // Core P/E absent counts as limited coverage even when secondary fields exist,
-    // so the badge agrees with KEY SIGNALS (which keys on P/E).
-    let status = if !has_any_multiple || pe_ttm.is_none() {
-        MetricStatus::Thin
-    } else if is_currency_mismatch && val_cache.is_none() {
+    let status = if is_currency_mismatch && val_cache.is_none() {
         MetricStatus::Suspect
+    } else if !has_core_multiple {
+        MetricStatus::Thin
     } else {
         MetricStatus::Ok
     };
@@ -876,6 +907,7 @@ pub fn compute_valuation_stats_for_issuer(
         ev_ebitda_5y_band: classify_percentile_band(ev_ebitda_5y_pctl),
         fcf_yield_tone: Some(tone_missing_or_zero_val(fcf_yield_pct)),
         buyback_yield_tone: Some(tone_missing_or_zero_val(gross_buyback_yield_pct)),
+        pe_suppression_reason,
     }
 }
 

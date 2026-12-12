@@ -6,8 +6,8 @@ use crate::cli_format::{fmt_cot_market_name, fmt_signed_f64};
 use crate::db::repo::{SecAcuteEventKind, SecAcuteEventRecord};
 
 use super::{
-    AnalystRatingStats, CapitalStats, ContrarianConvictionTier, ContrarianRegime,
-    ContrarianRegimeAssessment, EpsRevisionStats, FinraShortStats, ForensicsStats, InsiderStats,
+    AnalystRatingStats, CapitalStats, ConfidenceCap, ContrarianRegime, ContrarianRegimeAssessment,
+    EpsRevisionStats, FilingDiffGateInput, FinraShortStats, ForensicsStats, InsiderStats,
     MarketQuoteStats, MetricStatus, MetricValue, NEWS_HARD_CATALYST_MIN_SHARE_PCT,
     NEWS_SPIKE_STANDALONE_PCTL, NewsVelocityStats, PredictionMarketsStats, RetailChatterStats,
     SignalTone, ValuationStats, WikiSpikeContext, WikiStats,
@@ -61,6 +61,10 @@ pub enum EmpiricalFlag {
     Form144SupplyCluster,
     ContrarianNeglect,
     CrowdedValueTrap,
+    ValueTrap,
+    CrowdedRichDivergence,
+    RichMultipleDivergence,
+    FundamentalDeterioration,
 }
 
 impl EmpiricalFlag {
@@ -105,6 +109,10 @@ impl EmpiricalFlag {
         Self::Form144SupplyCluster,
         Self::ContrarianNeglect,
         Self::CrowdedValueTrap,
+        Self::ValueTrap,
+        Self::CrowdedRichDivergence,
+        Self::RichMultipleDivergence,
+        Self::FundamentalDeterioration,
     ];
 
     #[must_use]
@@ -152,6 +160,10 @@ impl EmpiricalFlag {
             Self::Form144SupplyCluster => "form_144_supply_cluster",
             Self::ContrarianNeglect => "contrarian_neglect",
             Self::CrowdedValueTrap => "crowded_value_trap",
+            Self::ValueTrap => "value_trap",
+            Self::CrowdedRichDivergence => "crowded_rich_divergence",
+            Self::RichMultipleDivergence => "rich_multiple_divergence",
+            Self::FundamentalDeterioration => "fundamental_deterioration",
         }
     }
 }
@@ -211,6 +223,10 @@ impl std::str::FromStr for EmpiricalFlag {
             "form_144_supply_cluster" => Ok(Self::Form144SupplyCluster),
             "contrarian_neglect" => Ok(Self::ContrarianNeglect),
             "crowded_value_trap" => Ok(Self::CrowdedValueTrap),
+            "value_trap" => Ok(Self::ValueTrap),
+            "crowded_rich_divergence" => Ok(Self::CrowdedRichDivergence),
+            "rich_multiple_divergence" => Ok(Self::RichMultipleDivergence),
+            "fundamental_deterioration" => Ok(Self::FundamentalDeterioration),
             other => Err(format!("unknown empirical flag '{other}'")),
         }
     }
@@ -230,6 +246,8 @@ pub struct EmpiricalFlagInputs<'a> {
     pub forensics: Option<&'a ForensicsStats>,
     pub capital: Option<&'a CapitalStats>,
     pub acute_events: Option<&'a [SecAcuteEventRecord]>,
+    pub periodic_filings: Option<&'a [super::forensics::PeriodicFilingRef]>,
+    pub filing_diffs: Option<&'a [FilingDiffGateInput<'a>]>,
     pub quote: Option<&'a MarketQuoteStats>,
     /// Reference date (YYYY-MM-DD, typically the latest market-data date) used
     /// to suppress stale-window insider flags; `None` keeps legacy behavior.
@@ -237,6 +255,8 @@ pub struct EmpiricalFlagInputs<'a> {
     /// True when retail attention telemetry (`apewisdom`, `wikipedia`) is degraded
     /// in `source_sync_health` (e.g. `CircuitOpen` / stale `last_good` fallback).
     pub crowd_telemetry_degraded: bool,
+    /// Optional confidence ceiling computed from `DossierCompleteness`.
+    pub confidence_cap: Option<ConfidenceCap>,
 }
 
 /// Unified entry point for emitting purely factual, sample-guarded empirical flags across
@@ -266,7 +286,11 @@ pub fn fred_series_max_age_days(series_id: &str) -> i64 {
 /// Shared by every acute-event/freshness window so forensics and empirical flags agree.
 pub(crate) const MAX_FUTURE_SKEW_DAYS: i64 = 1;
 
-fn is_date_within_age(date_str: &str, as_of: Option<NaiveDate>, max_age_days: i64) -> bool {
+pub(super) fn is_date_within_age(
+    date_str: &str,
+    as_of: Option<NaiveDate>,
+    max_age_days: i64,
+) -> bool {
     let Some(today) = as_of else {
         return true;
     };
@@ -278,7 +302,11 @@ fn is_date_within_age(date_str: &str, as_of: Option<NaiveDate>, max_age_days: i6
 }
 
 /// Fail-closed freshness gate for optional `as_of` / `window_end` timestamps whenever `as_of` is supplied.
-fn is_optional_date_fresh(date: Option<&str>, as_of: Option<NaiveDate>, max_age_days: i64) -> bool {
+pub(super) fn is_optional_date_fresh(
+    date: Option<&str>,
+    as_of: Option<NaiveDate>,
+    max_age_days: i64,
+) -> bool {
     if as_of.is_none() {
         return true;
     }
@@ -332,7 +360,7 @@ fn summarize_acute_events_90d(
     (has_distress, has_debt_203, form_144_count)
 }
 
-fn is_high_sbc_burn(v: &super::SbcFcfProfile) -> bool {
+pub(super) fn is_high_sbc_burn(v: &super::SbcFcfProfile) -> bool {
     v.sbc_pct_ocf.is_some_and(|pct| pct >= 50.0)
         || v.sbc_pct_revenue >= 15.0
         || (v.ocf_ttm_usd <= 0.0
@@ -359,7 +387,7 @@ fn classify_catalyst_share(share_pct: Option<f64>) -> CatalystShareAssessment {
     }
 }
 
-fn is_exercise_financed_selling(insiders: &super::InsiderStats) -> bool {
+pub(super) fn is_exercise_financed_selling(insiders: &super::InsiderStats) -> bool {
     insiders
         .exercise_financed_sells_90d_usd
         .is_some_and(|financed| {
@@ -370,14 +398,14 @@ fn is_exercise_financed_selling(insiders: &super::InsiderStats) -> bool {
         })
 }
 
-fn eps_revision_direction(r: &super::EpsRevisionStats) -> (bool, bool) {
+pub(super) fn eps_revision_direction(r: &super::EpsRevisionStats) -> (bool, bool) {
     let rising = r.rev_30d_pct.is_some_and(|v| v >= 2.0);
     let falling = !rising
         && (r.rev_30d_pct.is_some_and(|v| v <= -3.0) || r.rev_90d_pct.is_some_and(|v| v <= -5.0));
     (rising, falling)
 }
 
-fn is_wiki_suppressed(wiki: &WikiStats) -> bool {
+pub(super) fn is_wiki_suppressed(wiki: &WikiStats) -> bool {
     matches!(
         wiki.spike_context,
         Some(WikiSpikeContext::ObituaryOrBiography | WikiSpikeContext::UnconfirmedCulturalOrBrand)
@@ -386,212 +414,12 @@ fn is_wiki_suppressed(wiki: &WikiStats) -> bool {
 
 #[must_use]
 pub fn classify_contrarian_regime(inputs: &EmpiricalFlagInputs<'_>) -> ContrarianRegimeAssessment {
-    let val_compressed = inputs
-        .valuation
-        .filter(|v| matches!(v.status, MetricStatus::Ok | MetricStatus::Thin))
-        .is_some_and(|v| {
-            [v.pe_ttm_5y_pctl, v.pb_5y_pctl, v.ev_ebitda_5y_pctl]
-                .into_iter()
-                .flatten()
-                .any(|p| p.is_finite() && p <= 25.0)
-        });
-    let depressed_consensus = inputs
-        .analyst_ratings
-        .filter(|r| r.status == MetricStatus::Ok)
-        .and_then(|r| r.buy_pct)
-        .is_some_and(|pct| pct.is_finite() && pct <= 40.0);
-    let drawdown_20pct = inputs
-        .quote
-        .and_then(|q| q.price_usd)
-        .zip(inputs.valuation.and_then(|v| v.week_52_high_usd))
-        .is_some_and(|(p, h)| {
-            p.is_finite() && h.is_finite() && h > 0.0 && ((p - h) / h) * 100.0 <= -20.0
-        });
-    let compressed_or_drawdown = val_compressed || depressed_consensus || drawdown_20pct;
-
-    let mut has_computed_forensics = false;
-    let mut forensics_deteriorating = false;
-    if let Some(f) = inputs.forensics {
-        if let MetricValue::Computed { value: ref v, .. } = f.sloan_accruals {
-            has_computed_forensics = true;
-            if v.ratio >= 0.05 {
-                forensics_deteriorating = true;
-            }
-        }
-        if let MetricValue::Computed { value: ref v, .. } = f.beneish
-            && let Some(m) = v.m_score
-        {
-            has_computed_forensics = true;
-            if m > -1.78 {
-                forensics_deteriorating = true;
-            }
-        }
-        if let MetricValue::Computed { value: ref v, .. } = f.piotroski {
-            has_computed_forensics = true;
-            if is_piotroski_weak(v) {
-                forensics_deteriorating = true;
-            }
-        }
-        if let MetricValue::Computed { value: ref v, .. } = f.sbc_fcf {
-            has_computed_forensics = true;
-            if is_high_sbc_burn(v) || (v.fcf_ttm_usd > 0.0 && v.sbc_adjusted_fcf_ttm_usd <= 0.0) {
-                forensics_deteriorating = true;
-            }
-        }
-        if let MetricValue::Computed { value: ref v, .. } = f.dilution
-            && v.dilution_band == super::DilutionBand::ChronicDilution
-        {
-            forensics_deteriorating = true;
-        }
-        if let MetricValue::Computed { value: ref v, .. } = f.working_capital_divergence
-            && (v.ar_growth_minus_revenue_pp >= 10.0
-                || v.inventory_growth_minus_revenue_pp
-                    .is_some_and(|g| g >= 10.0))
-        {
-            forensics_deteriorating = true;
-        }
-        if let MetricValue::Computed { value: ref v, .. } = f.refinancing_cliff
-            && v.refinancing_cliff
-        {
-            forensics_deteriorating = true;
-        }
-    }
-    if let Some(cap) = inputs.capital {
-        if let MetricValue::Computed { value: ref sy, .. } = cap.shareholder_yield
-            && (sy.uncovered_payout || sy.buyback_mirage)
-        {
-            forensics_deteriorating = true;
-        }
-        if let MetricValue::Computed {
-            value: ref refi, ..
-        } = cap.refinancing
-            && refi.tier == super::RefinancingTier::Stressed
-        {
-            forensics_deteriorating = true;
-        }
-    }
-    let forensics_intact = has_computed_forensics && !forensics_deteriorating;
-
-    let as_of_date = inputs
-        .as_of
-        .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
-    let (has_distress_from_events, has_debt_203, form_144_count) =
-        inputs.acute_events.map_or((false, false, 0), |events| {
-            summarize_acute_events_90d(events, as_of_date)
-        });
-    let has_acute_distress_shock = has_distress_from_events
-        || inputs
-            .forensics
-            .is_some_and(|f| !f.acute_sec_shocks_90d.is_empty());
-    let has_acute_debt_or_accounting = has_acute_distress_shock || has_debt_203;
-    let has_form_144_cluster = form_144_count >= 2;
-
-    let suppressed_wiki = inputs.wiki.is_some_and(is_wiki_suppressed);
-    let elevated_retail = inputs
-        .retail_chatter
-        .filter(|c| c.status == MetricStatus::Ok)
-        .is_some_and(|c| {
-            (c.percentile_90d.is_some_and(|p| p >= 75.0) && c.mentions_24h.is_some_and(|m| m >= 5))
-                || c.rank.is_some_and(|r| r <= 25)
-        })
-        || inputs
-            .wiki
-            .filter(|w| w.status == MetricStatus::Ok)
-            .is_some_and(|w| !suppressed_wiki && is_wiki_spiking(w));
-    let chatter_fresh = inputs.retail_chatter.is_some_and(|c| {
-        is_optional_date_fresh(c.as_of.as_deref(), as_of_date, CROWD_TELEMETRY_MAX_AGE_DAYS)
-    });
-    let wiki_fresh = inputs.wiki.is_some_and(|w| {
-        is_optional_date_fresh(w.as_of.as_deref(), as_of_date, CROWD_TELEMETRY_MAX_AGE_DAYS)
-    });
-    let muted_retail = !elevated_retail
-        && !inputs.crowd_telemetry_degraded
-        && ((chatter_fresh
-            && inputs
-                .retail_chatter
-                .filter(|c| c.status == MetricStatus::Ok)
-                .is_some_and(|c| {
-                    c.percentile_90d.is_some_and(|p| p <= 40.0) || c.mentions_24h == Some(0)
-                }))
-            || (wiki_fresh
-                && inputs
-                    .wiki
-                    .filter(|w| w.status == MetricStatus::Ok)
-                    .is_some_and(|w| w.percentile_90d.is_some_and(|p| p <= 40.0))));
-
-    let mut disconfirmation_legs = Vec::new();
-    if forensics_deteriorating {
-        disconfirmation_legs.push("deteriorating_accruals_or_cash_conversion".to_string());
-    }
-    let neg_revisions = inputs
-        .eps_revisions
-        .filter(|r| r.status == MetricStatus::Ok)
-        .is_some_and(|r| eps_revision_direction(r).1);
-    if neg_revisions {
-        disconfirmation_legs.push("negative_eps_revisions".to_string());
-    }
-    let discretionary_selling = inputs
-        .insiders
-        .filter(|i| i.status == MetricStatus::Ok)
-        .is_some_and(|i| {
-            // Mirror the InsiderHeavySelling flag guards: >=3 sales, fresh window.
-            i.other_sells.tx_count >= 3
-                && i.discretionary_buys.tx_count == 0
-                && !selling_window_stale(i.net_30d_window_end.as_deref(), inputs.as_of)
-                && !is_exercise_financed_selling(i)
-        });
-    if discretionary_selling || has_form_144_cluster {
-        disconfirmation_legs.push("discretionary_insider_selling_or_144_supply".to_string());
-    }
-    if has_acute_debt_or_accounting {
-        disconfirmation_legs.push("acute_sec_debt_or_accounting_shock".to_string());
-    }
-
-    if compressed_or_drawdown && elevated_retail && !disconfirmation_legs.is_empty() {
-        ContrarianRegimeAssessment {
-            regime: Some(ContrarianRegime::CrowdedValueTrap),
-            conviction_tier: None,
-            reasons: disconfirmation_legs,
-        }
-    } else if compressed_or_drawdown
-        && forensics_intact
-        && disconfirmation_legs.is_empty()
-        && muted_retail
-    {
-        let elevated = inputs
-            .insiders
-            .filter(|i| i.status == MetricStatus::Ok)
-            .and_then(|i| i.discretionary_cluster_buy_30d.as_ref())
-            .is_some_and(|c| {
-                c.distinct_insiders >= 2
-                    && is_optional_date_fresh(c.window_end.as_deref(), as_of_date, 30)
-            });
-        let mut reasons = vec![
-            "compressed_or_depressed_valuation".to_string(),
-            "intact_accrual_and_cash_forensics".to_string(),
-            "zero_90d_acute_distress_shocks".to_string(),
-            "muted_retail_chatter".to_string(),
-        ];
-        if elevated {
-            reasons.push("discretionary_insider_buys_30d".to_string());
-        }
-        ContrarianRegimeAssessment {
-            regime: Some(ContrarianRegime::ContrarianNeglect),
-            conviction_tier: Some(if elevated {
-                ContrarianConvictionTier::Elevated
-            } else {
-                ContrarianConvictionTier::Standard
-            }),
-            reasons,
-        }
-    } else {
-        ContrarianRegimeAssessment::default()
-    }
+    super::regime::classify_regime(inputs, &super::regime::RegimeThresholds::DEFAULT)
 }
 
 /// The 30-day selling window is stale when it closed >14 days before `as_of`,
 /// lies beyond `MAX_FUTURE_SKEW_DAYS` in the future, or fails to parse when `as_of` is given.
-fn selling_window_stale(window_end: Option<&str>, as_of: Option<&str>) -> bool {
+pub(super) fn selling_window_stale(window_end: Option<&str>, as_of: Option<&str>) -> bool {
     let Some((end, as_of)) = window_end.zip(as_of) else {
         return false;
     };
@@ -786,6 +614,12 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
         }
         if let MetricValue::Computed { value: ref v, .. } = f.beneish
             && let Some(m) = v.m_score
+            && super::regime::beneish_hypergrowth_suppression(
+                f,
+                inputs.valuation,
+                &super::regime::RegimeThresholds::DEFAULT,
+            )
+            .is_none()
         {
             if m > -1.49 {
                 push(EmpiricalFlag::BeneishMManipulationWindow);
@@ -844,12 +678,15 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
     let as_of_date = inputs
         .as_of
         .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
+    if regime
+        .forensic_triggers
+        .contains(&super::classifications::ForensicTrigger::AcuteAccountingOrDistressShock)
+    {
+        push(EmpiricalFlag::SecAcuteDistressShock);
+    }
     if let Some(events) = inputs.acute_events {
-        let (has_distress, has_debt_obligation, form_144_count) =
+        let (_, has_debt_obligation, form_144_count) =
             summarize_acute_events_90d(events, as_of_date);
-        if has_distress {
-            push(EmpiricalFlag::SecAcuteDistressShock);
-        }
         if has_debt_obligation {
             push(EmpiricalFlag::SecDebtObligationEvent);
         }
@@ -861,6 +698,16 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
     match regime.regime {
         Some(ContrarianRegime::ContrarianNeglect) => push(EmpiricalFlag::ContrarianNeglect),
         Some(ContrarianRegime::CrowdedValueTrap) => push(EmpiricalFlag::CrowdedValueTrap),
+        Some(ContrarianRegime::ValueTrap) => push(EmpiricalFlag::ValueTrap),
+        Some(ContrarianRegime::CrowdedRichDivergence) => {
+            push(EmpiricalFlag::CrowdedRichDivergence);
+        }
+        Some(ContrarianRegime::RichMultipleDivergence) => {
+            push(EmpiricalFlag::RichMultipleDivergence);
+        }
+        Some(ContrarianRegime::FundamentalDeterioration) => {
+            push(EmpiricalFlag::FundamentalDeterioration);
+        }
         None => {}
     }
 
@@ -1108,14 +955,44 @@ pub fn describe_flag(code: &str) -> FlagDescriptor {
         },
         "contrarian_neglect" => FlagDescriptor {
             code: "contrarian_neglect",
-            label: "Contrarian neglect (intact cash conversion, muted crowd)",
+            label: "Contrarian neglect (cheap multiples + muted attention + intact fundamentals)",
             plain_english: "Compressed valuation coincides with intact cash-conversion/accrual forensics, zero 90-day acute SEC distress shocks, and muted retail chatter.",
             tone: SignalTone::Positive,
         },
         "crowded_value_trap" => FlagDescriptor {
             code: "crowded_value_trap",
-            label: "Crowded value trap (elevated retail + fundamental disconfirmation)",
-            plain_english: "Optically cheap valuation or drawdown coincides with elevated retail attention and active fundamental disconfirmation (deteriorating accruals/cash conversion, negative EPS revisions, discretionary insider selling/Form 144 supply, or acute SEC debt/accounting shocks).",
+            label: "Crowded value trap (cheap multiples + elevated attention + forensic disconfirmation)",
+            plain_english: "Low multiples coincide with baseline-elevated retail/news attention and active forensic or positioning disconfirmation.",
+            tone: SignalTone::Danger,
+        },
+        "value_trap" => FlagDescriptor {
+            code: "value_trap",
+            label: "Value trap (cheap multiples + forensic disconfirmation)",
+            plain_english: "Low multiples coincide with active forensic or positioning disconfirmation without baseline-elevated crowd attention.",
+            tone: SignalTone::Danger,
+        },
+        "crowded_rich_divergence" => FlagDescriptor {
+            code: "crowded_rich_divergence",
+            label: "Crowded hype / fundamental divergence (rich multiples + elevated attention + forensic disconfirmation)",
+            plain_english: "Expensive multiples coincide with baseline-elevated crowd attention and active cash-conversion, dilution, or SEC forensic warnings.",
+            tone: SignalTone::Danger,
+        },
+        "rich_multiple_divergence" => FlagDescriptor {
+            code: "rich_multiple_divergence",
+            label: "Rich multiple / fundamental divergence (rich multiples + forensic disconfirmation)",
+            plain_english: "Expensive multiples coincide with active cash-conversion, dilution, or SEC forensic warnings without elevated crowd hype.",
+            tone: SignalTone::Warning,
+        },
+        "fundamental_deterioration" => FlagDescriptor {
+            code: "fundamental_deterioration",
+            label: "Fundamental deterioration (neutral/unconfirmed valuation + forensic disconfirmation)",
+            plain_english: "Active forensic, cash-conversion, or SEC distress triggers detected without confirmed cheap or rich valuation extremes.",
+            tone: SignalTone::Danger,
+        },
+        "crowded_fundamental_deterioration" => FlagDescriptor {
+            code: "crowded_fundamental_deterioration",
+            label: "Crowded fundamental deterioration (neutral/unconfirmed valuation + elevated attention + forensic disconfirmation)",
+            plain_english: "Active forensic, cash-conversion, or SEC distress triggers coincide with baseline-elevated crowd attention without confirmed cheap or rich valuation extremes.",
             tone: SignalTone::Danger,
         },
         "bullish" => FlagDescriptor {
@@ -1562,8 +1439,8 @@ pub fn evaluate_macro_regime_synthesis_as_of(
 mod tests {
     use super::*;
     use crate::db::repo::SecXbrlQuarterRecord;
-    use crate::stats::ForensicsInput;
     use crate::stats::issuers::IssuerClass;
+    use crate::stats::{ContrarianConvictionTier, ForensicsInput};
 
     fn fy_row(pe: &str, ni: f64, ocf: f64, ta: f64, rev: f64) -> SecXbrlQuarterRecord {
         SecXbrlQuarterRecord {
@@ -1661,6 +1538,7 @@ mod tests {
             ev_ebitda_5y_band: None,
             fcf_yield_tone: None,
             buyback_yield_tone: None,
+            pe_suppression_reason: None,
         };
         let fresh_chatter = RetailChatterStats {
             status: MetricStatus::Ok,
@@ -1753,6 +1631,7 @@ mod tests {
             ev_ebitda_5y_band: None,
             fcf_yield_tone: None,
             buyback_yield_tone: None,
+            pe_suppression_reason: None,
         };
         let muted_chatter = RetailChatterStats {
             status: MetricStatus::Ok,
@@ -1958,6 +1837,7 @@ mod tests {
             ev_ebitda_5y_band: None,
             fcf_yield_tone: None,
             buyback_yield_tone: None,
+            pe_suppression_reason: None,
         };
         let muted_chatter = RetailChatterStats {
             status: MetricStatus::Ok,
@@ -2034,6 +1914,7 @@ mod tests {
                     tata: None,
                 },
                 m_score: None,
+                m_score_ex_hypergrowth: None,
                 missing_components: vec!["DEPI".into()],
                 restated_inputs: false,
                 zone: BeneishZone::Incomplete,
@@ -2085,7 +1966,10 @@ mod tests {
             as_of: Some("2026-12-11"),
             ..Default::default()
         };
-        assert_eq!(classify_contrarian_regime(&dil_muted).regime, None);
+        assert_eq!(
+            classify_contrarian_regime(&dil_muted).regime,
+            Some(ContrarianRegime::ValueTrap)
+        );
         assert!(evaluate_empirical_flags(&dil_muted).contains(&"chronic_dilution".to_string()));
         let dil_elevated = EmpiricalFlagInputs {
             retail_chatter: Some(&elevated_chatter),
@@ -2122,7 +2006,10 @@ mod tests {
             as_of: Some("2026-12-11"),
             ..Default::default()
         };
-        assert_eq!(classify_contrarian_regime(&sbc_muted).regime, None);
+        assert_eq!(
+            classify_contrarian_regime(&sbc_muted).regime,
+            Some(ContrarianRegime::ValueTrap)
+        );
         let sbc_elevated = EmpiricalFlagInputs {
             retail_chatter: Some(&elevated_chatter),
             ..sbc_muted
@@ -2158,7 +2045,10 @@ mod tests {
             as_of: Some("2026-12-11"),
             ..Default::default()
         };
-        assert_eq!(classify_contrarian_regime(&stress_muted).regime, None);
+        assert_eq!(
+            classify_contrarian_regime(&stress_muted).regime,
+            Some(ContrarianRegime::ValueTrap)
+        );
         let stress_elevated = EmpiricalFlagInputs {
             retail_chatter: Some(&elevated_chatter),
             ..stress_muted
@@ -2412,6 +2302,7 @@ mod tests {
             ev_ebitda_5y_band: None,
             fcf_yield_tone: None,
             buyback_yield_tone: None,
+            pe_suppression_reason: None,
         };
         let muted_chatter_no_as_of = RetailChatterStats {
             status: MetricStatus::Ok,
@@ -2682,5 +2573,52 @@ mod tests {
                 .iter()
                 .any(|f| f.contains("Credit vs. funding"))
         );
+    }
+
+    #[test]
+    fn test_regime_flag_labels_name_all_active_axes() {
+        let cases = [
+            (
+                "contrarian_neglect",
+                &["cheap", "muted attention", "intact"][..],
+            ),
+            ("value_trap", &["cheap", "forensic disconfirmation"][..]),
+            (
+                "crowded_value_trap",
+                &["cheap", "elevated attention", "forensic disconfirmation"][..],
+            ),
+            (
+                "rich_multiple_divergence",
+                &["rich", "forensic disconfirmation"][..],
+            ),
+            (
+                "crowded_rich_divergence",
+                &["rich", "elevated attention", "forensic disconfirmation"][..],
+            ),
+            (
+                "fundamental_deterioration",
+                &["neutral/unconfirmed valuation", "forensic disconfirmation"][..],
+            ),
+            (
+                "crowded_fundamental_deterioration",
+                &[
+                    "neutral/unconfirmed valuation",
+                    "elevated attention",
+                    "forensic disconfirmation",
+                ][..],
+            ),
+        ];
+        for (code, expected_terms) in cases {
+            let desc = describe_flag(code);
+            assert_eq!(desc.code, code, "unknown flag code {code}");
+            let low = desc.label.to_ascii_lowercase();
+            for term in expected_terms {
+                assert!(
+                    low.contains(term),
+                    "Flag '{code}' label '{}' missing active axis '{term}'",
+                    desc.label
+                );
+            }
+        }
     }
 }

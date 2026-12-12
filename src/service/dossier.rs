@@ -27,23 +27,24 @@ use crate::error::{CvcError, Result, SourceErrorRecord};
 use crate::sources::{clean_snippet, headline_matches_ticker};
 use crate::stats::{
     AcuteSecEventSummary, AnalystRatingStats, CapitalInput, CapitalStats, CompactTable,
-    ContrarianRegimeAssessment, DataReadiness, EarningsStats, EmpiricalFlag, EmpiricalFlagInputs,
-    EpsRevisionStats, ExpectationsStats, FinraShortStats, ForensicsInput, ForensicsStats,
-    InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats, MetricStatus, MetricValue,
-    NewsVelocityStats, PredictionMarketsStats, RecentFilingsStats, RefinancingTier,
-    RetailChatterStats, STORY_CLUSTER_CONTAINMENT_THRESHOLD, STORY_CLUSTER_JACCARD_THRESHOLD,
-    STORY_CLUSTER_MIN_TOKENS, STORY_CLUSTER_WINDOW_SECS, SecFundamentalsStats, SnapshotDiff,
-    SnapshotDiffReport, SnapshotDiffStatus, SuppressedMetric, TriageBucket, ValuationStats,
-    ValueTrapFlag, WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter,
-    classify_contrarian_regime, compute_analyst_rating_stats, compute_capital,
-    compute_earnings_stats, compute_eps_revision_stats, compute_expectations,
+    ConfidenceCap, ContrarianRegimeAssessment, DataReadiness, EarningsStats, EmpiricalFlag,
+    EmpiricalFlagInputs, EpsRevisionStats, ExpectationsStats, FilingDiffGateInput, FinraShortStats,
+    ForensicsInput, ForensicsStats, InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats,
+    MetricStatus, MetricValue, NewsVelocityStats, PeriodicFilingRef, PredictionMarketsStats,
+    RecentFilingsStats, RegimeThresholds, RetailChatterStats, STORY_CLUSTER_CONTAINMENT_THRESHOLD,
+    STORY_CLUSTER_JACCARD_THRESHOLD, STORY_CLUSTER_MIN_TOKENS, STORY_CLUSTER_WINDOW_SECS,
+    SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus, SuppressedMetric,
+    TriageBucket, ValuationStats, WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter,
+    classify_contrarian_regime, classify_nt_filing_cure, compute_analyst_rating_stats,
+    compute_capital, compute_earnings_stats, compute_eps_revision_stats, compute_expectations,
     compute_finra_short_stats, compute_forensics, compute_insider_stats,
     compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
     compute_retail_chatter_stats, compute_sec_fundamentals_stats,
     compute_valuation_stats_for_issuer, compute_wiki_stats, detect_financial_co_movement,
-    diff_snapshots, evaluate_empirical_flags, extract_publisher_name, format_diff_baseline,
-    is_retailer_leases, round1, round2, sbc_adjusted_fcf_cagr_5y, sbc_adjusted_fcf_provenance,
-    ttm_sbc_adjusted_fcf_usd, ttm_xbrl_sum,
+    diff_snapshots, evaluate_empirical_flags_with_regime, evaluate_forensic_gate,
+    extract_publisher_name, fiscal_period_label, format_diff_baseline, is_retailer_leases,
+    is_severe_filing_distress_keyword, round1, round2, sbc_adjusted_fcf_cagr_5y,
+    sbc_adjusted_fcf_provenance, ttm_sbc_adjusted_fcf_usd, ttm_xbrl_sum,
 };
 
 use super::markets::build_cached_link_stats_from_snaps;
@@ -57,9 +58,8 @@ use super::{
 
 struct CachedTickerBundle {
     state: ComputedTickerState,
-    q_rows: Vec<SecXbrlQuarterRecord>,
+    ttm_ebit_usd: Option<f64>,
     raw_headlines: Vec<TextEvidenceRecord>,
-    diff_rows: Vec<FilingTextDiffRecord>,
     txs: Vec<InsiderTxRecord>,
     degraded_sources: Vec<DegradedSource>,
 }
@@ -68,6 +68,89 @@ struct FundamentalContextInputs<'a> {
     rates: (Option<f64>, Option<f64>, Option<f64>),
     acute_events: &'a [SecAcuteEventRecord],
     as_of_date: Option<&'a str>,
+    periodic_filings: &'a [PeriodicFilingRef],
+    has_severe_filing_distress: bool,
+}
+
+fn collect_periodic_filing_refs(
+    q_rows: &[SecXbrlQuarterRecord],
+    diffs: &[FilingTextDiffSummary],
+    raw_filings: Option<&[TextEvidenceRecord]>,
+) -> Vec<PeriodicFilingRef> {
+    let mut out: Vec<PeriodicFilingRef> = Vec::new();
+    let mut push_ref = |form: &str, filing_date: &str| {
+        if filing_date.trim().is_empty() {
+            return;
+        }
+        let f = form.trim();
+        let d = filing_date.trim();
+        if !out.iter().any(|p| p.form == f && p.filing_date == d) {
+            out.push(PeriodicFilingRef {
+                form: f.to_string(),
+                filing_date: d.to_string(),
+            });
+        }
+    };
+    for r in q_rows {
+        if let Some(filed) = &r.filed_date {
+            let form = if r.fiscal_period == "FY" {
+                "10-K"
+            } else {
+                "10-Q"
+            };
+            push_ref(form, filed);
+        }
+    }
+    for d in diffs {
+        let up = d.form.trim().to_ascii_uppercase();
+        if matches!(up.as_str(), "10-Q" | "10-Q/A" | "10-K" | "10-K/A") {
+            push_ref(&up, &d.filing_date);
+        }
+    }
+    if let Some(raw) = raw_filings {
+        for r in raw {
+            let Some(dt) = DateTime::from_timestamp(r.published_at, 0) else {
+                continue;
+            };
+            let date_str = dt.format("%Y-%m-%d").to_string();
+            let up = r.title_or_text.trim_start().to_ascii_uppercase();
+            if up.starts_with("NT ") {
+                continue;
+            }
+            let body = up.strip_prefix("FORM ").unwrap_or(&up);
+            let form = if body.starts_with("10-Q/A") {
+                Some("10-Q/A")
+            } else if body.starts_with("10-Q") {
+                Some("10-Q")
+            } else if body.starts_with("10-K/A") {
+                Some("10-K/A")
+            } else if body.starts_with("10-K") {
+                Some("10-K")
+            } else {
+                None
+            };
+            if let Some(f) = form {
+                push_ref(f, &date_str);
+            }
+        }
+    }
+    out
+}
+
+fn diffs_have_severe_distress(diffs: &[FilingTextDiffSummary]) -> bool {
+    diffs.iter().filter(|d| d.is_material).any(|d| {
+        d.risk_keywords.as_deref().is_some_and(|raw| {
+            raw.split([',', ';']).map(str::trim).any(|kw| {
+                if kw.is_empty() {
+                    return false;
+                }
+                let kw_low = kw.to_ascii_lowercase();
+                let proxy_clawback =
+                    d.form == "DEF 14A" && d.item_code == "clawback" && kw_low == "restatement";
+                !proxy_clawback && is_severe_filing_distress_keyword(&kw_low)
+            })
+        })
+    })
 }
 
 /// Computes the three fundamental stat blocks shared by the dossier and the
@@ -90,6 +173,8 @@ fn compute_fundamental_stats(
         hy_oas_pct,
         acute_events: extra.acute_events,
         as_of_date: extra.as_of_date,
+        periodic_filings: extra.periodic_filings,
+        has_severe_filing_distress: extra.has_severe_filing_distress,
     });
     // Match equity valuation (market cap) to SBC-adjusted levered equity FCF (OCF - |CapEx| - SBC)
     // and equity hurdle rates (10%/12%).
@@ -132,8 +217,23 @@ struct ForensicSummaryInput<'a> {
     expectations: &'a MetricValue<ExpectationsStats>,
     capital: &'a CapitalStats,
     xbrl_rows: &'a [SecXbrlQuarterRecord],
-    empirical_flags: &'a [String],
+    acute_events: &'a [SecAcuteEventRecord],
+    periodic_filings: &'a [PeriodicFilingRef],
     filing_text_diffs: &'a [FilingTextDiffSummary],
+    as_of: Option<&'a str>,
+}
+
+fn filing_diff_gate_inputs(diffs: &[FilingTextDiffSummary]) -> Vec<FilingDiffGateInput<'_>> {
+    diffs
+        .iter()
+        .map(|d| FilingDiffGateInput {
+            form: d.form.as_str(),
+            item_code: d.item_code.as_str(),
+            is_material: d.is_material,
+            jaccard_churn: d.jaccard_churn,
+            risk_keywords: d.risk_keywords.as_deref(),
+        })
+        .collect()
 }
 
 fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary {
@@ -144,8 +244,10 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
         expectations,
         capital,
         xbrl_rows,
-        empirical_flags,
+        acute_events,
+        periodic_filings,
         filing_text_diffs,
+        as_of,
     } = input;
     let mut archetype_tags = vec![issuer_class.as_str().to_string()];
 
@@ -236,98 +338,50 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
         &capital.refinancing,
     );
 
-    let mut trap_signals: Vec<ValueTrapFlag> = Vec::new();
-    let mut hard_trap_gate = false;
-    for flag in empirical_flags {
-        let mapped = match flag.as_str() {
-            "sloan_accruals_high" => Some(ValueTrapFlag::SloanAccrualsHigh),
-            "sloan_accruals_elevated" => Some(ValueTrapFlag::SloanAccrualsElevated),
-            "beneish_m_manipulation_window" => Some(ValueTrapFlag::BeneishMManipulationWindow),
-            "beneish_m_grey_zone" => Some(ValueTrapFlag::BeneishMGreyZone),
-            "piotroski_weak" => Some(ValueTrapFlag::PiotroskiWeak),
-            "high_sbc_burn" => Some(ValueTrapFlag::HighSbcBurn),
-            "chronic_dilution" => Some(ValueTrapFlag::ChronicDilution),
-            "ar_outpacing_revenue" => Some(ValueTrapFlag::ArOutpacingRevenue),
-            "inventory_outpacing_revenue" => Some(ValueTrapFlag::InventoryOutpacingRevenue),
-            "valuation_cheap_falling_estimates" => {
-                Some(ValueTrapFlag::ValuationCheapFallingEstimates)
-            }
-            "buyback_mirage" => Some(ValueTrapFlag::BuybackMirage),
-            "uncovered_payout" => Some(ValueTrapFlag::UncoveredPayout),
-            "refinancing_cliff" => Some(ValueTrapFlag::RefinancingCliff),
-            _ => None,
-        };
-        if let Some(vt) = mapped {
-            if vt.is_hard_gate() {
-                hard_trap_gate = true;
-            }
-            trap_signals.push(vt);
+    let diff_gate_inputs = filing_diff_gate_inputs(filing_text_diffs);
+    let gate = evaluate_forensic_gate(
+        &EmpiricalFlagInputs {
+            valuation: Some(valuation),
+            forensics: Some(forensics),
+            capital: Some(capital),
+            acute_events: Some(acute_events),
+            periodic_filings: Some(periodic_filings),
+            filing_diffs: Some(&diff_gate_inputs),
+            as_of,
+            ..Default::default()
+        },
+        &RegimeThresholds::DEFAULT,
+    );
+
+    for sm in gate.suppressed_metrics {
+        if !suppressed_metrics.contains(&sm) {
+            suppressed_metrics.push(sm);
         }
     }
 
-    if let Some(sbc) = forensics.sbc_fcf.as_value()
-        && sbc.fcf_ttm_usd > 0.0
-        && sbc.sbc_adjusted_fcf_ttm_usd <= 0.0
-    {
-        hard_trap_gate = true;
-        trap_signals.push(ValueTrapFlag::SbcTurnsPositiveFcfNegative);
-    }
-
-    if let Some(refi) = capital.refinancing.as_value()
-        && refi.tier == RefinancingTier::Stressed
-    {
-        hard_trap_gate = true;
-        trap_signals.push(ValueTrapFlag::RefinancingStressed);
-    }
-
-    let mut kw_set: BTreeSet<String> = BTreeSet::new();
-    let mut max_churn: Option<f64> = None;
-    let mut high_risk_churn = false;
-    for d in filing_text_diffs.iter().filter(|d| d.is_material) {
-        if let Some(churn) = d.jaccard_churn.filter(|v| v.is_finite()) {
-            max_churn = Some(max_churn.map_or(churn, |cur| cur.max(churn)));
-            if matches!(d.item_code.as_str(), "risk_factors" | "critical_accounting")
-                && churn >= 0.35
-            {
-                high_risk_churn = true;
-            }
-        }
-        if let Some(raw_kw) = d.risk_keywords.as_deref() {
-            for kw in raw_kw
-                .split([',', ';'])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                kw_set.insert(kw.to_string());
-            }
-        }
-    }
+    let kw_set: BTreeSet<String> = gate
+        .severe_keywords
+        .into_iter()
+        .chain(gate.informational_keywords)
+        .collect();
     let filing_diff_risk_keywords: Vec<String> = kw_set.into_iter().collect();
-    if !filing_diff_risk_keywords.is_empty() {
-        hard_trap_gate = true;
-        trap_signals.push(ValueTrapFlag::FilingDiffRiskKeywords);
-    }
-    if high_risk_churn {
-        trap_signals.push(ValueTrapFlag::FilingHighRiskChurn);
-    }
 
     let acute_distress_shocks_90d: Vec<String> = forensics
         .acute_sec_shocks_90d
         .iter()
-        .map(|s| format!("{} ({}): {}", s.form, s.filing_date, s.label))
+        .map(|s| match &s.cure_annotation {
+            Some(note) => format!("{} ({}; {note})", s.form, s.filing_date),
+            None => format!("{} ({}): {}", s.form, s.filing_date, s.label),
+        })
         .collect();
-    if !acute_distress_shocks_90d.is_empty() {
-        hard_trap_gate = true;
-        trap_signals.push(ValueTrapFlag::SecAcuteDistressShock);
-    }
 
     ForensicSummary {
         archetype_tags,
         suppressed_metrics,
-        value_trap_signals: trap_signals,
-        value_trap_gate_active: hard_trap_gate,
+        forensic_triggers: gate.triggers,
+        forensic_gate_active: gate.active,
         filing_diff_risk_keywords,
-        max_filing_jaccard_churn: max_churn.map(round2),
+        max_filing_jaccard_churn: gate.max_filing_jaccard_churn,
         operating_lease_pct_debt,
         acute_distress_shocks_90d,
     }
@@ -390,6 +444,10 @@ fn compute_equity_divergence_context(
             | EmpiricalFlag::SecAcuteDistressShock
             | EmpiricalFlag::SecDebtObligationEvent
             | EmpiricalFlag::CrowdedValueTrap
+            | EmpiricalFlag::ValueTrap
+            | EmpiricalFlag::CrowdedRichDivergence
+            | EmpiricalFlag::RichMultipleDivergence
+            | EmpiricalFlag::FundamentalDeterioration
             | EmpiricalFlag::BuybackMirage
             | EmpiricalFlag::UncoveredPayout
             | EmpiricalFlag::RefinancingCliff => ctx.forensic_trap_flags.push(flag.clone()),
@@ -420,6 +478,126 @@ fn triage_bucket_for(
     } else {
         TriageBucket::QuietThesisIntact
     }
+}
+
+struct ConfidenceCapStatuses {
+    valuation: MetricStatus,
+    sec_fundamentals: MetricStatus,
+    insiders: MetricStatus,
+    short_volume: MetricStatus,
+    quote: MetricStatus,
+    analyst_ratings: MetricStatus,
+    news_velocity: MetricStatus,
+    wiki: MetricStatus,
+}
+
+fn compute_confidence_cap_with_reasons(
+    statuses: &ConfidenceCapStatuses,
+    errors: &[SourceErrorRecord],
+    degraded_sources: &[DegradedSource],
+    finnhub_configured: bool,
+) -> (ConfidenceCap, Vec<String>) {
+    let extra_degraded: Vec<&DegradedSource> = degraded_sources
+        .iter()
+        .filter(|d| {
+            !errors
+                .iter()
+                .any(|e| e.source.split(':').next().unwrap_or(&e.source) == d.source_name)
+        })
+        .collect();
+    let total_faults = errors.len() + extra_degraded.len();
+
+    let mut cap_reasons = Vec::new();
+    let mut low = false;
+    if matches!(
+        statuses.valuation,
+        MetricStatus::Missing | MetricStatus::Suspect
+    ) {
+        low = true;
+        cap_reasons.push(format!(
+            "valuation is {}",
+            metric_status_str(statuses.valuation)
+        ));
+    }
+    if statuses.sec_fundamentals == MetricStatus::Missing {
+        low = true;
+        cap_reasons.push("sec_fundamentals is missing".to_string());
+    }
+    if statuses.insiders == MetricStatus::Missing && statuses.short_volume == MetricStatus::Missing
+    {
+        low = true;
+        cap_reasons
+            .push("both insiders and short_volume positioning feeds are missing".to_string());
+    }
+    if total_faults >= 3 {
+        low = true;
+        if errors.is_empty() {
+            let names = extra_degraded
+                .iter()
+                .map(|d| format!("{}:{}", d.source_name, d.failure_kind.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            cap_reasons.push(format!(
+                "{} persisted degraded sources ({names})",
+                extra_degraded.len()
+            ));
+        } else if extra_degraded.is_empty() {
+            cap_reasons.push(format!("{} upstream source errors", errors.len()));
+        } else {
+            cap_reasons.push(format!(
+                "{} upstream source errors + {} persisted degraded sources",
+                errors.len(),
+                extra_degraded.len()
+            ));
+        }
+    }
+
+    let mut moderate = false;
+    if !low {
+        for (dim, status) in [
+            ("valuation", statuses.valuation),
+            ("quote", statuses.quote),
+            ("analyst_ratings", statuses.analyst_ratings),
+            ("insiders", statuses.insiders),
+            ("short_volume", statuses.short_volume),
+            ("news_velocity", statuses.news_velocity),
+            ("wikipedia", statuses.wiki),
+        ] {
+            if status != MetricStatus::Ok {
+                moderate = true;
+                cap_reasons.push(format!("{dim} is {}", metric_status_str(status)));
+            }
+        }
+        if !errors.is_empty() {
+            moderate = true;
+            cap_reasons.push(format!("{} upstream source error(s)", errors.len()));
+        }
+        if !extra_degraded.is_empty() {
+            moderate = true;
+            let names = extra_degraded
+                .iter()
+                .map(|d| format!("{}:{}", d.source_name, d.failure_kind.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            cap_reasons.push(format!(
+                "{} degraded source(s) ({names})",
+                extra_degraded.len()
+            ));
+        }
+        if !finnhub_configured {
+            moderate = true;
+            cap_reasons.push("FINNHUB_API_KEY not configured".to_string());
+        }
+    }
+
+    let cap = if low {
+        ConfidenceCap::Low
+    } else if moderate {
+        ConfidenceCap::Moderate
+    } else {
+        ConfidenceCap::High
+    };
+    (cap, cap_reasons)
 }
 
 fn compute_dossier_completeness(
@@ -570,108 +748,22 @@ fn compute_dossier_completeness(
         );
     }
 
-    let extra_degraded: Vec<&DegradedSource> = degraded_sources
-        .iter()
-        .filter(|d| {
-            !errors
-                .iter()
-                .any(|e| e.source.split(':').next().unwrap_or(&e.source) == d.source_name)
-        })
-        .collect();
-    let total_faults = errors.len() + extra_degraded.len();
-
-    let mut cap_reasons = Vec::new();
-    let mut low = false;
-    if matches!(
-        st.valuation.status,
-        MetricStatus::Missing | MetricStatus::Suspect
-    ) {
-        low = true;
-        cap_reasons.push(format!(
-            "valuation is {}",
-            metric_status_str(st.valuation.status)
-        ));
-    }
-    if st.sec_fundamentals.status == MetricStatus::Missing {
-        low = true;
-        cap_reasons.push("sec_fundamentals is missing".to_string());
-    }
-    if st.insiders.status == MetricStatus::Missing
-        && st.short_volume.status == MetricStatus::Missing
-    {
-        low = true;
-        cap_reasons
-            .push("both insiders and short_volume positioning feeds are missing".to_string());
-    }
-    if total_faults >= 3 {
-        low = true;
-        if errors.is_empty() {
-            let names = extra_degraded
-                .iter()
-                .map(|d| format!("{}:{}", d.source_name, d.failure_kind.as_str()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            cap_reasons.push(format!(
-                "{} persisted degraded sources ({names})",
-                extra_degraded.len()
-            ));
-        } else if extra_degraded.is_empty() {
-            cap_reasons.push(format!("{} upstream source errors", errors.len()));
-        } else {
-            cap_reasons.push(format!(
-                "{} upstream source errors + {} persisted degraded sources",
-                errors.len(),
-                extra_degraded.len()
-            ));
-        }
-    }
-
-    let mut moderate = false;
-    if !low {
-        for (dim, status) in [
-            ("valuation", st.valuation.status),
-            ("quote", st.quote.status),
-            ("analyst_ratings", st.analyst_ratings.status),
-            ("insiders", st.insiders.status),
-            ("short_volume", st.short_volume.status),
-            ("news_velocity", st.news_velocity.status),
-            ("wikipedia", st.wiki.status),
-        ] {
-            if status != MetricStatus::Ok {
-                moderate = true;
-                cap_reasons.push(format!("{dim} is {}", metric_status_str(status)));
-            }
-        }
-        if !errors.is_empty() {
-            moderate = true;
-            cap_reasons.push(format!("{} upstream source error(s)", errors.len()));
-        }
-        if !extra_degraded.is_empty() {
-            moderate = true;
-            let names = extra_degraded
-                .iter()
-                .map(|d| format!("{}:{}", d.source_name, d.failure_kind.as_str()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            cap_reasons.push(format!(
-                "{} degraded source(s) ({names})",
-                extra_degraded.len()
-            ));
-        }
-        if !finnhub_configured {
-            moderate = true;
-            cap_reasons.push("FINNHUB_API_KEY not configured".to_string());
-        }
-    }
-
-    let confidence_cap = if low {
-        "low"
-    } else if moderate {
-        "moderate"
-    } else {
-        "high"
-    }
-    .to_string();
+    let (cap, cap_reasons) = compute_confidence_cap_with_reasons(
+        &ConfidenceCapStatuses {
+            valuation: st.valuation.status,
+            sec_fundamentals: st.sec_fundamentals.status,
+            insiders: st.insiders.status,
+            short_volume: st.short_volume.status,
+            quote: st.quote.status,
+            analyst_ratings: st.analyst_ratings.status,
+            news_velocity: st.news_velocity.status,
+            wiki: st.wiki.status,
+        },
+        errors,
+        degraded_sources,
+        finnhub_configured,
+    );
+    let confidence_cap = cap.as_str().to_string();
 
     let mut missing_count = 0usize;
     let mut thin_count = 0usize;
@@ -823,6 +915,10 @@ impl CvcService {
             &q_rows,
             issuer_class,
         );
+        let filing_text_diffs =
+            build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &q_rows);
+        let periodic_filings = collect_periodic_filing_refs(&q_rows, &filing_text_diffs, None);
+        let has_severe_filing_distress = diffs_have_severe_distress(&filing_text_diffs);
         let (forensics, expectations, capital) = compute_fundamental_stats(
             valuation.market_cap_usd,
             quote_rec.as_ref(),
@@ -833,18 +929,10 @@ impl CvcService {
                 rates: (hy_oas_pct, ig_oas_pct, benchmark_5y_treasury_pct),
                 acute_events: &acute_events,
                 as_of_date: Some(&today_str),
+                periodic_filings: &periodic_filings,
+                has_severe_filing_distress,
             },
         );
-        let filing_text_diffs =
-            build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &q_rows);
-        let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
-            valuation: Some(&valuation),
-            forensics: Some(&forensics),
-            capital: Some(&capital),
-            acute_events: Some(&acute_events),
-            as_of: Some(&today_str),
-            ..Default::default()
-        });
         let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
             issuer_class,
             valuation: &valuation,
@@ -852,8 +940,10 @@ impl CvcService {
             expectations: &expectations,
             capital: &capital,
             xbrl_rows: &q_rows,
-            empirical_flags: &flags,
+            acute_events: &acute_events,
+            periodic_filings: &periodic_filings,
             filing_text_diffs: &filing_text_diffs,
+            as_of: Some(&today_str),
         });
         Ok(FundamentalContext {
             issuer_class,
@@ -996,7 +1086,7 @@ impl CvcService {
             }
         }
         let mut rows = Vec::with_capacity(per_ticker.len());
-        for (t, mut inputs) in per_ticker {
+        for (t, inputs) in per_ticker {
             let linked_market_rows = inputs
                 .links
                 .iter()
@@ -1016,8 +1106,7 @@ impl CvcService {
                 }
             }
             degraded_sources.sort_by(|a, b| a.source_name.cmp(&b.source_name));
-            let diff_rows = std::mem::take(&mut inputs.diff_rows);
-            let (st, q_rows, _) = assemble_ticker_state(
+            let (st, _) = assemble_ticker_state(
                 &t,
                 inputs,
                 &shared,
@@ -1025,6 +1114,8 @@ impl CvcService {
                 now_ts,
                 &today_str,
                 &degraded_sources,
+                &[],
+                self.config.finnhub_api_key.is_some(),
             );
             let insider_data_available = st.insiders.status != MetricStatus::Missing;
 
@@ -1035,22 +1126,10 @@ impl CvcService {
             let finra_short_percentile_band = st.short_volume.percentile_band;
             let insider_regime = st.insiders.signal_regime;
             let acute_shock_count_90d = st.forensics.acute_sec_shocks_90d.len();
-            let filing_text_diffs =
-                build_filing_text_diff_summaries(diff_rows, t.cik.as_deref(), &q_rows);
-            let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
-                issuer_class: st.issuer_class,
-                valuation: &st.valuation,
-                forensics: &st.forensics,
-                expectations: &st.expectations,
-                capital: &st.capital,
-                xbrl_rows: &q_rows[..q_rows.len().min(4)],
-                empirical_flags: &st.empirical_flags,
-                filing_text_diffs: &filing_text_diffs,
-            });
             let triage_bucket = triage_bucket_for(
                 &st.empirical_flags,
-                forensic_summary.value_trap_gate_active,
-                &filing_text_diffs,
+                st.forensic_summary.forensic_gate_active,
+                &st.filing_text_diffs,
             );
             rows.push(WatchlistScanRow {
                 symbol: t.symbol,
@@ -1195,8 +1274,8 @@ impl CvcService {
         };
 
         let raw_headlines = std::mem::take(&mut inputs.raw_headlines);
-        let diff_rows = std::mem::take(&mut inputs.diff_rows);
-        let (state, q_rows, mut txs) = assemble_ticker_state(
+        let ttm_ebit_usd = ttm_xbrl_sum(&inputs.q_rows, |r| r.operating_income_usd).map(|(v, _)| v);
+        let (state, mut txs) = assemble_ticker_state(
             ticker,
             inputs,
             shared_ref,
@@ -1204,15 +1283,16 @@ impl CvcService {
             now_ts,
             &today_str,
             &degraded_sources,
+            errors,
+            self.config.finnhub_api_key.is_some(),
         );
         if !include_dossier_extras {
             txs.clear();
         }
         Ok(CachedTickerBundle {
             state,
-            q_rows,
+            ttm_ebit_usd,
             raw_headlines,
-            diff_rows,
             txs,
             degraded_sources,
         })
@@ -1324,10 +1404,8 @@ impl CvcService {
         errors: Vec<SourceErrorRecord>,
     ) -> TickerDossier {
         let CachedTickerBundle {
-            state: st,
-            q_rows,
+            mut state,
             raw_headlines: raw_headlines_all,
-            diff_rows,
             degraded_sources,
             ..
         } = bundle;
@@ -1371,22 +1449,8 @@ impl CvcService {
             headlines: headlines_table,
         };
 
-        let filing_text_diffs =
-            build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &q_rows);
-        let q_slice = &q_rows[..q_rows.len().min(4)];
-        let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
-            issuer_class: st.issuer_class,
-            valuation: &st.valuation,
-            forensics: &st.forensics,
-            expectations: &st.expectations,
-            capital: &st.capital,
-            xbrl_rows: q_slice,
-            empirical_flags: &st.empirical_flags,
-            filing_text_diffs: &filing_text_diffs,
-        });
-
         let data_completeness = compute_dossier_completeness(
-            &st,
+            &state,
             &narrative,
             &errors,
             &degraded_sources,
@@ -1394,19 +1458,21 @@ impl CvcService {
             self.config.fred_api_key.is_some(),
         );
         let divergence_context = compute_equity_divergence_context(
-            &st.empirical_flags,
-            Some(st.contrarian_regime.clone()),
+            &state.empirical_flags,
+            Some(state.contrarian_regime.clone()),
         );
+        let filing_text_diffs = std::mem::take(&mut state.filing_text_diffs);
+        let forensic_summary = std::mem::take(&mut state.forensic_summary);
         let triage_bucket = triage_bucket_for(
-            &st.empirical_flags,
-            forensic_summary.value_trap_gate_active,
+            &state.empirical_flags,
+            forensic_summary.forensic_gate_active,
             &filing_text_diffs,
         );
         let fundamental_context = FundamentalContext {
-            issuer_class: st.issuer_class,
-            forensics: st.forensics,
-            expectations: st.expectations,
-            capital: st.capital,
+            issuer_class: state.issuer_class,
+            forensics: state.forensics,
+            expectations: state.expectations,
+            capital: state.capital,
             filing_text_diffs,
             forensic_summary,
         };
@@ -1417,27 +1483,27 @@ impl CvcService {
             name: ticker.name.clone(),
             cik: ticker.cik.clone(),
             as_of_utc,
-            empirical_flags: st.empirical_flags,
+            empirical_flags: state.empirical_flags,
             data_completeness,
             divergence_context,
             changes_since_last_scan,
             attention: AttentionDimension {
-                wikipedia: st.wiki,
-                news_velocity: st.news_velocity,
-                retail_chatter: st.retail_chatter,
+                wikipedia: state.wiki,
+                news_velocity: state.news_velocity,
+                retail_chatter: state.retail_chatter,
             },
             narrative,
-            insiders: st.insiders,
-            short_volume: st.short_volume,
-            prediction_markets: st.prediction_markets,
+            insiders: state.insiders,
+            short_volume: state.short_volume,
+            prediction_markets: state.prediction_markets,
             market_context: MarketContext {
-                quote: st.quote,
-                valuation: st.valuation,
-                analyst_ratings: st.analyst_ratings,
-                eps_revisions: st.eps_revisions,
-                earnings: st.earnings,
-                sec_fundamentals: st.sec_fundamentals,
-                recent_filings: st.recent_filings,
+                quote: state.quote,
+                valuation: state.valuation,
+                analyst_ratings: state.analyst_ratings,
+                eps_revisions: state.eps_revisions,
+                earnings: state.earnings,
+                sec_fundamentals: state.sec_fundamentals,
+                recent_filings: state.recent_filings,
             },
             fundamental_context,
             source_errors: errors,
@@ -1575,7 +1641,7 @@ impl CvcService {
             .compute_cached_ticker_state(&ticker, false, false, true, &mut errors, None)
             .await?;
 
-        let ttm_ebit_usd = ttm_xbrl_sum(&bundle.q_rows, |r| r.operating_income_usd).map(|(v, _)| v);
+        let ttm_ebit_usd = bundle.ttm_ebit_usd;
         let txs = std::mem::take(&mut bundle.txs);
         let dossier = self.assemble_dossier_from_state(
             &ticker,
@@ -1629,19 +1695,33 @@ impl CvcService {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
 
-        let mut diffs: Vec<FilingTextDiffSummary> =
-            build_filing_text_diff_summaries_raw(diff_rows, ticker.cik.as_deref())
-                .into_iter()
-                .filter(|d| d.is_material)
-                .filter(|d| {
-                    let Some(ref f) = filter_norm else {
-                        return true;
-                    };
-                    d.item_code.eq_ignore_ascii_case(f)
-                        || d.form.eq_ignore_ascii_case(f)
-                        || d.item_code.to_ascii_lowercase().contains(f)
-                })
-                .collect();
+        let all_diffs = build_filing_text_diff_summaries_raw(diff_rows, ticker.cik.as_deref());
+        let periodic_refs = collect_periodic_filing_refs(&[], &all_diffs, None);
+        let has_severe_diff_distress = diffs_have_severe_distress(&all_diffs);
+        let has_non_nt_90d = acute_events.iter().any(|e| {
+            NaiveDate::parse_from_str(e.filing_date.trim(), "%Y-%m-%d")
+                .is_ok_and(|d| d >= acute_window_start && d <= acute_window_end)
+                && e.event_kind.is_distress_shock()
+                && !matches!(
+                    e.event_kind,
+                    crate::db::repo::SecAcuteEventKind::LateFilingNt10q
+                        | crate::db::repo::SecAcuteEventKind::LateFilingNt10k
+                )
+        });
+        let has_unresolved = has_non_nt_90d || has_severe_diff_distress;
+
+        let mut diffs: Vec<FilingTextDiffSummary> = all_diffs
+            .into_iter()
+            .filter(|d| d.is_material)
+            .filter(|d| {
+                let Some(ref f) = filter_norm else {
+                    return true;
+                };
+                d.item_code.eq_ignore_ascii_case(f)
+                    || d.form.eq_ignore_ascii_case(f)
+                    || d.item_code.to_ascii_lowercase().contains(f)
+            })
+            .collect();
 
         let total_matching = diffs.len();
         diffs.truncate(limit.clamp(1, 20));
@@ -1652,15 +1732,33 @@ impl CvcService {
                 NaiveDate::parse_from_str(e.filing_date.trim(), "%Y-%m-%d")
                     .is_ok_and(|d| d >= acute_window_start && d <= acute_window_end)
             })
-            .map(|e| AcuteSecEventSummary {
-                event_kind: e.event_kind,
-                form: e.form,
-                item_code: e.item_code,
-                filing_date: e.filing_date,
-                accession_no: e.accession_no.clone(),
-                edgar_url: edgar_filing_index_url(ticker.cik.as_deref(), &e.accession_no),
-                is_distress_shock: e.event_kind.is_distress_shock(),
-                label: e.event_kind.human_label().to_string(),
+            .map(|e| {
+                let (is_distress_shock, cure_annotation) = if matches!(
+                    e.event_kind,
+                    crate::db::repo::SecAcuteEventKind::LateFilingNt10q
+                        | crate::db::repo::SecAcuteEventKind::LateFilingNt10k
+                ) {
+                    let outcome = classify_nt_filing_cure(
+                        e.event_kind,
+                        &e.filing_date,
+                        &periodic_refs,
+                        has_unresolved,
+                    );
+                    (outcome.keeps_distress_shock(), outcome.annotation())
+                } else {
+                    (e.event_kind.is_distress_shock(), None)
+                };
+                AcuteSecEventSummary {
+                    event_kind: e.event_kind,
+                    form: e.form,
+                    item_code: e.item_code,
+                    filing_date: e.filing_date,
+                    accession_no: e.accession_no.clone(),
+                    edgar_url: edgar_filing_index_url(ticker.cik.as_deref(), &e.accession_no),
+                    is_distress_shock,
+                    label: e.event_kind.human_label().to_string(),
+                    cure_annotation,
+                }
             })
             .collect();
         acute_summaries.sort_by(|a, b| {
@@ -2124,9 +2222,10 @@ fn enrich_diff_baselines(diffs: &mut [FilingTextDiffSummary], q_rows: &[SecXbrlQ
                 curr_fp.as_deref(),
                 prev_pe.as_deref(),
                 prev_fp.as_deref(),
-            ) && let (Some(cy), Some(py)) = (cpe.get(2..4), ppe.get(2..4))
-            {
-                d.diff_baseline = Some(format!("{cfp}'{cy} vs {pfp}'{py}"));
+            ) {
+                let curr_label = fiscal_period_label(cpe, cfp, q_rows);
+                let prev_label = fiscal_period_label(ppe, pfp, q_rows);
+                d.diff_baseline = Some(format!("{curr_label} vs {prev_label}"));
                 continue;
             }
             if d.period_end.is_some() || prev_pe.is_some() || d.prev_filing_date.is_some() {
@@ -2374,19 +2473,21 @@ fn is_crowd_telemetry_degraded(degraded_sources: &[DegradedSource]) -> bool {
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal state assembly joins pre-loaded DB slices and sync error context"
+)]
 fn assemble_ticker_state(
     ticker: &TickerRecord,
-    inputs: TickerDbInputs,
+    mut inputs: TickerDbInputs,
     shared: &SharedTickerState,
     linked_market_rows: Vec<LinkedMarketStats>,
     now_ts: i64,
     today_str: &str,
     degraded_sources: &[DegradedSource],
-) -> (
-    ComputedTickerState,
-    Vec<SecXbrlQuarterRecord>,
-    Vec<InsiderTxRecord>,
-) {
+    errors: &[SourceErrorRecord],
+    finnhub_configured: bool,
+) -> (ComputedTickerState, Vec<InsiderTxRecord>) {
     let mut wiki = compute_wiki_stats(
         &inputs.daily,
         ticker.wiki_slug.clone(),
@@ -2415,6 +2516,15 @@ fn assemble_ticker_state(
         &inputs.q_rows,
         inputs.issuer_class,
     );
+    let diff_rows = std::mem::take(&mut inputs.diff_rows);
+    let filing_text_diffs =
+        build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &inputs.q_rows);
+    let periodic_filings = collect_periodic_filing_refs(
+        &inputs.q_rows,
+        &filing_text_diffs,
+        Some(&inputs.raw_filings),
+    );
+    let has_severe_filing_distress = diffs_have_severe_distress(&filing_text_diffs);
     let (forensics, expectations, capital) = compute_fundamental_stats(
         valuation.market_cap_usd,
         inputs.quote_rec.as_ref(),
@@ -2429,6 +2539,8 @@ fn assemble_ticker_state(
             ),
             acute_events: &inputs.acute_events,
             as_of_date: Some(today_str),
+            periodic_filings: &periodic_filings,
+            has_severe_filing_distress,
         },
     );
 
@@ -2476,6 +2588,36 @@ fn assemble_ticker_state(
     );
     apply_wiki_spike_filter(&mut wiki, inputs.wiki_audit.as_ref(), has_fin_comove);
 
+    let q_slice = &inputs.q_rows[..inputs.q_rows.len().min(4)];
+    let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
+        issuer_class: inputs.issuer_class,
+        valuation: &valuation,
+        forensics: &forensics,
+        expectations: &expectations,
+        capital: &capital,
+        xbrl_rows: q_slice,
+        acute_events: &inputs.acute_events,
+        periodic_filings: &periodic_filings,
+        filing_text_diffs: &filing_text_diffs,
+        as_of: Some(today_str),
+    });
+    let (confidence_cap, _) = compute_confidence_cap_with_reasons(
+        &ConfidenceCapStatuses {
+            valuation: valuation.status,
+            sec_fundamentals: sec_fundamentals.status,
+            insiders: insiders.status,
+            short_volume: short_volume.status,
+            quote: quote.status,
+            analyst_ratings: analyst_ratings.status,
+            news_velocity: news_velocity.status,
+            wiki: wiki.status,
+        },
+        errors,
+        degraded_sources,
+        finnhub_configured,
+    );
+    let diff_gate_inputs = filing_diff_gate_inputs(&filing_text_diffs);
+
     let flag_inputs = EmpiricalFlagInputs {
         wiki: Some(&wiki),
         finra: Some(&short_volume),
@@ -2489,13 +2631,15 @@ fn assemble_ticker_state(
         forensics: Some(&forensics),
         capital: Some(&capital),
         acute_events: Some(&inputs.acute_events),
+        periodic_filings: Some(&periodic_filings),
+        filing_diffs: Some(&diff_gate_inputs),
         quote: Some(&quote),
         as_of: Some(today_str),
         crowd_telemetry_degraded: is_crowd_telemetry_degraded(degraded_sources),
+        confidence_cap: Some(confidence_cap),
     };
     let contrarian_regime = classify_contrarian_regime(&flag_inputs);
-    let empirical_flags =
-        crate::stats::evaluate_empirical_flags_with_regime(&flag_inputs, &contrarian_regime);
+    let empirical_flags = evaluate_empirical_flags_with_regime(&flag_inputs, &contrarian_regime);
 
     (
         ComputedTickerState {
@@ -2517,10 +2661,11 @@ fn assemble_ticker_state(
             forensics,
             expectations,
             capital,
+            filing_text_diffs,
+            forensic_summary,
             contrarian_regime,
             empirical_flags,
         },
-        inputs.q_rows,
         inputs.txs,
     )
 }
@@ -2974,6 +3119,8 @@ struct ComputedTickerState {
     forensics: ForensicsStats,
     expectations: MetricValue<ExpectationsStats>,
     capital: CapitalStats,
+    filing_text_diffs: Vec<FilingTextDiffSummary>,
+    forensic_summary: ForensicSummary,
     contrarian_regime: ContrarianRegimeAssessment,
     empirical_flags: Vec<String>,
 }

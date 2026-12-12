@@ -2282,7 +2282,7 @@ fn finra_holiday_apewisdom_and_eps_revisions_work() {
     assert_eq!(ape_rows[0].rank, Some(4));
     assert_eq!(ape_rows[0].mentions_24h, Some(420));
     let chatter = compute_retail_chatter_stats(&ape_rows, &[], true);
-    assert_eq!(chatter.status, MetricStatus::Ok);
+    assert_eq!(chatter.status, MetricStatus::Thin);
     assert_eq!(chatter.rank, Some(4));
 
     let snaps = vec![
@@ -3904,7 +3904,7 @@ fn empirical_flags_doc_parity_is_exact() {
     }
     assert_eq!(
         emitted.len(),
-        40,
+        44,
         "EmpiricalFlag count changed ({}); update describe_flag and this expectation",
         emitted.len()
     );
@@ -7177,6 +7177,7 @@ fn capital_preservation_buyback_mirage_and_refinancing_cliff_archetype_invariant
         hy_oas_pct: Some(4.5),
         acute_events: &[],
         as_of_date: None,
+        ..Default::default()
     });
     let cliff = match &synth_forensics.refinancing_cliff {
         MetricValue::Computed { value, .. } => value,
@@ -7212,6 +7213,7 @@ fn capital_preservation_buyback_mirage_and_refinancing_cliff_archetype_invariant
         hy_oas_pct: Some(4.25),
         acute_events: &[],
         as_of_date: None,
+        ..Default::default()
     });
     if let MetricValue::Computed { value, .. } = lease_cliff {
         assert!(value.retailer_leases_adjusted);
@@ -7473,6 +7475,7 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
         ev_ebitda_5y_band: None,
         fcf_yield_tone: None,
         buyback_yield_tone: None,
+        pe_suppression_reason: None,
     };
     let base_forensics = |deteriorating: bool| ForensicsStats {
         issuer_class: IssuerClass::GeneralCorporate,
@@ -7542,7 +7545,11 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
                     for eps_mode in [0u8, 1, 2] {
                         for insider_mode in [0u8, 1, 2, 3] {
                             for acute_mode in [0u8, 1, 2, 3] {
-                                let val = base_val(compressed, Some(100.0));
+                                let mut val = base_val(compressed, Some(100.0));
+                                if acute_mode == 2 {
+                                    // Material debt shock check requires confirmed net-debt posture.
+                                    val.net_cash_pct_mcap = Some(-15.0);
+                                }
                                 let quote = MarketQuoteStats {
                                     status: MetricStatus::Ok,
                                     reason: None,
@@ -8134,4 +8141,68 @@ fn legacy_cached_json_round_trips_backward_compat_and_corrupt_series_note() {
     let kalshi_entry: KalshiSeriesEntry =
         serde_json::from_str(r#"{"ticker":"KXFED","title":"Fed"}"#).expect("KalshiSeriesEntry");
     assert_eq!(kalshi_entry.ticker, "KXFED");
+}
+
+#[test]
+fn test_wiki_stats_unified_7d_window() {
+    use crowd_vs_cash::stats::log_mad_z;
+
+    let start = NaiveDate::from_ymd_opt(2026, 9, 10).expect("valid start date");
+    let mut rows = Vec::new();
+    for i in 0..90_i64 {
+        let day = start + Duration::days(i);
+        let views = if i < 55 {
+            4_800 + (i % 5) * 100
+        } else if i < 82 {
+            34_000 + (i % 4) * 1_500
+        } else {
+            16_747
+        };
+        rows.push(DailyMetricRow {
+            symbol: "NVDA".into(),
+            trade_date: day.format("%Y-%m-%d").to_string(),
+            wiki_views: Some(views),
+            finra_short_vol: None,
+            finra_total_vol: None,
+            finra_short_ratio: None,
+            updated_at: 0,
+        });
+    }
+
+    let stats = compute_wiki_stats(&rows, Some("Nvidia".into()), "NVDA", "NVIDIA Corp");
+    assert_eq!(
+        stats.status,
+        MetricStatus::Ok,
+        "90d contiguous series must produce Ok WikiStats"
+    );
+
+    let series: Vec<(&str, f64)> = rows
+        .iter()
+        .map(|r| (r.trade_date.as_str(), r.wiki_views.unwrap_or(0) as f64))
+        .collect();
+    let r7 = rolling_dated_means(&series, 7, 1);
+    let latest_7d = *r7.last().expect("rolling_7d non-empty");
+    let expected_median = median(&r7).expect("rolling_7d median");
+    assert_eq!(
+        stats.median_90d_views_per_day,
+        Some(round2(expected_median)),
+        "median_90d_views_per_day must come from rolling_7d, not raw 1d views"
+    );
+    assert_eq!(
+        stats.ratio_7d_to_90d_median,
+        Some(round2(latest_7d / expected_median)),
+        "ratio_7d_to_90d_median must divide latest_7d by rolling_7d median"
+    );
+    assert_eq!(
+        stats.percentile_90d,
+        Some(round2(
+            empirical_percentile(&r7, latest_7d).expect("percentile")
+        )),
+        "percentile_90d must rank latest_7d against rolling_7d"
+    );
+    assert_eq!(
+        stats.log_mad_z,
+        log_mad_z(&r7, latest_7d).map(round2),
+        "log_mad_z must score latest_7d against rolling_7d"
+    );
 }

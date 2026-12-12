@@ -231,3 +231,186 @@ fn skill_mcp_tool_and_epistemic_invariant_parity() {
         }
     }
 }
+
+fn collect_schema_tokens(val: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Object(props)) = map.get("properties") {
+                for key in props.keys() {
+                    out.insert(key.clone());
+                }
+            }
+            if let Some(serde_json::Value::Array(enums)) = map.get("enum") {
+                for item in enums {
+                    if let Some(s) = item.as_str() {
+                        out.insert(s.to_string());
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_schema_tokens(child, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_schema_tokens(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_snake_case_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.contains('_')
+        && !s.starts_with('_')
+        && !s.ends_with('_')
+        && !s.contains("__")
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+}
+
+fn collect_src_corpus(dir: &Path, out: &mut String) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_src_corpus(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push_str(&std::fs::read_to_string(&path).unwrap());
+            out.push('\n');
+        }
+    }
+}
+
+#[test]
+fn skill_and_doc_identifiers_match_serialized_code_and_ban_legacy_gate_names() {
+    assert_doc_to_code_identifier_sync();
+}
+
+#[test]
+fn test_doc_to_code_identifier_sync() {
+    assert_doc_to_code_identifier_sync();
+}
+
+fn assert_doc_to_code_identifier_sync() {
+    use std::collections::BTreeSet;
+
+    use crowd_vs_cash::service::{FundamentalContext, TickerDossier, WatchlistScanRow};
+    use crowd_vs_cash::stats::{
+        ContrarianRegime, CrowdState, EmpiricalFlag, ForensicTrigger, SnapshotDiffReport,
+        ValuationState,
+    };
+
+    let banned_legacy = [
+        "Value-trap gate",
+        "Value-Trap Gate",
+        "value_trap_gate_active",
+        "value_trap_signals",
+        "ValueTrapFlag",
+        "Value-Trap & Archetype Test",
+    ];
+    let audited_docs = [
+        "skills/expectations-audit/SKILL.md",
+        "skills/macro-regime/SKILL.md",
+        "tools/skill_opt/envs/cvc_expectations/skills/seed_SKILL.md",
+        "tools/skill_opt/envs/cvc_macro/skills/seed_SKILL.md",
+        "docs/stock-signals.md",
+        "rules/AGENTS.md",
+    ];
+
+    for rel in audited_docs {
+        let content = std::fs::read_to_string(root().join(rel)).unwrap();
+        for banned in banned_legacy {
+            assert!(
+                !content.contains(banned),
+                "{rel} contains banned legacy string `{banned}`"
+            );
+        }
+    }
+
+    let mut compiled_ids: BTreeSet<String> = BTreeSet::new();
+    for schema in [
+        serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(FundamentalContext)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(WatchlistScanRow)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(SnapshotDiffReport)).unwrap(),
+    ] {
+        collect_schema_tokens(&schema, &mut compiled_ids);
+    }
+    for flag in EmpiricalFlag::ALL {
+        compiled_ids.insert(flag.as_str().to_string());
+    }
+    for tr in ForensicTrigger::ALL {
+        compiled_ids.insert(tr.as_str().to_string());
+    }
+    for reg in ContrarianRegime::ALL {
+        compiled_ids.insert(reg.as_str().to_string());
+    }
+    for vs in ValuationState::ALL {
+        compiled_ids.insert(vs.as_str().to_string());
+    }
+    for cs in CrowdState::ALL {
+        compiled_ids.insert(cs.as_str().to_string());
+    }
+
+    let mut src_corpus = String::new();
+    collect_src_corpus(&root().join("src"), &mut src_corpus);
+
+    // Every ContrarianRegime, EmpiricalFlag, and ForensicTrigger snake_case identifier must appear in docs/stock-signals.md.
+    let signals_doc = std::fs::read_to_string(root().join("docs/stock-signals.md")).unwrap();
+    for reg in ContrarianRegime::ALL {
+        assert!(
+            signals_doc.contains(reg.as_str()),
+            "docs/stock-signals.md missing ContrarianRegime `{}`",
+            reg.as_str()
+        );
+    }
+    for flag in EmpiricalFlag::ALL {
+        assert!(
+            signals_doc.contains(flag.as_str()),
+            "docs/stock-signals.md missing EmpiricalFlag `{}`",
+            flag.as_str()
+        );
+    }
+    for tr in ForensicTrigger::ALL {
+        assert!(
+            signals_doc.contains(tr.as_str()),
+            "docs/stock-signals.md missing ForensicTrigger `{}`",
+            tr.as_str()
+        );
+    }
+
+    // Check every backticked snake_case identifier across skills and docs (excluding Non-Existent §10)
+    // resolves to either a compiled schema/enum identifier or a symbol/string in `src/`.
+    for rel in [
+        "skills/expectations-audit/SKILL.md",
+        "skills/macro-regime/SKILL.md",
+        "tools/skill_opt/envs/cvc_expectations/skills/seed_SKILL.md",
+        "tools/skill_opt/envs/cvc_macro/skills/seed_SKILL.md",
+        "docs/stock-signals.md",
+    ] {
+        let raw = std::fs::read_to_string(root().join(rel)).unwrap();
+        let body = if rel == "docs/stock-signals.md" {
+            raw.split("## 10. Non-Existent")
+                .next()
+                .unwrap_or(raw.as_str())
+        } else {
+            raw.as_str()
+        };
+
+        let mut parts = body.split('`');
+        let _ = parts.next();
+        while let Some(span) = parts.next() {
+            if is_snake_case_identifier(span) {
+                let in_compiled = compiled_ids.contains(span);
+                let in_src = src_corpus.contains(span);
+                assert!(
+                    in_compiled || in_src,
+                    "{rel} references unknown/stale identifier `{span}` not found in compiled schemas, typed enums, or src/"
+                );
+            }
+            let _ = parts.next();
+        }
+    }
+}

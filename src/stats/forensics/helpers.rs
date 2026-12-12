@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::Deserialize;
 
 use crate::db::repo::SecXbrlQuarterRecord;
@@ -319,6 +319,96 @@ pub(crate) fn fy<'a>(
 
 pub(crate) fn opt(v: Option<f64>) -> bool {
     v.is_some_and(|x| x.is_finite())
+}
+
+/// Derives the fiscal year for `period_end` / `fiscal_period` using persisted `FY`
+/// (`10-K`) anchors first, falling back to `fiscal_period`-to-FYE month offsets.
+pub(crate) fn derive_fiscal_year(
+    period_end: &str,
+    fiscal_period: &str,
+    fy_anchors: &[(i32, NaiveDate)],
+) -> Option<i32> {
+    let q_date = NaiveDate::parse_from_str(period_end.trim(), "%Y-%m-%d").ok()?;
+    let fp = fiscal_period.trim().to_ascii_uppercase();
+    if fp == "FY" {
+        return Some(q_date.year());
+    }
+    if !fy_anchors.is_empty() {
+        // Prefer the earliest FY anchor ending on or after `q_date` within one fiscal year.
+        if let Some(&(anchor_fy, _)) = fy_anchors
+            .iter()
+            .filter(|&&(_, d)| d >= q_date && (d - q_date).num_days() <= 375)
+            .min_by_key(|&&(_, d)| d)
+        {
+            return Some(anchor_fy);
+        }
+        // Otherwise advance from the latest FY anchor ending within the prior 375 days.
+        if let Some(&(anchor_fy, _)) = fy_anchors
+            .iter()
+            .filter(|&&(_, d)| d < q_date && (1..=375).contains(&(q_date - d).num_days()))
+            .max_by_key(|&&(_, d)| d)
+        {
+            return Some(anchor_fy + 1);
+        }
+        if let Some(&(anchor_fy, anchor_date)) = fy_anchors
+            .iter()
+            .min_by_key(|&&(_, d)| (q_date - d).num_days().abs())
+        {
+            let delta = (q_date - anchor_date).num_days();
+            if delta > 375 {
+                let extra = 1 + (delta - 1) / 365;
+                return Some(anchor_fy + i32::try_from(extra).unwrap_or(0));
+            }
+            if delta < -375 {
+                let back = ((-delta) + 180) / 365;
+                return Some(anchor_fy - i32::try_from(back).unwrap_or(0));
+            }
+            return Some(anchor_fy);
+        }
+    }
+    // No 10-K anchor: infer fiscal year from remaining quarters to fiscal year-end.
+    let remaining_months = match fp.as_str() {
+        "Q1" => 9,
+        "Q2" => 6,
+        "Q3" => 3,
+        _ => 0,
+    };
+    let fy = if q_date.month() + remaining_months > 12 {
+        q_date.year() + 1
+    } else {
+        q_date.year()
+    };
+    Some(fy)
+}
+
+/// Formats a fiscal period label (`FY26`, `Q3'27`) anchored to `FY` rows in `all_rows`.
+#[must_use]
+pub fn fiscal_period_label(
+    period_end: &str,
+    fiscal_period: &str,
+    all_rows: &[SecXbrlQuarterRecord],
+) -> String {
+    let mut fy_anchors: Vec<(i32, NaiveDate)> = all_rows
+        .iter()
+        .filter(|r| r.fiscal_period.eq_ignore_ascii_case("FY"))
+        .filter_map(|r| {
+            NaiveDate::parse_from_str(r.period_end.trim(), "%Y-%m-%d")
+                .ok()
+                .map(|d| (d.year(), d))
+        })
+        .collect();
+    fy_anchors.sort_by_key(|&(_, d)| d);
+    let fp = fiscal_period.trim().to_ascii_uppercase();
+    if let Some(fy_yr) = derive_fiscal_year(period_end, &fp, &fy_anchors) {
+        let yr2 = fy_yr.rem_euclid(100);
+        if fp == "FY" {
+            return format!("FY{yr2:02}");
+        }
+        if !fp.is_empty() {
+            return format!("{fp}'{yr2:02}");
+        }
+    }
+    short_period_label(period_end, fiscal_period)
 }
 
 pub(crate) fn short_period_label(period_end: &str, fiscal_period: &str) -> String {

@@ -34,6 +34,18 @@ pub struct AcuteSecEventSummary {
     pub is_distress_shock: bool,
     #[schemars(description = "Human-readable event description.")]
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "SEC Rule 12b-25 subsequent-filing cure note when applicable (e.g. 10-Q filed 2026-12-09)."
+    )]
+    pub cure_annotation: Option<String>,
+}
+
+/// Minimal periodic filing date reference used for SEC Rule 12b-25 `NT` cure checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PeriodicFilingRef {
+    pub form: String,
+    pub filing_date: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -259,6 +271,11 @@ pub struct BeneishProfile {
     pub components: BeneishComponents,
     #[schemars(description = "Beneish M-Score; None until all 8 components are available.")]
     pub m_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Growth-neutral counterfactual Beneish M-Score when SGI >= 1.50: m_score - 0.892 * (sgi - 1.25)."
+    )]
+    pub m_score_ex_hypergrowth: Option<f64>,
     #[schemars(description = "Names of components that could not be computed.")]
     pub missing_components: Vec<String>,
     #[serde(default)]
@@ -376,4 +393,6 @@ pub struct ForensicsInput<'a> {
     pub hy_oas_pct: Option<f64>,
     pub acute_events: &'a [SecAcuteEventRecord],
     pub as_of_date: Option<&'a str>,
+    pub periodic_filings: &'a [PeriodicFilingRef],
+    pub has_severe_filing_distress: bool,
 }

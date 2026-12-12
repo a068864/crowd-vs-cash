@@ -972,6 +972,111 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn rich_multiple_fixture_renders_fallback_valuation_suppressed_pe_and_dynamic_regime() {
+        use crate::stats::{
+            ContrarianRegime, ContrarianRegimeAssessment, CrowdState, ForensicTrigger,
+            PeSuppressionReason, PercentileBand, ValuationState,
+        };
+
+        let db = crate::db::Db::open_in_memory().await.unwrap();
+        let rec = TickerRecord {
+            symbol: "RICH".into(),
+            name: "Rich Multiple Co".into(),
+            cik: Some("0001318605".into()),
+            wiki_slug: Some("Rich_Multiple_Co".into()),
+            added_at: 1_796_000_000,
+            watched_at: None,
+        };
+        db.upsert_cached_ticker(&rec.metadata()).await.unwrap();
+        let cfg = crate::config::AppConfig::default();
+        let clients = crate::sources::SourceClients::new(&cfg).unwrap();
+        let svc = crate::service::CvcService::from_parts(cfg, db, clients);
+        let mut dossier = svc.build_ticker_dossier(&rec, false, vec![]).await.unwrap();
+
+        dossier.market_context.valuation.status = MetricStatus::Ok;
+        dossier.market_context.valuation.pe_ttm = None;
+        dossier.market_context.valuation.pe_suppression_reason =
+            Some(PeSuppressionReason::OutlierGt200);
+        dossier.market_context.valuation.forward_pe = Some(196.3);
+        dossier.market_context.valuation.ev_ebitda = Some(132.1);
+        dossier.market_context.valuation.ev_ebitda_5y_median = Some(67.3);
+        dossier.market_context.valuation.ev_ebitda_5y_pctl = Some(80.0);
+        dossier.market_context.valuation.ev_ebitda_5y_band = Some(PercentileBand::TopQuintile);
+        dossier
+            .fundamental_context
+            .forensic_summary
+            .forensic_gate_active = true;
+        dossier
+            .fundamental_context
+            .forensic_summary
+            .forensic_triggers = vec![
+            ForensicTrigger::SbcTurnsPositiveFcfNegative,
+            ForensicTrigger::FilingRiskChurn,
+        ];
+        dossier.divergence_context.contrarian_regime = Some(ContrarianRegimeAssessment {
+            regime: Some(ContrarianRegime::RichMultipleDivergence),
+            conviction_tier: None,
+            valuation_state: ValuationState::Rich,
+            crowd_state: CrowdState::Cooling,
+            forensic_triggers: vec![
+                ForensicTrigger::SbcTurnsPositiveFcfNegative,
+                ForensicTrigger::FilingRiskChurn,
+            ],
+            confidence_capped: false,
+            reasons: vec![
+                "sbc_turns_positive_fcf_negative".into(),
+                "filing_high_risk_churn".into(),
+            ],
+        });
+
+        let rendered = render_dossier(&dossier, false, &Theme::plain());
+        assert!(
+            rendered.contains("EV/EBITDA 132.1 · 80th percentile (5y) · Fwd P/E 196.3"),
+            "KEY SIGNALS valuation must fall back to EV/EBITDA + Fwd P/E: {rendered}"
+        );
+        assert!(
+            rendered.contains(">200x (outlier cap)"),
+            "VALUATION section must render >200x outlier cap for suppressed P/E: {rendered}"
+        );
+        assert!(
+            !rendered.contains("Missing             P/E"),
+            "suppressed >200x P/E must not appear under Missing: {rendered}"
+        );
+        assert!(
+            rendered.contains("Forensic gate ACTIVE"),
+            "Forensic gate label missing: {rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "Rich multiple / fundamental divergence (SBC flips FCF negative, elevated filing risk churn)"
+            ),
+            "Dynamic regime headline/reasons mismatch: {rendered}"
+        );
+        let regime_line = rendered
+            .lines()
+            .find(|l| l.trim_start().starts_with("Regime"))
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let low = rendered.to_ascii_lowercase();
+        assert!(
+            !low.contains("value trap"),
+            "Rich stock must never say value trap: {rendered}"
+        );
+        assert!(
+            !low.contains("crowded"),
+            "Cooling crowd must never say crowded: {rendered}"
+        );
+        assert!(
+            !regime_line.contains("accruals"),
+            "Unfired accruals must not leak into regime: {regime_line}"
+        );
+        assert!(
+            !regime_line.contains("acute sec debt/accounting shock"),
+            "Unfired debt shock must not leak into regime: {regime_line}"
+        );
+    }
+
     #[test]
     fn kv_line_wraps_long_values_within_theme_width() {
         let theme = Theme::plain().with_max_width(40);

@@ -20,7 +20,7 @@ use chrono::{Duration, NaiveDate, Utc};
 
 use crate::stats::{IssuerClass, MetricValue};
 
-use accruals::{compute_beneish, compute_dilution, compute_sbc_fcf, compute_sloan};
+use accruals::{compute_beneish, compute_dilution, compute_sbc_fcf, compute_sloan_with_quarters};
 use balance_sheet::{
     compute_balance_sheet_delta, compute_piotroski, compute_roic, compute_wc_divergence,
 };
@@ -30,14 +30,14 @@ pub(crate) use helpers::{
     unavailable_fields,
 };
 pub use helpers::{
-    fcf_cagr_5y, fcf_provenance, sbc_adjusted_fcf_cagr_5y, sbc_adjusted_fcf_provenance,
-    ttm_fcf_usd, ttm_sbc_adjusted_fcf_usd,
+    fcf_cagr_5y, fcf_provenance, fiscal_period_label, sbc_adjusted_fcf_cagr_5y,
+    sbc_adjusted_fcf_provenance, ttm_fcf_usd, ttm_sbc_adjusted_fcf_usd,
 };
 pub use refinancing::{RefinancingCliffProfile, RefinancingRateBasis, compute_refinancing_cliff};
 pub use types::{
     AcuteSecEventSummary, BalanceSheetDeltaProfile, BeneishComponents, BeneishProfile,
-    DilutionProfile, ForensicsInput, ForensicsStats, PiotroskiComponents, PiotroskiProfile,
-    RoicProfile, SbcFcfProfile, SloanProfile, WorkingCapitalDivergenceProfile,
+    DilutionProfile, ForensicsInput, ForensicsStats, PeriodicFilingRef, PiotroskiComponents,
+    PiotroskiProfile, RoicProfile, SbcFcfProfile, SloanProfile, WorkingCapitalDivergenceProfile,
 };
 
 #[must_use]
@@ -64,22 +64,71 @@ pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
     let window_start = as_of - Duration::days(90);
     let window_end = as_of + Duration::days(super::flags::MAX_FUTURE_SKEW_DAYS);
 
+    let mut periodic_refs: Vec<PeriodicFilingRef> = input.periodic_filings.to_vec();
+    for r in input.rows {
+        if let Some(filed) = &r.filed_date {
+            let form = if r.fiscal_period == "FY" {
+                "10-K"
+            } else {
+                "10-Q"
+            };
+            if !periodic_refs
+                .iter()
+                .any(|p| p.form == form && p.filing_date == *filed)
+            {
+                periodic_refs.push(PeriodicFilingRef {
+                    form: form.to_string(),
+                    filing_date: filed.clone(),
+                });
+            }
+        }
+    }
+
+    let is_nt_event = |kind: crate::db::repo::SecAcuteEventKind| {
+        matches!(
+            kind,
+            crate::db::repo::SecAcuteEventKind::LateFilingNt10q
+                | crate::db::repo::SecAcuteEventKind::LateFilingNt10k
+        )
+    };
+    let in_90d_window = |filing_date: &str| {
+        NaiveDate::parse_from_str(filing_date.trim(), "%Y-%m-%d")
+            .is_ok_and(|d| d >= window_start && d <= window_end)
+    };
+    let has_non_nt_90d_shock = input.acute_events.iter().any(|e| {
+        in_90d_window(&e.filing_date)
+            && e.event_kind.is_distress_shock()
+            && !is_nt_event(e.event_kind)
+    });
+    let has_unresolved_distress = has_non_nt_90d_shock || input.has_severe_filing_distress;
+
     let mut acute_sec_events_90d: Vec<AcuteSecEventSummary> = input
         .acute_events
         .iter()
-        .filter(|e| {
-            NaiveDate::parse_from_str(e.filing_date.trim(), "%Y-%m-%d")
-                .is_ok_and(|d| d >= window_start && d <= window_end)
-        })
-        .map(|e| AcuteSecEventSummary {
-            event_kind: e.event_kind,
-            form: e.form.clone(),
-            item_code: e.item_code.clone(),
-            filing_date: e.filing_date.clone(),
-            accession_no: e.accession_no.clone(),
-            edgar_url: crate::db::repo::edgar_filing_index_url(input.cik, &e.accession_no),
-            is_distress_shock: e.event_kind.is_distress_shock(),
-            label: e.event_kind.human_label().to_string(),
+        .filter(|e| in_90d_window(&e.filing_date))
+        .map(|e| {
+            let (is_distress_shock, cure_annotation) = if is_nt_event(e.event_kind) {
+                let outcome = super::regime::classify_nt_filing_cure(
+                    e.event_kind,
+                    &e.filing_date,
+                    &periodic_refs,
+                    has_unresolved_distress,
+                );
+                (outcome.keeps_distress_shock(), outcome.annotation())
+            } else {
+                (e.event_kind.is_distress_shock(), None)
+            };
+            AcuteSecEventSummary {
+                event_kind: e.event_kind,
+                form: e.form.clone(),
+                item_code: e.item_code.clone(),
+                filing_date: e.filing_date.clone(),
+                accession_no: e.accession_no.clone(),
+                edgar_url: crate::db::repo::edgar_filing_index_url(input.cik, &e.accession_no),
+                is_distress_shock,
+                label: e.event_kind.human_label().to_string(),
+                cure_annotation,
+            }
         })
         .collect();
     acute_sec_events_90d.sort_by(|a, b| {
@@ -111,10 +160,21 @@ pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
         issuer_class: input.issuer,
         sbc_fcf: compute_sbc_fcf(&fy_rows, &fq, input.issuer, input.cik),
         dilution: compute_dilution(&fy_rows, input.cik),
-        sloan_accruals: compute_sloan(&fy_rows, input.issuer, input.cik),
+        sloan_accruals: compute_sloan_with_quarters(
+            input.rows,
+            &fy_rows,
+            &fq,
+            input.issuer,
+            input.cik,
+        ),
         piotroski: compute_piotroski(&fy_rows, input.issuer, input.cik),
         beneish,
-        working_capital_divergence: compute_wc_divergence(&fy_rows, input.issuer, input.cik),
+        working_capital_divergence: compute_wc_divergence(
+            input.rows,
+            &fy_rows,
+            input.issuer,
+            input.cik,
+        ),
         roic: compute_roic(&fy_rows, input.issuer, input.cik),
         refinancing_cliff: compute_refinancing_cliff(input),
         balance_sheet_delta: compute_balance_sheet_delta(input.rows, input.issuer, input.cik),

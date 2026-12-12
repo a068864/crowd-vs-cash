@@ -9,6 +9,7 @@ use crate::error::SourceErrorRecord;
 use crate::sources::decode_html_entities;
 use crate::sources::fred::FredSeriesSpec;
 use crate::sources::polymarket::PredictionMarketCandidate;
+use crate::stats::ForensicTrigger;
 use crate::stats::{
     AnalystCrowding, AnalystRatingStats, CapitalStats, CftcCotStats, CompactTable,
     ContrarianRegime, ContrarianRegimeAssessment, CopperGoldMetric, CrossVenueMacroMarket,
@@ -18,7 +19,7 @@ use crate::stats::{
     MacroNewsVelocityStats, MacroRegimeSynthesis, MarketQuoteStats, MetricStatus, MetricValue,
     NewsVelocityStats, PercentileBand, PredictionMarketsStats, RecentFilingsStats, RedlineKind,
     RedlineToken, RetailChatterStats, SecFundamentalsStats, SignalTone, SnapshotDiff,
-    SuppressedMetric, TriageBucket, ValuationStats, ValueTrapFlag, WikiStats, YieldCurveState,
+    SuppressedMetric, TriageBucket, ValuationStats, WikiStats, YieldCurveState,
     classify_diff_excerpt_noise, classify_fred_level_band, classify_percentile_band,
     classify_signed_tone, empirical_percentile, format_diff_baseline,
     parse_redline_from_provenance_value, round4,
@@ -470,14 +471,14 @@ pub struct EquityDivergenceContext {
     pub quality_moat_flags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Mutually exclusive ContrarianNeglect vs CrowdedValueTrap regime synthesis when active."
+        description = "Orthogonal contrarian regime synthesis across valuation, crowd attention, and forensic disconfirmation."
     )]
     pub contrarian_regime: Option<ContrarianRegimeAssessment>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(
-    description = "Deterministic value-trap gate, issuer-archetype tags, suppressed metrics, and filing-diff risk summary (zero synthetic scores)."
+    description = "Deterministic forensic gate, issuer-archetype tags, suppressed metrics, and filing-diff risk summary (zero synthetic scores)."
 )]
 pub struct ForensicSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -490,15 +491,20 @@ pub struct ForensicSummary {
         description = "Metrics structurally suppressed (NotApplicable) by issuer archetype or accounting guardrails."
     )]
     pub suppressed_metrics: Vec<SuppressedMetric>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(
-        description = "Active factual value-trap signals across forensics, SBC/FCF divergence, refinancing stress, and filing-diff risk keywords."
+    #[serde(
+        alias = "value_trap_signals",
+        default,
+        skip_serializing_if = "Vec::is_empty"
     )]
-    pub value_trap_signals: Vec<ValueTrapFlag>,
     #[schemars(
-        description = "True when any hard value-trap gate is active (accounting aggression, severe SBC/dilution burn, stressed refinancing, SBC turning positive FCF negative, or critical filing-diff risk keywords)."
+        description = "Active factual forensic triggers across accounting quality, SBC/FCF divergence, refinancing stress, SEC shocks, and filing-diff risk disclosures."
     )]
-    pub value_trap_gate_active: bool,
+    pub forensic_triggers: Vec<ForensicTrigger>,
+    #[serde(alias = "value_trap_gate_active", default)]
+    #[schemars(
+        description = "True when any hard forensic gate is active (accounting aggression, severe SBC/dilution burn, stressed refinancing, SBC turning positive FCF negative, material debt/accounting shock, or severe filing distress keywords)."
+    )]
+    pub forensic_gate_active: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(description = "Deduplicated risk keywords found in YoY 10-K/DEF 14A filing diffs.")]
     pub filing_diff_risk_keywords: Vec<String>,

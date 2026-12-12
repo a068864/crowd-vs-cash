@@ -1,11 +1,13 @@
+use chrono::NaiveDate;
+
 use crate::db::repo::SecXbrlQuarterRecord;
 
 use super::super::classifications::{AccrualBand, BeneishZone, DilutionBand};
 use super::super::issuers::{IssuerClass, MetricNullReason, MetricValue, PeriodBasis, Provenance};
 use super::super::{round2, round4};
 use super::helpers::{
-    consecutive_fy_pair, fy, is_unadjusted_split_jump, provenance, short_period_label,
-    sum_4q_field, unavailable_fields,
+    consecutive_fy_pair, fiscal_period_label, fy, is_unadjusted_split_jump, provenance,
+    short_period_label, sum_4q_field, unavailable_fields,
 };
 use super::types::{
     BeneishComponents, BeneishProfile, DilutionProfile, SbcFcfProfile, SloanProfile,
@@ -201,6 +203,84 @@ pub(crate) fn compute_dilution(
             .last()
             .and_then(|r| provenance(r, &["diluted_shares", "buybacks"], cik)),
     }
+}
+
+pub(crate) fn compute_sloan_with_quarters(
+    all_rows: &[SecXbrlQuarterRecord],
+    fy_rows: &[&SecXbrlQuarterRecord],
+    fq: &[&SecXbrlQuarterRecord],
+    issuer: IssuerClass,
+    cik: Option<&str>,
+) -> MetricValue<SloanProfile> {
+    if issuer != IssuerClass::GeneralCorporate {
+        return MetricValue::not_applicable(issuer, "Sloan accruals");
+    }
+    let latest_fy_end = fy(fy_rows, 0).map(|f| f.period_end.as_str());
+    if fq.len() == 4
+        && let Some(curr_q) = fq.last().copied()
+        && latest_fy_end.is_none_or(|fy_end| curr_q.period_end.as_str() > fy_end)
+        && let (Some(ni_ttm), Some(ocf_ttm), Some(ta_curr)) = (
+            sum_4q_field(fq, |r| r.net_income_usd),
+            sum_4q_field(fq, |r| r.ocf_usd),
+            curr_q
+                .total_assets_usd
+                .filter(|v| v.is_finite() && *v > 1.0),
+        )
+    {
+        let curr_date = NaiveDate::parse_from_str(&curr_q.period_end, "%Y-%m-%d").ok();
+        let ta_prev = curr_date.and_then(|cd| {
+            all_rows
+                .iter()
+                .filter(|r| {
+                    r.fiscal_period != "FY"
+                        && r.total_assets_usd.is_some_and(|v| v.is_finite() && v > 1.0)
+                        && NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d")
+                            .is_ok_and(|pd| (330..=400).contains(&(cd - pd).num_days()))
+                })
+                .max_by_key(|r| {
+                    (
+                        r.fiscal_period == curr_q.fiscal_period,
+                        r.period_end.as_str(),
+                    )
+                })
+                .and_then(|r| r.total_assets_usd)
+        });
+        let avg_ta = ta_prev.map_or(ta_curr, |p| (ta_curr + p) / 2.0);
+        let ratio = round4((ni_ttm - ocf_ttm) / avg_ta);
+        let band = if ratio >= 0.10 {
+            AccrualBand::High
+        } else if ratio >= 0.05 {
+            AccrualBand::Elevated
+        } else {
+            AccrualBand::Normal
+        };
+        return MetricValue::Computed {
+            value: SloanProfile {
+                ratio,
+                net_income_usd: round2(ni_ttm),
+                ocf_usd: round2(ocf_ttm),
+                avg_total_assets_usd: round2(avg_ta),
+                ratio_pct: round2(ratio * 100.0),
+                band,
+                period_label: Some("TTM".to_string()),
+            },
+            provenance: provenance(curr_q, &["net_income", "ocf", "total_assets"], cik),
+        };
+    }
+
+    let mut fy_res = compute_sloan(fy_rows, issuer, cik);
+    if let MetricValue::Computed {
+        value: ref mut v, ..
+    } = fy_res
+        && let Some(latest) = fy(fy_rows, 0)
+    {
+        v.period_label = Some(fiscal_period_label(
+            &latest.period_end,
+            &latest.fiscal_period,
+            all_rows,
+        ));
+    }
+    fy_res
 }
 
 pub(crate) fn compute_sloan(
@@ -430,6 +510,10 @@ pub(crate) fn compute_beneish(
         )),
         _ => None,
     };
+    let m_score_ex_hypergrowth = match (m_score, components.sgi) {
+        (Some(m), Some(sgi)) if sgi >= 1.50 => Some(round4(m - 0.892 * (sgi - 1.25).max(0.0))),
+        _ => None,
+    };
     let zone = match m_score {
         Some(m) if m > -1.49 => BeneishZone::ManipulationWindow,
         Some(m) if m > -1.78 => BeneishZone::GreyZone,
@@ -443,6 +527,7 @@ pub(crate) fn compute_beneish(
         value: BeneishProfile {
             components,
             m_score,
+            m_score_ex_hypergrowth,
             missing_components: missing,
             // Amendment forms are the restatement vehicle: the newest filing
             // for an input period is an amended return, so the M-Score may

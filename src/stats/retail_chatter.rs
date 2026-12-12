@@ -188,8 +188,13 @@ pub fn compute_retail_chatter_stats(
             (Some(cur), Some(n)) if n > 0 => Some(round2(cur as f64 / n as f64)),
             _ => None,
         };
+        let status = if sample_days < RETAIL_CHATTER_MIN_SAMPLE_DAYS && percentile_90d.is_none() {
+            MetricStatus::Thin
+        } else {
+            MetricStatus::Ok
+        };
         RetailChatterStats {
-            status: MetricStatus::Ok,
+            status,
             reason,
             as_of: Some(latest.trade_date.clone()),
             source: Some(latest.source.clone()),
@@ -223,8 +228,14 @@ pub fn compute_retail_chatter_stats(
             Some("not in ApeWisdom top-200 discussed stocks".to_string())
         };
 
+        let status = if sample_days < RETAIL_CHATTER_MIN_SAMPLE_DAYS && percentile_90d.is_none() {
+            MetricStatus::Thin
+        } else {
+            MetricStatus::Ok
+        };
+
         RetailChatterStats {
-            status: MetricStatus::Ok,
+            status,
             reason,
             as_of: Some(latest_date.format("%Y-%m-%d").to_string()),
             source: Some("apewisdom".to_string()),

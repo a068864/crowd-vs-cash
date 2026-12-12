@@ -799,3 +799,45 @@ fn acute_event_future_skew_window_matches_empirical_flags() {
     assert_eq!(forensics_counts(&skew), (1, 1));
     assert!(flag_counts(&skew) > 0);
 }
+
+#[test]
+fn test_52_53_week_and_non_calendar_fiscal_quarter_labels() {
+    use super::helpers::fiscal_period_label;
+
+    // NVDA: FY26 ended 2026-01-25 (late Jan FYE); period_end 2026-10-25 is Q3'27.
+    let mut nvda_fy26 = rec("2026-01-25", "FY");
+    nvda_fy26.filed_date = Some("2026-02-25".into());
+    let mut nvda_q3 = rec("2026-10-25", "Q3");
+    nvda_q3.form = "10-Q".into();
+    nvda_q3.filed_date = Some("2026-12-09".into());
+    assert_eq!(
+        fiscal_period_label("2026-10-25", "Q3", &[nvda_fy26.clone(), nvda_q3.clone()]),
+        "Q3'27",
+        "Jan-FYE Q3 ending 2026-10-25 after FY26 (2026-01-25) must label Q3'27"
+    );
+    assert_eq!(
+        fiscal_period_label("2026-01-25", "FY", &[nvda_fy26, nvda_q3]),
+        "FY26",
+        "FY26 anchor must remain FY26"
+    );
+
+    // TSLA: Dec FYE (FY25 ended 2025-12-31); Q3 2026-09-30 is Q3'26.
+    let tsla_fy25 = rec("2025-12-31", "FY");
+    let mut tsla_q3 = rec("2026-09-30", "Q3");
+    tsla_q3.form = "10-Q".into();
+    assert_eq!(
+        fiscal_period_label("2026-09-30", "Q3", &[tsla_fy25, tsla_q3]),
+        "Q3'26",
+        "Dec-FYE Q3 ending 2026-09-30 after FY25 (2025-12-31) must label Q3'26"
+    );
+
+    // 52/53-week Sep/Oct FYE: FY26 ended 2026-09-26, Q1 ended 2026-12-26 -> Q1'27.
+    let aapl_fy26 = rec("2026-09-26", "FY");
+    let mut aapl_q1 = rec("2026-12-26", "Q1");
+    aapl_q1.form = "10-Q".into();
+    assert_eq!(
+        fiscal_period_label("2026-12-26", "Q1", &[aapl_fy26, aapl_q1]),
+        "Q1'27",
+        "52/53-week late-Sep FYE Q1 ending 2026-12-26 after FY26 must label Q1'27"
+    );
+}
