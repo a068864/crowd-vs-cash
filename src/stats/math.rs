@@ -186,6 +186,48 @@ pub fn round4(v: f64) -> f64 {
     if r == 0.0 { 0.0 } else { r }
 }
 
+#[must_use]
+pub fn std_dev_sample(values: &[f64]) -> Option<f64> {
+    if values.len() < 2 || values.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mu = mean(values)?;
+    let n = (values.len() - 1) as f64;
+    let var = values
+        .iter()
+        .map(|&v| {
+            let d = v - mu;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    (var.is_finite() && var >= 0.0).then(|| var.sqrt())
+}
+
+#[must_use]
+pub fn standard_z_score(series: &[f64], value: f64) -> Option<f64> {
+    if !value.is_finite() {
+        return None;
+    }
+    let mu = mean(series)?;
+    let sd = std_dev_sample(series)?;
+    if !sd.is_finite() || sd <= 1e-12 {
+        return None;
+    }
+    let z = (value - mu) / sd;
+    z.is_finite().then_some(z)
+}
+
+#[must_use]
+pub fn standard_log_z(series: &[f64], value: f64) -> Option<f64> {
+    let valid = |v: f64| v.is_finite() && v > -1.0;
+    if !valid(value) || !series.iter().copied().all(valid) {
+        return None;
+    }
+    let transformed: Vec<f64> = series.iter().map(|v| v.ln_1p()).collect();
+    standard_z_score(&transformed, value.ln_1p())
+}
+
 pub(crate) fn iglewicz_zero_mad_z(abs_devs: &[f64], signed_diff: f64) -> Option<f64> {
     if abs_devs.is_empty() {
         return None;
@@ -216,13 +258,16 @@ fn log_mad_z_inner(series: &[f64], value: f64, zero_mad: ZeroMadPolicy) -> Optio
     }
     let mad = median_in_place(&mut buf)?;
     let diff = value.ln_1p() - med;
-    if !mad.is_finite() || mad <= 0.0 {
+    if !mad.is_finite() || mad <= 1e-9 {
         match zero_mad {
             ZeroMadPolicy::ReturnNone => None,
             ZeroMadPolicy::IglewiczFallback => iglewicz_zero_mad_z(&buf, diff),
         }
     } else {
-        let z = 0.6745 * diff / mad;
+        // Floor the log-scale MAD sigma at 0.05 to prevent heavy-tie/bimodal flat halves
+        // from collapsing MAD toward zero and producing extreme robust z-scores.
+        let scale = (1.4826 * mad).max(0.05);
+        let z = diff / scale;
         z.is_finite().then_some(z)
     }
 }

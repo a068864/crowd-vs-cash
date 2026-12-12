@@ -386,6 +386,8 @@ impl Db {
                 .execute(params![symbol])?;
             tx.prepare_cached("DELETE FROM ticker_snapshots WHERE symbol = ?1")?
                 .execute(params![symbol])?;
+            tx.prepare_cached("DELETE FROM equity_daily_prices WHERE symbol = ?1")?
+                .execute(params![symbol])?;
             tx.prepare_cached("DELETE FROM source_sync_health WHERE scope = ?1")?
                 .execute(params![symbol])?;
             Ok(true)

@@ -7,13 +7,14 @@ use crate::db::repo::{
     TickerRecord, clear_wiki_history_tx, get_daily_metrics_conn, record_source_failure_conn,
     record_source_success_conn, replace_insider_transactions_for_symbol_tx,
     replace_upcoming_earnings_records_tx, set_issuer_class_conn, upsert_analyst_recommendations_tx,
-    upsert_cached_ticker_conn, upsert_company_valuation_conn, upsert_earnings_records_tx,
-    upsert_eps_estimate_snapshots_tx, upsert_insider_sync_meta_conn, upsert_market_quote_conn,
-    upsert_sec_acute_events_tx, upsert_text_evidence_tx, upsert_wiki_views_tx,
+    upsert_cached_ticker_conn, upsert_company_valuation_with_mode_conn, upsert_earnings_records_tx,
+    upsert_eps_estimate_snapshots_tx, upsert_equity_daily_prices_tx, upsert_insider_sync_meta_conn,
+    upsert_market_quote_conn, upsert_sec_acute_events_tx, upsert_text_evidence_tx,
+    upsert_wiki_views_tx,
 };
 use crate::error::{Result, SourceErrorRecord};
 use crate::service::SourceFailureKind;
-use crate::sources::{apewisdom, edgar, finnhub, finra, social, wikipedia};
+use crate::sources::{apewisdom, edgar, finnhub, finra, social, wikipedia, yahoo_prices};
 use crate::stats::{IssuerClass, MetricStatus, compute_wiki_stats};
 
 use super::super::{CvcService, UpstreamSource, normalize_symbol};
@@ -279,6 +280,7 @@ impl CvcService {
             filing_diff_res,
             gnews_res,
             yahoo_res,
+            yahoo_px_res,
             sa_res,
             ape_res,
             finnhub_data,
@@ -384,6 +386,12 @@ impl CvcService {
                         force_refresh,
                     ),
                 ),
+                yahoo_prices::fetch_yahoo_daily_prices_6y(
+                    &self.clients,
+                    &self.db,
+                    &ticker.symbol,
+                    force_refresh,
+                ),
                 self.run_source_task(
                     "seeking_alpha",
                     &ticker.symbol,
@@ -445,7 +453,7 @@ impl CvcService {
         if let Some(res) = xbrl_res {
             match res {
                 Ok(rows) => {
-                    if let Err(e) = self.db.upsert_sec_xbrl_quarters_owned(rows).await {
+                    if let Err(e) = self.db.replace_sec_xbrl_quarters_owned(rows).await {
                         errors.push(SourceErrorRecord::new("edgar_xbrl", e.to_string()));
                     }
                 }
@@ -477,6 +485,22 @@ impl CvcService {
             && let Err(e) = self.db.upsert_text_evidence_owned(combined_text).await
         {
             errors.push(SourceErrorRecord::new("news", e.to_string()));
+        }
+        match yahoo_px_res {
+            Ok(px_rows) if !px_rows.is_empty() => {
+                if let Err(e) = self
+                    .db
+                    .with_tx(move |tx| upsert_equity_daily_prices_tx(tx, &px_rows))
+                    .await
+                {
+                    tracing::warn!(symbol = %ticker.symbol, error = %e, "failed persisting daily price history");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                // Best-effort historical price cache for PIT valuation percentiles; do not degrade confidence_cap.
+                tracing::debug!(symbol = %ticker.symbol, error = %e, "yahoo 6y daily price fetch skipped");
+            }
         }
         if let Some(res) = ape_res {
             self.persist_apewisdom(res, errors).await;
@@ -706,6 +730,7 @@ impl CvcService {
         errors: &mut Vec<SourceErrorRecord>,
     ) {
         errors.extend(data.errors);
+        let has_basic_financials = data.basic_financials.is_some();
         let merged_val = merge_company_valuation(data.profile2, data.basic_financials);
         let quote = data.quote;
         let news = data.news;
@@ -744,7 +769,7 @@ impl CvcService {
                     }
                 }
                 if let Some(val) = merged_val.as_ref() {
-                    upsert_company_valuation_conn(&tx, val)?;
+                    upsert_company_valuation_with_mode_conn(&tx, val, has_basic_financials)?;
                 }
                 tx.commit()?;
                 Ok(())
@@ -768,7 +793,7 @@ fn merge_company_valuation(
             base.source = ext.source;
             base.currency = ext.currency.or(base.currency);
             base.finnhub_industry = ext.finnhub_industry.or(base.finnhub_industry);
-            base.market_cap_usd = ext.market_cap_usd.or(base.market_cap_usd);
+            base.market_cap_usd = base.market_cap_usd.or(ext.market_cap_usd);
             base.shares_outstanding = ext.shares_outstanding.or(base.shares_outstanding);
             base.pe_ttm = ext.pe_ttm.or(base.pe_ttm);
             base.forward_pe = ext.forward_pe.or(base.forward_pe);

@@ -10,6 +10,7 @@ pub mod social;
 mod text;
 pub mod treasury;
 pub mod wikipedia;
+pub mod yahoo_prices;
 
 use std::borrow::Cow;
 use std::collections::HashMap;

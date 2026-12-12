@@ -1,5 +1,6 @@
 mod client;
 mod filings;
+mod form144;
 mod form4;
 mod xbrl;
 
@@ -16,17 +17,20 @@ pub use filings::{
     parse_submissions_material_filings,
 };
 pub use form4::{Form4ParseResult, dedup_form4_transactions, parse_form4_xml_strict};
-pub use xbrl::parse_xbrl_company_facts_json;
+pub use form144::{Form144ParseResult, parse_form144_xml_strict};
+pub use xbrl::{normalize_xbrl_share_scale, parse_xbrl_company_facts_json};
 
 const SEC_TICKERS_URL: &str = "https://www.sec.gov/files/company_tickers.json";
 const TTL_TICKERS_SECS: i64 = 7 * 86_400;
 const TTL_SUBMISSIONS_SECS: i64 = 24 * 3_600;
 const TTL_FORM4_XML_SECS: i64 = 30 * 86_400;
+const TTL_FORM144_XML_SECS: i64 = 30 * 86_400;
 const TTL_8K_DOC_SECS: i64 = 30 * 86_400;
 const TTL_XBRL_SECS: i64 = 24 * 3_600;
 
 const MAX_ISSUER_FORM4_FILINGS: usize = 80;
 const MAX_FORM4_XML_FETCHES: usize = 120;
+const MAX_FORM144_XML_FETCHES: usize = 30;
 const MAX_OVERFLOW_SUBMISSION_FILES: usize = 3;
 const MAX_OVERFLOW_SUBMISSION_FILES_TEXT_DIFFS: usize = 10;
 const MAX_MATERIAL_FILINGS_PER_SYNC: usize = 10;

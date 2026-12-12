@@ -16,14 +16,27 @@ pub(crate) fn upsert_sec_acute_events_tx(
         r"
         INSERT INTO sec_acute_events (
             symbol, accession_no, event_kind, form, item_code,
-            filing_date, acceptance_datetime, updated_at
+            filing_date, acceptance_datetime,
+            seller_cik, seller_name, seller_relationship,
+            planned_shares, planned_value_usd, approx_sale_date,
+            plan_10b5_1_adoption_date, is_10b5_1, xml_parsed,
+            updated_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
         ON CONFLICT(symbol, accession_no, event_kind) DO UPDATE SET
             form = excluded.form,
             item_code = excluded.item_code,
             filing_date = excluded.filing_date,
             acceptance_datetime = COALESCE(excluded.acceptance_datetime, sec_acute_events.acceptance_datetime),
+            seller_cik = CASE WHEN excluded.xml_parsed = 1 THEN excluded.seller_cik ELSE sec_acute_events.seller_cik END,
+            seller_name = CASE WHEN excluded.xml_parsed = 1 THEN excluded.seller_name ELSE sec_acute_events.seller_name END,
+            seller_relationship = CASE WHEN excluded.xml_parsed = 1 THEN excluded.seller_relationship ELSE sec_acute_events.seller_relationship END,
+            planned_shares = CASE WHEN excluded.xml_parsed = 1 THEN excluded.planned_shares ELSE sec_acute_events.planned_shares END,
+            planned_value_usd = CASE WHEN excluded.xml_parsed = 1 THEN excluded.planned_value_usd ELSE sec_acute_events.planned_value_usd END,
+            approx_sale_date = CASE WHEN excluded.xml_parsed = 1 THEN excluded.approx_sale_date ELSE sec_acute_events.approx_sale_date END,
+            plan_10b5_1_adoption_date = CASE WHEN excluded.xml_parsed = 1 THEN excluded.plan_10b5_1_adoption_date ELSE sec_acute_events.plan_10b5_1_adoption_date END,
+            is_10b5_1 = CASE WHEN excluded.xml_parsed = 1 THEN excluded.is_10b5_1 ELSE sec_acute_events.is_10b5_1 END,
+            xml_parsed = MAX(sec_acute_events.xml_parsed, excluded.xml_parsed),
             updated_at = excluded.updated_at
         ",
     )?;
@@ -36,6 +49,15 @@ pub(crate) fn upsert_sec_acute_events_tx(
             row.item_code,
             row.filing_date,
             row.acceptance_datetime,
+            row.seller_cik,
+            row.seller_name,
+            row.seller_relationship,
+            row.planned_shares,
+            row.planned_value_usd,
+            row.approx_sale_date,
+            row.plan_10b5_1_adoption_date,
+            row.is_10b5_1.map(i64::from),
+            i64::from(row.xml_parsed),
             row.updated_at,
         ])?;
     }
@@ -52,7 +74,11 @@ pub(crate) fn list_sec_acute_events_conn(
     let mut stmt = conn.prepare_cached(
         r"
         SELECT symbol, accession_no, event_kind, form, item_code,
-               filing_date, acceptance_datetime, updated_at
+               filing_date, acceptance_datetime,
+               seller_cik, seller_name, seller_relationship,
+               planned_shares, planned_value_usd, approx_sale_date,
+               plan_10b5_1_adoption_date, is_10b5_1, xml_parsed,
+               updated_at
         FROM sec_acute_events
         WHERE symbol = ?1 AND filing_date >= ?2
         ORDER BY filing_date DESC, event_kind ASC
@@ -69,6 +95,7 @@ pub(crate) fn list_sec_acute_events_conn(
                     format!("unknown sec_acute_events.event_kind '{kind_raw}'").into(),
                 )
             })?;
+            let is_10b5_1_raw: Option<i64> = row.get(14)?;
             Ok(SecAcuteEventRecord {
                 symbol: row.get(0)?,
                 accession_no: row.get(1)?,
@@ -77,7 +104,16 @@ pub(crate) fn list_sec_acute_events_conn(
                 item_code: row.get(4)?,
                 filing_date: row.get(5)?,
                 acceptance_datetime: row.get(6)?,
-                updated_at: row.get(7)?,
+                seller_cik: row.get(7)?,
+                seller_name: row.get(8)?,
+                seller_relationship: row.get(9)?,
+                planned_shares: row.get(10)?,
+                planned_value_usd: row.get(11)?,
+                approx_sale_date: row.get(12)?,
+                plan_10b5_1_adoption_date: row.get(13)?,
+                is_10b5_1: is_10b5_1_raw.map(|v| v != 0),
+                xml_parsed: row.get::<_, i64>(15)? != 0,
+                updated_at: row.get(16)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

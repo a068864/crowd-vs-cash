@@ -200,7 +200,25 @@ impl<T> MetricValue<T> {
                 let low = reason.to_ascii_lowercase();
                 if low.contains("interim") {
                     Some(MetricNullReason::NotApplicableInterim)
-                } else if low.contains("not positive") || low.contains("negative") {
+                } else if low.contains("insufficient")
+                    || low.contains("missing 5y")
+                    || low.contains("history")
+                {
+                    Some(MetricNullReason::InsufficientHistory {
+                        detail: reason.clone(),
+                    })
+                } else if low.contains("bounds") || low.contains("solver") || low.contains("out of")
+                {
+                    Some(MetricNullReason::OutOfBounds {
+                        detail: reason.clone(),
+                    })
+                } else if low.contains("not positive")
+                    || low.contains("negative")
+                    || low.contains("debt-free")
+                    || low.contains("zero-debt")
+                    || low.contains("zero debt")
+                    || low.contains("unlevered")
+                {
                     Some(MetricNullReason::NotApplicableNegativeBase {
                         detail: reason.clone(),
                     })
@@ -238,6 +256,18 @@ pub enum MetricNullReason {
         )]
         detail: String,
     },
+    /// Insufficient annual history to compute a multi-year CAGR or spread.
+    InsufficientHistory {
+        #[schemars(
+            description = "Human-readable explanation of available vs. required annual periods."
+        )]
+        detail: String,
+    },
+    /// Quantitative value exceeded solver or validity bounds.
+    OutOfBounds {
+        #[schemars(description = "Human-readable explanation of the out-of-bounds result.")]
+        detail: String,
+    },
     /// One or more required XBRL concepts were missing from EDGAR filings.
     MissingXbrl {
         #[schemars(
@@ -257,7 +287,9 @@ impl MetricNullReason {
                 IssuerClass::GeneralCorporate => "n/a (issuer class)".to_string(),
             },
             Self::NotApplicableInterim => "n/a (interim)".to_string(),
-            Self::NotApplicableNegativeBase { detail } => format!("n/a ({detail})"),
+            Self::NotApplicableNegativeBase { detail }
+            | Self::InsufficientHistory { detail }
+            | Self::OutOfBounds { detail } => format!("n/a ({detail})"),
             Self::MissingXbrl { missing_inputs } => {
                 if missing_inputs.is_empty() {
                     "missing XBRL".to_string()

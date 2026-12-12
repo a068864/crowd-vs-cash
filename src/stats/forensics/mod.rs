@@ -24,14 +24,16 @@ use accruals::{compute_beneish, compute_dilution, compute_sbc_fcf, compute_sloan
 use balance_sheet::{
     compute_balance_sheet_delta, compute_piotroski, compute_roic, compute_wc_divergence,
 };
+pub(crate) use balance_sheet::{is_ar_wc_divergent_vals, is_inv_wc_divergent_vals};
 
-pub(crate) use helpers::{
-    consecutive_fy_pair, fy, is_unadjusted_split_jump, opt, provenance, quarterly_rows,
-    unavailable_fields,
-};
 pub use helpers::{
-    fcf_cagr_5y, fcf_provenance, fiscal_period_label, sbc_adjusted_fcf_cagr_5y,
+    FcfCagrOutcome, canonicalize_xbrl_rows, fcf_cagr_5y, fcf_cagr_5y_detailed, fcf_provenance,
+    fiscal_period_label, sbc_adjusted_fcf_cagr_5y, sbc_adjusted_fcf_cagr_5y_detailed,
     sbc_adjusted_fcf_provenance, ttm_fcf_usd, ttm_sbc_adjusted_fcf_usd,
+};
+pub(crate) use helpers::{
+    consecutive_fy_pair, fy, is_unadjusted_split_jump, normalized_basic_shares,
+    normalized_diluted_shares, opt, provenance, quarterly_rows, unavailable_fields,
 };
 pub use refinancing::{RefinancingCliffProfile, RefinancingRateBasis, compute_refinancing_cliff};
 pub use types::{
@@ -42,19 +44,23 @@ pub use types::{
 
 #[must_use]
 pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
-    let mut fy_rows = input
-        .rows
+    let canonical = canonicalize_xbrl_rows(input.rows);
+    let canonical_input = ForensicsInput {
+        rows: &canonical,
+        ..input
+    };
+    let mut fy_rows = canonical
         .iter()
         .filter(|r| r.fiscal_period == "FY")
         .collect::<Vec<_>>();
     fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
-    let fq = quarterly_rows(input.rows);
+    let fq = quarterly_rows(&canonical);
 
-    let as_of = input
+    let as_of = canonical_input
         .as_of_date
         .and_then(|d| NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok())
         .or_else(|| {
-            input
+            canonical_input
                 .acute_events
                 .iter()
                 .filter_map(|e| NaiveDate::parse_from_str(e.filing_date.trim(), "%Y-%m-%d").ok())
@@ -64,8 +70,8 @@ pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
     let window_start = as_of - Duration::days(90);
     let window_end = as_of + Duration::days(super::flags::MAX_FUTURE_SKEW_DAYS);
 
-    let mut periodic_refs: Vec<PeriodicFilingRef> = input.periodic_filings.to_vec();
-    for r in input.rows {
+    let mut periodic_refs: Vec<PeriodicFilingRef> = canonical_input.periodic_filings.to_vec();
+    for r in &canonical {
         if let Some(filed) = &r.filed_date {
             let form = if r.fiscal_period == "FY" {
                 "10-K"
@@ -143,8 +149,8 @@ pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
         .cloned()
         .collect();
 
-    let has_interim = input.rows.iter().any(|r| r.fiscal_period != "FY");
-    let beneish = if input.issuer == IssuerClass::GeneralCorporate
+    let has_interim = canonical.iter().any(|r| r.fiscal_period != "FY");
+    let beneish = if canonical_input.issuer == IssuerClass::GeneralCorporate
         && consecutive_fy_pair(&fy_rows).is_none()
         && has_interim
     {
@@ -153,31 +159,35 @@ pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
                 .to_string(),
         }
     } else {
-        compute_beneish(&fy_rows, input.issuer, input.cik)
+        compute_beneish(&fy_rows, canonical_input.issuer, canonical_input.cik)
     };
 
     ForensicsStats {
-        issuer_class: input.issuer,
-        sbc_fcf: compute_sbc_fcf(&fy_rows, &fq, input.issuer, input.cik),
-        dilution: compute_dilution(&fy_rows, input.cik),
+        issuer_class: canonical_input.issuer,
+        sbc_fcf: compute_sbc_fcf(&fy_rows, &fq, canonical_input.issuer, canonical_input.cik),
+        dilution: compute_dilution(&fy_rows, canonical_input.cik),
         sloan_accruals: compute_sloan_with_quarters(
-            input.rows,
+            &canonical,
             &fy_rows,
             &fq,
-            input.issuer,
-            input.cik,
+            canonical_input.issuer,
+            canonical_input.cik,
         ),
-        piotroski: compute_piotroski(&fy_rows, input.issuer, input.cik),
+        piotroski: compute_piotroski(&fy_rows, canonical_input.issuer, canonical_input.cik),
         beneish,
         working_capital_divergence: compute_wc_divergence(
-            input.rows,
+            &canonical,
             &fy_rows,
-            input.issuer,
-            input.cik,
+            canonical_input.issuer,
+            canonical_input.cik,
         ),
-        roic: compute_roic(&fy_rows, input.issuer, input.cik),
-        refinancing_cliff: compute_refinancing_cliff(input),
-        balance_sheet_delta: compute_balance_sheet_delta(input.rows, input.issuer, input.cik),
+        roic: compute_roic(&fy_rows, canonical_input.issuer, canonical_input.cik),
+        refinancing_cliff: compute_refinancing_cliff(canonical_input),
+        balance_sheet_delta: compute_balance_sheet_delta(
+            &canonical,
+            canonical_input.issuer,
+            canonical_input.cik,
+        ),
         acute_sec_shocks_90d,
         acute_sec_events_90d,
     }

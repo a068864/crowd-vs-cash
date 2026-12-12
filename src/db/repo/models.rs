@@ -57,7 +57,18 @@ impl Form4TxClass {
 }
 
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[schemars(
     description = "Typed intra-quarter SEC acute event extracted from submissions metadata."
@@ -81,6 +92,7 @@ pub enum SecAcuteEventKind {
     LateFilingNt10k,
     #[serde(rename = "late_filing_nt_10q")]
     LateFilingNt10q,
+    #[default]
     #[serde(rename = "form_144_planned_sale")]
     Form144PlannedSale,
     #[serde(rename = "ownership_sc_13d")]
@@ -168,7 +180,7 @@ impl SecAcuteEventKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SecAcuteEventRecord {
     pub symbol: String,
     pub accession_no: String,
@@ -177,6 +189,24 @@ pub struct SecAcuteEventRecord {
     pub item_code: Option<String>,
     pub filing_date: String,
     pub acceptance_datetime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seller_cik: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seller_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seller_relationship: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_shares: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_value_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approx_sale_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_10b5_1_adoption_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_10b5_1: Option<bool>,
+    #[serde(default)]
+    pub xml_parsed: bool,
     pub updated_at: i64,
 }
 
@@ -321,7 +351,13 @@ pub struct SecXbrlQuarterRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_term_debt_usd: Option<f64>,
     pub equity_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basic_shares: Option<f64>,
     pub diluted_shares: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_expense_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pretax_income_usd: Option<f64>,
     pub total_assets_usd: Option<f64>,
     pub current_assets_usd: Option<f64>,
     pub current_liabilities_usd: Option<f64>,
@@ -346,6 +382,8 @@ pub struct SecXbrlQuarterRecord {
     pub fact_provenance_json: Option<String>,
     pub currency: Option<String>,
     pub filed_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_filed_date: Option<String>,
     pub updated_at: i64,
 }
 
@@ -610,6 +648,22 @@ pub struct FilingTextDiffRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thesis_drift_excerpt: Option<String>,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EquityDailyPriceRecord {
+    pub symbol: String,
+    pub trade_date: String,
+    pub close_usd: f64,
+    pub adj_close_usd: Option<f64>,
+    #[serde(default = "default_split_factor")]
+    pub split_factor: f64,
+    pub source: String,
+    pub updated_at: i64,
+}
+
+fn default_split_factor() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

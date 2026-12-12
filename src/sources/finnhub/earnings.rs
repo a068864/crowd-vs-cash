@@ -80,8 +80,9 @@ pub async fn fetch_earnings_calendar(
 ) -> Result<EarningsCalendarData> {
     let sym = symbol.trim().to_uppercase();
     let encoded = urlencoding::encode(&sym);
-    let today = Utc::now().format("%Y-%m-%d").to_string();
-    let to_date = (Utc::now() + Duration::days(195))
+    let now_est = Utc::now() - Duration::hours(5);
+    let today = now_est.format("%Y-%m-%d").to_string();
+    let to_date = (now_est + Duration::days(195))
         .format("%Y-%m-%d")
         .to_string();
     let url =
@@ -142,7 +143,7 @@ pub async fn fetch_market_earnings_calendar_snapshots(
         return Ok(None);
     }
 
-    let today_dt = Utc::now().date_naive();
+    let today_dt = (Utc::now() - Duration::hours(5)).date_naive();
     let today = today_dt.format("%Y-%m-%d").to_string();
     let mut all_snaps: Vec<EpsEstimateSnapshotRecord> = Vec::new();
     let mut last_err: Option<CvcError> = None;

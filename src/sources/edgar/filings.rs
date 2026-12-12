@@ -51,6 +51,7 @@ pub(super) fn extract_acute_events_from_entries(
                     filing_date: filing_date.to_string(),
                     acceptance_datetime: entry.acceptance_datetime.clone(),
                     updated_at,
+                    ..Default::default()
                 });
             }
         };
@@ -515,7 +516,8 @@ pub fn extract_8k_one_line_summary(html: &str, item_codes: &[String]) -> Option<
     }
 
     let priority_order = [
-        "4.02", "1.03", "1.05", "5.02", "2.01", "2.05", "2.06", "1.01", "1.02", "2.02", "8.01",
+        "4.02", "4.01", "1.03", "1.05", "2.04", "2.03", "5.02", "2.01", "2.05", "2.06", "1.01",
+        "1.02", "2.02", "8.01",
     ];
     let target_codes: Vec<&str> = priority_order
         .iter()

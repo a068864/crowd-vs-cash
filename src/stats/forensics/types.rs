@@ -293,17 +293,34 @@ pub struct BeneishProfile {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(
-    description = "Working-capital divergence: YoY growth spread of AR vs revenue and inventory vs revenue/COGS (pp)."
+    description = "Scale-invariant working-capital divergence: multiplicative AR/Inventory stretch ((1+g_item)/(1+g_base) - 1, %) and DSO/DIO day shifts."
 )]
 pub struct WorkingCapitalDivergenceProfile {
-    #[schemars(description = "YoY AR growth minus revenue growth (pp).")]
-    pub ar_growth_minus_revenue_pp: f64,
-    #[schemars(description = "YoY inventory growth minus revenue growth (pp).")]
-    pub inventory_growth_minus_revenue_pp: Option<f64>,
-    #[schemars(description = "YoY inventory growth minus COGS growth (pp).")]
-    pub inventory_growth_minus_cogs_pp: Option<f64>,
+    #[serde(alias = "ar_growth_minus_revenue_pp")]
+    #[schemars(
+        description = "Scale-invariant AR stretch vs revenue: ((AR_t/Rev_t)/(AR_{t-1}/Rev_{t-1}) - 1) * 100 (%)."
+    )]
+    pub ar_stretch_pct: f64,
+    #[serde(default, alias = "inventory_growth_minus_revenue_pp")]
+    #[schemars(
+        description = "Scale-invariant inventory stretch vs revenue: ((Inv_t/Rev_t)/(Inv_{t-1}/Rev_{t-1}) - 1) * 100 (%)."
+    )]
+    pub inventory_stretch_vs_revenue_pct: Option<f64>,
+    #[serde(default, alias = "inventory_growth_minus_cogs_pp")]
+    #[schemars(
+        description = "Scale-invariant inventory stretch vs COGS: ((Inv_t/COGS_t)/(Inv_{t-1}/COGS_{t-1}) - 1) * 100 (%)."
+    )]
+    pub inventory_stretch_vs_cogs_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "YoY change in Days Sales Outstanding (days).")]
+    pub delta_dso_days: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "YoY change in Days Inventory Outstanding (days).")]
+    pub delta_dio_days: Option<f64>,
     #[serde(default)]
-    #[schemars(description = "True when AR or inventory growth outpaces revenue by >= 10 pp.")]
+    #[schemars(
+        description = "True when AR stretch >= 15.0% with delta DSO >= 5.0 days, or inventory stretch >= 15.0% with delta DIO >= 5.0 days."
+    )]
     pub is_divergent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Explicit comparison period basis (e.g. FY25 YoY).")]

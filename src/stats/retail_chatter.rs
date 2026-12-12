@@ -137,18 +137,15 @@ pub fn compute_retail_chatter_stats(
         .range(window_start..=latest_date)
         .copied()
         .collect();
-    let sample_days = window_dates.len();
     let mentions_series: Vec<f64> = window_dates
         .iter()
-        .map(|d| {
-            by_date
-                .get(d)
-                .and_then(|r| r.mentions_24h)
-                // zero-fill: ApeWisdom absence = 0 mentions by design (rank data)
-                .unwrap_or(0)
-                .max(0) as f64
+        .filter_map(|d| match by_date.get(d) {
+            Some(r) => r.mentions_24h.map(|m| m.max(0) as f64),
+            // Absent from top-200 on a synced date means 0 mentions by design (rank data).
+            None => Some(0.0),
         })
         .collect();
+    let sample_days = mentions_series.len();
     let has_any_mentions = mentions_series.iter().any(|&m| m > 0.0);
     let latest_mentions_opt: Option<f64> = match by_date.get(&latest_date) {
         Some(row) => row.mentions_24h.map(|m| m.max(0) as f64),
@@ -185,7 +182,7 @@ pub fn compute_retail_chatter_stats(
         };
 
         let mentions_24h_ratio = match (latest.mentions_24h, latest.mentions_24h_ago) {
-            (Some(cur), Some(n)) if n > 0 => Some(round2(cur as f64 / n as f64)),
+            (Some(cur), Some(n)) if cur >= 0 && n > 0 => Some(round2(cur as f64 / n as f64)),
             _ => None,
         };
         let status = if sample_days < RETAIL_CHATTER_MIN_SAMPLE_DAYS && percentile_90d.is_none() {

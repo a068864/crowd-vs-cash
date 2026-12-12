@@ -342,7 +342,6 @@ fn summarize_acute_events_90d(
 ) -> (bool, bool, usize) {
     let mut has_distress = false;
     let mut has_debt_203 = false;
-    let mut form_144_count = 0usize;
     for ev in events {
         if !is_date_within_age(&ev.filing_date, as_of, 90) {
             continue;
@@ -353,11 +352,10 @@ fn summarize_acute_events_90d(
         if ev.event_kind == SecAcuteEventKind::Item203DirectFinancialObligation {
             has_debt_203 = true;
         }
-        if ev.event_kind == SecAcuteEventKind::Form144PlannedSale {
-            form_144_count += 1;
-        }
     }
-    (has_distress, has_debt_203, form_144_count)
+    let form_144_distinct =
+        super::positioning::summarize_form144_supply_90d(events, as_of).distinct_insiders;
+    (has_distress, has_debt_203, form_144_distinct)
 }
 
 pub(super) fn is_high_sbc_burn(v: &super::SbcFcfProfile) -> bool {
@@ -479,9 +477,15 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
         }
         // Suppress heavy selling when the 30-day window closed long before
         // the reference date or when sales are majority exercise-financed noise.
-        let stale_window =
-            selling_window_stale(insiders.net_30d_window_end.as_deref(), inputs.as_of);
+        let stale_window = selling_window_stale(
+            insiders
+                .latest_discretionary_sell_date
+                .as_deref()
+                .or(insiders.net_30d_window_end.as_deref()),
+            inputs.as_of,
+        );
         if insiders.other_sells.tx_count >= 3
+            && insiders.other_sells.distinct_insiders >= 2
             && insiders.discretionary_buys.tx_count == 0
             && !stale_window
             && !exercise_financed
@@ -643,12 +647,21 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
             push(EmpiricalFlag::ChronicDilution);
         }
         if let MetricValue::Computed { value: ref v, .. } = f.working_capital_divergence {
-            if v.ar_growth_minus_revenue_pp >= 10.0 {
+            let t = &super::RegimeThresholds::DEFAULT;
+            if super::forensics::is_ar_wc_divergent_vals(
+                v.ar_stretch_pct,
+                v.delta_dso_days,
+                t.wc_divergence_min_pp,
+                t.wc_divergence_min_days,
+            ) {
                 push(EmpiricalFlag::ArOutpacingRevenue);
             }
-            if v.inventory_growth_minus_revenue_pp
-                .is_some_and(|g| g >= 10.0)
-            {
+            if super::forensics::is_inv_wc_divergent_vals(
+                v.inventory_stretch_vs_revenue_pct,
+                v.delta_dio_days,
+                t.wc_divergence_min_pp,
+                t.wc_divergence_min_days,
+            ) {
                 push(EmpiricalFlag::InventoryOutpacingRevenue);
             }
         }
@@ -1539,6 +1552,11 @@ mod tests {
             fcf_yield_tone: None,
             buyback_yield_tone: None,
             pe_suppression_reason: None,
+            earnings_yield_ttm_pct: None,
+            pe_ttm_display: None,
+            forward_earnings_yield_pct: None,
+            forward_pe_display: None,
+            valuation_history_basis: None,
         };
         let fresh_chatter = RetailChatterStats {
             status: MetricStatus::Ok,
@@ -1632,6 +1650,11 @@ mod tests {
             fcf_yield_tone: None,
             buyback_yield_tone: None,
             pe_suppression_reason: None,
+            earnings_yield_ttm_pct: None,
+            pe_ttm_display: None,
+            forward_earnings_yield_pct: None,
+            forward_pe_display: None,
+            valuation_history_basis: None,
         };
         let muted_chatter = RetailChatterStats {
             status: MetricStatus::Ok,
@@ -1838,6 +1861,11 @@ mod tests {
             fcf_yield_tone: None,
             buyback_yield_tone: None,
             pe_suppression_reason: None,
+            earnings_yield_ttm_pct: None,
+            pe_ttm_display: None,
+            forward_earnings_yield_pct: None,
+            forward_pe_display: None,
+            valuation_history_basis: None,
         };
         let muted_chatter = RetailChatterStats {
             status: MetricStatus::Ok,
@@ -2303,6 +2331,11 @@ mod tests {
             fcf_yield_tone: None,
             buyback_yield_tone: None,
             pe_suppression_reason: None,
+            earnings_yield_ttm_pct: None,
+            pe_ttm_display: None,
+            forward_earnings_yield_pct: None,
+            forward_pe_display: None,
+            valuation_history_basis: None,
         };
         let muted_chatter_no_as_of = RetailChatterStats {
             status: MetricStatus::Ok,
@@ -2344,6 +2377,7 @@ mod tests {
             median_90d_views_per_day: Some(150.0),
             ratio_7d_to_90d_median: Some(0.67),
             percentile_90d: Some(20.0),
+            log_z_score: None,
             log_mad_z: None,
             sample_days: 40,
             percentile_band: None,

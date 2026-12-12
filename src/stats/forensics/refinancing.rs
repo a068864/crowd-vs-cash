@@ -13,7 +13,9 @@ use crate::db::repo::SecXbrlQuarterRecord;
 use super::super::issuers::{IssuerClass, MetricValue, PeriodBasis, is_retailer_leases};
 use super::super::round2;
 use super::accruals::ttm_fcf_from_quarters;
-use super::helpers::{fy, provenance, quarterly_rows, sum_4q_field, unavailable_fields};
+use super::helpers::{
+    canonicalize_xbrl_rows, fy, provenance, quarterly_rows, sum_4q_field, unavailable_fields,
+};
 use super::types::ForensicsInput;
 
 pub(super) const FALLBACK_TREASURY_5Y_PCT: f64 = 4.25;
@@ -103,13 +105,13 @@ pub fn compute_refinancing_cliff(
         return MetricValue::not_applicable(input.issuer, "refinancing_cliff");
     }
 
-    let mut fy_rows: Vec<&SecXbrlQuarterRecord> = input
-        .rows
+    let canonical = canonicalize_xbrl_rows(input.rows);
+    let mut fy_rows: Vec<&SecXbrlQuarterRecord> = canonical
         .iter()
         .filter(|r| r.fiscal_period == "FY")
         .collect();
     fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
-    let fq = quarterly_rows(input.rows);
+    let fq = quarterly_rows(&canonical);
 
     if let Some(latest_q) = fq.last().copied().filter(|_| fq.len() == 4)
         && let Some(q_debt) = latest_q.total_debt_usd.filter(|v| v.is_finite())
@@ -186,17 +188,37 @@ pub fn compute_refinancing_cliff(
         return unavailable_fields(&["interest_expense"]);
     }
 
+    let prior_year_debt = chrono::NaiveDate::parse_from_str(&latest_bs.period_end, "%Y-%m-%d")
+        .ok()
+        .and_then(|cd| {
+            canonical
+                .iter()
+                .filter(|r| {
+                    r.total_debt_usd.is_some_and(|v| v.is_finite() && v > 0.0)
+                        && chrono::NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d")
+                            .is_ok_and(|pd| (330..=400).contains(&(cd - pd).num_days()))
+                })
+                .max_by_key(|r| {
+                    (
+                        r.fiscal_period == latest_bs.fiscal_period,
+                        r.period_end.as_str(),
+                    )
+                })
+                .and_then(|r| r.total_debt_usd)
+        });
+    let avg_debt = prior_year_debt.map_or(total_debt, |pd| (total_debt + pd) / 2.0);
     let near_term_debt = raw_st_debt.clamp(0.0, total_debt);
     let near_term_share_pct = round2((near_term_debt / total_debt) * 100.0);
-    let effective_rate_pct = (interest_ttm / total_debt) * 100.0;
+    let effective_rate_pct = (interest_ttm / avg_debt) * 100.0;
     let trailing_cov_raw = ebit_ttm / interest_ttm;
 
     let live_treasury = input.benchmark_5y_treasury_pct.filter(|v| v.is_finite());
     let prefer_hy = trailing_cov_raw < 4.0;
+    // Never substitute investment-grade OAS for high-yield credits (prefer fallback HY spread instead).
     let live_spread = if prefer_hy {
-        input.hy_oas_pct.or(input.ig_oas_pct)
+        input.hy_oas_pct
     } else {
-        input.ig_oas_pct.or(input.hy_oas_pct)
+        input.ig_oas_pct
     }
     .filter(|v| v.is_finite());
 
@@ -254,10 +276,14 @@ pub fn compute_refinancing_cliff(
         .filter(|v| v.is_finite() && *v > 0.0)
         .map(round2);
 
+    let negative_fcf_burden =
+        fcf_ttm.is_some_and(|f| f <= 0.0) && incremental_interest > 0.0 && pro_forma_cov_raw < 2.5;
     let refinancing_cliff = !net_cash_balance_sheet
         && near_term_debt > 0.0
-        && trailing_cov_raw >= 2.5
-        && (pro_forma_cov_raw < 1.75 || incremental_pct_fcf.is_some_and(|pct| pct > 25.0));
+        && trailing_cov_raw >= 1.75
+        && (pro_forma_cov_raw < 1.75
+            || incremental_pct_fcf.is_some_and(|pct| pct > 25.0)
+            || negative_fcf_burden);
 
     let prov = provenance(
         latest_bs,

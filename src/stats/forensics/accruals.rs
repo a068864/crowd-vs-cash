@@ -6,8 +6,8 @@ use super::super::classifications::{AccrualBand, BeneishZone, DilutionBand};
 use super::super::issuers::{IssuerClass, MetricNullReason, MetricValue, PeriodBasis, Provenance};
 use super::super::{round2, round4};
 use super::helpers::{
-    consecutive_fy_pair, fiscal_period_label, fy, is_unadjusted_split_jump, provenance,
-    short_period_label, sum_4q_field, unavailable_fields,
+    consecutive_fy_pair, fiscal_period_label, fy, is_unadjusted_split_jump,
+    normalized_diluted_shares, provenance, short_period_label, sum_4q_field, unavailable_fields,
 };
 use super::types::{
     BeneishComponents, BeneishProfile, DilutionProfile, SbcFcfProfile, SloanProfile,
@@ -110,7 +110,7 @@ pub(crate) fn compute_dilution(
     // so one missing oldest FY does not discard a valid recent 3y/5y profile.
     let mut suffix_start = fy_rows.len();
     for (idx, r) in fy_rows.iter().enumerate().rev() {
-        if r.diluted_shares.is_some_and(|v| v.is_finite() && v > 0.0) {
+        if normalized_diluted_shares(r).is_some() {
             suffix_start = idx;
         } else {
             break;
@@ -119,7 +119,7 @@ pub(crate) fn compute_dilution(
     let valid_fy = &fy_rows[suffix_start..];
     let counts: Vec<f64> = valid_fy
         .iter()
-        .filter_map(|r| r.diluted_shares.filter(|v| v.is_finite() && *v > 0.0))
+        .filter_map(|r| normalized_diluted_shares(r))
         .collect();
     if counts.len() < 3 {
         return unavailable_fields(&["diluted_shares"]);
@@ -134,19 +134,31 @@ pub(crate) fn compute_dilution(
             split_adjusted = true;
         }
     }
+    let tail_rows = &valid_fy[base..];
     let tail = &counts[base..];
     let Some(&latest) = tail.last() else {
         return unavailable_fields(&["diluted_shares"]);
     };
+    let latest_row = tail_rows[tail_rows.len() - 1];
     let cagr = |back: usize| -> Option<f64> {
         if back + 1 > tail.len() || latest <= 0.0 {
             return None;
         }
+        let prior_row = tail_rows[tail_rows.len() - 1 - back];
         let prior = tail[tail.len() - 1 - back];
         if prior <= 0.0 {
             return None;
         }
-        Some(((latest / prior).powf(1.0 / back as f64) - 1.0) * 100.0)
+        let ld = NaiveDate::parse_from_str(&latest_row.period_end, "%Y-%m-%d").ok()?;
+        let pd = NaiveDate::parse_from_str(&prior_row.period_end, "%Y-%m-%d").ok()?;
+        let days = (ld - pd).num_days();
+        let min_days = (back as i64) * 330;
+        let max_days = (back as i64) * 400;
+        if !(min_days..=max_days).contains(&days) {
+            return None;
+        }
+        let years = days as f64 / 365.25;
+        Some(((latest / prior).powf(1.0 / years) - 1.0) * 100.0)
     };
     // 5-year net share change and buybacks require 6 split-free annual points
     // (year 0 through year 5) so the 5 annual buyback flows match the 5-year share delta.
@@ -232,40 +244,42 @@ pub(crate) fn compute_sloan_with_quarters(
             all_rows
                 .iter()
                 .filter(|r| {
-                    r.fiscal_period != "FY"
-                        && r.total_assets_usd.is_some_and(|v| v.is_finite() && v > 1.0)
+                    r.total_assets_usd.is_some_and(|v| v.is_finite() && v > 1.0)
                         && NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d")
                             .is_ok_and(|pd| (330..=400).contains(&(cd - pd).num_days()))
                 })
                 .max_by_key(|r| {
                     (
                         r.fiscal_period == curr_q.fiscal_period,
+                        r.fiscal_period != "FY",
                         r.period_end.as_str(),
                     )
                 })
                 .and_then(|r| r.total_assets_usd)
         });
-        let avg_ta = ta_prev.map_or(ta_curr, |p| (ta_curr + p) / 2.0);
-        let ratio = round4((ni_ttm - ocf_ttm) / avg_ta);
-        let band = if ratio >= 0.10 {
-            AccrualBand::High
-        } else if ratio >= 0.05 {
-            AccrualBand::Elevated
-        } else {
-            AccrualBand::Normal
-        };
-        return MetricValue::Computed {
-            value: SloanProfile {
-                ratio,
-                net_income_usd: round2(ni_ttm),
-                ocf_usd: round2(ocf_ttm),
-                avg_total_assets_usd: round2(avg_ta),
-                ratio_pct: round2(ratio * 100.0),
-                band,
-                period_label: Some("TTM".to_string()),
-            },
-            provenance: provenance(curr_q, &["net_income", "ocf", "total_assets"], cik),
-        };
+        if let Some(prev_ta) = ta_prev {
+            let avg_ta = (ta_curr + prev_ta) / 2.0;
+            let ratio = round4((ni_ttm - ocf_ttm) / avg_ta);
+            let band = if ratio >= 0.10 {
+                AccrualBand::High
+            } else if ratio >= 0.05 {
+                AccrualBand::Elevated
+            } else {
+                AccrualBand::Normal
+            };
+            return MetricValue::Computed {
+                value: SloanProfile {
+                    ratio,
+                    net_income_usd: round2(ni_ttm),
+                    ocf_usd: round2(ocf_ttm),
+                    avg_total_assets_usd: round2(avg_ta),
+                    ratio_pct: round2(ratio * 100.0),
+                    band,
+                    period_label: Some("TTM".to_string()),
+                },
+                provenance: provenance(curr_q, &["net_income", "ocf", "total_assets"], cik),
+            };
+        }
     }
 
     let mut fy_res = compute_sloan(fy_rows, issuer, cik);
@@ -291,10 +305,7 @@ pub(crate) fn compute_sloan(
     if issuer != IssuerClass::GeneralCorporate {
         return MetricValue::not_applicable(issuer, "Sloan accruals");
     }
-    let Some(latest) = fy(fy_rows, 0) else {
-        return unavailable_fields(&["net_income", "ocf", "total_assets"]);
-    };
-    let Some(prev) = fy(fy_rows, 1) else {
+    let Some((latest, prev)) = consecutive_fy_pair(fy_rows) else {
         return unavailable_fields(&["total_assets"]);
     };
     let (Some(ni), Some(ocf), Some(ta_val), Some(ta_prev_val)) = (
@@ -473,15 +484,42 @@ pub(crate) fn compute_beneish(
     .filter(|v| v.is_some())
     .count();
     if present < 4 {
-        return unavailable_fields(&[
-            "accounts_receivable",
-            "revenue",
-            "total_assets",
-            "cogs",
-            "sga",
-            "da",
-            "ppe_net",
-        ]);
+        let fin = |v: Option<f64>| v.is_some_and(f64::is_finite);
+        let mut raw_missing: Vec<&str> = Vec::new();
+        if !(fin(t.accounts_receivable_usd) && fin(p.accounts_receivable_usd)) {
+            raw_missing.push("accounts_receivable");
+        }
+        if !(fin(t.revenue_usd) && fin(p.revenue_usd)) {
+            raw_missing.push("revenue");
+        }
+        if !(fin(t.total_assets_usd) && fin(p.total_assets_usd)) {
+            raw_missing.push("total_assets");
+        }
+        if !(fin(t.cogs_usd) && fin(p.cogs_usd)) {
+            raw_missing.push("cogs");
+        }
+        if !(fin(t.sga_usd) && fin(p.sga_usd)) {
+            raw_missing.push("sga");
+        }
+        if !(fin(t.da_usd) && fin(p.da_usd)) {
+            raw_missing.push("da");
+        }
+        if !(fin(t.ppe_net_usd) && fin(p.ppe_net_usd)) {
+            raw_missing.push("ppe_net");
+        }
+        if !(fin(t.current_assets_usd) && fin(p.current_assets_usd)) {
+            raw_missing.push("current_assets");
+        }
+        if !fin(t.net_income_usd) {
+            raw_missing.push("net_income");
+        }
+        if !fin(t.ocf_usd) {
+            raw_missing.push("ocf");
+        }
+        if raw_missing.is_empty() {
+            raw_missing.push("accounts_receivable");
+        }
+        return unavailable_fields(&raw_missing);
     }
     let m_score = match (
         components.dsri,

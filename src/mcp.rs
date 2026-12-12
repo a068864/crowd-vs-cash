@@ -207,6 +207,10 @@ struct McpValuation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pe_ttm_x: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pe_ttm_display: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    earnings_yield_ttm_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pe_suppression_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pe_5y_pctl: Option<f64>,
@@ -285,6 +289,8 @@ struct McpForensics {
     sloan_accruals_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     piotroski_score_9: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    piotroski_available_components: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     beneish_m_score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1548,6 +1554,8 @@ fn project_mcp_dossier(
         operating_lease_mrq_usd,
         net_cash_lease_adjusted_usd,
         pe_ttm_x: val.pe_ttm,
+        pe_ttm_display: val.pe_ttm_display.clone(),
+        earnings_yield_ttm_pct: val.earnings_yield_ttm_pct,
         pe_suppression_reason: val.pe_suppression_reason.map(|r| enum_snake(&r)),
         pe_5y_pctl: val.pe_ttm_5y_pctl,
         forward_pe_x: val.forward_pe,
@@ -1630,10 +1638,11 @@ fn project_mcp_dossier(
             buybacks_5y_usd: dil.and_then(|d| d.gross_buybacks_5y_usd),
             sloan_accruals_pct: sloan.map(|s| s.ratio_pct),
             piotroski_score_9: pio.map(|p| p.score),
+            piotroski_available_components: pio.map(|p| p.available_components),
             beneish_m_score: ben.and_then(|b| b.m_score),
             m_score_ex_hypergrowth: ben.and_then(|b| b.m_score_ex_hypergrowth),
-            ar_vs_rev_pp: wc.map(|w| w.ar_growth_minus_revenue_pp),
-            inv_vs_rev_pp: wc.and_then(|w| w.inventory_growth_minus_revenue_pp),
+            ar_vs_rev_pp: wc.map(|w| w.ar_stretch_pct),
+            inv_vs_rev_pp: wc.and_then(|w| w.inventory_stretch_vs_revenue_pct),
             roic_5y_median_pct: roic.and_then(|r| r.roic_5y_median_pct),
             roiic_3y_pct: roic.and_then(|r| r.roiic_3y_pct),
             implied_fcf_cagr_pct: exp.and_then(|e| e.base_implied_fcf_cagr_pct),
@@ -2972,6 +2981,8 @@ mod tests {
                 operating_lease_mrq_usd: Some(900_000_000.0),
                 net_cash_lease_adjusted_usd: Some(-2_750_000_000.0),
                 pe_ttm_x: Some(18.4),
+                pe_ttm_display: None,
+                earnings_yield_ttm_pct: None,
                 pe_suppression_reason: None,
                 pe_5y_pctl: Some(14.0),
                 forward_pe_x: Some(22.1),
@@ -3020,6 +3031,7 @@ mod tests {
                 buybacks_5y_usd: Some(0.0),
                 sloan_accruals_pct: Some(12.5),
                 piotroski_score_9: Some(3),
+                piotroski_available_components: Some(9),
                 beneish_m_score: Some(-1.2),
                 m_score_ex_hypergrowth: None,
                 ar_vs_rev_pp: Some(11.0),

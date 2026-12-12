@@ -5,18 +5,17 @@ use crate::db::repo::SecXbrlQuarterRecord;
 use super::super::issuers::{IssuerClass, MetricValue};
 use super::super::{median, round2};
 use super::helpers::{
-    consecutive_fy_pair, fiscal_period_label, fy, is_unadjusted_split_jump, provenance,
-    unavailable_fields,
+    consecutive_fy_pair, fiscal_period_label, fy, is_unadjusted_split_jump,
+    normalized_diluted_shares, provenance, unavailable_fields,
 };
 use super::types::{
     BalanceSheetDeltaProfile, PiotroskiComponents, PiotroskiProfile, RoicProfile,
     WorkingCapitalDivergenceProfile,
 };
 
-/// NOPAT proxy: operating income * (1 - 21% US statutory tax rate) for positive EBIT.
-/// Cash taxes are not reliably tagged in `companyfacts`; documented simplification.
+/// Default statutory tax rate fallback when effective tax rate inputs are absent.
 const STATUTORY_TAX_RATE: f64 = 0.21;
-const NOPAT_PROXY_NOTE: &str = "nopat proxy = operating income * (1 - 21% statutory tax rate); cash taxes not tagged; ASC 842 operating leases excluded from IC to match GAAP EBIT";
+const NOPAT_PROXY_NOTE: &str = "nopat = ebit * (1 - effective tax rate clamped to [0%, 35%]; 21% statutory fallback); ASC 842 operating leases excluded from IC to match GAAP EBIT";
 
 /// Piotroski F_ΔLEVER basis: prefers financial debt (`total_debt_usd / TA`) over
 /// total liabilities (`total_liabilities_usd / TA`) so operating-liability growth
@@ -79,8 +78,8 @@ pub(crate) fn compute_piotroski(
             .filter(|(a, b)| a.is_finite() && b.is_finite())
             .map(|(a, b)| a > b)
     };
-    let no_dilution = match (t.diluted_shares, p.diluted_shares) {
-        (Some(a), Some(b)) if a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0 => {
+    let no_dilution = match (normalized_diluted_shares(t), normalized_diluted_shares(p)) {
+        (Some(a), Some(b)) => {
             // Unadjusted split-like ratio jump makes YoY share comparison invalid.
             if is_unadjusted_split_jump(a, b) {
                 None
@@ -91,7 +90,7 @@ pub(crate) fn compute_piotroski(
         _ => None,
     };
     let components = PiotroskiComponents {
-        roa_positive: t.net_income_usd.filter(|v| v.is_finite()).map(|v| v > 0.0),
+        roa_positive: roa(t).map(|v| v > 0.0),
         cfo_positive: t.ocf_usd.filter(|v| v.is_finite()).map(|v| v > 0.0),
         roa_improving: cmp_up(roa(t), roa(p)),
         accruals_quality: match (t.ocf_usd, t.net_income_usd) {
@@ -127,7 +126,7 @@ pub(crate) fn compute_piotroski(
         if !(fin(t.net_income_usd) && fin(p.net_income_usd)) {
             missing.push("net_income");
         }
-        if !(fin(t.ocf_usd) && fin(p.ocf_usd)) {
+        if !fin(t.ocf_usd) {
             missing.push("ocf");
         }
         if !(pos(t.total_assets_usd) && pos(p.total_assets_usd)) {
@@ -151,7 +150,7 @@ pub(crate) fn compute_piotroski(
         if !(fin(t.current_liabilities_usd) && fin(p.current_liabilities_usd)) {
             missing.push("current_liabilities");
         }
-        if !(fin(t.diluted_shares) && fin(p.diluted_shares)) {
+        if !(normalized_diluted_shares(t).is_some() && normalized_diluted_shares(p).is_some()) {
             missing.push("diluted_shares");
         }
         return unavailable_fields(&missing);
@@ -204,11 +203,30 @@ pub(crate) fn compute_wc_divergence(
     if issuer != IssuerClass::GeneralCorporate {
         return MetricValue::not_applicable(issuer, "working-capital divergence");
     }
-    let growth = |now: Option<f64>, prior: Option<f64>| match (now, prior) {
-        (Some(n), Some(pr)) if pr.is_finite() && pr > 0.0 && n.is_finite() => {
-            Some((n - pr) / pr * 100.0)
-        }
-        _ => None,
+    let stretch_pct = |item_t: Option<f64>,
+                       item_p: Option<f64>,
+                       base_t: Option<f64>,
+                       base_p: Option<f64>|
+     -> Option<f64> {
+        let it = item_t.filter(|v| v.is_finite() && *v >= 0.0)?;
+        let ip = item_p.filter(|v| v.is_finite() && *v > 0.0)?;
+        let bt = base_t.filter(|v| v.is_finite() && *v > 0.0)?;
+        let bp = base_p.filter(|v| v.is_finite() && *v > 0.0)?;
+        let v = ((it / bt) / (ip / bp) - 1.0) * 100.0;
+        v.is_finite().then(|| round2(v))
+    };
+    let delta_days = |item_t: Option<f64>,
+                      item_p: Option<f64>,
+                      base_t: Option<f64>,
+                      base_p: Option<f64>,
+                      period_days: f64|
+     -> Option<f64> {
+        let it = item_t.filter(|v| v.is_finite() && *v >= 0.0)?;
+        let ip = item_p.filter(|v| v.is_finite() && *v > 0.0)?;
+        let bt = base_t.filter(|v| v.is_finite() && *v > 0.0)?;
+        let bp = base_p.filter(|v| v.is_finite() && *v > 0.0)?;
+        let d = ((it / bt) - (ip / bp)) * period_days;
+        d.is_finite().then(|| round2(d))
     };
 
     let latest_fy_end = fy(fy_rows, 0).map(|f| f.period_end.as_str());
@@ -241,31 +259,55 @@ pub(crate) fn compute_wc_divergence(
 
     let (t, p) = if let Some(pair) = quarterly_pair {
         pair
-    } else if let (Some(t), Some(p)) = (fy(fy_rows, 0), fy(fy_rows, 1)) {
+    } else if let Some((t, p)) = consecutive_fy_pair(fy_rows) {
         (t, p)
     } else {
         return unavailable_fields(&["accounts_receivable", "revenue"]);
     };
 
-    let ar_g = growth(t.accounts_receivable_usd, p.accounts_receivable_usd);
-    let rev_g = growth(t.revenue_usd, p.revenue_usd);
-    let inv_g = growth(t.inventory_usd, p.inventory_usd);
-    let cogs_g = growth(t.cogs_usd, p.cogs_usd);
-    let Some(ar_g) = ar_g else {
+    let Some(ar_stretch) = stretch_pct(
+        t.accounts_receivable_usd,
+        p.accounts_receivable_usd,
+        t.revenue_usd,
+        p.revenue_usd,
+    ) else {
         return unavailable_fields(&["accounts_receivable", "revenue"]);
     };
-    let Some(rev_g) = rev_g else {
-        return unavailable_fields(&["revenue"]);
+    let inv_stretch_rev = stretch_pct(
+        t.inventory_usd,
+        p.inventory_usd,
+        t.revenue_usd,
+        p.revenue_usd,
+    );
+    let inv_stretch_cogs = stretch_pct(t.inventory_usd, p.inventory_usd, t.cogs_usd, p.cogs_usd);
+    let period_days = if t.fiscal_period == "FY" {
+        365.0
+    } else {
+        91.25
     };
-    let ar_spread = round2(ar_g - rev_g);
-    let inv_rev_spread = inv_g.map(|g| round2(g - rev_g));
-    let inv_cogs_spread = inv_g.zip(cogs_g).map(|(g, cg)| round2(g - cg));
-    let is_divergent = ar_spread >= 10.0 || inv_rev_spread.is_some_and(|g| g >= 10.0);
+    let delta_dso_days = delta_days(
+        t.accounts_receivable_usd,
+        p.accounts_receivable_usd,
+        t.revenue_usd,
+        p.revenue_usd,
+        period_days,
+    );
+    let delta_dio_days = delta_days(
+        t.inventory_usd,
+        p.inventory_usd,
+        t.cogs_usd,
+        p.cogs_usd,
+        period_days,
+    );
+    let is_divergent = is_ar_wc_divergent_vals(ar_stretch, delta_dso_days, 15.0, 5.0)
+        || is_inv_wc_divergent_vals(inv_stretch_rev, delta_dio_days, 15.0, 5.0);
     MetricValue::Computed {
         value: WorkingCapitalDivergenceProfile {
-            ar_growth_minus_revenue_pp: ar_spread,
-            inventory_growth_minus_revenue_pp: inv_rev_spread,
-            inventory_growth_minus_cogs_pp: inv_cogs_spread,
+            ar_stretch_pct: ar_stretch,
+            inventory_stretch_vs_revenue_pct: inv_stretch_rev,
+            inventory_stretch_vs_cogs_pct: inv_stretch_cogs,
+            delta_dso_days,
+            delta_dio_days,
             is_divergent,
             period_basis: Some(format!(
                 "{} YoY",
@@ -280,6 +322,27 @@ pub(crate) fn compute_wc_divergence(
     }
 }
 
+pub(crate) fn is_ar_wc_divergent_vals(
+    ar_stretch_pct: f64,
+    delta_dso_days: Option<f64>,
+    min_stretch_pct: f64,
+    min_days: f64,
+) -> bool {
+    ar_stretch_pct.is_finite()
+        && ar_stretch_pct >= min_stretch_pct
+        && delta_dso_days.is_some_and(|d| d.is_finite() && d >= min_days)
+}
+
+pub(crate) fn is_inv_wc_divergent_vals(
+    inv_stretch_pct: Option<f64>,
+    delta_dio_days: Option<f64>,
+    min_stretch_pct: f64,
+    min_days: f64,
+) -> bool {
+    inv_stretch_pct.is_some_and(|g| g.is_finite() && g >= min_stretch_pct)
+        && delta_dio_days.is_some_and(|d| d.is_finite() && d >= min_days)
+}
+
 pub(crate) fn compute_roic(
     fy_rows: &[&SecXbrlQuarterRecord],
     issuer: IssuerClass,
@@ -292,10 +355,21 @@ pub(crate) fn compute_roic(
     // - Excess Cash. Requires finite, present debt, equity, and cash (no silent zero-fill).
     // ASC 842 operating lease liabilities are intentionally excluded to stay symmetric with
     // GAAP operating income (which already deducts 100% of operating lease expense).
-    let invested = |r: &SecXbrlQuarterRecord| -> Option<f64> {
-        let td = r.total_debt_usd.filter(|v| v.is_finite() && *v >= 0.0)?;
-        let eq = r.equity_usd.filter(|v| v.is_finite())?;
-        let cash = r.cash_st_inv_usd.filter(|v| v.is_finite() && *v >= 0.0)?;
+    enum IcStatus {
+        Valid(f64),
+        NonPositiveOrTiny,
+        MissingInputs,
+    }
+    let invested_status = |r: &SecXbrlQuarterRecord| -> IcStatus {
+        let Some(td) = r.total_debt_usd.filter(|v| v.is_finite() && *v >= 0.0) else {
+            return IcStatus::MissingInputs;
+        };
+        let Some(eq) = r.equity_usd.filter(|v| v.is_finite()) else {
+            return IcStatus::MissingInputs;
+        };
+        let Some(cash) = r.cash_st_inv_usd.filter(|v| v.is_finite() && *v >= 0.0) else {
+            return IcStatus::MissingInputs;
+        };
         let pref = r
             .preferred_stock_usd
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -312,20 +386,52 @@ pub(crate) fn compute_roic(
             .map_or(0.0, |rev| 0.02 * rev);
         let excess_cash = (cash - operating_cash).max(0.0);
         let ic = td + eq + pref + nci - excess_cash;
-        ic.is_finite().then_some(ic).filter(|v| *v > 0.0)
+        let meets_ta_floor = r
+            .total_assets_usd
+            .filter(|ta| ta.is_finite() && *ta > 1.0)
+            .is_none_or(|ta| ic >= 0.02 * ta);
+        if ic.is_finite() && ic > 0.0 && meets_ta_floor {
+            IcStatus::Valid(ic)
+        } else {
+            IcStatus::NonPositiveOrTiny
+        }
+    };
+    let invested = |r: &SecXbrlQuarterRecord| -> Option<f64> {
+        match invested_status(r) {
+            IcStatus::Valid(ic) => Some(ic),
+            _ => None,
+        }
     };
     let nopat_of = |r: &SecXbrlQuarterRecord| -> Option<f64> {
         let ebit = r.operating_income_usd.filter(|v| v.is_finite())?;
+        let tax_rate = match (
+            r.tax_expense_usd.filter(|v| v.is_finite()),
+            r.pretax_income_usd.filter(|v| v.is_finite() && *v > 1.0),
+        ) {
+            (Some(tax), Some(pretax)) => (tax / pretax).clamp(0.0, 0.35),
+            _ => STATUTORY_TAX_RATE,
+        };
         Some(if ebit > 0.0 {
-            ebit * (1.0 - STATUTORY_TAX_RATE)
+            ebit * (1.0 - tax_rate)
         } else {
             ebit
         })
     };
     let mut annual: Vec<(String, f64)> = Vec::new();
     let mut prev_fy_ic: Option<(NaiveDate, f64)> = None;
+    let mut nonpos_or_tiny_ic_count = 0usize;
     for r in fy_rows {
-        let ic_end = invested(r);
+        let status = invested_status(r);
+        let ic_end = match status {
+            IcStatus::Valid(ic) => Some(ic),
+            IcStatus::NonPositiveOrTiny => {
+                if r.operating_income_usd.is_some_and(f64::is_finite) {
+                    nonpos_or_tiny_ic_count += 1;
+                }
+                None
+            }
+            IcStatus::MissingInputs => None,
+        };
         let cur_date = NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d").ok();
         let avg_ic = match (prev_fy_ic, cur_date, ic_end) {
             (Some((pd, pic)), Some(cd), Some(cic))
@@ -348,6 +454,12 @@ pub(crate) fn compute_roic(
         annual.push((r.period_end.clone(), round2(nopat / ic * 100.0)));
     }
     if annual.len() < 2 {
+        if nonpos_or_tiny_ic_count >= 2 {
+            return MetricValue::NotApplicable {
+                reason: "invested capital is non-positive or near-zero (<2% of total assets)"
+                    .to_string(),
+            };
+        }
         return unavailable_fields(&["operating_income", "equity", "total_debt", "cash_st_inv"]);
     }
     let last5: Vec<f64> = annual.iter().rev().take(5).map(|(_, v)| *v).collect();
@@ -392,13 +504,7 @@ pub(crate) fn compute_roic(
         provenance: fy_rows.last().and_then(|r| {
             provenance(
                 r,
-                &[
-                    "operating_income",
-                    "equity",
-                    "total_debt",
-                    "cash_st_inv",
-                    "operating_lease_liability",
-                ],
+                &["operating_income", "equity", "total_debt", "cash_st_inv"],
                 cik,
             )
         }),
@@ -422,17 +528,25 @@ pub(crate) fn compute_balance_sheet_delta(
     candidates.sort_by(|a, b| {
         b.period_end
             .cmp(&a.period_end)
-            .then_with(|| (a.fiscal_period == "FY").cmp(&(b.fiscal_period == "FY")))
+            .then_with(|| (b.fiscal_period == "FY").cmp(&(a.fiscal_period == "FY")))
             .then_with(|| a.fiscal_period.cmp(&b.fiscal_period))
     });
     let Some(&curr) = candidates.first() else {
         return unavailable_fields(&["total_debt", "operating_lease_liability"]);
     };
 
+    let curr_date = NaiveDate::parse_from_str(&curr.period_end, "%Y-%m-%d").ok();
     let mut fy_candidates: Vec<&SecXbrlQuarterRecord> = candidates
         .iter()
         .copied()
-        .filter(|r| r.fiscal_period == "FY" && r.period_end < curr.period_end)
+        .filter(|r| {
+            r.fiscal_period == "FY"
+                && r.period_end < curr.period_end
+                && curr_date.is_none_or(|cd| {
+                    NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d")
+                        .is_ok_and(|d| (cd - d).num_days() <= 400)
+                })
+        })
         .collect();
     fy_candidates.sort_by(|a, b| b.period_end.cmp(&a.period_end));
 
@@ -440,12 +554,12 @@ pub(crate) fn compute_balance_sheet_delta(
         fy_candidates.first().copied()
     } else {
         fy_candidates.first().copied().or_else(|| {
-            let curr_date = NaiveDate::parse_from_str(&curr.period_end, "%Y-%m-%d").ok()?;
+            let cd = curr_date?;
             candidates.iter().copied().find(|r| {
                 r.period_end < curr.period_end
                     && r.fiscal_period == curr.fiscal_period
                     && NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d")
-                        .is_ok_and(|d| (330..=400).contains(&(curr_date - d).num_days()))
+                        .is_ok_and(|d| (330..=400).contains(&(cd - d).num_days()))
             })
         })
     };
@@ -458,7 +572,7 @@ pub(crate) fn compute_balance_sheet_delta(
             match (c.filter(|v| v.is_finite()), p.filter(|v| v.is_finite())) {
                 (Some(cv), Some(pv)) => {
                     let delta = round2(cv - pv);
-                    let pct = (pv.abs() > 1.0).then(|| round2(((cv - pv) / pv) * 100.0));
+                    let pct = (pv > 1.0).then(|| round2(((cv - pv) / pv) * 100.0));
                     (Some(round2(cv)), Some(round2(pv)), Some(delta), pct)
                 }
                 _ => (None, None, None, None),

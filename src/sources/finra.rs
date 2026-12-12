@@ -290,8 +290,8 @@ async fn fetch_finra_prefix(
 fn finra_symbol_aliases(sym: &str) -> Vec<(String, u8)> {
     let up = sym.trim().to_uppercase();
     // Priority 0 = exact symbol; Priority 1 = separator-delimited share class;
-    // Priority 2 = separator-less concatenation (fallback only, so MET-A is never
-    // overwritten by META when MET A exists in the same file).
+    // Priority 2 = separator-less concatenation fallback (lower priority than exact/separator
+    // matches so e.g. MET-A prefers MET A when present, while BRKB maps back to BRK-B).
     let mut aliases = vec![(up.clone(), 0u8)];
     if let Some((base, cls)) = up.split_once('-').or_else(|| up.split_once('.'))
         && !base.is_empty()
@@ -407,8 +407,18 @@ pub fn parse_finra_short_vol_txt(
             total_vol,
             short_ratio,
         };
-        match by_key.get(&key) {
+        match by_key.get_mut(&key) {
             Some((existing_prio, _)) if *existing_prio < match_prio => {}
+            Some((existing_prio, existing)) if *existing_prio == match_prio => {
+                existing.short_vol += row.short_vol;
+                existing.short_exempt_vol += row.short_exempt_vol;
+                existing.total_vol += row.total_vol;
+                existing.short_ratio = if existing.total_vol > 0.0 {
+                    (existing.short_vol / existing.total_vol).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
             _ => {
                 by_key.insert(key, (match_prio, row));
             }

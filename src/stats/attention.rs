@@ -7,7 +7,7 @@ use crate::db::repo::{DailyMetricRow, MarketQuoteRecord, WikiSpikeAuditRecord};
 use super::{
     MetricStatus, NEWS_CORROBORATION_PCTL, NEWS_HARD_CATALYST_MIN_SHARE_PCT, NewsVelocityStats,
     PercentileBand, WIKI_MIN_SAMPLE_DAYS, classify_percentile_band, empirical_percentile,
-    log_mad_z, mean, median, rolling_dated_means, round2,
+    log_mad_z, mean, median, rolling_dated_means, round2, standard_log_z,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -57,7 +57,9 @@ pub struct WikiStats {
     )]
     pub avg_7d_views_per_day: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "90-day empirical median of daily Wikipedia user views (views/day).")]
+    #[schemars(
+        description = "90-day empirical median of trailing 7-day average Wikipedia user views (views/day; falls back to daily views if < 10 windows)."
+    )]
     pub median_90d_views_per_day: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
@@ -69,9 +71,14 @@ pub struct WikiStats {
         description = "Empirical 90-day mid-rank percentile (0..100 scale) of trailing 7-day average views; null when sample_days < 30 or slug_verified is false."
     )]
     pub percentile_90d: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Standard ddof=1 log(1+views) z-score of the latest 7-day average against trailing 90-day 7-day rolling windows (Cantelli-consistent with percentile_90d)."
+    )]
+    pub log_z_score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Robust log1p median-absolute-deviation z-score of the latest 7-day average against trailing 7-day windows."
+        description = "Robust log1p median-absolute-deviation z-score of the latest 7-day average against trailing 90-day 7-day rolling windows."
     )]
     pub log_mad_z: Option<f64>,
     #[schemars(description = "Number of daily Wikipedia observations in the 90-day window.")]
@@ -221,11 +228,16 @@ pub fn compute_wiki_stats(
     symbol: &str,
     name: &str,
 ) -> WikiStats {
-    let series: Vec<(&str, f64)> = rows
+    let mut raw_series: Vec<(NaiveDate, &str, f64)> = rows
         .iter()
-        .filter_map(|r| r.wiki_views.map(|v| (r.trade_date.as_str(), v as f64)))
+        .filter_map(|r| {
+            let views = r.wiki_views.filter(|v| *v >= 0)?;
+            let date = NaiveDate::parse_from_str(r.trade_date.as_str(), "%Y-%m-%d").ok()?;
+            Some((date, r.trade_date.as_str(), views as f64))
+        })
         .collect();
-    if series.is_empty() {
+    raw_series.sort_by_key(|(d, _, _)| *d);
+    let Some(latest_date) = raw_series.last().map(|(d, _, _)| *d) else {
         return WikiStats {
             status: MetricStatus::Missing,
             reason: Some("no Wikipedia pageviews cached".to_string()),
@@ -237,12 +249,22 @@ pub fn compute_wiki_stats(
             median_90d_views_per_day: None,
             ratio_7d_to_90d_median: None,
             percentile_90d: None,
+            log_z_score: None,
             log_mad_z: None,
             sample_days: 0,
             percentile_band: None,
             is_possible_redirect: false,
         };
-    }
+    };
+
+    // Trim strictly to the trailing 90 calendar days so sample_days, median, ratio,
+    // percentile, standard log z-score, and robust log-MAD z-score share the exact same window.
+    let window_start = latest_date - chrono::Duration::days(89);
+    let series: Vec<(&str, f64)> = raw_series
+        .iter()
+        .filter(|(d, _, _)| *d >= window_start && *d <= latest_date)
+        .map(|(_, s, v)| (*s, *v))
+        .collect();
 
     let vals: Vec<f64> = series.iter().map(|(_, v)| *v).collect();
     let rolling_7d = rolling_dated_means(&series, 7, 1);
@@ -305,14 +327,16 @@ pub fn compute_wiki_stats(
         (MetricStatus::Ok, None)
     };
 
-    let (ratio_7d_to_90d_median, percentile_90d, log_mad_z) = match (status, latest_7d_avg) {
-        (MetricStatus::Ok, Some(avg)) => (
-            ratio,
-            empirical_percentile(&rolling_7d, avg),
-            log_mad_z(&rolling_7d, avg).map(round2),
-        ),
-        _ => (None, None, None),
-    };
+    let (ratio_7d_to_90d_median, percentile_90d, log_z_score, log_mad_z) =
+        match (status, latest_7d_avg) {
+            (MetricStatus::Ok, Some(avg)) => (
+                ratio,
+                empirical_percentile(&rolling_7d, avg),
+                standard_log_z(&rolling_7d, avg).map(round2),
+                log_mad_z(&rolling_7d, avg).map(round2),
+            ),
+            _ => (None, None, None, None),
+        };
 
     let is_possible_redirect = reason
         .as_deref()
@@ -330,6 +354,7 @@ pub fn compute_wiki_stats(
         median_90d_views_per_day: Some(round2(baseline_90d_median)),
         ratio_7d_to_90d_median,
         percentile_90d,
+        log_z_score,
         log_mad_z,
         sample_days,
         percentile_band,
@@ -360,12 +385,12 @@ pub fn detect_financial_co_movement(
     // 1. Trading volume surge: latest FINRA total volume >= 1.5x 90d median
     let vols: Vec<f64> = daily
         .iter()
-        .filter_map(|r| r.finra_total_vol.filter(|v| *v > 0.0))
+        .filter_map(|r| r.finra_total_vol.filter(|v| v.is_finite() && *v > 0.0))
         .collect();
     let latest_vol = daily
         .iter()
         .rev()
-        .find(|r| r.finra_total_vol.is_some_and(|v| v > 0.0));
+        .find(|r| r.finra_total_vol.is_some_and(|v| v.is_finite() && v > 0.0));
     if let (Some(latest), Some(med_vol)) = (latest_vol, median(&vols))
         && NaiveDate::parse_from_str(&latest.trade_date, "%Y-%m-%d").is_ok_and(near_anchor)
         && med_vol > 0.0
@@ -376,7 +401,8 @@ pub fn detect_financial_co_movement(
 
     // 2. Price volatility move: |change_pct| >= 3.0%
     if quote.is_some_and(|q| {
-        q.change_pct.is_some_and(|c| c.abs() >= 3.0)
+        q.change_pct
+            .is_some_and(|c| c.is_finite() && c.abs() >= 3.0)
             && q.quote_ts
                 .and_then(|ts| DateTime::from_timestamp(ts, 0))
                 .is_some_and(|ts| near_anchor(ts.date_naive()))
@@ -447,7 +473,9 @@ pub fn apply_wiki_spike_filter(
             wiki.status = MetricStatus::Suspect;
             wiki.ratio_7d_to_90d_median = None;
             wiki.percentile_90d = None;
+            wiki.log_z_score = None;
             wiki.log_mad_z = None;
+            wiki.percentile_band = None;
             wiki.spike_context = Some(WikiSpikeContext::UnconfirmedCulturalOrBrand);
             wiki.reason = Some(format!(
                 "Wikipedia article '{}' categorized as non-company/media/disambiguation page; re-link the article with `cvc watch add <SYMBOL> --wiki-slug <SLUG>`",
@@ -545,6 +573,7 @@ mod tests {
             median_90d_views_per_day: Some(500.0),
             ratio_7d_to_90d_median: ratio,
             percentile_90d: pctl,
+            log_z_score: None,
             log_mad_z: None,
             sample_days: 60,
             percentile_band: None,

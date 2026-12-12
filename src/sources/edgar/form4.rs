@@ -195,16 +195,17 @@ pub fn parse_form4_xml_strict(
                         "value" => match parent {
                             "transactionDate" => tx.date = text,
                             "transactionShares" => {
-                                tx.shares = text.replace(',', "").parse::<f64>().ok();
+                                tx.shares = text.replace(['$', ',', ' '], "").parse::<f64>().ok();
                             }
                             "transactionPricePerShare" => {
-                                tx.price = text.replace(',', "").parse::<f64>().ok();
+                                tx.price = text.replace(['$', ',', ' '], "").parse::<f64>().ok();
                             }
                             "transactionAcquiredDisposedCode" => {
                                 tx.ad_code = text.to_uppercase();
                             }
                             "sharesOwnedFollowingTransaction" => {
-                                tx.post_tx_shares = text.replace(',', "").parse::<f64>().ok();
+                                tx.post_tx_shares =
+                                    text.replace(['$', ',', ' '], "").parse::<f64>().ok();
                             }
                             "directOrIndirectOwnership" => {
                                 let up = text.to_uppercase();
@@ -213,11 +214,47 @@ pub fn parse_form4_xml_strict(
                                 }
                             }
                             "natureOfOwnership" => {
-                                tx.nature = Some(clean_snippet(&text, 120));
+                                let c = clean_snippet(&text, 120);
+                                if !c.is_empty() {
+                                    tx.nature = Some(c);
+                                }
                             }
                             _ => {}
                         },
                         _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
+                if text.is_empty() {
+                    buf.clear();
+                    continue;
+                }
+                let tail = path.last().map_or("", std::string::String::as_str);
+                let parent = if path.len() >= 2 {
+                    path[path.len() - 2].as_str()
+                } else {
+                    ""
+                };
+                if cur_footnote_id.is_some() && tail == "footnote" {
+                    if !cur_footnote_text.is_empty() {
+                        cur_footnote_text.push(' ');
+                    }
+                    cur_footnote_text.push_str(&text);
+                } else if let Some(owner) = cur_owner.as_mut() {
+                    if tail == "rptOwnerName" && owner.name.is_empty() {
+                        owner.name = text;
+                    } else if tail == "officerTitle" && owner.officer_title.is_empty() {
+                        owner.officer_title = text;
+                    }
+                } else if let Some(tx) = cur_tx.as_mut()
+                    && tail == "value"
+                    && parent == "natureOfOwnership"
+                {
+                    let c = clean_snippet(&text, 120);
+                    if !c.is_empty() {
+                        tx.nature = Some(c);
                     }
                 }
             }
@@ -368,10 +405,12 @@ pub fn parse_form4_xml_strict(
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .and_then(|post| match tx.ad_code.as_str() {
                     "D" => Some(post + shares),
-                    "A" => Some((post - shares).max(0.0)),
+                    "A" => (post + 1e-6 >= shares).then(|| (post - shares).max(0.0)),
                     _ => match code.as_str() {
                         "S" | "F" | "G" | "D" => Some(post + shares),
-                        "P" | "A" | "M" => Some((post - shares).max(0.0)),
+                        "P" | "A" | "M" => {
+                            (post + 1e-6 >= shares).then(|| (post - shares).max(0.0))
+                        }
                         _ => None,
                     },
                 }),
@@ -405,7 +444,10 @@ fn extract_xml_attr(e: &quick_xml::events::BytesStart<'_>, attr_name: &str) -> O
 }
 
 fn classify_footnote_10b5_1(text: &str) -> Footnote10b51 {
-    let low = text.to_lowercase();
+    let low = text
+        .to_lowercase()
+        .replace("10b-5(1)", "10b5-1")
+        .replace("10b5(1)", "10b5-1");
     let Some(idx) = low.find("10b5-1") else {
         return Footnote10b51::None;
     };
@@ -484,7 +526,7 @@ pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxR
             .cmp(&a.is_amendment)
             .then_with(|| b.filing_date.cmp(&a.filing_date))
             .then_with(|| b.is_corporate_insider.cmp(&a.is_corporate_insider))
-            .then_with(|| a.accession_no.cmp(&b.accession_no))
+            .then_with(|| b.accession_no.cmp(&a.accession_no))
             .then_with(|| a.line_idx.cmp(&b.line_idx))
     });
 
@@ -530,13 +572,15 @@ pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxR
             rounded_key_i64(tx.shares),
             tx.ownership_type.clone(),
         );
-        let price_key = (
-            owner_key.clone(),
-            tx.trade_date.clone(),
-            tx.tx_code.clone(),
-            rounded_key_i64(tx.price * 10_000.0),
-            tx.ownership_type.clone(),
-        );
+        let price_key = (tx.price.is_finite() && tx.price > 0.0).then(|| {
+            (
+                owner_key.clone(),
+                tx.trade_date.clone(),
+                tx.tx_code.clone(),
+                rounded_key_i64(tx.price * 10_000.0),
+                tx.ownership_type.clone(),
+            )
+        });
         let base_key = (
             owner_key.clone(),
             tx.trade_date.clone(),
@@ -547,18 +591,22 @@ pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxR
             let superseded_by_newer_amendment = amended_shares
                 .get(&shares_key)
                 .is_some_and(|acc| acc != &tx.accession_no)
-                || amended_price
-                    .get(&price_key)
-                    .is_some_and(|acc| acc != &tx.accession_no);
+                || price_key.as_ref().is_some_and(|pk| {
+                    amended_price
+                        .get(pk)
+                        .is_some_and(|acc| acc != &tx.accession_no)
+                });
             if superseded_by_newer_amendment {
                 continue;
             }
             amended_shares
                 .entry(shares_key)
                 .or_insert_with(|| tx.accession_no.clone());
-            amended_price
-                .entry(price_key)
-                .or_insert_with(|| tx.accession_no.clone());
+            if let Some(pk) = price_key {
+                amended_price
+                    .entry(pk)
+                    .or_insert_with(|| tx.accession_no.clone());
+            }
             amended_latest_filing
                 .entry(base_key)
                 .and_modify(|d| {
@@ -584,7 +632,9 @@ pub fn dedup_form4_transactions(mut txs: Vec<InsiderTxRecord>) -> Vec<InsiderTxR
                     .get(&base_key)
                     .is_some_and(|amend_dt| amend_dt >= &tx.filing_date);
             if !amended_shares.contains_key(&shares_key)
-                && !amended_price.contains_key(&price_key)
+                && !price_key
+                    .as_ref()
+                    .is_some_and(|pk| amended_price.contains_key(pk))
                 && !single_orig_superseded
             {
                 after_amend.push(tx);

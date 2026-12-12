@@ -5,10 +5,22 @@ use crate::error::Result;
 
 use super::{
     AnalystRecommendationRecord, CompanyValuationRecord, EarningsRecord, EpsEstimateSnapshotRecord,
-    MarketQuoteRecord, SecXbrlQuarterRecord,
+    EquityDailyPriceRecord, MarketQuoteRecord, SecXbrlQuarterRecord,
 };
 
 pub const EPS_SNAPSHOT_RETENTION_DAYS: i64 = 120;
+
+pub(crate) fn replace_sec_xbrl_quarters_tx(
+    tx: &Transaction<'_>,
+    rows: &[SecXbrlQuarterRecord],
+) -> rusqlite::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    tx.prepare_cached("DELETE FROM sec_xbrl_quarters WHERE symbol = ?1")?
+        .execute(params![rows[0].symbol])?;
+    upsert_sec_xbrl_quarters_tx(tx, rows)
+}
 
 pub(crate) fn upsert_sec_xbrl_quarters_tx(
     tx: &Transaction<'_>,
@@ -17,12 +29,17 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
     if rows.is_empty() {
         return Ok(());
     }
+    let mut clear_conflicting_fp = tx.prepare_cached(
+        "DELETE FROM sec_xbrl_quarters
+         WHERE symbol = ?1 AND period_end = ?2 AND fiscal_period != 'FY' AND fiscal_period != ?3",
+    )?;
     let mut stmt = tx.prepare_cached(
         r"
         INSERT INTO sec_xbrl_quarters
             (symbol, period_end, fiscal_period, form, revenue_usd, eps_diluted,
              operating_income_usd, da_usd, net_income_usd, ocf_usd, capex_usd, buybacks_usd,
-             cash_st_inv_usd, total_debt_usd, short_term_debt_usd, equity_usd, diluted_shares,
+             cash_st_inv_usd, total_debt_usd, short_term_debt_usd, equity_usd, basic_shares,
+             diluted_shares, tax_expense_usd, pretax_income_usd,
              total_assets_usd, current_assets_usd, current_liabilities_usd,
              accounts_receivable_usd, inventory_usd, ppe_net_usd,
              goodwill_intangibles_usd, operating_lease_liability_usd, sbc_usd,
@@ -30,10 +47,10 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
              dividends_paid_usd, acquisitions_usd,
              debt_repayment_usd, debt_issuance_usd, cash_change_usd,
              accession_no, fact_provenance_json, currency,
-             filed_date, updated_at, preferred_stock_usd, minority_interest_usd)
+             filed_date, first_filed_date, updated_at, preferred_stock_usd, minority_interest_usd)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                 ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30,
-                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42)
+                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)
         ON CONFLICT(symbol, period_end, fiscal_period) DO UPDATE SET
             form = excluded.form,
             revenue_usd = excluded.revenue_usd,
@@ -48,7 +65,10 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
             total_debt_usd = excluded.total_debt_usd,
             short_term_debt_usd = excluded.short_term_debt_usd,
             equity_usd = excluded.equity_usd,
+            basic_shares = excluded.basic_shares,
             diluted_shares = excluded.diluted_shares,
+            tax_expense_usd = excluded.tax_expense_usd,
+            pretax_income_usd = excluded.pretax_income_usd,
             total_assets_usd = excluded.total_assets_usd,
             current_assets_usd = excluded.current_assets_usd,
             current_liabilities_usd = excluded.current_liabilities_usd,
@@ -73,10 +93,14 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
             fact_provenance_json = excluded.fact_provenance_json,
             currency = excluded.currency,
             filed_date = excluded.filed_date,
+            first_filed_date = excluded.first_filed_date,
             updated_at = excluded.updated_at
         ",
     )?;
     for row in rows {
+        if row.fiscal_period != "FY" {
+            clear_conflicting_fp.execute(params![row.symbol, row.period_end, row.fiscal_period])?;
+        }
         stmt.execute(params![
             row.symbol,
             row.period_end,
@@ -94,7 +118,10 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
             row.total_debt_usd,
             row.short_term_debt_usd,
             row.equity_usd,
+            row.basic_shares,
             row.diluted_shares,
+            row.tax_expense_usd,
+            row.pretax_income_usd,
             row.total_assets_usd,
             row.current_assets_usd,
             row.current_liabilities_usd,
@@ -117,6 +144,7 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
             row.fact_provenance_json,
             row.currency,
             row.filed_date,
+            row.first_filed_date,
             row.updated_at,
             row.preferred_stock_usd,
             row.minority_interest_usd,
@@ -134,7 +162,8 @@ pub(crate) fn get_sec_xbrl_quarters_conn(
         r"
         SELECT symbol, period_end, fiscal_period, form, revenue_usd, eps_diluted,
                operating_income_usd, da_usd, net_income_usd, ocf_usd, capex_usd, buybacks_usd,
-               cash_st_inv_usd, total_debt_usd, short_term_debt_usd, equity_usd, diluted_shares,
+               cash_st_inv_usd, total_debt_usd, short_term_debt_usd, equity_usd, basic_shares,
+               diluted_shares, tax_expense_usd, pretax_income_usd,
                total_assets_usd, current_assets_usd, current_liabilities_usd,
                accounts_receivable_usd, inventory_usd, ppe_net_usd,
                goodwill_intangibles_usd, operating_lease_liability_usd, sbc_usd,
@@ -142,7 +171,7 @@ pub(crate) fn get_sec_xbrl_quarters_conn(
                dividends_paid_usd, acquisitions_usd,
                debt_repayment_usd, debt_issuance_usd, cash_change_usd,
                accession_no, fact_provenance_json, currency,
-               filed_date, updated_at, preferred_stock_usd, minority_interest_usd
+               filed_date, first_filed_date, updated_at, preferred_stock_usd, minority_interest_usd
         FROM sec_xbrl_quarters
         WHERE symbol = ?1
         ORDER BY period_end DESC, fiscal_period DESC
@@ -168,32 +197,36 @@ pub(crate) fn get_sec_xbrl_quarters_conn(
                 total_debt_usd: r.get(13)?,
                 short_term_debt_usd: r.get(14)?,
                 equity_usd: r.get(15)?,
-                diluted_shares: r.get(16)?,
-                total_assets_usd: r.get(17)?,
-                current_assets_usd: r.get(18)?,
-                current_liabilities_usd: r.get(19)?,
-                accounts_receivable_usd: r.get(20)?,
-                inventory_usd: r.get(21)?,
-                ppe_net_usd: r.get(22)?,
-                goodwill_intangibles_usd: r.get(23)?,
-                operating_lease_liability_usd: r.get(24)?,
-                sbc_usd: r.get(25)?,
-                interest_expense_usd: r.get(26)?,
-                cogs_usd: r.get(27)?,
-                sga_usd: r.get(28)?,
-                total_liabilities_usd: r.get(29)?,
-                dividends_paid_usd: r.get(30)?,
-                acquisitions_usd: r.get(31)?,
-                debt_repayment_usd: r.get(32)?,
-                debt_issuance_usd: r.get(33)?,
-                cash_change_usd: r.get(34)?,
-                accession_no: r.get(35)?,
-                fact_provenance_json: r.get(36)?,
-                currency: r.get(37)?,
-                filed_date: r.get(38)?,
-                updated_at: r.get(39)?,
-                preferred_stock_usd: r.get(40)?,
-                minority_interest_usd: r.get(41)?,
+                basic_shares: r.get(16)?,
+                diluted_shares: r.get(17)?,
+                tax_expense_usd: r.get(18)?,
+                pretax_income_usd: r.get(19)?,
+                total_assets_usd: r.get(20)?,
+                current_assets_usd: r.get(21)?,
+                current_liabilities_usd: r.get(22)?,
+                accounts_receivable_usd: r.get(23)?,
+                inventory_usd: r.get(24)?,
+                ppe_net_usd: r.get(25)?,
+                goodwill_intangibles_usd: r.get(26)?,
+                operating_lease_liability_usd: r.get(27)?,
+                sbc_usd: r.get(28)?,
+                interest_expense_usd: r.get(29)?,
+                cogs_usd: r.get(30)?,
+                sga_usd: r.get(31)?,
+                total_liabilities_usd: r.get(32)?,
+                dividends_paid_usd: r.get(33)?,
+                acquisitions_usd: r.get(34)?,
+                debt_repayment_usd: r.get(35)?,
+                debt_issuance_usd: r.get(36)?,
+                cash_change_usd: r.get(37)?,
+                accession_no: r.get(38)?,
+                fact_provenance_json: r.get(39)?,
+                currency: r.get(40)?,
+                filed_date: r.get(41)?,
+                first_filed_date: r.get(42)?,
+                updated_at: r.get(43)?,
+                preferred_stock_usd: r.get(44)?,
+                minority_interest_usd: r.get(45)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -204,7 +237,39 @@ pub(crate) fn upsert_company_valuation_conn(
     conn: &Connection,
     rec: &CompanyValuationRecord,
 ) -> rusqlite::Result<()> {
-    conn.prepare_cached(
+    upsert_company_valuation_with_mode_conn(conn, rec, true)
+}
+
+pub(crate) fn upsert_company_valuation_with_mode_conn(
+    conn: &Connection,
+    rec: &CompanyValuationRecord,
+    overwrite_multiples: bool,
+) -> rusqlite::Result<()> {
+    let sql = if overwrite_multiples {
+        r"
+        INSERT INTO company_valuation_cache
+            (symbol, source, currency, finnhub_industry, market_cap_usd, shares_outstanding,
+             pe_ttm, forward_pe, pb_annual, equity_p_fcf_ttm, ev_to_ebitda_ttm,
+             operating_margin_ttm_pct, week_52_high, week_52_low, series_json, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        ON CONFLICT(symbol) DO UPDATE SET
+            source = excluded.source,
+            currency = COALESCE(excluded.currency, company_valuation_cache.currency),
+            finnhub_industry = COALESCE(excluded.finnhub_industry, company_valuation_cache.finnhub_industry),
+            market_cap_usd = COALESCE(excluded.market_cap_usd, company_valuation_cache.market_cap_usd),
+            shares_outstanding = COALESCE(excluded.shares_outstanding, company_valuation_cache.shares_outstanding),
+            pe_ttm = excluded.pe_ttm,
+            forward_pe = excluded.forward_pe,
+            pb_annual = excluded.pb_annual,
+            equity_p_fcf_ttm = excluded.equity_p_fcf_ttm,
+            ev_to_ebitda_ttm = excluded.ev_to_ebitda_ttm,
+            operating_margin_ttm_pct = excluded.operating_margin_ttm_pct,
+            week_52_high = excluded.week_52_high,
+            week_52_low = excluded.week_52_low,
+            series_json = COALESCE(excluded.series_json, company_valuation_cache.series_json),
+            updated_at = excluded.updated_at
+        "
+    } else {
         r"
         INSERT INTO company_valuation_cache
             (symbol, source, currency, finnhub_industry, market_cap_usd, shares_outstanding,
@@ -227,9 +292,9 @@ pub(crate) fn upsert_company_valuation_conn(
             week_52_low = COALESCE(excluded.week_52_low, company_valuation_cache.week_52_low),
             series_json = COALESCE(excluded.series_json, company_valuation_cache.series_json),
             updated_at = excluded.updated_at
-        ",
-    )?
-    .execute(params![
+        "
+    };
+    conn.prepare_cached(sql)?.execute(params![
         rec.symbol,
         rec.source,
         rec.currency,
@@ -340,6 +405,24 @@ pub(crate) fn get_eps_estimate_snapshots_conn(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+pub(crate) fn get_latest_eps_estimate_target_period_conn(
+    conn: &Connection,
+    symbol: &str,
+) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    conn.prepare_cached(
+        r"
+        SELECT target_period
+        FROM eps_estimate_snapshots
+        WHERE symbol = ?1
+        ORDER BY captured_date DESC, target_period DESC
+        LIMIT 1
+        ",
+    )?
+    .query_row(params![symbol], |r| r.get(0))
+    .optional()
 }
 
 pub(crate) fn prune_old_eps_snapshots_conn(
@@ -576,6 +659,73 @@ pub(crate) fn get_market_quote_conn(
     .optional()
 }
 
+pub(crate) fn upsert_equity_daily_prices_tx(
+    tx: &Transaction<'_>,
+    rows: &[EquityDailyPriceRecord],
+) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare_cached(
+        r"
+        INSERT INTO equity_daily_prices (
+            symbol, trade_date, close_usd, adj_close_usd, split_factor, source, updated_at
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(symbol, trade_date) DO UPDATE SET
+            close_usd = excluded.close_usd,
+            adj_close_usd = excluded.adj_close_usd,
+            split_factor = excluded.split_factor,
+            source = excluded.source,
+            updated_at = excluded.updated_at
+        ",
+    )?;
+    for r in rows {
+        stmt.execute(params![
+            r.symbol,
+            r.trade_date,
+            r.close_usd,
+            r.adj_close_usd,
+            if r.split_factor.is_finite() && r.split_factor > 0.0 {
+                r.split_factor
+            } else {
+                1.0
+            },
+            r.source,
+            r.updated_at,
+        ])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn get_equity_daily_prices_conn(
+    conn: &Connection,
+    symbol: &str,
+    limit: i64,
+) -> rusqlite::Result<Vec<EquityDailyPriceRecord>> {
+    let mut stmt = conn.prepare_cached(
+        r"
+        SELECT symbol, trade_date, close_usd, adj_close_usd, split_factor, source, updated_at
+        FROM equity_daily_prices
+        WHERE symbol = ?1
+        ORDER BY trade_date DESC
+        LIMIT ?2
+        ",
+    )?;
+    let mut rows = stmt
+        .query_map(params![symbol, limit], |r| {
+            Ok(EquityDailyPriceRecord {
+                symbol: r.get(0)?,
+                trade_date: r.get(1)?,
+                close_usd: r.get(2)?,
+                adj_close_usd: r.get(3)?,
+                split_factor: r.get(4)?,
+                source: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.reverse();
+    Ok(rows)
+}
+
 impl Db {
     pub async fn upsert_sec_xbrl_quarters(&self, rows: &[SecXbrlQuarterRecord]) -> Result<()> {
         self.upsert_sec_xbrl_quarters_owned(rows.to_vec()).await
@@ -589,6 +739,17 @@ impl Db {
             return Ok(());
         }
         self.with_tx(move |tx| upsert_sec_xbrl_quarters_tx(tx, &rows))
+            .await
+    }
+
+    pub(crate) async fn replace_sec_xbrl_quarters_owned(
+        &self,
+        rows: Vec<SecXbrlQuarterRecord>,
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.with_tx(move |tx| replace_sec_xbrl_quarters_tx(tx, &rows))
             .await
     }
 
@@ -678,6 +839,25 @@ impl Db {
     pub async fn upsert_market_quote(&self, q: &MarketQuoteRecord) -> Result<()> {
         let q = q.clone();
         self.with_conn(move |conn| upsert_market_quote_conn(conn, &q))
+            .await
+    }
+
+    pub async fn upsert_equity_daily_prices(&self, rows: &[EquityDailyPriceRecord]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let rows = rows.to_vec();
+        self.with_tx(move |tx| upsert_equity_daily_prices_tx(tx, &rows))
+            .await
+    }
+
+    pub async fn get_equity_daily_prices(
+        &self,
+        symbol: &str,
+        limit: i64,
+    ) -> Result<Vec<EquityDailyPriceRecord>> {
+        let symbol = symbol.to_string();
+        self.with_conn(move |conn| get_equity_daily_prices_conn(conn, &symbol, limit))
             .await
     }
 

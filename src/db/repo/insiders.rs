@@ -221,7 +221,7 @@ impl Db {
         symbol: &str,
         since_date: &str,
     ) -> Result<Vec<InsiderTxRecord>> {
-        let symbol = symbol.to_string();
+        let symbol = symbol.to_uppercase();
         let since_date = since_date.to_string();
         self.with_conn(move |conn| get_insider_transactions_conn(conn, &symbol, &since_date))
             .await
@@ -237,7 +237,7 @@ impl Db {
         &self,
         symbol: &str,
     ) -> Result<Option<InsiderSyncMetaRecord>> {
-        let symbol = symbol.to_string();
+        let symbol = symbol.to_uppercase();
         self.with_conn(move |conn| get_insider_sync_meta_conn(conn, &symbol))
             .await
     }

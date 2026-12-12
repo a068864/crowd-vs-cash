@@ -43,7 +43,8 @@ pub use diff::{
 };
 pub use eps_revisions::{EpsRevisionStats, compute_eps_revision_stats};
 pub use expectations::{
-    ExpectationsStats, ImpliedGrowthCell, compute_expectations, implied_fcf_cagr,
+    ExpectationsStats, ImpliedGrowthCell, compute_expectations,
+    compute_expectations_with_cagr_outcome, implied_fcf_cagr,
 };
 pub use filing_diff::{
     ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, QUARTERLY_REPORT_SECTIONS,
@@ -63,11 +64,13 @@ pub use flags::{
 pub(crate) use flags::{MAX_FUTURE_SKEW_DAYS, evaluate_empirical_flags_with_regime};
 pub use forensics::{
     AcuteSecEventSummary, BalanceSheetDeltaProfile, BeneishComponents, BeneishProfile,
-    DilutionProfile, ForensicsInput, ForensicsStats, PeriodicFilingRef, PiotroskiComponents,
-    PiotroskiProfile, RefinancingCliffProfile, RefinancingRateBasis, RoicProfile, SbcFcfProfile,
-    SloanProfile, WorkingCapitalDivergenceProfile, compute_forensics, compute_refinancing_cliff,
-    fcf_cagr_5y, fcf_provenance, fiscal_period_label, sbc_adjusted_fcf_cagr_5y,
-    sbc_adjusted_fcf_provenance, ttm_fcf_usd, ttm_sbc_adjusted_fcf_usd,
+    DilutionProfile, FcfCagrOutcome, ForensicsInput, ForensicsStats, PeriodicFilingRef,
+    PiotroskiComponents, PiotroskiProfile, RefinancingCliffProfile, RefinancingRateBasis,
+    RoicProfile, SbcFcfProfile, SloanProfile, WorkingCapitalDivergenceProfile,
+    canonicalize_xbrl_rows, compute_forensics, compute_refinancing_cliff, fcf_cagr_5y,
+    fcf_cagr_5y_detailed, fcf_provenance, fiscal_period_label, sbc_adjusted_fcf_cagr_5y,
+    sbc_adjusted_fcf_cagr_5y_detailed, sbc_adjusted_fcf_provenance, ttm_fcf_usd,
+    ttm_sbc_adjusted_fcf_usd,
 };
 pub use fundamentals::{
     AnalystRatingStats, EarningsStats, MarketQuoteStats, RecentFilingsStats, SecFundamentalsStats,
@@ -98,7 +101,7 @@ pub use markets::{
 };
 pub use math::{
     bisect_monotone, empirical_percentile, log_mad_z, mean, median, rolling_dated_means, round1,
-    round2, round4,
+    round2, round4, standard_log_z, standard_z_score, std_dev_sample,
 };
 pub use news_velocity::{
     EventBreakdown3d, MacroNarrativeSurge, MacroNewsVelocityStats, NewsVelocityStats,
@@ -123,8 +126,10 @@ pub use regime::{
 pub use retail_chatter::{RetailChatterStats, compute_retail_chatter_stats};
 pub(crate) use valuation::ttm_xbrl_sum;
 pub use valuation::{
-    EvComponents, PeSuppressionReason, SuppressedMetric, ValuationStats, compute_valuation_stats,
-    compute_valuation_stats_for_issuer,
+    EvComponents, PeSuppressionReason, PitValuationHistory, SuppressedMetric, ValuationStats,
+    as_of_filed_xbrl, compute_pit_5y_valuation_percentiles, compute_valuation_stats,
+    compute_valuation_stats_for_issuer, compute_valuation_stats_with_earnings,
+    compute_valuation_stats_with_history, valuation_yield_percentile,
 };
 
 pub(crate) const WIKI_MIN_SAMPLE_DAYS: usize = 30;

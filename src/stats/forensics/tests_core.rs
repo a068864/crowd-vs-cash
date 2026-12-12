@@ -769,6 +769,7 @@ fn acute_event_future_skew_window_matches_empirical_flags() {
         filing_date: date.into(),
         acceptance_datetime: None,
         updated_at: 0,
+        ..Default::default()
     };
     let forensics_counts = |events: &[SecAcuteEventRecord]| {
         let f = compute_forensics(ForensicsInput {

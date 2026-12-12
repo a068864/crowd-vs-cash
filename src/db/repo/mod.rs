@@ -18,10 +18,12 @@ pub(crate) use evidence::{query_text_evidence_conn, upsert_text_evidence_tx};
 pub(crate) use filing_diffs::list_filing_text_diffs_conn;
 pub(crate) use fundamentals::{
     get_analyst_recommendations_conn, get_company_valuation_conn, get_earnings_records_conn,
-    get_eps_estimate_snapshots_conn, get_market_quote_conn, get_sec_xbrl_quarters_conn,
+    get_eps_estimate_snapshots_conn, get_equity_daily_prices_conn,
+    get_latest_eps_estimate_target_period_conn, get_market_quote_conn, get_sec_xbrl_quarters_conn,
     prune_old_eps_snapshots_conn, replace_upcoming_earnings_records_tx,
-    upsert_analyst_recommendations_tx, upsert_company_valuation_conn, upsert_earnings_records_tx,
-    upsert_eps_estimate_snapshots_tx, upsert_market_quote_conn,
+    upsert_analyst_recommendations_tx, upsert_company_valuation_with_mode_conn,
+    upsert_earnings_records_tx, upsert_eps_estimate_snapshots_tx, upsert_equity_daily_prices_tx,
+    upsert_market_quote_conn,
 };
 pub(crate) use insiders::{
     get_insider_sync_meta_conn, get_insider_transactions_conn,

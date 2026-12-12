@@ -853,10 +853,14 @@ fn find_snapshot_delta_pp(
     let tolerance = if days == 1 { 12 * 3_600 } else { 3 * 86_400 };
     snaps
         .iter()
-        .filter(|s| days != 1 || s.captured_at <= latest.captured_at - 12 * 3_600)
+        .filter(|s| {
+            s.yes_prob.is_finite()
+                && latest.yes_prob.is_finite()
+                && (days != 1 || s.captured_at <= latest.captured_at - 12 * 3_600)
+        })
         .min_by_key(|s| (s.captured_at - target).abs())
         .filter(|s| (s.captured_at - target).abs() <= tolerance)
-        .map(|s| round2((latest.yes_prob - s.yes_prob) * 100.0))
+        .map(|s| round2((latest.yes_prob.clamp(0.0, 1.0) - s.yes_prob.clamp(0.0, 1.0)) * 100.0))
 }
 
 fn validate_contract_id(raw: &str) -> Result<&str> {

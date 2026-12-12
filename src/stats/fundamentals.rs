@@ -305,7 +305,13 @@ pub fn compute_analyst_rating_stats(rows: &[AnalystRecommendationRecord]) -> Ana
     };
 
     let total = latest.strong_buy + latest.buy + latest.hold + latest.sell + latest.strong_sell;
-    if total <= 0 {
+    if total <= 0
+        || latest.strong_buy < 0
+        || latest.buy < 0
+        || latest.hold < 0
+        || latest.sell < 0
+        || latest.strong_sell < 0
+    {
         return AnalystRatingStats {
             status: MetricStatus::Missing,
             reason: Some("analyst recommendation counts are zero".to_string()),
@@ -553,14 +559,28 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
         };
     }
 
-    let mut quarterly: Vec<&SecXbrlQuarterRecord> =
-        rows.iter().filter(|r| r.fiscal_period != "FY").collect();
+    let canon_rows = super::forensics::canonicalize_xbrl_rows(rows);
+    let mut quarterly: Vec<&SecXbrlQuarterRecord> = canon_rows
+        .iter()
+        .filter(|r| r.fiscal_period != "FY")
+        .collect();
     quarterly.sort_by(|a, b| b.period_end.cmp(&a.period_end));
-    let mut annual: Vec<&SecXbrlQuarterRecord> =
-        rows.iter().filter(|r| r.fiscal_period == "FY").collect();
+    let mut annual: Vec<&SecXbrlQuarterRecord> = canon_rows
+        .iter()
+        .filter(|r| r.fiscal_period == "FY")
+        .collect();
     annual.sort_by(|a, b| b.period_end.cmp(&a.period_end));
 
-    let latest_q = quarterly.first().copied();
+    let annual_is_newer = match (annual.first(), quarterly.first()) {
+        (Some(fy), Some(q)) => fy.period_end > q.period_end,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let latest_q = if annual_is_newer {
+        None
+    } else {
+        quarterly.first().copied()
+    };
     let latest_quarterly_revenue_usd = latest_q
         .and_then(|q| q.revenue_usd.filter(|v| v.is_finite()))
         .map(round2);
@@ -601,9 +621,12 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
         ]);
     }
 
-    let as_of = latest_q
-        .map(|q| q.period_end.clone())
-        .or_else(|| annual.first().map(|a| a.period_end.clone()));
+    let latest_row = if annual_is_newer {
+        annual.first().copied()
+    } else {
+        latest_q.or_else(|| annual.first().copied())
+    };
+    let as_of = latest_row.map(|r| r.period_end.clone());
 
     let recent_periods = if period_rows.is_empty() {
         None
@@ -621,10 +644,13 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
         ))
     };
 
-    let latest_period_basis_label = latest_q
-        .map(|q| format!("{} (single quarter)", q.fiscal_period))
-        .or_else(|| annual.first().map(|_| "FY (annual)".to_string()));
-    let latest_row = latest_q.or_else(|| annual.first().copied());
+    let latest_period_basis_label = latest_row.map(|r| {
+        if r.fiscal_period == "FY" {
+            "FY (annual)".to_string()
+        } else {
+            format!("{} (single quarter)", r.fiscal_period)
+        }
+    });
     let latest_fiscal_period = latest_row.map(|r| r.fiscal_period.clone());
     let latest_form_type = latest_row.map(|r| r.form.clone());
     let latest_filed_date = latest_row.and_then(|r| r.filed_date.clone());

@@ -333,7 +333,7 @@ fn push_relative_move(
         Some(values) => values,
         None => return,
     };
-    let delta = current - previous;
+    let delta = crate::stats::math::round4(current - previous);
     if delta == 0.0 {
         return;
     }
@@ -374,7 +374,7 @@ fn push_absolute_move(
         Some(values) => values,
         None => return,
     };
-    let delta = current - previous;
+    let delta = crate::stats::math::round4(current - previous);
     if delta.abs() >= threshold {
         diff.material_metric_moves.push(MetricMove {
             metric: metric.to_string(),

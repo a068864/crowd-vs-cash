@@ -25,12 +25,14 @@ use super::filings::{
     is_priority_8k_item, truncate_utf8_bytes,
 };
 use super::form4::{dedup_form4_transactions, normalize_cik_10, parse_form4_xml_strict};
+use super::form144::parse_form144_xml_strict;
 use super::xbrl::parse_xbrl_company_facts_json;
 use super::{
     FilingIndexEntry, MAX_8K_SUMMARIES_PER_SYNC, MAX_EX99_1_SLICE_BYTES,
-    MAX_FILING_TEXT_DOCS_PER_SYNC, MAX_FORM4_XML_FETCHES, MAX_ISSUER_FORM4_FILINGS,
-    MAX_OVERFLOW_SUBMISSION_FILES, MAX_OVERFLOW_SUBMISSION_FILES_TEXT_DIFFS, RecentFilings,
-    SEC_TICKERS_URL, SubmissionsResp, TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_SUBMISSIONS_SECS,
+    MAX_FILING_TEXT_DOCS_PER_SYNC, MAX_FORM4_XML_FETCHES, MAX_FORM144_XML_FETCHES,
+    MAX_ISSUER_FORM4_FILINGS, MAX_OVERFLOW_SUBMISSION_FILES,
+    MAX_OVERFLOW_SUBMISSION_FILES_TEXT_DIFFS, RecentFilings, SEC_TICKERS_URL, SubmissionsResp,
+    TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_FORM144_XML_SECS, TTL_SUBMISSIONS_SECS,
     TTL_TICKERS_SECS, TTL_XBRL_SECS, flatten_recent_filings, sec_path_filename,
 };
 
@@ -140,8 +142,9 @@ fn form4_xml_candidates(
     let candidates: Vec<_> = entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| matches!(entry.form.as_str(), "4" | "4/A"))
-        .take_while(|(_, entry)| entry.filing_date.as_str() >= cutoff)
+        .filter(|(_, entry)| {
+            matches!(entry.form.as_str(), "4" | "4/A") && entry.filing_date.as_str() >= cutoff
+        })
         .filter_map(|(idx, entry)| {
             let document = sec_path_filename(&entry.primary_document)?;
             document.to_lowercase().ends_with(".xml").then(|| {
@@ -304,8 +307,15 @@ pub async fn fetch_form4_transactions(
     ));
     let mut responses = requests.buffered(4);
     let mut earliest_cutoff_clamp: Option<String> = None;
+    let mut oldest_fetched_form4_date: Option<String> = None;
 
     while let Some((idx, acc, filing_date, is_amendment, result)) = responses.next().await {
+        if oldest_fetched_form4_date
+            .as_ref()
+            .is_none_or(|d| filing_date < *d)
+        {
+            oldest_fetched_form4_date = Some(filing_date.clone());
+        }
         match result {
             Ok((xml, _)) => {
                 let res = parse_form4_xml_strict(
@@ -352,9 +362,19 @@ pub async fn fetch_form4_transactions(
         }
     }
 
+    if truncated_by_fetch_cap
+        && let Some(ref oldest_date) = oldest_fetched_form4_date
+        && let Ok(d) = chrono::NaiveDate::parse_from_str(oldest_date, "%Y-%m-%d")
+    {
+        let next = (d + Duration::days(1)).format("%Y-%m-%d").to_string();
+        if earliest_cutoff_clamp.as_ref().is_none_or(|cur| next > *cur) {
+            earliest_cutoff_clamp = Some(next);
+        }
+    }
+
     let effective_cutoff = match earliest_cutoff_clamp {
         Some(clamped) if clamped > cutoff => clamped,
-        _ => cutoff,
+        _ => cutoff.clone(),
     };
 
     let deduped = dedup_form4_transactions(parsed_all);
@@ -366,8 +386,19 @@ pub async fn fetch_form4_transactions(
     };
 
     // Extract recent material SEC filings (8-K with deterministic 1-line summaries, SC 13D/G, 10-Q/K)
-    // and structured acute events directly from the already-fetched submissions JSON (0 extra HTTP calls).
-    let acute_events = extract_acute_events_from_entries(&entries, symbol);
+    // and structured acute events directly from the already-fetched submissions JSON, plus enrich
+    // Form 144 planned-sale events with seller CIK/name and 10b5-1 metadata from Form 144 XMLs.
+    let mut acute_events = extract_acute_events_from_entries(&entries, symbol);
+    enrich_form144_acute_events(
+        clients,
+        db,
+        &entries,
+        cik_num,
+        target_cik.as_deref(),
+        &cutoff,
+        &mut acute_events,
+    )
+    .await;
     let mut material_filings = extract_material_filings_from_entries(&entries, symbol, cik_num);
     enrich_recent_8k_summaries(clients, db, &entries, cik_num, &mut material_filings).await;
 
@@ -394,6 +425,107 @@ pub async fn fetch_acute_events_from_submissions(
     let (_, subs) = fetch_submissions(clients, db, cik_padded, base_url, force_refresh).await?;
     let entries = flatten_recent_filings(&subs.filings.recent);
     Ok(extract_acute_events_from_entries(&entries, symbol))
+}
+
+async fn enrich_form144_acute_events(
+    clients: &SourceClients,
+    db: &Db,
+    entries: &[FilingIndexEntry],
+    cik_num: u64,
+    target_cik: Option<&str>,
+    cutoff: &str,
+    acute_events: &mut Vec<SecAcuteEventRecord>,
+) {
+    if cik_num == 0 || acute_events.is_empty() {
+        return;
+    }
+    let xml_by_acc: HashMap<&str, &str> = entries
+        .iter()
+        .filter(|e| matches!(e.form.as_str(), "144" | "144/A") && e.filing_date.as_str() >= cutoff)
+        .filter_map(|e| {
+            let doc = sec_path_filename(&e.primary_document)?;
+            doc.to_ascii_lowercase()
+                .ends_with(".xml")
+                .then_some((e.accession_number.as_str(), doc))
+        })
+        .collect();
+
+    let targets: Vec<(String, String)> = acute_events
+        .iter()
+        .filter(|ev| {
+            ev.event_kind == crate::db::repo::SecAcuteEventKind::Form144PlannedSale
+                && ev.filing_date.as_str() >= cutoff
+        })
+        .filter_map(|ev| {
+            xml_by_acc
+                .get(ev.accession_no.as_str())
+                .map(|doc| (ev.accession_no.clone(), (*doc).to_string()))
+        })
+        .take(MAX_FORM144_XML_FETCHES)
+        .collect();
+
+    if targets.is_empty() {
+        return;
+    }
+
+    let requests = stream::iter(targets.into_iter().map(|(acc, xml_doc)| {
+        let acc_nodashes = acc.replace('-', "");
+        let doc_url =
+            format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{xml_doc}");
+        let doc_cache_key = format!("sec:form144:{acc}");
+        async move {
+            let result = clients
+                .cached_get_text(
+                    db,
+                    HttpProfile::Sec,
+                    Some(&clients.sec_limiter),
+                    FetchSpec::new(
+                        "edgar",
+                        &doc_cache_key,
+                        &doc_url,
+                        TTL_FORM144_XML_SECS,
+                        false,
+                    ),
+                )
+                .await;
+            (acc, result)
+        }
+    }));
+    let mut responses = requests.buffered(4);
+    let mut parsed_by_acc: HashMap<String, super::form144::Form144ParseResult> = HashMap::new();
+    while let Some((acc, res)) = responses.next().await {
+        if let Ok((xml, _)) = res {
+            let parsed = parse_form144_xml_strict(&xml, target_cik);
+            if parsed.xml_parsed {
+                parsed_by_acc.insert(acc, parsed);
+            }
+        }
+    }
+
+    acute_events.retain(|ev| {
+        if ev.event_kind != crate::db::repo::SecAcuteEventKind::Form144PlannedSale {
+            return true;
+        }
+        parsed_by_acc
+            .get(&ev.accession_no)
+            .is_none_or(|p| p.issuer_matches)
+    });
+
+    for ev in acute_events.iter_mut() {
+        if ev.event_kind == crate::db::repo::SecAcuteEventKind::Form144PlannedSale
+            && let Some(parsed) = parsed_by_acc.get(&ev.accession_no)
+        {
+            ev.seller_cik = parsed.seller_cik.clone();
+            ev.seller_name = parsed.seller_name.clone();
+            ev.seller_relationship = parsed.seller_relationship.clone();
+            ev.planned_shares = parsed.planned_shares;
+            ev.planned_value_usd = parsed.planned_value_usd;
+            ev.approx_sale_date = parsed.approx_sale_date.clone();
+            ev.plan_10b5_1_adoption_date = parsed.plan_10b5_1_adoption_date.clone();
+            ev.is_10b5_1 = parsed.is_10b5_1;
+            ev.xml_parsed = true;
+        }
+    }
 }
 
 async fn enrich_recent_8k_summaries(
@@ -629,9 +761,16 @@ pub async fn fetch_filing_text_diffs(
         }
     }
 
-    // 8-K watcher: priority items on the latest 8-K that no older 8-K reported.
-    let mut eight_ks: Vec<&FilingIndexEntry> = entries.iter().filter(|e| e.form == "8-K").collect();
-    eight_ks.sort_by(|a, b| b.filing_date.cmp(&a.filing_date));
+    // 8-K watcher: priority items on the latest 8-K (including 8-K/A) that no older 8-K reported.
+    let mut eight_ks: Vec<&FilingIndexEntry> = entries
+        .iter()
+        .filter(|e| matches!(e.form.as_str(), "8-K" | "8-K/A"))
+        .collect();
+    eight_ks.sort_by(|a, b| {
+        b.filing_date
+            .cmp(&a.filing_date)
+            .then_with(|| b.accession_number.cmp(&a.accession_number))
+    });
     if let (Some(latest), Some(rest)) = (eight_ks.first(), eight_ks.get(1..)) {
         let historical: Vec<&[String]> = rest.iter().map(|e| e.items.as_slice()).collect();
         for code in new_priority_8k_items(&latest.items, &historical) {

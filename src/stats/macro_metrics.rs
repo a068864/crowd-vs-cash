@@ -14,7 +14,7 @@ use crate::sources::fred::FredSeriesSpec;
 
 use super::{
     COT_SPLIT_MIN_DIV_PP, CftcCotStats, CrossVenueMacroMarket, ImpliedFedMeetingPath, MetricStatus,
-    round1, round2,
+    round2,
 };
 
 pub const DERIVED_NET_LIQUIDITY_SPEC: FredSeriesSpec = FredSeriesSpec {
@@ -104,7 +104,7 @@ pub fn compute_hy_ig_spread_series(
     hy_oas: &[MacroSeriesObservationRecord],
     ig_oas: &[MacroSeriesObservationRecord],
 ) -> Vec<MacroSeriesObservationRecord> {
-    align_pair_observations(DERIVED_HY_IG_SPREAD_SPEC.id, hy_oas, ig_oas, 3, |hy, ig| {
+    align_pair_observations(DERIVED_HY_IG_SPREAD_SPEC.id, hy_oas, ig_oas, 0, |hy, ig| {
         round2(hy - ig)
     })
 }
@@ -115,7 +115,7 @@ pub fn compute_sofr_iorb_spread_series(
     sofr: &[MacroSeriesObservationRecord],
     iorb: &[MacroSeriesObservationRecord],
 ) -> Vec<MacroSeriesObservationRecord> {
-    align_pair_observations(DERIVED_SOFR_IORB_SPEC.id, sofr, iorb, 3, |s, i| {
+    align_pair_observations(DERIVED_SOFR_IORB_SPEC.id, sofr, iorb, 0, |s, i| {
         round2((s - i) * 100.0)
     })
 }
@@ -127,7 +127,7 @@ pub fn compute_vix_vix3m_ratio_series(
     vix: &[MacroSeriesObservationRecord],
     vix3m: &[MacroSeriesObservationRecord],
 ) -> Vec<MacroSeriesObservationRecord> {
-    align_pair_observations(DERIVED_VIX_VIX3M_SPEC.id, vix, vix3m, 3, |spot, three_m| {
+    align_pair_observations(DERIVED_VIX_VIX3M_SPEC.id, vix, vix3m, 0, |spot, three_m| {
         if three_m > 0.0 {
             crate::stats::math::round3(spot / three_m)
         } else {
@@ -189,7 +189,10 @@ fn parse_sorted_observations(rows: &[MacroSeriesObservationRecord]) -> Vec<(Naiv
         })
         .collect();
     pts.sort_by_key(|(d, _)| *d);
+    // Keep the last observation per date when duplicate observation_date rows exist.
+    pts.reverse();
     pts.dedup_by_key(|(d, _)| *d);
+    pts.reverse();
     pts
 }
 
@@ -240,7 +243,7 @@ pub fn compute_yield_curve_states(fred: &[FredSeriesSummary]) -> Vec<YieldCurveS
             NaiveDate::parse_from_str(&spread.observation_date, "%Y-%m-%d"),
         ) {
             (Ok(ld), Ok(sd)) => (ld - sd).num_days().abs() <= 5,
-            _ => true,
+            _ => false,
         }
     };
 
@@ -365,17 +368,14 @@ pub fn compute_copper_gold_metric(
         return None;
     }
 
-    // Displayed arithmetic rule: round each operand to its display precision
-    // (1 decimal) before deriving the spread, so the printed spread always
-    // equals the printed operands. round2 of a 1dp difference is exact.
     let spread = match (copper_pct, gold_pct) {
-        (Some(c), Some(g)) => Some(round2(round1(c) - round1(g))),
+        (Some(c), Some(g)) if c.is_finite() && g.is_finite() => Some(round2(c - g)),
         _ => None,
     };
     let c_pctl = copper.and_then(|c| c.percentile_52w);
     let g_pctl = gold.and_then(|g| g.percentile_52w);
-    let copper_display = copper_pct.map(round1);
-    let gold_display = gold_pct.map(round1);
+    let copper_display = copper_pct.map(round2);
+    let gold_display = gold_pct.map(round2);
 
     let growth_signal = spread.is_some_and(|s| s >= 10.0)
         || (c_pctl.is_some_and(|c| c >= 70.0) && g_pctl.is_some_and(|g| g <= 30.0));
@@ -389,7 +389,7 @@ pub fn compute_copper_gold_metric(
 
     let summary = match (copper_display, gold_display, spread) {
         (Some(c), Some(g), Some(s)) => format!(
-            "Copper {c:+.1}% OI vs. Gold {g:+.1}% OI (spread {s:+.1} pp; {})",
+            "Copper {c:+.2}% OI vs. Gold {g:+.2}% OI (spread {s:+.2} pp; {})",
             stance.replace('_', " ")
         ),
         _ => format!("Copper/Gold stance: {}", stance.replace('_', " ")),
@@ -1151,14 +1151,10 @@ fn compare_market_priority(
     a: &CrossVenueMacroMarket,
     b: &CrossVenueMacroMarket,
 ) -> std::cmp::Ordering {
-    match (a.total_volume_usd, b.total_volume_usd) {
-        (Some(va), Some(vb)) => va.total_cmp(&vb),
-        (Some(_), None) => std::cmp::Ordering::Greater,
-        (None, Some(_)) => std::cmp::Ordering::Less,
-        (None, None) => std::cmp::Ordering::Equal,
-    }
-    .then_with(|| a.venues.len().cmp(&b.venues.len()))
-    .then_with(|| b.title.cmp(&a.title))
+    super::markets::cross_venue_sort_volume(a)
+        .total_cmp(&super::markets::cross_venue_sort_volume(b))
+        .then_with(|| a.venues.len().cmp(&b.venues.len()))
+        .then_with(|| b.title.cmp(&a.title))
 }
 
 /// Selects the active cross-venue recession contract for diagnostic comparison,
@@ -1286,9 +1282,9 @@ pub fn compute_macro_diagnostics(
     let icsa = find("ICSA");
     let ccsa = find("CCSA");
 
-    let sahm_val = sahm.map(|s| s.latest_value);
-    let icsa_val = icsa.map(|s| s.latest_value);
-    let ccsa_val = ccsa.map(|s| s.latest_value);
+    let sahm_val = sahm.map(|s| s.latest_value).filter(|v| v.is_finite());
+    let icsa_val = icsa.map(|s| s.latest_value).filter(|v| v.is_finite());
+    let ccsa_val = ccsa.map(|s| s.latest_value).filter(|v| v.is_finite());
 
     let (labor_status, confounder) = match (sahm_val, icsa_val, ccsa_val) {
         (None, None, None) => ("unavailable".to_string(), None),
@@ -1348,9 +1344,10 @@ pub fn compute_macro_diagnostics(
         rates_used.push(s.series_id.clone());
     }
     let any_inverted = curve_states.iter().any(|c| c.inverted)
-        || t10y2y.is_some_and(|s| s.latest_value < 0.0)
-        || t10y3m.is_some_and(|s| s.latest_value < 0.0);
-    let real_restrictive = dfii10.is_some_and(|s| s.latest_value > 2.0);
+        || t10y2y.is_some_and(|s| s.latest_value.is_finite() && s.latest_value < 0.0)
+        || t10y3m.is_some_and(|s| s.latest_value.is_finite() && s.latest_value < 0.0);
+    let real_restrictive =
+        dfii10.is_some_and(|s| s.latest_value.is_finite() && s.latest_value > 2.0);
     let rates_state = if rates_used.is_empty() {
         "unavailable"
     } else if any_inverted && real_restrictive {
@@ -1381,14 +1378,14 @@ pub fn compute_macro_diagnostics(
     for s in [hy, nfci, sofr_iorb, net_liq].into_iter().flatten() {
         credit_used.push(s.series_id.clone());
     }
-    let credit_stressed =
-        hy.is_some_and(|s| s.latest_value > 5.0) || nfci.is_some_and(|s| s.latest_value > 0.50);
-    let credit_tightening = hy.is_some_and(|s| s.latest_value >= 3.5)
-        || nfci.is_some_and(|s| s.latest_value > 0.0)
-        || sofr_iorb.is_some_and(|s| s.latest_value >= 10.0)
+    let credit_stressed = hy.is_some_and(|s| s.latest_value.is_finite() && s.latest_value > 5.0)
+        || nfci.is_some_and(|s| s.latest_value.is_finite() && s.latest_value > 0.50);
+    let credit_tightening = hy.is_some_and(|s| s.latest_value.is_finite() && s.latest_value >= 3.5)
+        || nfci.is_some_and(|s| s.latest_value.is_finite() && s.latest_value > 0.0)
+        || sofr_iorb.is_some_and(|s| s.latest_value.is_finite() && s.latest_value >= 10.0)
         || net_liq
             .and_then(|s| s.change_4w)
-            .is_some_and(|d| d <= -150.0);
+            .is_some_and(|d| d.is_finite() && d <= -150.0);
     let credit_state = if credit_used.is_empty() {
         "unavailable"
     } else if credit_stressed {

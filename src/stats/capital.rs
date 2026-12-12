@@ -179,13 +179,13 @@ pub struct CapitalInput<'a> {
 
 #[must_use]
 pub fn compute_capital(input: CapitalInput<'_>) -> CapitalStats {
-    let mut fy_rows = input
-        .rows
+    let canon_rows = super::forensics::canonicalize_xbrl_rows(input.rows);
+    let mut fy_rows = canon_rows
         .iter()
         .filter(|r| r.fiscal_period == "FY")
         .collect::<Vec<_>>();
     fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
-    let fq = quarterly_rows(input.rows);
+    let fq = quarterly_rows(&canon_rows);
 
     let (waterfall_ttm, waterfall_period_basis) =
         compute_waterfall(&fq, &fy_rows, input.issuer, input.cik);
@@ -196,13 +196,14 @@ pub fn compute_capital(input: CapitalInput<'_>) -> CapitalStats {
         waterfall_period_basis,
         buyback_efficiency: compute_buyback_efficiency(
             input.quote,
+            &canon_rows,
             &fq,
             &fy_rows,
             input.issuer,
             input.cik,
         ),
         shareholder_yield: compute_shareholder_yield(
-            input.rows,
+            &canon_rows,
             &fq,
             &fy_rows,
             input.issuer,
@@ -286,8 +287,20 @@ fn compute_waterfall(
             });
             continue;
         }
-        let sum = recs.iter().filter_map(|r| field(r, key)).sum::<f64>();
+        if *key == "capex" {
+            let complete = recs.iter().all(|r| field(r, "capex").is_some());
+            let capex = recs
+                .iter()
+                .filter_map(|r| field(r, "capex").map(f64::abs))
+                .sum::<f64>();
+            steps.push(WaterfallStep {
+                label: (*label).to_string(),
+                usd: if complete { Some(round2(capex)) } else { None },
+            });
+            continue;
+        }
         let any = recs.iter().any(|r| field(r, key).is_some());
+        let sum = recs.iter().filter_map(|r| field(r, key)).sum::<f64>();
         steps.push(WaterfallStep {
             label: (*label).to_string(),
             usd: if any { Some(round2(sum)) } else { None },
@@ -308,6 +321,7 @@ fn compute_waterfall(
 
 fn compute_buyback_efficiency(
     quote: Option<&MarketQuoteRecord>,
+    all_rows: &[SecXbrlQuarterRecord],
     fq: &[&SecXbrlQuarterRecord],
     fy_rows: &[&SecXbrlQuarterRecord],
     issuer: IssuerClass,
@@ -323,22 +337,35 @@ fn compute_buyback_efficiency(
         return MetricValue::unavailable(&["market_quote"]);
     }
 
-    // Match buyback spend to the exact share-count delta window, and reject splits.
+    // Match 4Q TTM buyback spend to the exact 4Q (5-quarter-point) share-count delta window,
+    // and reject splits. Fall back to consecutive 1-year FY pair when 5th prior quarter is absent.
     let has_split = |shares: &[f64]| -> bool {
         shares
             .windows(2)
             .any(|w| is_unadjusted_split_jump(w[1], w[0]))
     };
-    let q_attempt = if fq.len() == 4 {
-        let b: Option<f64> = fq[1..]
+    let q_attempt = if fq.len() == 4
+        && let Ok(latest_dt) = NaiveDate::parse_from_str(&fq[3].period_end, "%Y-%m-%d")
+    {
+        let prior_q = all_rows
+            .iter()
+            .filter(|r| r.fiscal_period != "FY")
+            .find(|r| {
+                NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d")
+                    .ok()
+                    .is_some_and(|dt| (330..=400).contains(&(latest_dt - dt).num_days()))
+            });
+        let b: Option<f64> = fq
             .iter()
             .map(|r| r.buybacks_usd.filter(|v| v.is_finite()).map(f64::abs))
             .sum::<Option<f64>>()
             .filter(|v| v.is_finite());
-        let sh: Option<Vec<f64>> = fq
-            .iter()
-            .map(|r| r.diluted_shares.filter(|v| v.is_finite() && *v > 0.0))
-            .collect();
+        let sh: Option<Vec<f64>> = prior_q.and_then(|pq| {
+            std::iter::once(pq)
+                .chain(fq.iter().copied())
+                .map(|r| r.diluted_shares.filter(|v| v.is_finite() && *v > 0.0))
+                .collect()
+        });
         if let Some(ref s) = sh
             && has_split(s)
         {
@@ -452,11 +479,6 @@ fn split_free_yoy_share_delta_pct(
         return Some(delta);
     }
 
-    if fq.len() == 4
-        && let (Some(q0), Some(q3)) = (fq[0].diluted_shares, fq[3].diluted_shares)
-    {
-        return pct_delta(q3, q0);
-    }
     None
 }
 
@@ -500,10 +522,13 @@ fn compute_shareholder_yield(
         }
     };
 
-    let sum_abs = |get: fn(&SecXbrlQuarterRecord) -> Option<f64>| -> f64 {
-        recs.iter()
-            .filter_map(|r| get(r).filter(|v| v.is_finite()).map(f64::abs))
-            .sum::<f64>()
+    let sum_opt_abs = |get: fn(&SecXbrlQuarterRecord) -> Option<f64>| -> Option<f64> {
+        let has_any = recs.iter().any(|r| get(r).is_some_and(f64::is_finite));
+        has_any.then(|| {
+            recs.iter()
+                .filter_map(|r| get(r).filter(|v| v.is_finite()).map(f64::abs))
+                .sum::<f64>()
+        })
     };
     let sum_opt = |get: fn(&SecXbrlQuarterRecord) -> Option<f64>| -> Option<f64> {
         recs.iter()
@@ -512,9 +537,15 @@ fn compute_shareholder_yield(
             .filter(|v| v.is_finite())
     };
 
-    let gross_buybacks = round2(sum_abs(|r| r.buybacks_usd));
-    let cash_dividends = round2(sum_abs(|r| r.dividends_paid_usd));
-    let sbc_ttm = sum_opt(|r| r.sbc_usd).map(round2);
+    let buybacks_opt = sum_opt_abs(|r| r.buybacks_usd).map(round2);
+    let dividends_opt = sum_opt_abs(|r| r.dividends_paid_usd).map(round2);
+    let has_payout_tag = buybacks_opt.is_some() || dividends_opt.is_some();
+    // zero-fill: absent payout tag sums as $0 only for arithmetic below;
+    // return-basis / uncovered checks remain gated by `has_payout_tag` and `> 0.0`
+    let gross_buybacks = buybacks_opt.unwrap_or(0.0);
+    // zero-fill: see above (dividend sum defaults to 0 when only buyback tag is present)
+    let cash_dividends = dividends_opt.unwrap_or(0.0);
+    let sbc_ttm = sum_opt(|r| r.sbc_usd).map(|v| round2(v.abs()));
     let diluted_shares_yoy_delta_pct = split_free_yoy_share_delta_pct(all_rows, fq, fy_rows);
 
     let (sbc_adjusted_fcf_ttm_usd, reit_ffo_proxy_usd, payout_coverage_basis, uncovered_payout) =
@@ -552,9 +583,11 @@ fn compute_shareholder_yield(
     };
 
     let mcap = market_cap_usd.filter(|v| v.is_finite() && *v > 0.0);
-    let gross_shareholder_yield_pct =
-        mcap.map(|m| round2(((gross_buybacks + cash_dividends) / m) * 100.0));
+    let gross_shareholder_yield_pct = mcap
+        .filter(|_| has_payout_tag)
+        .map(|m| round2(((gross_buybacks + cash_dividends) / m) * 100.0));
     let net_shareholder_yield_pct = mcap
+        .filter(|_| has_payout_tag)
         .zip(sbc_ttm)
         .map(|(m, sbc)| round2(((gross_buybacks + cash_dividends - sbc) / m) * 100.0));
     let effective_shareholder_yield_pct = mcap
@@ -793,6 +826,9 @@ mod tests {
             updated_at: 1,
         };
         let mut rows = Vec::new();
+        let mut pq = row("2024-12-31", "Q4");
+        pq.diluted_shares = Some(1250.0);
+        rows.push(pq);
         let shares = [1200.0, 1150.0, 1100.0, 1000.0];
         for (i, s) in shares.iter().enumerate() {
             let period = ["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31"][i];
@@ -813,16 +849,15 @@ mod tests {
             MetricValue::Computed { value, .. } => value,
             other => panic!("expected computed efficiency, got {other:?}"),
         };
-        assert_eq!(eff.buybacks_ttm_usd, 33_000.0);
-        assert_eq!(eff.shares_retired_ttm, 200.0);
-        assert_eq!(eff.avg_repurchase_price_usd, 165.0);
+        assert_eq!(eff.buybacks_ttm_usd, 44_000.0);
+        assert_eq!(eff.shares_retired_ttm, 250.0);
+        assert_eq!(eff.avg_repurchase_price_usd, 176.0);
         assert_eq!(eff.current_price_usd, 110.0);
-        assert_eq!(eff.efficiency_pct, 66.67);
+        assert_eq!(eff.efficiency_pct, 62.5);
 
         let mut diluting = rows.clone();
-        // +30% (13/10) is organic dilution, not a small-integer split ratio;
-        // a 1.5x jump would now be treated as a split boundary and suppress the mirage.
-        diluting[3].diluted_shares = Some(1300.0);
+        // +30% (13/10) is organic dilution, not a canonical split ratio.
+        diluting[4].diluted_shares = Some(1625.0);
         let d = compute_capital(CapitalInput {
             quote: Some(&quote),
             rows: &diluting,

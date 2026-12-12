@@ -41,6 +41,7 @@ async fn fresh_database_matches_squashed_initial_schema() {
             "earnings_records",
             "edgar_filing_text_diffs",
             "eps_estimate_snapshots",
+            "equity_daily_prices",
             "insider_sync_meta",
             "insider_transactions",
             "macro_series_observations",
@@ -77,6 +78,7 @@ async fn fresh_database_matches_squashed_initial_schema() {
         indexes,
         vec![
             "idx_eps_snapshots_captured_date",
+            "idx_equity_daily_prices_sym_date",
             "idx_event_links_symbol_active",
             "idx_evidence_symbol_time",
             "idx_filing_diffs_symbol_date",
@@ -1160,7 +1162,10 @@ async fn audit_xbrl_upsert_updates_ev_components_and_clears_stale_fields_on_conf
         preferred_stock_usd: None,
         minority_interest_usd: None,
         equity_usd: Some(320_000_000_000.0),
+        basic_shares: None,
         diluted_shares: Some(2_800_000_000.0),
+        tax_expense_usd: None,
+        pretax_income_usd: None,
         total_assets_usd: None,
         current_assets_usd: None,
         current_liabilities_usd: None,
@@ -1184,6 +1189,7 @@ async fn audit_xbrl_upsert_updates_ev_components_and_clears_stale_fields_on_conf
         fact_provenance_json: Some("{\"inventory\":\"old\"}".into()),
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
+        first_filed_date: Some("2026-02-15".into()),
         updated_at: now,
     };
     db.upsert_sec_xbrl_quarters(&[row.clone()]).await.unwrap();
@@ -1353,7 +1359,7 @@ async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() 
         .await
         .unwrap();
 
-    assert_eq!(ver, 4);
+    assert_eq!(ver, 7, "Db::open must migrate to latest schema v7");
     assert_eq!(
         txs,
         vec![
@@ -1429,6 +1435,7 @@ async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() 
         filing_date: "2026-10-10".into(),
         acceptance_datetime: None,
         updated_at: 1000,
+        ..Default::default()
     });
     for i in 1..=30 {
         bulk.push(crowd_vs_cash::db::repo::SecAcuteEventRecord {
@@ -1440,6 +1447,7 @@ async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() 
             filing_date: "2026-11-20".into(),
             acceptance_datetime: None,
             updated_at: 2000,
+            ..Default::default()
         });
     }
     db.upsert_sec_acute_events(&bulk).await.unwrap();
@@ -1502,7 +1510,7 @@ async fn v2_database_migrates_to_v3_and_upgrades_filing_diff_index() {
         .await
         .unwrap();
 
-    assert_eq!(ver, 4);
+    assert_eq!(ver, 7, "Db::open must migrate to latest schema v7");
     assert!(
         diff_plan.contains("idx_filing_diffs_symbol_date"),
         "{diff_plan}"
@@ -1563,7 +1571,7 @@ async fn migration_0003_to_0004_preserves_valid_watchlist_and_excludes_ghosts_an
         .await
         .unwrap();
 
-    assert_eq!(ver, 4);
+    assert_eq!(ver, 7, "Db::open must migrate to latest schema v7");
     assert!(
         has_idx,
         "idx_tickers_watched_at must exist after v4 migration"
@@ -1658,4 +1666,75 @@ async fn ticker_cache_and_watchlist_repository_separation() {
         None
     );
     assert!(db.get_latest_snapshot("FOO").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn pit_valuation_columns_and_delete_ticker_cleanup() {
+    let db = common::db().await;
+    let now = Utc::now().timestamp();
+
+    for sym in ["DELT", "KEEP"] {
+        db.upsert_cached_ticker(&TickerMetadata {
+            symbol: sym.into(),
+            name: format!("{sym} Corp"),
+            cik: Some("0000000001".into()),
+            wiki_slug: None,
+            added_at: now,
+        })
+        .await
+        .unwrap();
+    }
+
+    let xbrl = SecXbrlQuarterRecord {
+        symbol: "DELT".into(),
+        period_end: "2023-01-31".into(),
+        fiscal_period: "FY".into(),
+        form: "10-K".into(),
+        filed_date: Some("2025-02-26".into()),
+        first_filed_date: Some("2023-02-24".into()),
+        updated_at: now,
+        ..Default::default()
+    };
+    db.upsert_sec_xbrl_quarters(&[xbrl]).await.unwrap();
+    let got_xbrl = db.get_sec_xbrl_quarters("DELT", 4).await.unwrap();
+    assert_eq!(got_xbrl.len(), 1);
+    assert_eq!(got_xbrl[0].first_filed_date.as_deref(), Some("2023-02-24"));
+    assert_eq!(got_xbrl[0].filed_date.as_deref(), Some("2025-02-26"));
+
+    let prices = vec![
+        crowd_vs_cash::db::repo::EquityDailyPriceRecord {
+            symbol: "DELT".into(),
+            trade_date: "2021-01-04".into(),
+            close_usd: 13.10,
+            adj_close_usd: Some(13.05),
+            split_factor: 40.0,
+            source: "yahoo".into(),
+            updated_at: now,
+        },
+        crowd_vs_cash::db::repo::EquityDailyPriceRecord {
+            symbol: "KEEP".into(),
+            trade_date: "2021-01-04".into(),
+            close_usd: 50.0,
+            adj_close_usd: Some(50.0),
+            split_factor: 1.0,
+            source: "yahoo".into(),
+            updated_at: now,
+        },
+    ];
+    db.upsert_equity_daily_prices(&prices).await.unwrap();
+    let delt_px = db.get_equity_daily_prices("DELT", 10).await.unwrap();
+    assert_eq!(delt_px.len(), 1);
+    assert!((delt_px[0].split_factor - 40.0).abs() < 1e-9);
+
+    assert!(db.delete_ticker("DELT").await.unwrap());
+    assert!(
+        db.get_equity_daily_prices("DELT", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        db.get_equity_daily_prices("KEEP", 10).await.unwrap().len(),
+        1
+    );
 }

@@ -211,7 +211,18 @@ pub(crate) fn render_dossier_with_freshness(
                 {
                     match sup {
                         crate::stats::PeSuppressionReason::OutlierGt200 => {
-                            theme.muted(">200x (outlier cap)")
+                            let label = match v.earnings_yield_ttm_pct {
+                                Some(ep) => format!(">200x (E/P {})", fmt_ep_pct(ep)),
+                                None => ">200x (outlier cap)".to_string(),
+                            };
+                            join_present(&[
+                                Some(theme.muted(&label)),
+                                v.pe_ttm_5y_median
+                                    .map(|x| format!("5y median {}", fmt_f64(x, 1))),
+                                v.pe_ttm_5y_pctl.map(|p| {
+                                    style_valuation_band(v.pe_5y_band, &fmt_pctl(p), theme)
+                                }),
+                            ])
                         }
                         crate::stats::PeSuppressionReason::NonPositiveEarnings => {
                             theme.muted("n/m (negative earnings)")
@@ -223,7 +234,15 @@ pub(crate) fn render_dossier_with_freshness(
             ),
             (
                 "Forward P/E",
-                v.forward_pe.map_or_default(|x| fmt_f64(x, 1)),
+                if v.forward_pe.is_none() && v.forward_pe_display.as_deref() == Some(">200x") {
+                    let label = match v.forward_earnings_yield_pct {
+                        Some(ep) => format!(">200x (E/P {})", fmt_ep_pct(ep)),
+                        None => ">200x (outlier cap)".to_string(),
+                    };
+                    theme.muted(&label)
+                } else {
+                    v.forward_pe.map_or_default(|x| fmt_f64(x, 1))
+                },
             ),
             (
                 "Price / book",
@@ -392,10 +411,17 @@ pub(crate) fn render_dossier_with_freshness(
         "  ",
         "Comparison",
         join_present(&[
-            w.ratio_7d_to_90d_median.map(|r| fmt_opt_ratio(Some(r))),
-            w.percentile_90d
-                .map(|p| style_attention_band(w.percentile_band, &fmt_pctl(p), theme)),
-            w.log_mad_z.map(|z| format!("z {z:+.2}")),
+            w.ratio_7d_to_90d_median
+                .map(|r| format!("7d avg {}", fmt_opt_ratio(Some(r)))),
+            w.percentile_90d.map(|p| {
+                style_attention_band(
+                    w.percentile_band,
+                    &format!("{} (90d of 7d avgs)", fmt_pctl(p)),
+                    theme,
+                )
+            }),
+            w.log_z_score.map(|z| format!("log z {z:+.2}")),
+            w.log_mad_z.map(|z| format!("robust log-MAD z {z:+.2}")),
         ]),
         theme,
     );
@@ -854,11 +880,17 @@ pub(super) fn render_sec_fundamentals_and_forensics(
         let wc_leg = match &f.working_capital_divergence {
             MetricValue::Computed { value: v, .. } => {
                 let basis = v.period_basis.as_deref().unwrap_or("FY YoY");
-                let legs = join_present(&[
-                    Some(format!("AR {:+.1} pp", v.ar_growth_minus_revenue_pp)),
-                    v.inventory_growth_minus_revenue_pp
-                        .map(|g| format!("Inv {g:+.1} pp")),
-                ]);
+                let ar_str = match v.delta_dso_days {
+                    Some(d) => format!("AR {:+.1}% ({d:+.1}d DSO)", v.ar_stretch_pct),
+                    None => format!("AR {:+.1}% stretch", v.ar_stretch_pct),
+                };
+                let inv_str = v
+                    .inventory_stretch_vs_revenue_pct
+                    .map(|g| match v.delta_dio_days {
+                        Some(d) => format!("Inv {g:+.1}% ({d:+.1}d DIO)"),
+                        None => format!("Inv {g:+.1}% stretch"),
+                    });
+                let legs = join_present(&[Some(ar_str), inv_str]);
                 Some(format!("{legs} ({basis})"))
             }
             other => other
@@ -1406,11 +1438,12 @@ pub(super) fn attention_signal(w: &WikiStats, theme: &Theme) -> String {
         (None, None) => theme.muted(&unavailable(w.reason.as_deref())),
         (ratio, pctl) => {
             let text = format!(
-                "Wikipedia views {}",
+                "Wikipedia 7d avg {}",
                 join_present(&[
                     ratio.map(fmt_ratio),
-                    pctl.map(|p| format!("{} (90d)", fmt_pctl(p))),
-                    w.log_mad_z.map(|z| format!("z {z:+.2}")),
+                    pctl.map(|p| format!("{} (90d of 7d avgs)", fmt_pctl(p))),
+                    w.log_z_score.map(|z| format!("log z {z:+.2}")),
+                    w.log_mad_z.map(|z| format!("robust log-MAD z {z:+.2}")),
                 ])
             );
             if crate::stats::is_wiki_spiking(w) {
@@ -1470,13 +1503,30 @@ pub(super) fn insider_signal(d: &TickerDossier, theme: &Theme) -> String {
     }
 }
 
+pub(super) fn fmt_ep_pct(ep: f64) -> String {
+    if ep.abs() < 0.1 && ep != 0.0 {
+        format!("{ep:.3}%")
+    } else {
+        format!("{ep:.2}%")
+    }
+}
+
 pub(super) fn valuation_signal(v: &ValuationStats, theme: &Theme) -> String {
     if v.status == MetricStatus::Suspect {
         return theme.warning(&format!("Suspect — {}", unavailable(v.reason.as_deref())));
     }
     if v.pe_ttm.is_some() || v.pe_ttm_5y_pctl.is_some() {
+        let pe_label = if let Some(x) = v.pe_ttm {
+            Some(format!("P/E {}", fmt_f64(x, 1)))
+        } else if v.pe_suppression_reason == Some(crate::stats::PeSuppressionReason::OutlierGt200)
+            && let Some(ep) = v.earnings_yield_ttm_pct
+        {
+            Some(format!("P/E >200x (E/P {})", fmt_ep_pct(ep)))
+        } else {
+            None
+        };
         let text = join_present(&[
-            v.pe_ttm.map(|x| format!("P/E {}", fmt_f64(x, 1))),
+            pe_label,
             v.pe_ttm_5y_pctl.map(|p| format!("{} (5y)", fmt_pctl(p))),
         ]);
         return style_valuation_band(v.pe_5y_band, &text, theme);
@@ -1489,8 +1539,20 @@ pub(super) fn valuation_signal(v: &ValuationStats, theme: &Theme) -> String {
         ]);
         return style_valuation_band(v.ev_ebitda_5y_band, &text, theme);
     }
+    if v.pe_suppression_reason == Some(crate::stats::PeSuppressionReason::OutlierGt200)
+        && let Some(ep) = v.earnings_yield_ttm_pct
+    {
+        return theme.muted(&format!("P/E >200x (E/P {})", fmt_ep_pct(ep)));
+    }
     if let Some(fpe) = v.forward_pe {
         return format!("Forward P/E {}", fmt_f64(fpe, 1));
+    }
+    if v.forward_pe.is_none() && v.forward_pe_display.as_deref() == Some(">200x") {
+        let label = match v.forward_earnings_yield_pct {
+            Some(ep) => format!("Forward P/E >200x (E/P {})", fmt_ep_pct(ep)),
+            None => "Forward P/E >200x (outlier cap)".to_string(),
+        };
+        return theme.muted(&label);
     }
     if v.pb.is_some() || v.pb_5y_pctl.is_some() {
         let text = join_present(&[
@@ -1562,6 +1624,7 @@ mod tests {
             median_90d_views_per_day: None,
             ratio_7d_to_90d_median: ratio,
             percentile_90d: pctl,
+            log_z_score: None,
             log_mad_z: None,
             sample_days: 90,
             percentile_band: crate::stats::classify_percentile_band(pctl),
@@ -1573,13 +1636,13 @@ mod tests {
     fn key_signals_carry_headline_figures_alongside_percentiles() {
         let attention = attention_signal(&wiki_fixture(Some(3.94), Some(74.0)), &Theme::plain());
         assert!(
-            attention.contains("Wikipedia views 3.94x · 74th percentile (90d)"),
+            attention.contains("Wikipedia 7d avg 3.94x · 74th percentile (90d of 7d avgs)"),
             "self-contained signal: {attention}"
         );
         // Ratio-only and pctl-only still read as one line.
         assert!(
             attention_signal(&wiki_fixture(Some(3.94), None), &Theme::plain())
-                .contains("Wikipedia views 3.94x")
+                .contains("Wikipedia 7d avg 3.94x")
         );
         assert!(
             attention_signal(&wiki_fixture(None, None), &Theme::plain()).contains("Not available")
@@ -1638,6 +1701,11 @@ mod tests {
             fcf_yield_tone: None,
             buyback_yield_tone: None,
             pe_suppression_reason: None,
+            earnings_yield_ttm_pct: None,
+            pe_ttm_display: None,
+            forward_earnings_yield_pct: None,
+            forward_pe_display: None,
+            valuation_history_basis: None,
         };
         assert!(
             valuation_signal(&valuation, &Theme::plain())
@@ -1799,9 +1867,11 @@ mod tests {
                 beneish: MetricValue::unavailable(&["revenue"]),
                 working_capital_divergence: MetricValue::computed(
                     WorkingCapitalDivergenceProfile {
-                        ar_growth_minus_revenue_pp: 12.4,
-                        inventory_growth_minus_revenue_pp: Some(15.2),
-                        inventory_growth_minus_cogs_pp: None,
+                        ar_stretch_pct: 12.4,
+                        inventory_stretch_vs_revenue_pct: Some(15.2),
+                        inventory_stretch_vs_cogs_pct: None,
+                        delta_dso_days: None,
+                        delta_dio_days: None,
                         is_divergent: true,
                         period_basis: Some("FY25 YoY".into()),
                     },
@@ -1831,7 +1901,7 @@ mod tests {
         let mut out = String::new();
         render_sec_fundamentals_and_forensics(&mut out, &sec, &fc, &Theme::plain());
         assert!(
-            out.contains("Working capital     AR +12.4 pp · Inv +15.2 pp (FY25 YoY)"),
+            out.contains("Working capital     AR +12.4% stretch · Inv +15.2% stretch (FY25 YoY)"),
             "flags are never orphaned: {out}"
         );
     }

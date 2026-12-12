@@ -131,28 +131,28 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
     let expected_xbrl = [
         (
             "bank",
-            "33bf33905592fd28d48d1bf19df7dc32ca73a5976384dce1b87ea971086f6a92",
+            "3942b31cae1e03780a4bd280d1735612b6446e5287585fc1ec49e84aabeeab53",
             "c7b3f2950ee309211e974880a37ab358f56eff3c8c860075b4ba4e80fa065752",
         ),
         (
             "industrial",
-            "7dd56c5a000b41c5f35e583d7d9605cb672e9b0d67f4282c64151ece0141daa7",
-            "2e19d6eac96aa52daad54ff4d3b918d699dd5833eae62f0cb93a1478210a6c29",
+            "fbfb9546eb84bcda46c4460f52e91ba496406e84831833a0e97495247fe38f09",
+            "9a089eee500d84885752144bd61235ef42e01dc4955ffd6bda03504bc487f4bb",
         ),
         (
             "reit",
-            "2c4699e062ffed3a41d378efa5a5d59d30bae7f3aad391f6410196f07b7ad613",
-            "420f84c71a7b978383d9529d61f23dd630a173536dfe08465a3658decd84d66e",
+            "d28e73b69f5ab2cbae320f49730508e5727dcb28174428543167457c3abac978",
+            "b563caf58199b5f3f78c76597f31618000e337eae71cef39a34befecb3e8ce3b",
         ),
         (
             "retailer_leases",
-            "4efd575afa298ba9e5c01973346c5aeb15ed1af384e0e85d2e2b72f8e6a308c3",
-            "bc4b5748b6206105b5a6a2207fa11ff6df69a86d0a062a00ed56601f798f068d",
+            "2102f954f58cd0b93ceab3b2ed4911a5f000e9f6195c55607eb2e0bf132e6ed9",
+            "b176877914651b66aea9046482e8bbe10346b45cb44c583d1ca648775c473e78",
         ),
         (
             "saas_high_sbc",
-            "9ced071b3a919db61abf80e8f0ae4f62a2109dc8c82d7f74528d103d0d0de7ef",
-            "48549f37d4b9fa5934c55562bbc71c713eb1d3a42a473d8c479f0769c9f63db1",
+            "aca6ec6133c1f811ce2cc468e63c39c5b1678aeeb1e86a251bcf3f070126d666",
+            "38ef0733e27c845c6cfd29ef1afcd5e0305aab6a995fb4cade984f28af99155b",
         ),
     ];
     for ((name, rec_h, for_h), (_, exp_rec, exp_for)) in
@@ -166,12 +166,12 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_TickerDossier",
             hash_json(&serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap()),
-            "1d7149dc93416e280cdd7ef1c1907d4b37844890bf1d467e575c4e8f63544b81",
+            "f648f1893b37fcde5639e4f613ec46321bfa1a3cce6bfc99e4d881e1aca7ba59",
         ),
         (
             "schema_FundamentalContext",
             hash_json(&serde_json::to_value(schemars::schema_for!(FundamentalContext)).unwrap()),
-            "35bf071d9ee2f48b2998c267ba79d52a4184a00db028014a0a6c7f17df91bb60",
+            "781a61cd5805cecdb587cd87b9a0eb94e29fabddd098d45f7a95cf6d1131a3ef",
         ),
         (
             "schema_WatchlistScanRow",
@@ -201,7 +201,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_ForensicsStats",
             hash_json(&serde_json::to_value(schemars::schema_for!(ForensicsStats)).unwrap()),
-            "2374deeeff75524d57513d29f93deb4fdb72d1cc8fac4f5f12624a7e75324981",
+            "123f7490fbf06607aa2e3064c59e29249515916dee45a3ba2b33f8e74fbfa3ff",
         ),
     ];
     for (name, actual, exp) in schemas {
@@ -370,7 +370,10 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
         cash_st_inv_usd: Some(300_000_000.0),
         total_debt_usd: Some(400_000_000.0),
         equity_usd: Some(900_000_000.0),
+        basic_shares: None,
         diluted_shares: Some(100_000_000.0),
+        tax_expense_usd: None,
+        pretax_income_usd: None,
         total_assets_usd: Some(2_000_000_000.0),
         current_assets_usd: Some(800_000_000.0),
         current_liabilities_usd: Some(400_000_000.0),
@@ -396,6 +399,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
         fact_provenance_json: None,
         currency: Some("USD".into()),
         filed_date: Some("2025-02-15".into()),
+        first_filed_date: None,
         updated_at: now_ts,
     };
     db.upsert_sec_xbrl_quarters(&[
@@ -543,7 +547,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_build_ticker_dossier",
         &hash_json(&d1_val),
-        "d561555f75a0a62b1df2d4df57f42720fb982b80de156696611298479d3d4b87",
+        "3940b7746a4e36aea099801158d9ec12aa1970c0b8298bcfcf76335afaf921cd",
     );
 
     let forensics_ctx = svc.get_fundamental_forensics("ACME").await.unwrap();
@@ -552,7 +556,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_get_fundamental_forensics",
         &hash_json(&f_val),
-        "82f03f9eab44cbc6c1869babdb693b4b63c9e3cf5479a3616e0ef58e74db9506",
+        "4262148b156071d365258f122fe8c9ee951d7868066bf39728e3a38164da6e33",
     );
 
     let scan = svc.scan_watchlist("flag_count", 25).await.unwrap();
@@ -561,7 +565,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_scan_watchlist",
         &hash_json(&s_val),
-        "dbbc1a3c13639914d3fafded1aa156012557e9247855dbff3b0e66a323bffb4f",
+        "4b922547162c50a31dd41c3b4276d64f0ae4d61b55246f65b85757f92e534817",
     );
 
     // Insert a prior-week snapshot and test diff endpoints.
@@ -661,7 +665,10 @@ async fn presentation_parity_cli_publisher_and_mcp_emit_identical_flags() {
         cash_st_inv_usd: Some(50_000_000.0),
         total_debt_usd: Some(1_000_000_000.0),
         equity_usd: Some(300_000_000.0),
+        basic_shares: None,
         diluted_shares: Some(shares),
+        tax_expense_usd: None,
+        pretax_income_usd: None,
         total_assets_usd: Some(1_500_000_000.0),
         current_assets_usd: Some(400_000_000.0),
         current_liabilities_usd: Some(200_000_000.0),
@@ -687,6 +694,7 @@ async fn presentation_parity_cli_publisher_and_mcp_emit_identical_flags() {
         fact_provenance_json: None,
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
+        first_filed_date: None,
         updated_at: now_ts,
     })
     .collect();
@@ -1085,7 +1093,10 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
             cash_st_inv_usd: Some(300_000_000.0),
             total_debt_usd: Some(500_000_000.0),
             equity_usd: Some(900_000_000.0),
+            basic_shares: None,
             diluted_shares: Some(100_000_000.0),
+            tax_expense_usd: None,
+            pretax_income_usd: None,
             total_assets_usd: Some(2_000_000_000.0),
             current_assets_usd: Some(800_000_000.0),
             current_liabilities_usd: Some(400_000_000.0),
@@ -1115,6 +1126,7 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
             fact_provenance_json: None,
             currency: Some("USD".into()),
             filed_date: Some("2026-02-15".into()),
+            first_filed_date: None,
             updated_at: now_ts,
         };
         db.upsert_sec_xbrl_quarters(&[make_fy("2024-12-31"), make_fy("2025-12-31")])
@@ -1212,6 +1224,7 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
                 .to_string(),
             acceptance_datetime: None,
             updated_at: now_ts,
+            ..Default::default()
         })
         .collect();
     db.upsert_sec_acute_events(&acute_list).await.unwrap();

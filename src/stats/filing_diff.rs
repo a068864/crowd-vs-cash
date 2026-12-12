@@ -500,12 +500,12 @@ fn is_heading_low(low: &str, pattern: &str) -> bool {
 }
 
 /// End-of-section markers: the next heading of any spec, any "Item N" heading,
-/// signature blocks, or an explicit table-of-contents label.
+/// or signature blocks. Note: standalone "table of contents" running page headers
+/// inside a section body are skipped rather than terminating extraction.
 fn is_section_boundary_low(low: &str) -> bool {
     (low.starts_with("item ") && low.len() <= 90 && low.split_whitespace().count() <= 14)
         || low == "signatures"
         || low.starts_with("signatures ")
-        || low == "table of contents"
 }
 
 /// Maximum raw body lines read from one section. Longer sections are compared
@@ -543,6 +543,10 @@ pub(super) fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<(V
                         .any(|s| s.headings.iter().any(|h| is_heading_low(&low, h)))
                 {
                     break;
+                }
+                if low == "table of contents" {
+                    end += 1;
+                    continue;
                 }
             }
             if line.chars().count() >= 40 {

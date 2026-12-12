@@ -2203,7 +2203,13 @@ fn xbrl_includes_debt_securities_current_and_derives_q4_diluted_eps() {
         .find(|r| r.fiscal_period == "Q4" && r.period_end == "2026-09-26")
         .expect("derived Q4 row should exist");
     assert_eq!(q4.revenue_usd, Some(114_477_000_000.0));
-    assert_eq!(q4.eps_diluted, Some(2.1));
+    // Diluted EPS is non-additive across weighted-share periods; never fabricated via FY - 9M.
+    assert_eq!(q4.eps_diluted, None);
+    let fy = rows
+        .iter()
+        .find(|r| r.fiscal_period == "FY" && r.period_end == "2026-09-26")
+        .expect("FY row should exist");
+    assert_eq!(fy.eps_diluted, Some(8.98));
     assert_eq!(q4.cash_st_inv_usd, Some(56_586_000_000.0));
     assert_eq!(q4.total_debt_usd, Some(33_366_000_000.0));
 

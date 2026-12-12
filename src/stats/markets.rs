@@ -384,11 +384,11 @@ pub fn compute_implied_fed_path_as_of(
             norm_hike / weight_sum,
         ];
         let [cut_pct, hold_pct, hike_pct] = round_shares_to_100_pct(shares);
-        let dominant_outcome = if cut_pct >= 50.0 {
+        let dominant_outcome = if cut_pct > 50.0 {
             FedDominantOutcome::Cut
-        } else if hold_pct >= 50.0 {
+        } else if hold_pct > 50.0 {
             FedDominantOutcome::Hold
-        } else if hike_pct >= 50.0 {
+        } else if hike_pct > 50.0 {
             FedDominantOutcome::Hike
         } else {
             FedDominantOutcome::Split
@@ -596,9 +596,17 @@ fn extract_meeting_year_month(m: &PredictionMarketCandidate) -> Option<(i32, u32
     // never invent a meeting month from a year-end `end_date`.
     if let Some(mo) = title_month
         && let Some(end_date) = m.end_date.as_deref()
-        && let Ok(dt) = DateTime::parse_from_rfc3339(end_date)
+        && let Some(end_year) = DateTime::parse_from_rfc3339(end_date)
+            .ok()
+            .map(|dt| dt.year())
+            .or_else(|| {
+                end_date
+                    .get(..10)
+                    .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+                    .map(|d| d.year())
+            })
     {
-        return Some((title_year.unwrap_or(dt.year()), mo));
+        return Some((title_year.unwrap_or(end_year), mo));
     }
     None
 }
@@ -666,7 +674,7 @@ pub struct CrossVenueMacroMarket {
 /// Estimates comparable cash-equivalent volume for sort ordering only, scaling Kalshi
 /// $1-payout notional by its implied YES probability so low-probability notional does
 /// not outrank higher-cash Polymarket contracts.
-fn cross_venue_sort_volume(m: &CrossVenueMacroMarket) -> f64 {
+pub(crate) fn cross_venue_sort_volume(m: &CrossVenueMacroMarket) -> f64 {
     let pm_cash = m
         .polymarket_volume_usd
         .filter(|v| v.is_finite() && *v >= 0.0)
@@ -864,12 +872,17 @@ fn macro_event_signature(title: &str, end_date: Option<&str>) -> MacroEventSigna
         .iter()
         .find_map(|t| t.parse::<i32>().ok().filter(|y| (2024..=2035).contains(y)))
         .or_else(|| {
-            end_date
-                .and_then(|d| DateTime::parse_from_rfc3339(d).ok())
-                .map(|dt| {
-                    use chrono::Datelike;
-                    dt.year()
-                })
+            end_date.and_then(|d| {
+                use chrono::Datelike;
+                DateTime::parse_from_rfc3339(d)
+                    .ok()
+                    .map(|dt| dt.year())
+                    .or_else(|| {
+                        d.get(..10)
+                            .and_then(|p| NaiveDate::parse_from_str(p, "%Y-%m-%d").ok())
+                            .map(|nd| nd.year())
+                    })
+            })
         });
     let (month, month_qualifier) = raw_tokens
         .iter()

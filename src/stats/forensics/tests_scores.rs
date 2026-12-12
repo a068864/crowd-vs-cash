@@ -115,9 +115,14 @@ fn piotroski_roa_and_turnover_are_none_on_negative_total_assets() {
         IssuerClass::GeneralCorporate,
         None,
     );
-    let v = stats.as_value().unwrap();
-    assert_eq!(v.components.roa_improving, None);
-    assert_eq!(v.components.turnover_improving, None);
+    assert!(
+        matches!(
+            &stats,
+            MetricValue::Unavailable { missing_inputs }
+                if missing_inputs.contains(&"us-gaap:Assets".to_string())
+        ),
+        "negative total_assets invalidates ROA/leverage/turnover (<6 signals), got {stats:?}"
+    );
 }
 
 #[test]
@@ -330,7 +335,9 @@ fn provenance_uses_fact_provenance_json() {
     r.fact_provenance_json = Some(
         r#"{"net_income":{"accession_no":"0001","form":"10-K","filed":"2024-02-10","concept":"us-gaap:NetIncomeLoss"},"ocf":{"accession_no":"0001","form":"10-K","filed":"2024-02-10","concept":"us-gaap:NetCashProvidedByUsedInOperatingActivities"},"total_assets":{"accession_no":"0001","form":"10-K","filed":"2024-02-10","concept":"us-gaap:Assets"}}"#.into(),
     );
-    let rows = [r.clone(), r];
+    let mut p = r.clone();
+    p.period_end = "2022-12-31".into();
+    let rows = [p, r];
     let stats = compute_sloan(
         &rows.iter().collect::<Vec<_>>(),
         IssuerClass::GeneralCorporate,

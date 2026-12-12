@@ -78,6 +78,7 @@ pub struct RegimeThresholds {
     pub beneish_grey_gt: f64,
     pub beneish_manipulation_gt: f64,
     pub wc_divergence_min_pp: f64,
+    pub wc_divergence_min_days: f64,
     pub high_risk_churn_min: f64,
     pub debt_obligation_acute_window_days: i64,
     pub material_debt_to_ev_min: f64,
@@ -123,7 +124,8 @@ impl RegimeThresholds {
         sloan_high_min_ratio: 0.10,
         beneish_grey_gt: -1.78,
         beneish_manipulation_gt: -1.49,
-        wc_divergence_min_pp: 10.0,
+        wc_divergence_min_pp: 15.0,
+        wc_divergence_min_days: 5.0,
         high_risk_churn_min: 0.35,
         debt_obligation_acute_window_days: 45,
         material_debt_to_ev_min: 0.15,
@@ -543,11 +545,7 @@ pub fn classify_nt_filing_cure(
         .iter()
         .filter_map(|p| {
             let norm = p.form.trim().to_ascii_uppercase();
-            let matches_family = match target_base {
-                "10-Q" => matches!(norm.as_str(), "10-Q" | "10-Q/A"),
-                "10-K" => matches!(norm.as_str(), "10-K" | "10-K/A"),
-                _ => false,
-            };
+            let matches_family = norm == target_base;
             if !matches_family {
                 return None;
             }
@@ -702,14 +700,20 @@ pub fn evaluate_forensic_gate(
             push(ForensicTrigger::ChronicDilution);
         }
         if let MetricValue::Computed { value: ref v, .. } = f.working_capital_divergence {
-            if v.ar_growth_minus_revenue_pp.is_finite()
-                && v.ar_growth_minus_revenue_pp >= t.wc_divergence_min_pp
-            {
+            if super::forensics::is_ar_wc_divergent_vals(
+                v.ar_stretch_pct,
+                v.delta_dso_days,
+                t.wc_divergence_min_pp,
+                t.wc_divergence_min_days,
+            ) {
                 push(ForensicTrigger::ArOutpacingRevenue);
             }
-            if finite(v.inventory_growth_minus_revenue_pp)
-                .is_some_and(|g| g >= t.wc_divergence_min_pp)
-            {
+            if super::forensics::is_inv_wc_divergent_vals(
+                v.inventory_stretch_vs_revenue_pct,
+                v.delta_dio_days,
+                t.wc_divergence_min_pp,
+                t.wc_divergence_min_days,
+            ) {
                 push(ForensicTrigger::InventoryOutpacingRevenue);
             }
         }
@@ -927,11 +931,11 @@ fn is_debt_obligation_material(valuation: Option<&ValuationStats>, t: &RegimeThr
     let Some(v) = valuation else {
         return false;
     };
-    let net_debt_confirmed = finite(v.net_cash_pct_mcap).is_some_and(|nc| nc <= 0.0)
+    let net_debt_confirmed = finite(v.net_cash_pct_mcap).is_some_and(|nc| nc < 0.0)
         || v.ev_components.as_ref().is_some_and(|ev| {
             matches!(
                 (finite(ev.cash_st_inv_usd), finite(ev.total_debt_usd)),
-                (Some(c), Some(d)) if c <= d
+                (Some(c), Some(d)) if c < d
             )
         });
     if !net_debt_confirmed {
@@ -945,7 +949,7 @@ fn is_debt_obligation_material(valuation: Option<&ValuationStats>, t: &RegimeThr
         finite_pos(v.enterprise_value_usd),
     ) {
         (Some(debt), Some(ev)) => (debt / ev) >= t.material_debt_to_ev_min,
-        _ => true,
+        _ => finite(v.net_cash_pct_mcap).is_some_and(|nc| -nc >= t.material_debt_to_ev_min * 100.0),
     }
 }
 
@@ -968,25 +972,25 @@ pub fn classify_regime(
         .filter(|r| r.status == MetricStatus::Ok)
         .is_some_and(|r| eps_revision_direction(r).1);
 
-    let form_144_count = inputs.acute_events.map_or(0, |events| {
-        events
-            .iter()
-            .filter(|ev| {
-                ev.event_kind == SecAcuteEventKind::Form144PlannedSale
-                    && is_date_within_age(&ev.filing_date, as_of_date, 90)
-            })
-            .count()
+    let form_144_distinct_sellers = inputs.acute_events.map_or(0, |events| {
+        super::positioning::summarize_form144_supply_90d(events, as_of_date).distinct_insiders
     });
     let discretionary_selling = inputs
         .insiders
         .filter(|i| i.status == MetricStatus::Ok)
         .is_some_and(|i| {
             i.other_sells.tx_count >= 3
+                && i.other_sells.distinct_insiders >= 2
                 && i.discretionary_buys.tx_count == 0
-                && !selling_window_stale(i.net_30d_window_end.as_deref(), inputs.as_of)
+                && !selling_window_stale(
+                    i.latest_discretionary_sell_date
+                        .as_deref()
+                        .or(i.net_30d_window_end.as_deref()),
+                    inputs.as_of,
+                )
                 && !is_exercise_financed_selling(i)
         })
-        || form_144_count >= 2;
+        || form_144_distinct_sellers >= 2;
 
     let mut all_triggers = forensic_gate.triggers.clone();
     if neg_revisions && !all_triggers.contains(&ForensicTrigger::NegativeEpsRevisions) {
@@ -1169,6 +1173,11 @@ mod tests {
             fcf_yield_tone: None,
             buyback_yield_tone: None,
             pe_suppression_reason: None,
+            earnings_yield_ttm_pct: None,
+            pe_ttm_display: None,
+            forward_earnings_yield_pct: None,
+            forward_pe_display: None,
+            valuation_history_basis: None,
         }
     }
 
@@ -1248,9 +1257,11 @@ mod tests {
             ),
             working_capital_divergence: MetricValue::computed(
                 WorkingCapitalDivergenceProfile {
-                    ar_growth_minus_revenue_pp: 1.0,
-                    inventory_growth_minus_revenue_pp: Some(1.0),
-                    inventory_growth_minus_cogs_pp: Some(1.0),
+                    ar_stretch_pct: 1.0,
+                    inventory_stretch_vs_revenue_pct: Some(1.0),
+                    inventory_stretch_vs_cogs_pct: Some(1.0),
+                    delta_dso_days: None,
+                    delta_dio_days: None,
                     is_divergent: false,
                     period_basis: Some("FY25 YoY".into()),
                 },
@@ -1311,6 +1322,7 @@ mod tests {
             median_90d_views_per_day: Some(1000.0),
             ratio_7d_to_90d_median: ratio,
             percentile_90d: pctl,
+            log_z_score: None,
             log_mad_z: None,
             sample_days: 90,
             percentile_band: None,
@@ -1646,6 +1658,7 @@ mod tests {
             filing_date: "2026-09-29".into(),
             acceptance_datetime: None,
             updated_at: 0,
+            ..Default::default()
         }];
         let diffs = vec![
             FilingDiffGateInput {
@@ -1738,6 +1751,7 @@ mod tests {
             filing_date: "2026-12-01".into(),
             acceptance_datetime: None,
             updated_at: 0,
+            ..Default::default()
         }];
         let wiki_hi = wiki_sample(Some(92.0), Some(1.9));
         let retail_hi = chatter_sample(MetricStatus::Ok, Some(10), Some(40), Some(88.0), Some(1.4));
@@ -2152,6 +2166,7 @@ mod tests {
             filing_date: "2026-12-04".into(),
             acceptance_datetime: None,
             updated_at: 0,
+            ..Default::default()
         }];
         let clean_for = clean_forensics(-0.02, 100.0, 80.0);
 

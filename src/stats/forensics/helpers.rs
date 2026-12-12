@@ -122,30 +122,129 @@ pub fn ttm_fcf_usd(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
     ttm_fcf_with_source(rows).map(|(fcf, _)| fcf)
 }
 
-/// Realized free-cash-flow CAGR (fraction) from annual rows spanning 3..=5 trailing
-/// fiscal years (up to 6 annual rows), rounded to 4 decimals; `None` when either endpoint
-/// is missing or not strictly positive (CAGR is undefined for negative bases).
-pub fn fcf_cagr_5y(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
-    let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
-        rows.iter().filter(|r| r.fiscal_period == "FY").collect();
-    fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
-    if fy_rows.len() > 6 {
-        fy_rows.drain(..fy_rows.len() - 6);
+/// Typed classification of 5-year FCF CAGR evaluation so callers can distinguish
+/// insufficient annual history (`n < 6`) from non-positive endpoint cash flows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FcfCagrOutcome {
+    Computed(f64),
+    InsufficientHistory {
+        have: usize,
+        need: usize,
+        detail: String,
+    },
+    NonPositiveBaseOrTerminal {
+        detail: String,
+    },
+}
+
+impl FcfCagrOutcome {
+    #[must_use]
+    pub fn value(&self) -> Option<f64> {
+        match self {
+            Self::Computed(v) => Some(*v),
+            _ => None,
+        }
     }
-    let fcf = |r: &SecXbrlQuarterRecord| {
-        let v = r.ocf_usd.filter(|v| v.is_finite())? - r.capex_usd.filter(|v| v.is_finite())?.abs();
-        v.is_finite().then_some(v).filter(|v| *v > 0.0)
-    };
-    let latest = fcf(fy_rows.last()?)?;
-    let earliest = fcf(fy_rows.first()?)?;
-    let years = (NaiveDate::parse_from_str(&fy_rows.last()?.period_end, "%Y-%m-%d").ok()?
-        - NaiveDate::parse_from_str(&fy_rows.first()?.period_end, "%Y-%m-%d").ok()?)
-    .num_days() as f64
-        / 365.25;
-    if years < 3.0 {
+}
+
+fn check_latest_fy_recency(
+    rows: &[SecXbrlQuarterRecord],
+    latest_fy: &SecXbrlQuarterRecord,
+) -> Option<String> {
+    let fq = quarterly_rows(rows);
+    let latest_q = fq.last().copied()?;
+    if latest_q.period_end <= latest_fy.period_end {
         return None;
     }
-    Some(round4((latest / earliest).powf(1.0 / years) - 1.0))
+    let qd = NaiveDate::parse_from_str(&latest_q.period_end, "%Y-%m-%d").ok()?;
+    let fd = NaiveDate::parse_from_str(&latest_fy.period_end, "%Y-%m-%d").ok()?;
+    if (qd - fd).num_days() > 400 {
+        Some(format!(
+            "latest FY {} lags latest quarter {} by {}d (>400d)",
+            latest_fy.period_end,
+            latest_q.period_end,
+            (qd - fd).num_days()
+        ))
+    } else {
+        None
+    }
+}
+
+/// Detailed realized free-cash-flow CAGR (fraction) over 5 trailing fiscal years (requiring 6
+/// annual FY points spanning `>= 1780` days), separating `InsufficientHistory` from
+/// `NonPositiveBaseOrTerminal`.
+pub fn fcf_cagr_5y_detailed(rows: &[SecXbrlQuarterRecord]) -> FcfCagrOutcome {
+    let canonical = canonicalize_xbrl_rows(rows);
+    let mut fy_rows: Vec<&SecXbrlQuarterRecord> = canonical
+        .iter()
+        .filter(|r| r.fiscal_period == "FY")
+        .collect();
+    fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
+    let Some(latest_fy) = fy_rows.last().copied() else {
+        return FcfCagrOutcome::InsufficientHistory {
+            have: 0,
+            need: 6,
+            detail: "insufficient annual FCF history (0/6 FY points)".to_string(),
+        };
+    };
+    if let Some(stale_msg) = check_latest_fy_recency(&canonical, latest_fy) {
+        return FcfCagrOutcome::InsufficientHistory {
+            have: fy_rows.len(),
+            need: 6,
+            detail: stale_msg,
+        };
+    }
+    let valid_fys: Vec<(&SecXbrlQuarterRecord, f64)> = fy_rows
+        .iter()
+        .filter_map(|r| {
+            let v =
+                r.ocf_usd.filter(|v| v.is_finite())? - r.capex_usd.filter(|v| v.is_finite())?.abs();
+            v.is_finite().then_some((*r, v))
+        })
+        .collect();
+    if valid_fys.len() < 6 {
+        return FcfCagrOutcome::InsufficientHistory {
+            have: valid_fys.len(),
+            need: 6,
+            detail: format!(
+                "insufficient 5y FCF history ({}/6 annual points)",
+                valid_fys.len()
+            ),
+        };
+    }
+    let (earliest_row, earliest) = valid_fys[valid_fys.len() - 6];
+    let (latest_row, latest) = valid_fys[valid_fys.len() - 1];
+    if earliest <= 0.0 || latest <= 0.0 {
+        return FcfCagrOutcome::NonPositiveBaseOrTerminal {
+            detail: "non-positive base or terminal FCF".to_string(),
+        };
+    }
+    let (Some(ld), Some(ed)) = (
+        NaiveDate::parse_from_str(&latest_row.period_end, "%Y-%m-%d").ok(),
+        NaiveDate::parse_from_str(&earliest_row.period_end, "%Y-%m-%d").ok(),
+    ) else {
+        return FcfCagrOutcome::InsufficientHistory {
+            have: valid_fys.len(),
+            need: 6,
+            detail: "invalid FY period_end dates".to_string(),
+        };
+    };
+    let days = (ld - ed).num_days();
+    if days < 1780 {
+        return FcfCagrOutcome::InsufficientHistory {
+            have: valid_fys.len(),
+            need: 6,
+            detail: format!("annual span ({days}d) shorter than 5-year guard (1780d)"),
+        };
+    }
+    let years = days as f64 / 365.25;
+    FcfCagrOutcome::Computed(round4((latest / earliest).powf(1.0 / years) - 1.0))
+}
+
+/// Realized free-cash-flow CAGR (fraction) from 6 annual rows spanning 5 trailing fiscal years,
+/// rounded to 4 decimals; `None` when history `< 6` or either endpoint is non-positive.
+pub fn fcf_cagr_5y(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
+    fcf_cagr_5y_detailed(rows).value()
 }
 
 /// Audit-trail provenance for the FCF base: OCF + capex provenance of the active window row.
@@ -201,27 +300,63 @@ pub fn ttm_sbc_adjusted_fcf_usd(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
     ttm_sbc_adjusted_fcf_with_source(rows).map(|(fcf, _, _)| fcf)
 }
 
-/// Realized SBC-adjusted free-cash-flow CAGR (fraction) over 3..=5 trailing fiscal years.
-/// Uses `OCF - |CapEx| - SBC` when both endpoints report SBC, headline FCF when `latest`
-/// omits SBC, and `None` when endpoint bases differ or either endpoint is non-positive.
-pub fn sbc_adjusted_fcf_cagr_5y(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
-    let mut fy_rows: Vec<&SecXbrlQuarterRecord> =
-        rows.iter().filter(|r| r.fiscal_period == "FY").collect();
+/// Detailed realized SBC-adjusted free-cash-flow CAGR (fraction) requiring 6 annual points
+/// spanning `>= 1780` days. Distinguishes `InsufficientHistory` from `NonPositiveBaseOrTerminal`.
+pub fn sbc_adjusted_fcf_cagr_5y_detailed(rows: &[SecXbrlQuarterRecord]) -> FcfCagrOutcome {
+    let canonical = canonicalize_xbrl_rows(rows);
+    let mut fy_rows: Vec<&SecXbrlQuarterRecord> = canonical
+        .iter()
+        .filter(|r| r.fiscal_period == "FY")
+        .collect();
     fy_rows.sort_by(|a, b| a.period_end.cmp(&b.period_end));
-    if fy_rows.len() > 6 {
-        fy_rows.drain(..fy_rows.len() - 6);
+    let Some(latest_fy) = fy_rows.last().copied() else {
+        return FcfCagrOutcome::InsufficientHistory {
+            have: 0,
+            need: 6,
+            detail: "insufficient annual FCF history (0/6 FY points)".to_string(),
+        };
+    };
+    if let Some(stale_msg) = check_latest_fy_recency(&canonical, latest_fy) {
+        return FcfCagrOutcome::InsufficientHistory {
+            have: fy_rows.len(),
+            need: 6,
+            detail: stale_msg,
+        };
     }
-    let latest_row = fy_rows.last()?;
-    let earliest_row = fy_rows.first()?;
+    let base_fys: Vec<&SecXbrlQuarterRecord> = fy_rows
+        .into_iter()
+        .filter(|r| {
+            r.ocf_usd.is_some_and(f64::is_finite) && r.capex_usd.is_some_and(f64::is_finite)
+        })
+        .collect();
+    if base_fys.len() < 6 {
+        return FcfCagrOutcome::InsufficientHistory {
+            have: base_fys.len(),
+            need: 6,
+            detail: format!(
+                "insufficient 5y FCF history ({}/6 annual points)",
+                base_fys.len()
+            ),
+        };
+    }
+    let latest_row = base_fys[base_fys.len() - 1];
+    let earliest_row = base_fys[base_fys.len() - 6];
     let use_sbc = match (
         latest_row.sbc_usd.filter(|v| v.is_finite()),
         earliest_row.sbc_usd.filter(|v| v.is_finite()),
     ) {
         (Some(_), Some(_)) => true,
-        (Some(_), None) => return None,
+        (Some(_), None) => {
+            return FcfCagrOutcome::InsufficientHistory {
+                have: base_fys.len(),
+                need: 6,
+                detail: "earliest 5y FY point omits SBC for consistent SBC-adjusted CAGR"
+                    .to_string(),
+            };
+        }
         (None, _) => false,
     };
-    let adj_fcf = |r: &SecXbrlQuarterRecord| {
+    let adj_fcf = |r: &SecXbrlQuarterRecord| -> Option<f64> {
         let base =
             r.ocf_usd.filter(|v| v.is_finite())? - r.capex_usd.filter(|v| v.is_finite())?.abs();
         let v = if use_sbc {
@@ -229,18 +364,45 @@ pub fn sbc_adjusted_fcf_cagr_5y(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
         } else {
             base
         };
-        v.is_finite().then_some(v).filter(|v| *v > 0.0)
+        v.is_finite().then_some(v)
     };
-    let latest = adj_fcf(latest_row)?;
-    let earliest = adj_fcf(earliest_row)?;
-    let years = (NaiveDate::parse_from_str(&latest_row.period_end, "%Y-%m-%d").ok()?
-        - NaiveDate::parse_from_str(&earliest_row.period_end, "%Y-%m-%d").ok()?)
-    .num_days() as f64
-        / 365.25;
-    if years < 3.0 {
-        return None;
+    let (Some(latest), Some(earliest)) = (adj_fcf(latest_row), adj_fcf(earliest_row)) else {
+        return FcfCagrOutcome::InsufficientHistory {
+            have: base_fys.len(),
+            need: 6,
+            detail: "missing OCF or CapEx on 5y endpoint".to_string(),
+        };
+    };
+    if earliest <= 0.0 || latest <= 0.0 {
+        return FcfCagrOutcome::NonPositiveBaseOrTerminal {
+            detail: "non-positive base or terminal FCF".to_string(),
+        };
     }
-    Some(round4((latest / earliest).powf(1.0 / years) - 1.0))
+    let (Some(ld), Some(ed)) = (
+        NaiveDate::parse_from_str(&latest_row.period_end, "%Y-%m-%d").ok(),
+        NaiveDate::parse_from_str(&earliest_row.period_end, "%Y-%m-%d").ok(),
+    ) else {
+        return FcfCagrOutcome::InsufficientHistory {
+            have: base_fys.len(),
+            need: 6,
+            detail: "invalid FY period_end dates".to_string(),
+        };
+    };
+    let days = (ld - ed).num_days();
+    if days < 1780 {
+        return FcfCagrOutcome::InsufficientHistory {
+            have: base_fys.len(),
+            need: 6,
+            detail: format!("annual span ({days}d) shorter than 5-year guard (1780d)"),
+        };
+    }
+    let years = days as f64 / 365.25;
+    FcfCagrOutcome::Computed(round4((latest / earliest).powf(1.0 / years) - 1.0))
+}
+
+/// Realized SBC-adjusted free-cash-flow CAGR (fraction) over 5 trailing fiscal years (6 annual rows).
+pub fn sbc_adjusted_fcf_cagr_5y(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
+    sbc_adjusted_fcf_cagr_5y_detailed(rows).value()
 }
 
 /// Audit-trail provenance for the SBC-adjusted FCF base (`ocf`, `capex`, and `sbc` when used).
@@ -256,12 +418,197 @@ pub fn sbc_adjusted_fcf_provenance(
     }
 }
 
+/// Normalizes `diluted_shares` on read to repair unscaled XBRL unit omissions (e.g. MCD `708.3` -> `708_300_000`).
+#[must_use]
+pub(crate) fn normalized_diluted_shares(r: &SecXbrlQuarterRecord) -> Option<f64> {
+    r.diluted_shares
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|sh| {
+            crate::sources::edgar::normalize_xbrl_share_scale(sh, r.net_income_usd, r.eps_diluted)
+        })
+}
+
+/// Normalizes `basic_shares` on read to repair unscaled XBRL unit omissions.
+#[must_use]
+pub(crate) fn normalized_basic_shares(r: &SecXbrlQuarterRecord) -> Option<f64> {
+    r.basic_shares
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|sh| {
+            crate::sources::edgar::normalize_xbrl_share_scale(sh, r.net_income_usd, r.eps_diluted)
+        })
+}
+
+fn derive_quarter_from_fy_anchors(
+    period_end: &str,
+    fy_anchors: &[NaiveDate],
+) -> Option<&'static str> {
+    if fy_anchors.is_empty() {
+        return None;
+    }
+    let q_end = NaiveDate::parse_from_str(period_end, "%Y-%m-%d").ok()?;
+    let days_into_fy = fy_anchors
+        .iter()
+        .rev()
+        .find_map(|&anchor| {
+            let d = (q_end - anchor).num_days();
+            (1..=400).contains(&d).then_some(d)
+        })
+        .or_else(|| {
+            fy_anchors.iter().find_map(|&anchor| {
+                let d = (anchor - q_end).num_days();
+                (0..=340).contains(&d).then_some(365 - d)
+            })
+        })?;
+    if (60..=125).contains(&days_into_fy) {
+        Some("Q1")
+    } else if (155..=205).contains(&days_into_fy) {
+        Some("Q2")
+    } else if (240..=295).contains(&days_into_fy) {
+        Some("Q3")
+    } else if (330..=400).contains(&days_into_fy) {
+        Some("Q4")
+    } else {
+        None
+    }
+}
+
+/// Canonicalizes persisted SEC XBRL rows on read: repairs share-scale unit omissions,
+/// derives non-calendar fiscal quarters from FY anchors, and merges duplicate non-FY
+/// rows sharing the same `period_end` (preventing calendar-`frame` vs `fp` split rows).
+#[must_use]
+pub fn canonicalize_xbrl_rows(rows: &[SecXbrlQuarterRecord]) -> Vec<SecXbrlQuarterRecord> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut fy_anchors: Vec<NaiveDate> = rows
+        .iter()
+        .filter(|r| r.fiscal_period == "FY")
+        .filter_map(|r| NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d").ok())
+        .collect();
+    fy_anchors.sort();
+    fy_anchors.dedup();
+
+    let mut by_key: HashMap<(String, bool), SecXbrlQuarterRecord> = HashMap::new();
+    for raw in rows {
+        let mut r = raw.clone();
+        r.diluted_shares = normalized_diluted_shares(&r);
+        r.basic_shares = normalized_basic_shares(&r);
+        let is_fy = r.fiscal_period == "FY";
+        if !is_fy && let Some(fp) = derive_quarter_from_fy_anchors(&r.period_end, &fy_anchors) {
+            r.fiscal_period = fp.to_string();
+        }
+        let key = (r.period_end.clone(), is_fy);
+        match by_key.get_mut(&key) {
+            Some(existing) => {
+                macro_rules! fill_opt {
+                    ($field:ident) => {
+                        if existing.$field.is_none() {
+                            existing.$field = r.$field;
+                        }
+                    };
+                }
+                let newer = r.filed_date.as_deref().unwrap_or("")
+                    > existing.filed_date.as_deref().unwrap_or("");
+                if newer {
+                    existing.form = r.form;
+                    existing.filed_date = r.filed_date;
+                    existing.accession_no = r.accession_no;
+                }
+                match (&existing.first_filed_date, &r.first_filed_date) {
+                    (Some(e), Some(n)) if !n.is_empty() && n < e => {
+                        existing.first_filed_date = Some(n.clone());
+                    }
+                    (None, Some(n)) if !n.is_empty() => {
+                        existing.first_filed_date = Some(n.clone());
+                    }
+                    _ => {}
+                }
+                fill_opt!(revenue_usd);
+                fill_opt!(eps_diluted);
+                fill_opt!(operating_income_usd);
+                fill_opt!(da_usd);
+                fill_opt!(net_income_usd);
+                fill_opt!(ocf_usd);
+                fill_opt!(capex_usd);
+                fill_opt!(buybacks_usd);
+                fill_opt!(cash_st_inv_usd);
+                fill_opt!(total_debt_usd);
+                fill_opt!(short_term_debt_usd);
+                fill_opt!(equity_usd);
+                fill_opt!(basic_shares);
+                fill_opt!(diluted_shares);
+                fill_opt!(tax_expense_usd);
+                fill_opt!(pretax_income_usd);
+                fill_opt!(total_assets_usd);
+                fill_opt!(current_assets_usd);
+                fill_opt!(current_liabilities_usd);
+                fill_opt!(accounts_receivable_usd);
+                fill_opt!(inventory_usd);
+                fill_opt!(ppe_net_usd);
+                fill_opt!(goodwill_intangibles_usd);
+                fill_opt!(operating_lease_liability_usd);
+                fill_opt!(sbc_usd);
+                fill_opt!(interest_expense_usd);
+                fill_opt!(cogs_usd);
+                fill_opt!(sga_usd);
+                fill_opt!(total_liabilities_usd);
+                fill_opt!(dividends_paid_usd);
+                fill_opt!(acquisitions_usd);
+                fill_opt!(debt_repayment_usd);
+                fill_opt!(debt_issuance_usd);
+                fill_opt!(cash_change_usd);
+                fill_opt!(preferred_stock_usd);
+                fill_opt!(minority_interest_usd);
+                fill_opt!(fact_provenance_json);
+                fill_opt!(currency);
+            }
+            None => {
+                by_key.insert(key, r);
+            }
+        }
+    }
+    let mut out: Vec<SecXbrlQuarterRecord> = by_key.into_values().collect();
+    out.sort_by(|a, b| {
+        b.period_end
+            .cmp(&a.period_end)
+            .then_with(|| (a.fiscal_period == "FY").cmp(&(b.fiscal_period == "FY")))
+    });
+    out
+}
+
 /// Quarterly rows sorted ascending, filtered to the most recent complete 4-quarter
 /// trailing window: adjacent quarter-ends must be 60..=125 days apart, total span
 /// 240..=305 days, and not shadowed by a strictly newer annual FY row.
 pub(crate) fn quarterly_rows(rows: &[SecXbrlQuarterRecord]) -> Vec<&SecXbrlQuarterRecord> {
-    let mut fq: Vec<&SecXbrlQuarterRecord> =
-        rows.iter().filter(|r| r.fiscal_period != "FY").collect();
+    let mut fy_anchors: Vec<NaiveDate> = rows
+        .iter()
+        .filter(|r| r.fiscal_period == "FY")
+        .filter_map(|r| NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d").ok())
+        .collect();
+    fy_anchors.sort();
+    fy_anchors.dedup();
+
+    let mut by_end: HashMap<&str, &SecXbrlQuarterRecord> = HashMap::new();
+    for r in rows.iter().filter(|r| r.fiscal_period != "FY") {
+        let replace = by_end.get(r.period_end.as_str()).is_none_or(|cur| {
+            let expected = derive_quarter_from_fy_anchors(&r.period_end, &fy_anchors);
+            let r_match = expected == Some(r.fiscal_period.as_str());
+            let c_match = expected == Some(cur.fiscal_period.as_str());
+            (
+                r_match,
+                r.filed_date.as_deref().unwrap_or(""),
+                r.ocf_usd.is_some(),
+            ) > (
+                c_match,
+                cur.filed_date.as_deref().unwrap_or(""),
+                cur.ocf_usd.is_some(),
+            )
+        });
+        if replace {
+            by_end.insert(r.period_end.as_str(), r);
+        }
+    }
+    let mut fq: Vec<&SecXbrlQuarterRecord> = by_end.into_values().collect();
     fq.sort_by(|a, b| a.period_end.cmp(&b.period_end));
     let latest_fy_end = rows
         .iter()
@@ -477,27 +824,33 @@ pub(crate) fn provenance(
     Provenance::merge(&parts)
 }
 
+/// Canonical >=2x forward / reverse stock-split integers.
+const CANONICAL_INT_SPLIT_FACTORS: &[f64] = &[
+    2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 50.0, 100.0,
+];
+
 /// Canonical sub-2x forward and >0.5x reverse stock-split ratios (numerator, denominator)
 /// with denominator <= 4 so organic buybacks/dilution <= 20% never collide.
 const CANONICAL_SUB_2X_SPLIT_RATIOS: &[(u32, u32)] =
     &[(3, 2), (4, 3), (5, 4), (5, 3), (7, 4), (2, 3), (3, 4)];
 
-/// True when consecutive share counts jump by a split-like ratio: any >= 2x /
-/// <= 0.5x extreme, or a canonical sub-2x split ratio (3:2, 4:3, 5:4, 5:3, 7:4,
-/// 2:3, 3:4) within 0.5%, indicating an unadjusted split or reverse-split
-/// boundary. Organic buybacks/dilution <= 20% never match; organic dilution
-/// landing on a canonical split ratio >= 25% is treated fail-closed as a split.
+/// True when consecutive share counts jump by a canonical stock-split or reverse-split ratio
+/// (integer factors 2..=100 and reciprocals within 3%, or sub-2x ratios 3:2, 4:3, 5:4, 5:3, 7:4,
+/// 2:3, 3:4 within 1%). Genuine non-split ATM dilution (e.g. 2.37x) returns false.
 pub(crate) fn is_unadjusted_split_jump(curr: f64, prev: f64) -> bool {
     if !(curr.is_finite() && prev.is_finite() && prev > 0.0 && curr > 0.0) {
         return false;
     }
-    if curr >= prev * 2.0 || curr <= prev / 2.0 {
+    let ratio = curr / prev;
+    let matches_int = CANONICAL_INT_SPLIT_FACTORS
+        .iter()
+        .any(|&k| (ratio - k).abs() <= k * 0.03 || (ratio - 1.0 / k).abs() <= (1.0 / k) * 0.03);
+    if matches_int {
         return true;
     }
-    let ratio = curr / prev;
     CANONICAL_SUB_2X_SPLIT_RATIOS.iter().any(|&(p, q)| {
         let target = f64::from(p) / f64::from(q);
-        (ratio - target).abs() <= target * 0.005
+        (ratio - target).abs() <= target * 0.01
     })
 }
 

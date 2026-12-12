@@ -706,6 +706,11 @@ fn append_empirical_flags_covers_news_chatter_valuation_and_eps_matrix() {
         fcf_yield_tone: None,
         buyback_yield_tone: None,
         pe_suppression_reason: None,
+        earnings_yield_ttm_pct: None,
+        pe_ttm_display: None,
+        forward_earnings_yield_pct: None,
+        forward_pe_display: None,
+        valuation_history_basis: None,
     };
 
     let falling_eps = EpsRevisionStats {
@@ -1022,6 +1027,11 @@ fn fred_52w_percentile_enforces_calendar_span_and_flags_prevent_contradictions()
         fcf_yield_tone: None,
         buyback_yield_tone: None,
         pe_suppression_reason: None,
+        earnings_yield_ttm_pct: None,
+        pe_ttm_display: None,
+        forward_earnings_yield_pct: None,
+        forward_pe_display: None,
+        valuation_history_basis: None,
     };
     let rebounding_eps = EpsRevisionStats {
         status: MetricStatus::Ok,
@@ -1116,7 +1126,10 @@ async fn fundamental_forensics_reader_computes_from_cached_rows_and_errors_on_un
         cash_st_inv_usd: Some(300_000_000.0),
         total_debt_usd: Some(400_000_000.0),
         equity_usd: Some(900_000_000.0),
+        basic_shares: None,
         diluted_shares: Some(100_000_000.0),
+        tax_expense_usd: None,
+        pretax_income_usd: None,
         total_assets_usd: Some(2_000_000_000.0),
         current_assets_usd: Some(800_000_000.0),
         current_liabilities_usd: Some(400_000_000.0),
@@ -1142,6 +1155,7 @@ async fn fundamental_forensics_reader_computes_from_cached_rows_and_errors_on_un
         fact_provenance_json: None,
         currency: Some("USD".into()),
         filed_date: Some("2025-02-15".into()),
+        first_filed_date: None,
         updated_at: now_ts,
     };
     db.upsert_sec_xbrl_quarters(&[
@@ -1283,7 +1297,10 @@ async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_
         cash_st_inv_usd: Some(1_000_000_000.0),
         total_debt_usd: Some(11_000_000_000.0),
         equity_usd: Some(5_000_000_000.0),
+        basic_shares: None,
         diluted_shares: Some(100_000_000.0), // 100M * $100 = $10B Market Cap
+        tax_expense_usd: None,
+        pretax_income_usd: None,
         total_assets_usd: Some(20_000_000_000.0),
         current_assets_usd: None,
         current_liabilities_usd: None,
@@ -1309,6 +1326,7 @@ async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_
         fact_provenance_json: None,
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
+        first_filed_date: None,
         updated_at: now_ts,
     }])
     .await
@@ -1379,7 +1397,10 @@ async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_
         cash_st_inv_usd: Some(300_000_000_000.0),
         total_debt_usd: Some(250_000_000_000.0),
         equity_usd: Some(100_000_000_000.0),
+        basic_shares: None,
         diluted_shares: Some(2_000_000_000.0),
+        tax_expense_usd: None,
+        pretax_income_usd: None,
         total_assets_usd: None,
         current_assets_usd: None,
         current_liabilities_usd: None,
@@ -1405,6 +1426,7 @@ async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_
         fact_provenance_json: None,
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
+        first_filed_date: None,
         updated_at: now_ts,
     }])
     .await
@@ -3222,6 +3244,7 @@ async fn scan_and_dossier_share_triage_and_filing_diff_filters_future_acute_even
             filing_date: today_str.clone(),
             acceptance_datetime: None,
             updated_at: now_ts,
+            ..Default::default()
         },
         SecAcuteEventRecord {
             symbol: "TRIA".into(),
@@ -3232,6 +3255,7 @@ async fn scan_and_dossier_share_triage_and_filing_diff_filters_future_acute_even
             filing_date: (today + Duration::days(3)).format("%Y-%m-%d").to_string(),
             acceptance_datetime: None,
             updated_at: now_ts,
+            ..Default::default()
         },
     ])
     .await

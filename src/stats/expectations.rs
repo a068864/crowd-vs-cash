@@ -8,8 +8,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ExpectationsStance, IssuerClass, MetricNullReason, MetricValue, Provenance, bisect_monotone,
-    round2, round4,
+    ExpectationsStance, FcfCagrOutcome, IssuerClass, MetricNullReason, MetricValue, Provenance,
+    bisect_monotone, round2, round4,
 };
 
 /// Terminal-value assumption for the DCF tail.
@@ -222,6 +222,32 @@ pub fn compute_expectations(
     issuer: IssuerClass,
     provenance: Option<Provenance>,
 ) -> MetricValue<ExpectationsStats> {
+    let outcome = match historical_fcf_cagr_5y.filter(|v| v.is_finite()) {
+        Some(v) => FcfCagrOutcome::Computed(v),
+        None => FcfCagrOutcome::InsufficientHistory {
+            have: 0,
+            need: 6,
+            detail: "missing 5y FCF history".to_string(),
+        },
+    };
+    compute_expectations_with_cagr_outcome(
+        market_cap_usd,
+        base_fcf_usd,
+        outcome,
+        issuer,
+        provenance,
+    )
+}
+
+#[must_use]
+pub fn compute_expectations_with_cagr_outcome(
+    market_cap_usd: Option<f64>,
+    base_fcf_usd: Option<f64>,
+    historical_fcf_cagr_outcome: FcfCagrOutcome,
+    issuer: IssuerClass,
+    provenance: Option<Provenance>,
+) -> MetricValue<ExpectationsStats> {
+    let historical_fcf_cagr_5y = historical_fcf_cagr_outcome.value();
     match issuer {
         IssuerClass::BankOrInsurer | IssuerClass::Reit => {
             return MetricValue::NotApplicable {
@@ -311,14 +337,21 @@ pub fn compute_expectations(
                 Some(v) if v < 0.0 => ExpectationsStance::DecelerationPriced,
                 _ => ExpectationsStance::Neutral,
             },
-            gap_null_reason: match (base_implied, historical_clean) {
-                (Some(_), Some(_)) => None,
-                (Some(_), None) => Some(MetricNullReason::NotApplicableNegativeBase {
-                    detail: "missing 5y positive FCF history".to_string(),
-                }),
-                (None, _) => Some(MetricNullReason::NotApplicableNegativeBase {
+            gap_null_reason: match (base_implied, &historical_fcf_cagr_outcome) {
+                (Some(_), FcfCagrOutcome::Computed(_)) => None,
+                (None, _) => Some(MetricNullReason::OutOfBounds {
                     detail: "implied FCF growth out of solver bounds".to_string(),
                 }),
+                (Some(_), FcfCagrOutcome::InsufficientHistory { detail, .. }) => {
+                    Some(MetricNullReason::InsufficientHistory {
+                        detail: detail.clone(),
+                    })
+                }
+                (Some(_), FcfCagrOutcome::NonPositiveBaseOrTerminal { detail }) => {
+                    Some(MetricNullReason::NotApplicableNegativeBase {
+                        detail: detail.clone(),
+                    })
+                }
             },
         },
         provenance,

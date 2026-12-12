@@ -297,6 +297,7 @@ async fn seed_equity_archetype(
             filing_date: (today - Duration::days(6)).format("%Y-%m-%d").to_string(),
             acceptance_datetime: None,
             updated_at: now_ts,
+            ..Default::default()
         }])
         .await?;
     }

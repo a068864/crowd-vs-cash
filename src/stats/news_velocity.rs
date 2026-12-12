@@ -96,7 +96,7 @@ pub struct NewsVelocityStats {
     pub median_90d_3d_clusters: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Smoothed velocity multiplier: unique_clusters_3d / max(median_90d_3d_clusters, 1.0); null when baseline is thin or truncated."
+        description = "Velocity multiplier: unique_clusters_3d / median_90d_3d_clusters; null when baseline median is zero, thin, or truncated."
     )]
     pub ratio_3d_to_90d_median: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,7 +186,7 @@ pub fn compute_news_velocity_stats(
     let cutoff_90d = now_ts - 90 * 86_400;
     let mut filtered: Vec<&TextEvidenceRecord> = rows
         .iter()
-        .filter(|r| r.published_at >= cutoff_90d && r.published_at <= now_ts + 86_400)
+        .filter(|r| r.published_at >= cutoff_90d && r.published_at <= now_ts + 900)
         .collect();
     if filtered.is_empty() {
         return NewsVelocityStats {
@@ -358,10 +358,12 @@ pub fn compute_news_velocity_stats(
         .saturating_add(1);
     let sample_days = observed_span_days.min(90);
 
-    // Non-overlapping 72h blocks aligned to now; the current block is excluded from baseline.
+    // Non-overlapping 72h blocks aligned to now; only count full 72h baseline blocks
+    // contained within [effective_earliest_ts, now_ts - 72h] so short histories never add empty zero blocks.
     let window_secs = 3 * 86_400;
-    let window_len = sample_days.clamp(3, 90);
-    let baseline_window_count = (window_len / 3).saturating_sub(1);
+    let full_72h_blocks = usize::try_from((now_ts - effective_earliest_ts).max(0) / window_secs)
+        .unwrap_or(usize::MAX);
+    let baseline_window_count = full_72h_blocks.saturating_sub(1).min(29);
     let mut baseline_3d: Vec<f64> = Vec::with_capacity(baseline_window_count);
     for block in 1..=baseline_window_count {
         let end = now_ts - block as i64 * window_secs;
@@ -372,9 +374,9 @@ pub fn compute_news_velocity_stats(
     }
 
     // Trailing 72h exact cluster subset for publisher/syndication/catalyst metrics
-    // (preserve the same +24h clock-skew allowance used when filtering inputs above).
+    // (preserve the same +15m clock-skew allowance used when filtering inputs above).
     let cutoff_3d = now_ts - window_secs;
-    let max_recent_ts = now_ts + 86_400;
+    let max_recent_ts = now_ts + 900;
     let lo_recent = clusters.partition_point(|c| c.published_at < cutoff_3d);
     let hi_recent = clusters.partition_point(|c| c.published_at <= max_recent_ts);
     let recent_clusters = &clusters[lo_recent..hi_recent];
@@ -449,7 +451,7 @@ pub fn compute_news_velocity_stats(
         && ((zero_blocks * 4 >= baseline_3d.len() && nonzero_mean >= 8.0)
             || (median_90d == 0.0 && nonzero_mean >= 5.0));
 
-    let meets_guard = sample_days >= NEWS_VELOCITY_MIN_SAMPLE_DAYS && baseline_3d.len() >= 9;
+    let meets_guard = sample_days >= NEWS_VELOCITY_MIN_SAMPLE_DAYS && baseline_3d.len() >= 8;
     let (
         status,
         reason,
@@ -494,21 +496,11 @@ pub fn compute_news_velocity_stats(
         let pctl = empirical_percentile(&baseline_3d, unique_clusters_3d as f64);
 
         // Variance-stabilized log-MAD z-score with Iglewicz-Hoaglin zero-MAD fallback
-        let mut scratch: Vec<f64> = baseline_3d.iter().map(|v| (1.0 + v).ln()).collect();
-        // zero-fill: baseline_3d is non-empty in this branch; scale guard below rejects mad 0
-        let med_y = median(&scratch).unwrap_or(0.0);
-        for v in &mut scratch {
-            *v = (*v - med_y).abs();
-        }
-        // zero-fill: as above
-        let mad_y = median(&scratch).unwrap_or(0.0);
-        let y_now = (1.0 + unique_clusters_3d as f64).ln();
-        let z = if mad_y > 1e-9 {
-            round2((y_now - med_y) / (1.4826 * mad_y))
-        } else {
-            // zero-fill: baseline_3d is non-empty so iglewicz_zero_mad_z only fails on non-finite inputs
-            round2(crate::stats::math::iglewicz_zero_mad_z(&scratch, y_now - med_y).unwrap_or(0.0))
-        };
+        let z =
+            crate::stats::math::log_mad_z_with_fallback(&baseline_3d, unique_clusters_3d as f64)
+                .map(round2)
+                // zero-fill: baseline_3d is non-empty and cluster counts >= 0 are finite
+                .unwrap_or(0.0);
 
         // Exact Poisson upper-tail p-value using 5%-upper-trimmed baseline lambda
         let lambda = upper_trimmed_mean(&baseline_3d, 0.05).max(0.15);
@@ -989,7 +981,7 @@ pub fn compute_macro_news_velocity(
     let cutoff_33d = now_ts - 33 * 86_400;
     let mut filtered: Vec<&TextEvidenceRecord> = rows
         .iter()
-        .filter(|r| r.published_at >= cutoff_33d && r.published_at <= now_ts + 86_400)
+        .filter(|r| r.published_at >= cutoff_33d && r.published_at <= now_ts + 900)
         .collect();
     if filtered.is_empty() {
         return MacroNewsVelocityStats {
@@ -1087,14 +1079,10 @@ pub fn compute_macro_news_velocity(
         } else {
             0.0
         };
-        let ratio = if meets_guard {
-            // Smooth zero baseline slightly (0.35 clusters / 3d floor) to avoid infinite ratios.
-            let denom = avg_3d.max(0.35);
-            Some(round2(recent_cnt as f64 / denom))
-        } else {
-            None
-        };
-        if recent_cnt >= 2 && ratio.is_none_or(|r| r >= 1.5) {
+        let ratio = (meets_guard && avg_3d > 0.0).then(|| round2(recent_cnt as f64 / avg_3d));
+        let novel_emergence = avg_3d == 0.0 && recent_cnt >= 3;
+        if meets_guard && ((recent_cnt >= 2 && ratio.is_some_and(|r| r >= 1.5)) || novel_emergence)
+        {
             surges.push(MacroNarrativeSurge {
                 theme: (*theme).to_string(),
                 clusters_3d: recent_cnt,

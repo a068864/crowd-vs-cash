@@ -7,13 +7,15 @@ use crate::config::{ALL_NEWS_SOURCES, RSS_NEWS_SOURCES};
 use crate::db::cache::cache_has_key_conn;
 use crate::db::repo::{
     AnalystRecommendationRecord, CompanyValuationRecord, DailyMetricRow, EpsEstimateSnapshotRecord,
-    EventLinkRecord, FilingTextDiffRecord, InsiderSyncMetaRecord, InsiderTxRecord,
-    MarketQuoteRecord, PredictionSnapshotRecord, RetailChatterRecord, SecAcuteEventRecord,
-    SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord, TickerSnapshotRecord,
-    WikiSpikeAuditRecord, edgar_filing_index_url, get_all_latest_two_snapshots_conn,
-    get_analyst_recommendations_conn, get_company_valuation_conn, get_daily_metrics_conn,
-    get_earnings_records_conn, get_eps_estimate_snapshots_conn, get_insider_sync_meta_conn,
-    get_insider_transactions_conn, get_issuer_class_conn, get_latest_snapshot_conn,
+    EquityDailyPriceRecord, EventLinkRecord, FilingTextDiffRecord, InsiderSyncMetaRecord,
+    InsiderTxRecord, MarketQuoteRecord, PredictionSnapshotRecord, RetailChatterRecord,
+    SecAcuteEventRecord, SecXbrlQuarterRecord, TextEvidenceRecord, TickerRecord,
+    TickerSnapshotRecord, WikiSpikeAuditRecord, edgar_filing_index_url,
+    get_all_latest_two_snapshots_conn, get_analyst_recommendations_conn,
+    get_company_valuation_conn, get_daily_metrics_conn, get_earnings_records_conn,
+    get_eps_estimate_snapshots_conn, get_equity_daily_prices_conn, get_insider_sync_meta_conn,
+    get_insider_transactions_conn, get_issuer_class_conn,
+    get_latest_eps_estimate_target_period_conn, get_latest_snapshot_conn,
     get_macro_series_observations_conn, get_market_quote_conn,
     get_prediction_snapshots_for_links_conn, get_previous_snapshot_conn,
     get_retail_chatter_daily_conn, get_retail_chatter_sync_dates_conn, get_sec_xbrl_quarters_conn,
@@ -36,14 +38,14 @@ use crate::stats::{
     SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus, SuppressedMetric,
     TriageBucket, ValuationStats, WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter,
     classify_contrarian_regime, classify_nt_filing_cure, compute_analyst_rating_stats,
-    compute_capital, compute_earnings_stats, compute_eps_revision_stats, compute_expectations,
-    compute_finra_short_stats, compute_forensics, compute_insider_stats,
-    compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
-    compute_retail_chatter_stats, compute_sec_fundamentals_stats,
-    compute_valuation_stats_for_issuer, compute_wiki_stats, detect_financial_co_movement,
+    compute_capital, compute_earnings_stats, compute_eps_revision_stats,
+    compute_expectations_with_cagr_outcome, compute_finra_short_stats, compute_forensics,
+    compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
+    compute_quote_stats, compute_retail_chatter_stats, compute_sec_fundamentals_stats,
+    compute_valuation_stats_with_history, compute_wiki_stats, detect_financial_co_movement,
     diff_snapshots, evaluate_empirical_flags_with_regime, evaluate_forensic_gate,
     extract_publisher_name, fiscal_period_label, format_diff_baseline, is_retailer_leases,
-    is_severe_filing_distress_keyword, round1, round2, sbc_adjusted_fcf_cagr_5y,
+    is_severe_filing_distress_keyword, round1, round2, sbc_adjusted_fcf_cagr_5y_detailed,
     sbc_adjusted_fcf_provenance, ttm_sbc_adjusted_fcf_usd, ttm_xbrl_sum,
 };
 
@@ -178,10 +180,10 @@ fn compute_fundamental_stats(
     });
     // Match equity valuation (market cap) to SBC-adjusted levered equity FCF (OCF - |CapEx| - SBC)
     // and equity hurdle rates (10%/12%).
-    let expectations = compute_expectations(
+    let expectations = compute_expectations_with_cagr_outcome(
         market_cap_usd,
         ttm_sbc_adjusted_fcf_usd(q_rows),
-        sbc_adjusted_fcf_cagr_5y(q_rows),
+        sbc_adjusted_fcf_cagr_5y_detailed(q_rows),
         issuer_class,
         sbc_adjusted_fcf_provenance(q_rows, cik),
     );
@@ -866,7 +868,8 @@ impl CvcService {
                 let Some(ticker) = get_ticker_conn(conn, &sym_q)? else {
                     return Ok(None);
                 };
-                let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 32)?;
+                let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 64)?;
+                let daily_prices = get_equity_daily_prices_conn(conn, &ticker.symbol, 1900)?;
                 let quote_rec = get_market_quote_conn(conn, &ticker.symbol)?;
                 let val_cache = get_company_valuation_conn(conn, &ticker.symbol)?;
                 let issuer_class = get_issuer_class_conn(conn, &ticker.symbol)?
@@ -880,6 +883,7 @@ impl CvcService {
                 Ok(Some((
                     ticker,
                     q_rows,
+                    daily_prices,
                     quote_rec,
                     val_cache,
                     issuer_class,
@@ -895,6 +899,7 @@ impl CvcService {
         let (
             ticker,
             q_rows,
+            daily_prices,
             quote_rec,
             val_cache,
             issuer_class,
@@ -909,11 +914,13 @@ impl CvcService {
             ))
         })?;
 
-        let valuation = compute_valuation_stats_for_issuer(
+        let valuation = compute_valuation_stats_with_history(
             quote_rec.as_ref(),
             val_cache.as_ref(),
             &q_rows,
             issuer_class,
+            &[],
+            &daily_prices,
         );
         let filing_text_diffs =
             build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &q_rows);
@@ -1680,13 +1687,16 @@ impl CvcService {
                     return Ok(None);
                 };
                 let diff_rows = list_filing_text_diffs_conn(conn, &ticker.symbol, 64)?;
+                let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 64)?;
+                let raw_filings =
+                    query_text_evidence_conn(conn, &ticker.symbol, &["sec_filing"], None, 16)?;
                 let acute_events =
                     list_sec_acute_events_conn(conn, &ticker.symbol, &acute_since, 100)?;
-                Ok(Some((ticker, diff_rows, acute_events)))
+                Ok(Some((ticker, diff_rows, q_rows, raw_filings, acute_events)))
             })
             .await?;
 
-        let Some((ticker, diff_rows, acute_events)) = loaded else {
+        let Some((ticker, diff_rows, q_rows, raw_filings, acute_events)) = loaded else {
             return Ok(None);
         };
 
@@ -1695,8 +1705,8 @@ impl CvcService {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
 
-        let all_diffs = build_filing_text_diff_summaries_raw(diff_rows, ticker.cik.as_deref());
-        let periodic_refs = collect_periodic_filing_refs(&[], &all_diffs, None);
+        let all_diffs = build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &q_rows);
+        let periodic_refs = collect_periodic_filing_refs(&q_rows, &all_diffs, Some(&raw_filings));
         let has_severe_diff_distress = diffs_have_severe_distress(&all_diffs);
         let has_non_nt_90d = acute_events.iter().any(|e| {
             NaiveDate::parse_from_str(e.filing_date.trim(), "%Y-%m-%d")
@@ -2332,10 +2342,12 @@ struct TickerDbInputs {
     link_snaps: HashMap<i64, Vec<PredictionSnapshotRecord>>,
     quote_rec: Option<MarketQuoteRecord>,
     recs: Vec<AnalystRecommendationRecord>,
+    earn_rows: Vec<crate::db::repo::EarningsRecord>,
     earnings: EarningsStats,
     target_period: Option<String>,
     eps_snaps: Vec<EpsEstimateSnapshotRecord>,
     q_rows: Vec<SecXbrlQuarterRecord>,
+    daily_prices: Vec<EquityDailyPriceRecord>,
     val_cache: Option<CompanyValuationRecord>,
     issuer_class: IssuerClass,
     raw_filings: Vec<TextEvidenceRecord>,
@@ -2410,12 +2422,18 @@ fn load_ticker_inputs_conn(
         .map(|u| match (u.year, u.quarter) {
             (Some(y), Some(q)) => format!("{y}Q{q}"),
             _ => u.date.clone(),
+        })
+        .or_else(|| {
+            get_latest_eps_estimate_target_period_conn(conn, &ticker.symbol)
+                .ok()
+                .flatten()
         });
     let eps_snaps = match target_period.as_deref() {
         Some(tp) => get_eps_estimate_snapshots_conn(conn, &ticker.symbol, tp)?,
         None => Vec::new(),
     };
-    let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 32)?;
+    let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 64)?;
+    let daily_prices = get_equity_daily_prices_conn(conn, &ticker.symbol, 1900)?;
     let val_cache = get_company_valuation_conn(conn, &ticker.symbol)?;
     let issuer_class = get_issuer_class_conn(conn, &ticker.symbol)?
         .and_then(|label| IssuerClass::from_label(&label))
@@ -2449,10 +2467,12 @@ fn load_ticker_inputs_conn(
         link_snaps,
         quote_rec,
         recs,
+        earn_rows,
         earnings,
         target_period,
         eps_snaps,
         q_rows,
+        daily_prices,
         val_cache,
         issuer_class,
         raw_filings,
@@ -2510,11 +2530,13 @@ fn assemble_ticker_state(
     let eps_revisions =
         compute_eps_revision_stats(&inputs.eps_snaps, inputs.target_period.as_deref());
     let sec_fundamentals = compute_sec_fundamentals_stats(&inputs.q_rows);
-    let valuation = compute_valuation_stats_for_issuer(
+    let valuation = compute_valuation_stats_with_history(
         inputs.quote_rec.as_ref(),
         inputs.val_cache.as_ref(),
         &inputs.q_rows,
         inputs.issuer_class,
+        &inputs.earn_rows,
+        &inputs.daily_prices,
     );
     let diff_rows = std::mem::take(&mut inputs.diff_rows);
     let filing_text_diffs =
@@ -2733,7 +2755,7 @@ fn build_snapshot_metrics(state: &ComputedTickerState) -> SnapshotMetrics {
         latest_form4_accession: state.insiders.latest_accession_no.clone(),
         latest_10q_accession: state.recent_filings.latest_10q_accession.clone(),
         latest_10k_accession: state.recent_filings.latest_10k_accession.clone(),
-        attention_z_score: state.wiki.log_mad_z,
+        attention_z_score: state.wiki.log_z_score.or(state.wiki.log_mad_z),
         retail_chatter_z_score: state.retail_chatter.mentions_log_mad_z,
         news_velocity_z_score: state.news_velocity.log_mad_z,
         prediction_probabilities,

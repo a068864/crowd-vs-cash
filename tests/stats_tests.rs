@@ -2807,9 +2807,15 @@ fn valuation_omits_ev_and_net_cash_when_xbrl_debt_is_missing() {
         "missing XBRL total_debt must never fabricate positive net_cash_pct_mcap"
     );
     assert_eq!(
-        val.ev_ebitda,
-        Some(21.5),
-        "EV/EBITDA falls back cleanly to Finnhub"
+        val.ev_ebitda, None,
+        "missing XBRL total_debt must suppress EV/EBITDA rather than falling back to Finnhub"
+    );
+    assert!(
+        val.suppressed_multiples
+            .iter()
+            .any(|s| s.metric == "ev_ebitda"),
+        "missing XBRL debt must record ev_ebitda suppression: {:?}",
+        val.suppressed_multiples
     );
     assert!(
         val.reason
@@ -2959,7 +2965,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 4);
+    assert_eq!(user_ver, 7);
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[
@@ -3185,7 +3191,30 @@ fn ttm_sum_uses_four_consecutive_quarters_over_older_fy() {
 #[test]
 fn valuation_5y_percentile_rejects_quarter_invalid_history() {
     let today = Utc::now().date_naive();
-    let points: Vec<serde_json::Value> = (0..8u32)
+    let corrupt_points: Vec<serde_json::Value> = (0..8u32)
+        .map(|i| {
+            serde_json::json!({
+                "period": today.checked_sub_months(Months::new(i * 6)).unwrap().format("%Y-%m-%d").to_string(),
+                "v": if i < 2 { 0.0 } else { 10.0 + f64::from(i) }
+            })
+        })
+        .collect();
+    let corrupt_body = serde_json::json!({
+        "metric": {"peTTM": 15.0},
+        "series": {"annual": {"pe": corrupt_points}}
+    })
+    .to_string();
+    let corrupt_cache = finnhub::parse_basic_financials_json(&corrupt_body, "TEST")
+        .unwrap()
+        .unwrap();
+    let stats = compute_valuation_stats(None, Some(&corrupt_cache), &[]);
+    assert_eq!(stats.pe_ttm, Some(15.0));
+    assert_eq!(stats.pe_ttm_5y_median, None);
+    assert_eq!(stats.pe_ttm_5y_pctl, None);
+
+    // Valid negative multiples (< -0.5x) represent negative earnings yields (1/v < 0)
+    // and are ordered continuously via earnings yield rather than discarded.
+    let neg_points: Vec<serde_json::Value> = (0..8u32)
         .map(|i| {
             serde_json::json!({
                 "period": today.checked_sub_months(Months::new(i * 6)).unwrap().format("%Y-%m-%d").to_string(),
@@ -3193,22 +3222,21 @@ fn valuation_5y_percentile_rejects_quarter_invalid_history() {
             })
         })
         .collect();
-    let body = serde_json::json!({
+    let neg_body = serde_json::json!({
         "metric": {"peTTM": 15.0},
-        "series": {"annual": {"pe": points}}
+        "series": {"annual": {"pe": neg_points}}
     })
     .to_string();
-    let cache = finnhub::parse_basic_financials_json(&body, "TEST")
+    let neg_cache = finnhub::parse_basic_financials_json(&neg_body, "TEST")
         .unwrap()
         .unwrap();
-    let stats = compute_valuation_stats(None, Some(&cache), &[]);
-    assert_eq!(stats.pe_ttm, Some(15.0));
-    assert_eq!(stats.pe_ttm_5y_median, None);
-    assert_eq!(stats.pe_ttm_5y_pctl, None);
+    let neg_stats = compute_valuation_stats(None, Some(&neg_cache), &[]);
+    assert_eq!(neg_stats.pe_ttm_5y_median, Some(14.5));
+    assert!(neg_stats.pe_ttm_5y_pctl.is_some());
 }
 
 #[test]
-fn valuation_percentiles_use_finnhub_current_values_not_xbrl_fallbacks() {
+fn valuation_percentiles_enforce_single_basis_parity_with_displayed_xbrl() {
     let body = serde_json::json!({
         "metric": {
             "marketCapitalization": 1000.0,
@@ -3241,11 +3269,22 @@ fn valuation_percentiles_use_finnhub_current_values_not_xbrl_fallbacks() {
     row.operating_income_usd = Some(80_000_000.0);
     row.da_usd = Some(20_000_000.0);
 
-    let stats = compute_valuation_stats(None, Some(&cache), &[row.clone()]);
-    assert_eq!(stats.pb, Some(10.0));
-    assert_eq!(stats.pb_5y_pctl, Some(87.5));
-    assert_eq!(stats.ev_ebitda, Some(10.0));
-    assert_eq!(stats.ev_ebitda_5y_pctl, Some(87.5));
+    // Displayed XBRL multiples (10.0x) diverge >10% from Finnhub basis (40.0x):
+    // percentiles must be suppressed rather than evaluated on a mismatched denominator.
+    let divergent = compute_valuation_stats(None, Some(&cache), &[row.clone()]);
+    assert_eq!(divergent.pb, Some(10.0));
+    assert_eq!(divergent.pb_5y_pctl, None);
+    assert_eq!(divergent.ev_ebitda, Some(10.0));
+    assert_eq!(divergent.ev_ebitda_5y_pctl, None);
+
+    // When vendor multiples align within 10% of displayed XBRL, yield percentiles compute on displayed value.
+    cache.pb_annual = Some(10.2);
+    cache.ev_to_ebitda_ttm = Some(10.2);
+    let aligned = compute_valuation_stats(None, Some(&cache), &[row.clone()]);
+    assert_eq!(aligned.pb, Some(10.0));
+    assert_eq!(aligned.pb_5y_pctl, Some(12.5));
+    assert_eq!(aligned.ev_ebitda, Some(10.0));
+    assert_eq!(aligned.ev_ebitda_5y_pctl, Some(12.5));
 
     cache.pe_ttm = Some(15.0);
     row.equity_usd = Some(-100.0);
@@ -4036,28 +4075,18 @@ fn earnings_surprise_uses_absolute_estimate_and_nulls_penny_estimates() {
 }
 
 #[test]
-fn finra_zero_volume_days_fall_back_to_the_stored_ratio() {
-    // Zero total volume would divide by zero: the cached ratio must carry the
-    // day instead of producing inf/NaN.
+fn finra_zero_volume_days_are_excluded_without_stored_ratio_fallback() {
+    // Zero total volume rows have undefined short% (0/0) and must be excluded
+    // rather than carrying forward a stale stored short_pct.
     let mut rows = synthetic_daily_rows(60);
     for r in &mut rows {
         r.finra_short_vol = Some(0.0);
         r.finra_total_vol = Some(0.0);
     }
     let stats = compute_finra_short_stats(&rows);
-    assert!(
-        stats
-            .latest_short_pct
-            .is_some_and(|p| p.is_finite() && (0.0..=100.0).contains(&p)),
-        "zero-volume day must fall back to the stored ratio: {:?}",
-        stats.latest_short_pct
-    );
-    assert!((stats.latest_short_pct.unwrap() - 68.0).abs() < 0.01);
-    assert!(
-        stats
-            .median_90d_short_pct
-            .is_some_and(|p| p.is_finite() && (0.0..=100.0).contains(&p))
-    );
+    assert_eq!(stats.status, MetricStatus::Thin);
+    assert_eq!(stats.latest_short_pct, None);
+    assert_eq!(stats.median_90d_short_pct, None);
 }
 
 #[test]
@@ -4473,7 +4502,25 @@ fn macro_news_velocity_detects_narrative_surges_with_baseline_guard() {
         .find(|s| s.theme == "Rate Hike")
         .expect("Rate Hike surge should fire");
     assert_eq!(hike_surge.clusters_3d, 4);
-    assert!(hike_surge.ratio_to_30d_avg.unwrap() >= 3.0);
+    assert_eq!(hike_surge.avg_3d_over_30d, 0.0);
+    assert!(hike_surge.ratio_to_30d_avg.is_none());
+
+    // Positive-baseline surge also computes exact ratio >= 3.0.
+    rows.push(TextEvidenceRecord {
+        id: "base2".into(),
+        symbol: "__MACRO__".into(),
+        source: "reuters".into(),
+        published_at: now_ts - 18 * 86_400,
+        title_or_text: "Fed officials discuss potential rate hike timing - Reuters".into(),
+        url: None,
+    });
+    let vel_pos = compute_macro_news_velocity(&rows, now_ts);
+    let pos_surge = vel_pos
+        .theme_surges
+        .iter()
+        .find(|s| s.theme == "Rate Hike")
+        .expect("Rate Hike surge with positive baseline should fire");
+    assert!(pos_surge.ratio_to_30d_avg.unwrap() >= 3.0);
 }
 
 #[test]
@@ -4595,19 +4642,17 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
     assert_eq!(cg.stance, "fear_favored");
     assert_eq!(cg.positioning_spread_pp, Some(-36.0));
 
-    // Displayed-arithmetic rule: the spread is derived from the operands at
-    // their displayed 1-decimal precision, so the printed sum always adds up.
     let cot_rounding = vec![
         mk_cot("085692", "COPPER", 2.36, 50.0),
         mk_cot("088691", "GOLD", 28.34, 50.0),
     ];
     let cg_rounding = compute_copper_gold_metric(&cot_rounding, None, None).unwrap();
-    assert_eq!(cg_rounding.positioning_spread_pp, Some(-25.9));
+    assert_eq!(cg_rounding.positioning_spread_pp, Some(-25.98));
     assert!(
         cg_rounding
             .summary
-            .contains("Copper +2.4% OI vs. Gold +28.3% OI (spread -25.9 pp;"),
-        "displayed operands and spread agree: {}",
+            .contains("Copper +2.36% OI vs. Gold +28.34% OI (spread -25.98 pp;"),
+        "displayed operands and unrounded spread agree at 2dp: {}",
         cg_rounding.summary
     );
 
@@ -5284,7 +5329,7 @@ fn yield_curve_pivot_regimes_net_liquidity_lag_cftc_52w_and_implied_fed_path_edg
     cot_100.reverse(); // Pass descending/unsorted!
     let cot_stats = compute_cftc_cot_stats(&cot_100, "13874A", "E-MINI S&P 500");
     assert_eq!(cot_stats.status, MetricStatus::Ok);
-    assert_eq!(cot_stats.sample_weeks, 53); // 364 days inclusive = 53 weekly points
+    assert_eq!(cot_stats.sample_weeks, 52); // strict > latest - 364d = 52 trailing weekly points
     assert_eq!(cot_stats.noncomm_net_4w_change_contracts, Some(4_000.0));
 
     // 4. Implied Fed Path filters expired/past meetings, rejects cumulative annual contracts,
@@ -5873,8 +5918,8 @@ fn form4_noise_classification_flags_exercise_financed_selling_and_net30d_exclude
         };
 
     let txs = vec![
-        mk("acc-1", "2026-01-10", "CEO", "M", 200_000.0, false), // option exercise
-        mk("acc-2", "2026-01-15", "CEO", "S", 300_000.0, false), // within 30d of exercise -> financed; before the 30d net window
+        mk("acc-1", "2026-01-10", "CEO", "M", 250_000.0, false), // option exercise (5,000 sh)
+        mk("acc-2", "2026-01-15", "CEO", "S", 300_000.0, false), // within 30d (6,000 sh) -> FIFO capped to 5,000 sh ($250k); before 30d net window
         mk("acc-3", "2026-02-01", "CFO", "S", 150_000.0, false), // conviction sell
         mk("acc-4", "2026-02-10", "CEO", "F", 0.0, false),       // tax withholding noise
         mk("acc-5", "2026-02-15", "CEO", "P", 100_000.0, false), // discretionary buy
@@ -5883,9 +5928,9 @@ fn form4_noise_classification_flags_exercise_financed_selling_and_net30d_exclude
     let stats = compute_insider_stats(&txs, true, 40);
     assert_eq!(stats.discretionary_buys.tx_count, 1);
     assert_eq!(stats.other_sells.tx_count, 2);
-    assert_eq!(stats.exercise_award_noise_90d_usd, Some(200_000.0));
+    assert_eq!(stats.exercise_award_noise_90d_usd, Some(250_000.0));
     assert_eq!(stats.tax_withholding_noise_90d_usd, None);
-    assert_eq!(stats.exercise_financed_sells_90d_usd, Some(300_000.0));
+    assert_eq!(stats.exercise_financed_sells_90d_usd, Some(250_000.0));
     // net_30d (from 2026-02-16) counts only P/S rows: +100_000 (P) - 150_000 (CFO S) = -50_000.
     assert_eq!(stats.net_30d_usd, Some(-50_000.0));
 
@@ -6098,8 +6143,8 @@ fn golden_retailer_leases_keeps_lease_liability_and_stays_benign() {
         other => panic!("working capital divergence must be computed: {other:?}"),
     };
     let inv_gap = wc
-        .inventory_growth_minus_revenue_pp
-        .expect("inventory growth gap");
+        .inventory_stretch_vs_revenue_pct
+        .expect("inventory stretch");
     assert!(inv_gap.abs() < 5.0, "{wc:?}");
     assert!(
         rows.iter()
@@ -6257,7 +6302,10 @@ fn audit_xbrl_row(
         cash_st_inv_usd: Some(100.0),
         total_debt_usd: Some(200.0),
         equity_usd: Some(500.0),
+        basic_shares: None,
         diluted_shares: Some(shares),
+        tax_expense_usd: None,
+        pretax_income_usd: None,
         total_assets_usd: Some(1_000.0),
         current_assets_usd: None,
         current_liabilities_usd: None,
@@ -6283,6 +6331,7 @@ fn audit_xbrl_row(
         fact_provenance_json: None,
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
+        first_filed_date: None,
         updated_at: 1,
     }
 }
@@ -6621,6 +6670,7 @@ fn audit_catalyst_share_excludes_obituaries_and_wiki_non_company_nulls_log_mad_z
         median_90d_views_per_day: Some(500.0),
         ratio_7d_to_90d_median: Some(10.0),
         percentile_90d: Some(99.0),
+        log_z_score: None,
         log_mad_z: Some(5.42),
         spike_context: None,
         percentile_band: None,
@@ -6809,6 +6859,7 @@ fn audit_flags_negative_equity_pb_leak_and_exercise_financed_no_contradictory_he
         discretionary_cluster_buy_30d: None,
         discretionary_buy_role_weighted_usd: None,
         discretionary_net_30d_usd: None,
+        latest_discretionary_sell_date: None,
     };
     let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
         insiders: Some(&insiders),
@@ -7476,6 +7527,11 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
         fcf_yield_tone: None,
         buyback_yield_tone: None,
         pe_suppression_reason: None,
+        earnings_yield_ttm_pct: None,
+        pe_ttm_display: None,
+        forward_earnings_yield_pct: None,
+        forward_pe_display: None,
+        valuation_history_basis: None,
     };
     let base_forensics = |deteriorating: bool| ForensicsStats {
         issuer_class: IssuerClass::GeneralCorporate,
@@ -7602,6 +7658,7 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
                                     } else {
                                         95.0
                                     }),
+                                    log_z_score: None,
                                     log_mad_z: None,
                                     sample_days: 60,
                                     percentile_band: None,
@@ -7677,6 +7734,7 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
                                     ),
                                     discretionary_buy_role_weighted_usd: None,
                                     discretionary_net_30d_usd: None,
+                                    latest_discretionary_sell_date: None,
                                 };
                                 let mut acute = Vec::new();
                                 match acute_mode {
@@ -7690,6 +7748,7 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
                                         filing_date: "2026-11-20".into(),
                                         acceptance_datetime: None,
                                         updated_at: 0,
+                                        ..Default::default()
                                     }),
                                     2 => acute.push(SecAcuteEventRecord {
                                         symbol: "TEST".into(),
@@ -7701,6 +7760,7 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
                                         filing_date: "2026-11-20".into(),
                                         acceptance_datetime: None,
                                         updated_at: 0,
+                                        ..Default::default()
                                     }),
                                     3 => {
                                         for idx in 0..2 {
@@ -7713,6 +7773,7 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
                                                 filing_date: "2026-11-20".into(),
                                                 acceptance_datetime: None,
                                                 updated_at: 0,
+                                                ..Default::default()
                                             });
                                         }
                                     }
@@ -7885,6 +7946,7 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
         }),
         discretionary_buy_role_weighted_usd: Some(300_000.0),
         discretionary_net_30d_usd: Some(100_000.0),
+        latest_discretionary_sell_date: None,
     };
     let stale_ins = make_insider("2026-09-10");
     let stale_res = classify_contrarian_regime(&EmpiricalFlagInputs {
