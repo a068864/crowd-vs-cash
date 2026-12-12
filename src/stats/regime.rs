@@ -7,6 +7,8 @@
 //! 4. [`ConfidenceCap`] (monotonic ceiling when telemetry is missing or degraded)
 
 use chrono::NaiveDate;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use crate::db::repo::SecAcuteEventKind;
 
@@ -82,6 +84,7 @@ pub struct RegimeThresholds {
     pub high_risk_churn_min: f64,
     pub debt_obligation_acute_window_days: i64,
     pub material_debt_to_ev_min: f64,
+    pub material_debt_principal_ratio_min: f64,
 }
 
 impl RegimeThresholds {
@@ -124,11 +127,12 @@ impl RegimeThresholds {
         sloan_high_min_ratio: 0.10,
         beneish_grey_gt: -1.78,
         beneish_manipulation_gt: -1.49,
-        wc_divergence_min_pp: 15.0,
-        wc_divergence_min_days: 5.0,
+        wc_divergence_min_pp: super::forensics::WC_DIVERGENCE_MIN_STRETCH_PCT,
+        wc_divergence_min_days: super::forensics::WC_DIVERGENCE_MIN_DAYS,
         high_risk_churn_min: 0.35,
         debt_obligation_acute_window_days: 45,
         material_debt_to_ev_min: 0.15,
+        material_debt_principal_ratio_min: 0.10,
     };
 }
 
@@ -213,7 +217,8 @@ pub fn classify_valuation_with_forensics(
     let pb = finite_pos(v.pb);
     let ev_ebitda = finite_pos(v.ev_ebitda);
     let fcf_yield = finite(v.fcf_yield_pct);
-    let pe_outlier_gt_200 = v.pe_suppression_reason == Some(PeSuppressionReason::OutlierGt200);
+    let pe_outlier_gt_200 = pe_ttm.is_some_and(|x| x > 200.0)
+        || v.pe_suppression_reason == Some(PeSuppressionReason::OutlierGt200);
 
     let pos_pctls = [
         (pe_ttm, finite(v.pe_ttm_5y_pctl)),
@@ -446,89 +451,135 @@ pub fn is_severe_filing_distress_keyword(kw: &str) -> bool {
     )
 }
 
-/// SEC Rule 12b-25 subsequent-filing cure status for an `NT 10-Q` or `NT 10-K` late-filing notice.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NtCureOutcome {
-    FiledTimelyClean {
-        filed_form: String,
-        filed_date: String,
-        grace_days: i64,
-    },
-    FiledWithUnresolvedDistress {
-        filed_form: String,
-        filed_date: String,
-        timely: bool,
-    },
-    FiledLatePastWindow {
-        filed_form: String,
-        filed_date: String,
-        grace_days: i64,
-    },
-    Unfiled,
-    NotNtEvent,
+/// Returns `true` for accounting restatement or non-reliance disclosure keywords.
+#[must_use]
+pub fn is_restatement_disclosure_keyword(kw: &str) -> bool {
+    matches!(
+        kw.trim().to_ascii_lowercase().as_str(),
+        "restatement" | "non-reliance"
+    )
 }
 
-impl NtCureOutcome {
-    /// Returns `true` when this NT event should keep `AcuteAccountingOrDistressShock` active.
+/// Returns `true` for unresolved internal-control (ICFR), enforcement, or restatement disclosures
+/// that persist independently of whether an `NT 10-Q`/`NT 10-K` periodic filing has landed.
+#[must_use]
+pub fn is_icfr_or_enforcement_keyword(kw: &str) -> bool {
+    matches!(
+        kw.trim().to_ascii_lowercase().as_str(),
+        "material weakness"
+            | "subpoena"
+            | "restatement"
+            | "non-reliance"
+            | "wells notice"
+            | "sec investigation"
+            | "doj investigation"
+    )
+}
+
+/// Orthogonal SEC Rule 12b-25 late-filing lifecycle state for an `NT 10-Q` or `NT 10-K` notice.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[schemars(
+    description = "Orthogonal SEC Rule 12b-25 filing lifecycle state: none, delinquent_active, cured_timely, or cured_late."
+)]
+pub enum NtFilingState {
+    #[default]
+    None,
+    DelinquentActive {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline: Option<String>,
+        #[serde(default)]
+        has_restatement: bool,
+    },
+    CuredTimely {
+        filed_form: String,
+        filed_date: String,
+        grace_days: i64,
+    },
+    CuredLate {
+        filed_form: String,
+        filed_date: String,
+        grace_days: i64,
+    },
+}
+
+impl NtFilingState {
+    /// Returns `true` when the event is not an `NT 10-Q`/`NT 10-K` notice.
     #[must_use]
-    pub fn keeps_distress_shock(&self) -> bool {
-        matches!(
-            self,
-            Self::FiledWithUnresolvedDistress { .. }
-                | Self::FiledLatePastWindow { .. }
-                | Self::Unfiled
-        )
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
     }
 
-    /// Optional human-readable annotation describing the subsequent periodic filing status.
+    /// Returns `true` when periodic filing delinquency or restatement blocks cure and keeps
+    /// `AcuteAccountingOrDistressShock` active.
     #[must_use]
-    pub fn annotation(&self) -> Option<String> {
+    pub const fn is_delinquent_active(&self) -> bool {
+        matches!(self, Self::DelinquentActive { .. })
+    }
+
+    /// Returns `true` when the delayed periodic filing has landed without restatement.
+    #[must_use]
+    pub const fn is_cured(&self) -> bool {
+        matches!(self, Self::CuredTimely { .. } | Self::CuredLate { .. })
+    }
+
+    /// Optional human-readable lifecycle status line for CLI and JSON surfaces.
+    #[must_use]
+    pub fn annotation(&self, nt_form: &str) -> Option<String> {
         match self {
-            Self::FiledTimelyClean {
-                filed_form,
-                filed_date,
-                ..
-            } => Some(format!(
-                "{filed_form} filed {filed_date}, clean (Rule 12b-25 cured)"
-            )),
-            Self::FiledWithUnresolvedDistress {
-                filed_form,
-                filed_date,
-                ..
-            } => Some(format!(
-                "{filed_form} filed {filed_date}, unresolved distress disclosure"
-            )),
-            Self::FiledLatePastWindow {
-                filed_form,
+            Self::CuredTimely { filed_date, .. } => Some(format!("{nt_form} cured {filed_date}")),
+            Self::CuredLate {
                 filed_date,
                 grace_days,
+                ..
             } => Some(format!(
-                "{filed_form} filed {filed_date}, past {grace_days}d Rule 12b-25 window"
+                "{nt_form} cured late {filed_date} (past {grace_days}d Rule 12b-25 window)"
             )),
-            Self::Unfiled | Self::NotNtEvent => None,
+            Self::DelinquentActive {
+                has_restatement: true,
+                ..
+            } => Some(format!(
+                "{nt_form} delinquent (restatement / non-reliance active)"
+            )),
+            Self::DelinquentActive {
+                deadline: Some(d),
+                has_restatement: false,
+            } => Some(format!("{nt_form} delinquent (Rule 12b-25 deadline {d})")),
+            Self::DelinquentActive {
+                deadline: None,
+                has_restatement: false,
+            }
+            | Self::None => None,
         }
     }
 }
 
-/// Evaluates whether an SEC `NT 10-Q` / `NT 10-K` filing was cured by a matching subsequent
-/// periodic filing (`10-Q` / `10-K`) with `filing_date >= nt_filing_date` within Rule 12b-25
-/// grace days (5d for `10-Q`, 15d for `10-K`, rolled past weekends/US federal holidays).
+/// Evaluates an SEC `NT 10-Q` / `NT 10-K` filing's orthogonal lifecycle state against matching
+/// subsequent periodic filings (`10-Q` / `10-K` with `filing_date >= nt_filing_date`) and Rule
+/// 12b-25 grace days (5d for `10-Q`, 15d for `10-K`, rolled past weekends/US federal holidays).
+///
+/// Only a missing periodic filing or an active restatement keeps `DelinquentActive`; unresolved
+/// ICFR (`material weakness`) or enforcement (`subpoena`) disclosures persist on their own flag
+/// once the delayed periodic filing lands cleanly without restatement.
 #[must_use]
-pub fn classify_nt_filing_cure(
+pub fn classify_nt_filing_state(
     event_kind: SecAcuteEventKind,
     nt_filing_date: &str,
     periodic_filings: &[super::forensics::PeriodicFilingRef],
-    has_unresolved_distress: bool,
-) -> NtCureOutcome {
+    has_restatement: bool,
+) -> NtFilingState {
     use chrono::{Datelike as _, Duration, Weekday};
 
     let (target_base, grace_days) = match event_kind {
         SecAcuteEventKind::LateFilingNt10q => ("10-Q", 5_i64),
         SecAcuteEventKind::LateFilingNt10k => ("10-K", 15_i64),
-        _ => return NtCureOutcome::NotNtEvent,
+        _ => return NtFilingState::None,
     };
     let Ok(nt_date) = NaiveDate::parse_from_str(nt_filing_date.trim(), "%Y-%m-%d") else {
-        return NtCureOutcome::Unfiled;
+        return NtFilingState::DelinquentActive {
+            deadline: None,
+            has_restatement,
+        };
     };
 
     let mut deadline = nt_date + Duration::days(grace_days);
@@ -540,13 +591,20 @@ pub fn classify_nt_filing_cure(
         }
         deadline += Duration::days(1);
     }
+    let deadline_str = deadline.format("%Y-%m-%d").to_string();
+
+    if has_restatement {
+        return NtFilingState::DelinquentActive {
+            deadline: Some(deadline_str),
+            has_restatement: true,
+        };
+    }
 
     let earliest_subsequent = periodic_filings
         .iter()
         .filter_map(|p| {
             let norm = p.form.trim().to_ascii_uppercase();
-            let matches_family = norm == target_base;
-            if !matches_family {
+            if norm != target_base {
                 return None;
             }
             let filed = NaiveDate::parse_from_str(p.filing_date.trim(), "%Y-%m-%d").ok()?;
@@ -555,28 +613,24 @@ pub fn classify_nt_filing_cure(
         .min_by_key(|(filed, norm, _, _)| (*filed, norm.ends_with("/A")));
 
     let Some((filed_date_parsed, _, filed_form_raw, filed_date_str)) = earliest_subsequent else {
-        return NtCureOutcome::Unfiled;
+        return NtFilingState::DelinquentActive {
+            deadline: Some(deadline_str),
+            has_restatement: false,
+        };
     };
     let filed_form = if filed_form_raw.is_empty() {
         target_base.to_string()
     } else {
         filed_form_raw.to_string()
     };
-    let timely = filed_date_parsed <= deadline;
-    if has_unresolved_distress {
-        NtCureOutcome::FiledWithUnresolvedDistress {
-            filed_form,
-            filed_date: filed_date_str.to_string(),
-            timely,
-        }
-    } else if timely {
-        NtCureOutcome::FiledTimelyClean {
+    if filed_date_parsed <= deadline {
+        NtFilingState::CuredTimely {
             filed_form,
             filed_date: filed_date_str.to_string(),
             grace_days,
         }
     } else {
-        NtCureOutcome::FiledLatePastWindow {
+        NtFilingState::CuredLate {
             filed_form,
             filed_date: filed_date_str.to_string(),
             grace_days,
@@ -805,7 +859,13 @@ pub fn evaluate_forensic_gate(
             .iter()
             .any(|s| !is_nt_event(s.event_kind))
     });
+    let mut has_restatement_event = inputs.forensics.is_some_and(|f| {
+        f.acute_sec_shocks_90d
+            .iter()
+            .any(|s| s.event_kind == SecAcuteEventKind::Item402NonRelianceRestatement)
+    });
     let mut has_recent_debt_203 = false;
+    let mut max_debt_203_principal_usd: Option<f64> = None;
     if let Some(events) = inputs.acute_events {
         for ev in events {
             if ev.event_kind.is_distress_shock()
@@ -813,6 +873,9 @@ pub fn evaluate_forensic_gate(
                 && is_date_within_age(&ev.filing_date, as_of_date, 90)
             {
                 has_non_nt_distress_shock = true;
+                if ev.event_kind == SecAcuteEventKind::Item402NonRelianceRestatement {
+                    has_restatement_event = true;
+                }
             }
             if ev.event_kind == SecAcuteEventKind::Item203DirectFinancialObligation
                 && is_date_within_age(
@@ -822,11 +885,18 @@ pub fn evaluate_forensic_gate(
                 )
             {
                 has_recent_debt_203 = true;
+                if let Some(p) = finite_pos(ev.obligation_principal_usd) {
+                    max_debt_203_principal_usd =
+                        Some(max_debt_203_principal_usd.map_or(p, |cur| cur.max(p)));
+                }
             }
         }
     }
 
-    let has_unresolved_distress = has_non_nt_distress_shock || has_severe_filing_distress;
+    let has_restatement_disclosure = has_restatement_event
+        || severe_keywords
+            .iter()
+            .any(|k| is_restatement_disclosure_keyword(k));
     let mut has_uncured_nt_shock = false;
 
     if let Some(periodic) = inputs.periodic_filings {
@@ -846,10 +916,10 @@ pub fn evaluate_forensic_gate(
             }
         }
         for (kind, form, filing_date) in nt_events {
-            let outcome =
-                classify_nt_filing_cure(kind, &filing_date, periodic, has_unresolved_distress);
-            match outcome {
-                NtCureOutcome::FiledTimelyClean {
+            let state =
+                classify_nt_filing_state(kind, &filing_date, periodic, has_restatement_disclosure);
+            match state {
+                NtFilingState::CuredTimely {
                     filed_form,
                     filed_date,
                     ..
@@ -857,38 +927,63 @@ pub fn evaluate_forensic_gate(
                     suppressed_metrics.push(super::valuation::SuppressedMetric {
                         metric: "nt_late_filing_cured".to_string(),
                         reason: format!(
-                            "{form} ({filing_date}) cured by timely clean {filed_form} filed {filed_date}"
+                            "{form} ({filing_date}) cured by timely {filed_form} filed {filed_date}"
                         ),
                     });
                 }
-                other if other.keeps_distress_shock() => {
+                NtFilingState::CuredLate {
+                    filed_form,
+                    filed_date,
+                    grace_days,
+                } => {
+                    suppressed_metrics.push(super::valuation::SuppressedMetric {
+                        metric: "nt_late_filing_cured".to_string(),
+                        reason: format!(
+                            "{form} ({filing_date}) cured late by {filed_form} filed {filed_date} (past {grace_days}d Rule 12b-25 window)"
+                        ),
+                    });
+                }
+                NtFilingState::DelinquentActive { .. } => {
                     has_uncured_nt_shock = true;
                 }
-                _ => {}
+                NtFilingState::None => {}
             }
         }
-    } else if let Some(f) = inputs.forensics {
-        if f.acute_sec_shocks_90d
-            .iter()
-            .any(|s| is_nt_event(s.event_kind))
-        {
-            has_uncured_nt_shock = true;
-        }
-        for ev in &f.acute_sec_events_90d {
-            if is_nt_event(ev.event_kind)
-                && !ev.is_distress_shock
-                && let Some(note) = &ev.cure_annotation
+    } else {
+        let mut cured_nt_keys: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        if let Some(f) = inputs.forensics {
+            if f.acute_sec_shocks_90d
+                .iter()
+                .any(|s| is_nt_event(s.event_kind))
             {
-                suppressed_metrics.push(super::valuation::SuppressedMetric {
-                    metric: "nt_late_filing_cured".to_string(),
-                    reason: format!("{} ({}) cured: {note}", ev.form, ev.filing_date),
-                });
+                has_uncured_nt_shock = true;
+            }
+            for ev in &f.acute_sec_events_90d {
+                if is_nt_event(ev.event_kind) && ev.nt_filing_state.is_cured() {
+                    cured_nt_keys.insert((ev.form.clone(), ev.filing_date.clone()));
+                    if let Some(note) = ev
+                        .cure_annotation
+                        .as_deref()
+                        .map(str::to_string)
+                        .or_else(|| ev.nt_filing_state.annotation(&ev.form))
+                    {
+                        suppressed_metrics.push(super::valuation::SuppressedMetric {
+                            metric: "nt_late_filing_cured".to_string(),
+                            reason: format!("{} ({}) cured: {note}", ev.form, ev.filing_date),
+                        });
+                    }
+                }
             }
         }
-    } else if let Some(events) = inputs.acute_events {
-        for ev in events {
-            if is_nt_event(ev.event_kind) && is_date_within_age(&ev.filing_date, as_of_date, 90) {
-                has_uncured_nt_shock = true;
+        if let Some(events) = inputs.acute_events {
+            for ev in events {
+                if is_nt_event(ev.event_kind)
+                    && is_date_within_age(&ev.filing_date, as_of_date, 90)
+                    && !cured_nt_keys.contains(&(ev.form.clone(), ev.filing_date.clone()))
+                {
+                    has_uncured_nt_shock = true;
+                }
             }
         }
     }
@@ -897,8 +992,20 @@ pub fn evaluate_forensic_gate(
         push(ForensicTrigger::AcuteAccountingOrDistressShock);
     }
 
-    if has_recent_debt_203 && is_debt_obligation_material(inputs.valuation, t) {
-        push(ForensicTrigger::MaterialDebtShock);
+    if has_recent_debt_203 {
+        match assess_debt_obligation_materiality(inputs, max_debt_203_principal_usd, t) {
+            DebtObligationMateriality::MaterialByBalanceSheetDebtToEv { .. }
+            | DebtObligationMateriality::MaterialByParsedPrincipal { .. } => {
+                push(ForensicTrigger::MaterialDebtShock);
+            }
+            DebtObligationMateriality::Immaterial => {}
+            DebtObligationMateriality::DataUnavailable { reason } => {
+                suppressed_metrics.push(super::valuation::SuppressedMetric {
+                    metric: "material_sec_debt_shock".to_string(),
+                    reason,
+                });
+            }
+        }
     }
 
     // Routine 10-Q/10-K churn or non-severe risk keywords corroborate existing quantitative
@@ -927,30 +1034,118 @@ pub fn evaluate_forensic_gate(
     }
 }
 
-fn is_debt_obligation_material(valuation: Option<&ValuationStats>, t: &RegimeThresholds) -> bool {
-    let Some(v) = valuation else {
+/// Typed materiality evaluation for recent Form 8-K Item 2.03 direct financial obligations.
+/// Fails closed when neither XBRL `gross_debt / enterprise_value` nor parsed Item 2.03 dollar
+/// principal against `live_market_cap` (or `total_assets`) is available.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DebtObligationMateriality {
+    MaterialByBalanceSheetDebtToEv {
+        debt_to_ev: f64,
+    },
+    MaterialByParsedPrincipal {
+        principal_usd: f64,
+        denominator_usd: f64,
+        denominator_basis: &'static str,
+        ratio: f64,
+    },
+    Immaterial,
+    DataUnavailable {
+        reason: String,
+    },
+}
+
+impl DebtObligationMateriality {
+    /// Returns `true` when Item 2.03 materiality is confirmed on hard XBRL or parsed principal inputs.
+    #[must_use]
+    pub const fn is_material(&self) -> bool {
+        matches!(
+            self,
+            Self::MaterialByBalanceSheetDebtToEv { .. } | Self::MaterialByParsedPrincipal { .. }
+        )
+    }
+}
+
+/// Evaluates Item 2.03 materiality using XBRL `gross_debt / enterprise_value` or parsed Item 2.03
+/// dollar principal divided by `live_market_cap` (or `total_assets`). Never guesses from stale
+/// vendor `-net_cash_pct_mcap` ratios.
+#[must_use]
+pub fn assess_debt_obligation_materiality(
+    inputs: &EmpiricalFlagInputs<'_>,
+    parsed_principal_usd: Option<f64>,
+    t: &RegimeThresholds,
+) -> DebtObligationMateriality {
+    let xbrl_debt = inputs
+        .valuation
+        .and_then(|v| v.ev_components.as_ref())
+        .and_then(|ev| finite(ev.total_debt_usd))
+        .filter(|d| *d >= 0.0);
+    let ev_usd = inputs
+        .valuation
+        .and_then(|v| finite_pos(v.enterprise_value_usd));
+    let xbrl_evaluated = match (xbrl_debt, ev_usd) {
+        (Some(debt), Some(ev)) => {
+            let debt_to_ev = debt / ev;
+            if debt_to_ev >= t.material_debt_to_ev_min {
+                return DebtObligationMateriality::MaterialByBalanceSheetDebtToEv { debt_to_ev };
+            }
+            true
+        }
+        _ => false,
+    };
+
+    let denom = inputs
+        .valuation
+        .and_then(|v| finite_pos(v.market_cap_usd))
+        .map(|d| (d, "live_market_cap"))
+        .or_else(|| finite_pos(inputs.total_assets_usd).map(|d| (d, "total_assets")))
+        .or_else(|| {
+            inputs
+                .forensics
+                .and_then(|f| f.sloan_accruals.as_value())
+                .and_then(|s| finite_pos(Some(s.avg_total_assets_usd)))
+                .map(|d| (d, "avg_total_assets"))
+        });
+
+    let principal_evaluated = match (finite_pos(parsed_principal_usd), denom) {
+        (Some(principal), Some((denominator_usd, denominator_basis))) => {
+            let ratio = principal / denominator_usd;
+            if ratio >= t.material_debt_principal_ratio_min {
+                return DebtObligationMateriality::MaterialByParsedPrincipal {
+                    principal_usd: principal,
+                    denominator_usd,
+                    denominator_basis,
+                    ratio,
+                };
+            }
+            true
+        }
+        _ => false,
+    };
+
+    if xbrl_evaluated || principal_evaluated {
+        DebtObligationMateriality::Immaterial
+    } else {
+        DebtObligationMateriality::DataUnavailable {
+            reason: "8-K Item 2.03 materiality unverified: XBRL gross_debt/EV unavailable and no extractable Item 2.03 obligation principal with market_cap/total_assets".to_string(),
+        }
+    }
+}
+
+fn is_cash_generative_compounder(forensics: Option<&ForensicsStats>) -> bool {
+    let Some(f) = forensics else {
         return false;
     };
-    let net_debt_confirmed = finite(v.net_cash_pct_mcap).is_some_and(|nc| nc < 0.0)
-        || v.ev_components.as_ref().is_some_and(|ev| {
-            matches!(
-                (finite(ev.cash_st_inv_usd), finite(ev.total_debt_usd)),
-                (Some(c), Some(d)) if c < d
-            )
-        });
-    if !net_debt_confirmed {
-        return false;
-    }
-    match (
-        v.ev_components
-            .as_ref()
-            .and_then(|ev| finite(ev.total_debt_usd))
-            .filter(|d| *d >= 0.0),
-        finite_pos(v.enterprise_value_usd),
-    ) {
-        (Some(debt), Some(ev)) => (debt / ev) >= t.material_debt_to_ev_min,
-        _ => finite(v.net_cash_pct_mcap).is_some_and(|nc| -nc >= t.material_debt_to_ev_min * 100.0),
-    }
+    let has_compounding_moat = f
+        .roic
+        .as_value()
+        .and_then(|r| finite(r.roic_5y_median_pct))
+        .is_some_and(|roic| roic >= 15.0);
+    let has_positive_adj_fcf = f
+        .sbc_fcf
+        .as_value()
+        .and_then(|s| finite(Some(s.sbc_adjusted_fcf_ttm_usd)))
+        .is_some_and(|adj_fcf| adj_fcf > 0.0);
+    has_compounding_moat && has_positive_adj_fcf
 }
 
 /// Pure, exhaustive orthogonal regime classifier.
@@ -1009,11 +1204,18 @@ pub fn classify_regime(
 
     if disconfirmed {
         let mut confidence_capped = false;
+        let compounder = is_cash_generative_compounder(inputs.forensics);
         let regime = match (valuation_state, crowd_state) {
             (ValuationState::Cheap, CrowdState::Elevated) => {
                 if low_confidence {
                     confidence_capped = true;
-                    ContrarianRegime::ValueTrap
+                    if compounder {
+                        ContrarianRegime::ContestedCompounder
+                    } else {
+                        ContrarianRegime::ValueTrap
+                    }
+                } else if compounder {
+                    ContrarianRegime::CrowdedContestedCompounder
                 } else {
                     ContrarianRegime::CrowdedValueTrap
                 }
@@ -1022,7 +1224,11 @@ pub fn classify_regime(
                 if low_confidence || crowd_state == CrowdState::Unconfirmed {
                     confidence_capped = true;
                 }
-                ContrarianRegime::ValueTrap
+                if compounder {
+                    ContrarianRegime::ContestedCompounder
+                } else {
+                    ContrarianRegime::ValueTrap
+                }
             }
             (ValuationState::Rich, CrowdState::Elevated) => {
                 if low_confidence {
@@ -1412,9 +1618,11 @@ mod tests {
                                             Some(
                                                 ContrarianRegime::ValueTrap
                                                     | ContrarianRegime::CrowdedValueTrap
+                                                    | ContrarianRegime::ContestedCompounder
+                                                    | ContrarianRegime::CrowdedContestedCompounder
                                             )
                                         ),
-                                        "Rich valuation emitted value trap: {res:?}"
+                                        "Rich valuation emitted value trap or contested compounder: {res:?}"
                                     );
                                     if let Some(headline) = res.display_headline() {
                                         assert!(
@@ -1533,11 +1741,14 @@ mod tests {
                 Some(ContrarianRegime::FundamentalDeterioration) => 1,
                 Some(
                     ContrarianRegime::ValueTrap
+                    | ContrarianRegime::ContestedCompounder
                     | ContrarianRegime::RichMultipleDivergence
                     | ContrarianRegime::ContrarianNeglect,
                 ) => 2,
                 Some(
-                    ContrarianRegime::CrowdedValueTrap | ContrarianRegime::CrowdedRichDivergence,
+                    ContrarianRegime::CrowdedValueTrap
+                    | ContrarianRegime::CrowdedContestedCompounder
+                    | ContrarianRegime::CrowdedRichDivergence,
                 ) => 3,
             }
         };
@@ -2231,7 +2442,8 @@ mod tests {
             gate_cured.suppressed_metrics
         );
 
-        // 3. Subsequent 10-Q carrying concrete Tier-1 distress keeps NT shock active + annotated.
+        // 3. Subsequent 10-Q carrying unresolved ICFR/enforcement keywords (without restatement)
+        // clears NT filing-delinquency shock while keeping SevereFilingDistressKeywords active.
         let dirty_diffs = vec![FilingDiffGateInput {
             form: "10-Q",
             item_code: "risk_factors",
@@ -2251,13 +2463,14 @@ mod tests {
             &RegimeThresholds::DEFAULT,
         );
         assert!(
-            gate_unresolved
-                .triggers
-                .contains(&ForensicTrigger::AcuteAccountingOrDistressShock)
+            gate_unresolved.active
+                && !gate_unresolved
+                    .triggers
+                    .contains(&ForensicTrigger::AcuteAccountingOrDistressShock)
                 && gate_unresolved
                     .triggers
                     .contains(&ForensicTrigger::SevereFilingDistressKeywords),
-            "Unresolved Tier-1 filing distress must keep NT shock active: {gate_unresolved:?}"
+            "Timely 10-Q with ICFR/subpoena (no restatement) must clear NT delinquency while keeping SevereFilingDistressKeywords active: {gate_unresolved:?}"
         );
         assert_eq!(
             gate_unresolved.severe_keywords,
@@ -2273,16 +2486,435 @@ mod tests {
             ],
             "Bare Tier-2 boilerplate relegated to informational_keywords"
         );
-        let outcome = classify_nt_filing_cure(
+        let state_timely = classify_nt_filing_state(
+            SecAcuteEventKind::LateFilingNt10q,
+            "2026-12-04",
+            &timely_periodic,
+            false,
+        );
+        assert_eq!(
+            state_timely.annotation("NT 10-Q").as_deref(),
+            Some("NT 10-Q cured 2026-12-09"),
+            "Annotation must document cured timely filing"
+        );
+        let state_restated = classify_nt_filing_state(
             SecAcuteEventKind::LateFilingNt10q,
             "2026-12-04",
             &timely_periodic,
             true,
         );
+        assert!(
+            state_restated.is_delinquent_active(),
+            "Active restatement must keep NT filing in DelinquentActive: {state_restated:?}"
+        );
+    }
+
+    #[test]
+    fn contested_compounder_vs_value_trap_boundaries() {
+        let mut val_cheap = empty_valuation();
+        val_cheap.pe_ttm = Some(10.0);
+        val_cheap.pe_ttm_5y_pctl = Some(10.0);
+        val_cheap.ev_ebitda = Some(7.0);
+        val_cheap.ev_ebitda_5y_pctl = Some(10.0);
+
+        let wiki_neutral = wiki_sample(Some(50.0), Some(1.0));
+        let chatter_neutral =
+            chatter_sample(MetricStatus::Ok, Some(40), Some(15), Some(50.0), Some(1.0));
+        let wiki_hi = wiki_sample(Some(92.0), Some(1.9));
+        let chatter_hi = chatter_sample(MetricStatus::Ok, Some(5), Some(40), Some(90.0), Some(1.4));
+
+        let mk_forensics = |roic_med: Option<f64>, adj_fcf: f64| {
+            let mut f = clean_forensics(0.12, 100.0 + adj_fcf.abs(), adj_fcf);
+            f.roic = match roic_med {
+                Some(r) => MetricValue::computed(
+                    RoicProfile {
+                        annual: vec![("2025-12-31".into(), r)],
+                        roic_5y_median_pct: Some(r),
+                        roiic_3y_pct: Some(r),
+                        roiic_5y_pct: Some(r),
+                        note: String::new(),
+                        is_compounding_moat: r >= 15.0,
+                    },
+                    None,
+                ),
+                None => MetricValue::unavailable(&["operating_income"]),
+            };
+            f
+        };
+
+        // 1. Cheap + forensic gate active + ROIC == 15.0% + adj_fcf > 0 -> ContestedCompounder
+        let f_boundary = mk_forensics(Some(15.0), 1.0);
+        let inputs_neutral = EmpiricalFlagInputs {
+            wiki: Some(&wiki_neutral),
+            retail_chatter: Some(&chatter_neutral),
+            valuation: Some(&val_cheap),
+            forensics: Some(&f_boundary),
+            as_of: Some("2026-12-12"),
+            confidence_cap: Some(ConfidenceCap::Moderate),
+            ..Default::default()
+        };
+        let res_neutral = classify_regime(&inputs_neutral, &RegimeThresholds::DEFAULT);
+        let gate_neutral = evaluate_forensic_gate(&inputs_neutral, &RegimeThresholds::DEFAULT);
         assert_eq!(
-            outcome.annotation().as_deref(),
-            Some("10-Q filed 2026-12-09, unresolved distress disclosure"),
-            "Annotation must document subsequent filing and unresolved distress"
+            res_neutral.regime,
+            Some(ContrarianRegime::ContestedCompounder),
+            "ROIC=15.0% and adj_fcf>0 under cheap+forensic gate must emit ContestedCompounder"
+        );
+        assert!(
+            gate_neutral.active
+                && res_neutral
+                    .forensic_triggers
+                    .contains(&ForensicTrigger::SloanAccrualsHigh),
+            "Forensic gate and triggers must remain untouched: {res_neutral:?}"
+        );
+
+        // 2. Elevated crowd (not low-confidence capped) -> CrowdedContestedCompounder;
+        //    with Low confidence cap -> downgrades to ContestedCompounder.
+        let res_crowded = classify_regime(
+            &EmpiricalFlagInputs {
+                wiki: Some(&wiki_hi),
+                retail_chatter: Some(&chatter_hi),
+                valuation: Some(&val_cheap),
+                forensics: Some(&f_boundary),
+                as_of: Some("2026-12-12"),
+                confidence_cap: Some(ConfidenceCap::High),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert_eq!(
+            res_crowded.regime,
+            Some(ContrarianRegime::CrowdedContestedCompounder),
+            "Confirmed crowd on ContestedCompounder must emit CrowdedContestedCompounder"
+        );
+
+        let res_low_cap = classify_regime(
+            &EmpiricalFlagInputs {
+                wiki: Some(&wiki_hi),
+                retail_chatter: Some(&chatter_hi),
+                valuation: Some(&val_cheap),
+                forensics: Some(&f_boundary),
+                as_of: Some("2026-12-12"),
+                confidence_cap: Some(ConfidenceCap::Low),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert_eq!(
+            res_low_cap.regime,
+            Some(ContrarianRegime::ContestedCompounder),
+            "Low confidence cap must prevent CrowdedContestedCompounder"
+        );
+
+        // 3. Failures that must fall back to ValueTrap:
+        //    (a) ROIC 14.99 < 15.0, (b) missing ROIC, (c) adj_fcf == 0.0, (d) adj_fcf < 0.0
+        for (label, roic, adj_fcf) in [
+            ("roic_below_15", Some(14.99), 100.0),
+            ("roic_missing", None, 100.0),
+            ("adj_fcf_zero", Some(120.0), 0.0),
+            ("adj_fcf_negative", Some(120.0), -1.0),
+        ] {
+            let f_case = mk_forensics(roic, adj_fcf);
+            let res_case = classify_regime(
+                &EmpiricalFlagInputs {
+                    wiki: Some(&wiki_neutral),
+                    retail_chatter: Some(&chatter_neutral),
+                    valuation: Some(&val_cheap),
+                    forensics: Some(&f_case),
+                    as_of: Some("2026-12-12"),
+                    confidence_cap: Some(ConfidenceCap::Moderate),
+                    ..Default::default()
+                },
+                &RegimeThresholds::DEFAULT,
+            );
+            assert_eq!(
+                res_case.regime,
+                Some(ContrarianRegime::ValueTrap),
+                "Case {label} must emit ValueTrap, not ContestedCompounder"
+            );
+        }
+    }
+
+    #[test]
+    fn nt_lifecycle_decouples_from_icfr_and_cures_late() {
+        let nt_events = vec![SecAcuteEventRecord {
+            symbol: "TEST".into(),
+            accession_no: "0001-26-000010".into(),
+            event_kind: SecAcuteEventKind::LateFilingNt10q,
+            form: "NT 10-Q".into(),
+            item_code: None,
+            filing_date: "2026-12-04".into(),
+            acceptance_datetime: None,
+            updated_at: 0,
+            ..Default::default()
+        }];
+        let clean_for = clean_forensics(-0.02, 100.0, 80.0);
+
+        // 1. DelinquentActive when no subsequent 10-Q has been filed.
+        let unfiled_state =
+            classify_nt_filing_state(SecAcuteEventKind::LateFilingNt10q, "2026-12-04", &[], false);
+        assert_eq!(
+            unfiled_state,
+            NtFilingState::DelinquentActive {
+                deadline: Some("2026-12-09".into()),
+                has_restatement: false,
+            },
+            "Unfiled NT 10-Q must stay DelinquentActive with 5d deadline"
+        );
+        let unfiled_inputs = EmpiricalFlagInputs {
+            forensics: Some(&clean_for),
+            acute_events: Some(&nt_events),
+            as_of: Some("2026-12-12"),
+            ..Default::default()
+        };
+        let unfiled_regime = classify_regime(&unfiled_inputs, &RegimeThresholds::DEFAULT);
+        let unfiled_flags =
+            super::super::evaluate_empirical_flags_with_regime(&unfiled_inputs, &unfiled_regime);
+        assert!(
+            unfiled_regime
+                .forensic_triggers
+                .contains(&ForensicTrigger::AcuteAccountingOrDistressShock)
+                && unfiled_flags.contains(&"sec_acute_distress_shock".to_string()),
+            "Active delinquency must emit both AcuteAccountingOrDistressShock and sec_acute_distress_shock"
+        );
+
+        // 2. Timely 10-Q + ICFR material weakness / subpoena (no restatement):
+        //    CuredTimely clears NT delinquency flags, while UnresolvedIcfrOrEnforcementShock persists.
+        let timely_periodic = vec![super::super::forensics::PeriodicFilingRef {
+            form: "10-Q".into(),
+            filing_date: "2026-12-09".into(),
+        }];
+        let icfr_diffs = vec![FilingDiffGateInput {
+            form: "10-Q",
+            item_code: "risk_factors",
+            is_material: true,
+            jaccard_churn: Some(0.20),
+            risk_keywords: Some("Material weakness, subpoena"),
+        }];
+        let icfr_inputs = EmpiricalFlagInputs {
+            forensics: Some(&clean_for),
+            acute_events: Some(&nt_events),
+            periodic_filings: Some(&timely_periodic),
+            filing_diffs: Some(&icfr_diffs),
+            as_of: Some("2026-12-12"),
+            ..Default::default()
+        };
+        let icfr_regime = classify_regime(&icfr_inputs, &RegimeThresholds::DEFAULT);
+        let icfr_gate = evaluate_forensic_gate(&icfr_inputs, &RegimeThresholds::DEFAULT);
+        let icfr_flags =
+            super::super::evaluate_empirical_flags_with_regime(&icfr_inputs, &icfr_regime);
+        assert!(
+            !icfr_regime
+                .forensic_triggers
+                .contains(&ForensicTrigger::AcuteAccountingOrDistressShock)
+                && !icfr_flags.contains(&"sec_acute_distress_shock".to_string()),
+            "Cured NT 10-Q without restatement must clear sec_acute_distress_shock: {icfr_flags:?}"
+        );
+        assert!(
+            icfr_gate.active
+                && icfr_regime
+                    .forensic_triggers
+                    .contains(&ForensicTrigger::SevereFilingDistressKeywords)
+                && icfr_flags.contains(&"unresolved_icfr_or_enforcement_shock".to_string()),
+            "ICFR / subpoena must persist via UnresolvedIcfrOrEnforcementShock: {icfr_flags:?}"
+        );
+
+        // 3. CuredLate (10-Q filed 2026-12-15, past 5d deadline, no restatement) also clears NT shock.
+        let late_periodic = vec![super::super::forensics::PeriodicFilingRef {
+            form: "10-Q".into(),
+            filing_date: "2026-12-15".into(),
+        }];
+        let late_state = classify_nt_filing_state(
+            SecAcuteEventKind::LateFilingNt10q,
+            "2026-12-04",
+            &late_periodic,
+            false,
+        );
+        assert_eq!(
+            late_state,
+            NtFilingState::CuredLate {
+                filed_form: "10-Q".into(),
+                filed_date: "2026-12-15".into(),
+                grace_days: 5,
+            },
+            "Filing after Rule 12b-25 deadline without restatement must classify CuredLate"
+        );
+        let late_gate = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                forensics: Some(&clean_for),
+                acute_events: Some(&nt_events),
+                periodic_filings: Some(&late_periodic),
+                as_of: Some("2026-12-20"),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            !late_gate.active
+                && !late_gate
+                    .triggers
+                    .contains(&ForensicTrigger::AcuteAccountingOrDistressShock),
+            "CuredLate without restatement must clear AcuteAccountingOrDistressShock: {late_gate:?}"
+        );
+
+        // 4. Active restatement (either 10-Q diff keyword or 8-K Item 4.02) blocks cure;
+        //    DEF 14A clawback `restatement` does NOT block cure.
+        let restate_diffs = vec![FilingDiffGateInput {
+            form: "10-Q",
+            item_code: "mda",
+            is_material: true,
+            jaccard_churn: Some(0.15),
+            risk_keywords: Some("restatement"),
+        }];
+        let restate_gate = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                forensics: Some(&clean_for),
+                acute_events: Some(&nt_events),
+                periodic_filings: Some(&timely_periodic),
+                filing_diffs: Some(&restate_diffs),
+                as_of: Some("2026-12-12"),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            restate_gate
+                .triggers
+                .contains(&ForensicTrigger::AcuteAccountingOrDistressShock),
+            "Restatement disclosure in 10-Q diff must block NT cure: {restate_gate:?}"
+        );
+
+        let clawback_diffs = vec![FilingDiffGateInput {
+            form: "DEF 14A",
+            item_code: "clawback",
+            is_material: true,
+            jaccard_churn: Some(1.0),
+            risk_keywords: Some("restatement"),
+        }];
+        let clawback_gate = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                forensics: Some(&clean_for),
+                acute_events: Some(&nt_events),
+                periodic_filings: Some(&timely_periodic),
+                filing_diffs: Some(&clawback_diffs),
+                as_of: Some("2026-12-12"),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            !clawback_gate.active
+                && !clawback_gate
+                    .triggers
+                    .contains(&ForensicTrigger::AcuteAccountingOrDistressShock),
+            "DEF 14A clawback boilerplate must never block NT cure: {clawback_gate:?}"
+        );
+    }
+
+    #[test]
+    fn item_203_materiality_removes_net_cash_fallback_and_uses_principal() {
+        let mk_203 = |principal_usd: Option<f64>| {
+            vec![SecAcuteEventRecord {
+                symbol: "DEBT".into(),
+                accession_no: "0001-26-000203".into(),
+                event_kind: SecAcuteEventKind::Item203DirectFinancialObligation,
+                form: "8-K".into(),
+                item_code: Some("2.03".into()),
+                filing_date: "2026-12-01".into(),
+                acceptance_datetime: None,
+                updated_at: 0,
+                obligation_principal_usd: principal_usd,
+                ..Default::default()
+            }]
+        };
+        let clean_for = clean_forensics(-0.02, 100.0, 80.0);
+
+        // 1. Missing XBRL debt/EV + deeply negative vendor net_cash_pct_mcap (-40%) + no principal:
+        //    must FAIL CLOSED and log data-limitation SuppressedMetric instead of using vendor net_cash fallback.
+        let mut vendor_only_val = empty_valuation();
+        vendor_only_val.net_cash_pct_mcap = Some(-40.0);
+        let gate_fail_closed = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                valuation: Some(&vendor_only_val),
+                forensics: Some(&clean_for),
+                acute_events: Some(&mk_203(None)),
+                as_of: Some("2026-12-12"),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            !gate_fail_closed
+                .triggers
+                .contains(&ForensicTrigger::MaterialDebtShock),
+            "Missing XBRL debt/EV and missing parsed principal must fail closed despite negative vendor net_cash_pct_mcap"
+        );
+        assert!(
+            gate_fail_closed
+                .suppressed_metrics
+                .iter()
+                .any(|s| s.metric == "material_sec_debt_shock"),
+            "Fail-closed Item 2.03 must record SuppressedMetric data-limitation note: {:?}",
+            gate_fail_closed.suppressed_metrics
+        );
+
+        // 2. Missing XBRL EV + positive vendor net_cash (+10%), but parsed principal $1.5B / $10B market cap (0.15 >= 0.10):
+        //    must trigger MaterialDebtShock.
+        let mut net_cash_with_mcap = empty_valuation();
+        net_cash_with_mcap.net_cash_pct_mcap = Some(10.0);
+        net_cash_with_mcap.market_cap_usd = Some(10_000_000_000.0);
+        let gate_principal_mat = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                valuation: Some(&net_cash_with_mcap),
+                forensics: Some(&clean_for),
+                acute_events: Some(&mk_203(Some(1_500_000_000.0))),
+                as_of: Some("2026-12-12"),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            gate_principal_mat
+                .triggers
+                .contains(&ForensicTrigger::MaterialDebtShock),
+            "Parsed principal $1.5B on $10B market cap (15% >= 10%) must emit MaterialDebtShock"
+        );
+
+        // 3. Parsed principal $900M / $10B market cap (0.09 < 0.10) -> immaterial.
+        let gate_principal_immat = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                valuation: Some(&net_cash_with_mcap),
+                forensics: Some(&clean_for),
+                acute_events: Some(&mk_203(Some(900_000_000.0))),
+                as_of: Some("2026-12-12"),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            !gate_principal_immat
+                .triggers
+                .contains(&ForensicTrigger::MaterialDebtShock),
+            "Parsed principal $900M on $10B market cap (9% < 10%) must be immaterial"
+        );
+
+        // 4. Fallback denominator to total_assets when market_cap is None ($1.0B / $10.0B = 0.10 >= 0.10).
+        let gate_assets_denom = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                valuation: None,
+                forensics: Some(&clean_for),
+                acute_events: Some(&mk_203(Some(1_000_000_000.0))),
+                total_assets_usd: Some(10_000_000_000.0),
+                as_of: Some("2026-12-12"),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            gate_assets_denom
+                .triggers
+                .contains(&ForensicTrigger::MaterialDebtShock),
+            "Parsed principal $1.0B on $10.0B total_assets (10% >= 10%) must emit MaterialDebtShock"
         );
     }
 }

@@ -102,7 +102,9 @@ pub(crate) fn render_dossier_with_freshness(
     {
         let label = match regime {
             crate::stats::ContrarianRegime::ContrarianNeglect => headline,
-            crate::stats::ContrarianRegime::CrowdedValueTrap
+            crate::stats::ContrarianRegime::CrowdedContestedCompounder
+            | crate::stats::ContrarianRegime::ContestedCompounder
+            | crate::stats::ContrarianRegime::CrowdedValueTrap
             | crate::stats::ContrarianRegime::ValueTrap
             | crate::stats::ContrarianRegime::CrowdedRichDivergence
             | crate::stats::ContrarianRegime::RichMultipleDivergence
@@ -117,6 +119,8 @@ pub(crate) fn render_dossier_with_freshness(
         };
         let tone = match regime {
             crate::stats::ContrarianRegime::ContrarianNeglect => Tone::Positive,
+            crate::stats::ContrarianRegime::CrowdedContestedCompounder
+            | crate::stats::ContrarianRegime::ContestedCompounder => Tone::Warning,
             crate::stats::ContrarianRegime::CrowdedValueTrap
             | crate::stats::ContrarianRegime::ValueTrap
             | crate::stats::ContrarianRegime::CrowdedRichDivergence
@@ -206,13 +210,23 @@ pub(crate) fn render_dossier_with_freshness(
             ),
             (
                 "P/E",
-                if v.pe_ttm.is_none()
-                    && let Some(sup) = v.pe_suppression_reason
-                {
+                if let Some(pe) = v.pe_ttm {
+                    if pe > 200.0 {
+                        join_present(&[
+                            Some(theme.muted(&fmt_pe_cli(pe, v.earnings_yield_ttm_pct))),
+                            v.pe_ttm_5y_median
+                                .map(|x| format!("5y median {}", fmt_f64(x, 1))),
+                            v.pe_ttm_5y_pctl
+                                .map(|p| style_valuation_band(v.pe_5y_band, &fmt_pctl(p), theme)),
+                        ])
+                    } else {
+                        mult_row(Some(pe), v.pe_ttm_5y_median, v.pe_5y_band, v.pe_ttm_5y_pctl)
+                    }
+                } else if let Some(sup) = v.pe_suppression_reason {
                     match sup {
                         crate::stats::PeSuppressionReason::OutlierGt200 => {
                             let label = match v.earnings_yield_ttm_pct {
-                                Some(ep) => format!(">200x (E/P {})", fmt_ep_pct(ep)),
+                                Some(ep) => format!(">200x ({ep:.2}% E/P)"),
                                 None => ">200x (outlier cap)".to_string(),
                             };
                             join_present(&[
@@ -229,19 +243,25 @@ pub(crate) fn render_dossier_with_freshness(
                         }
                     }
                 } else {
-                    mult_row(v.pe_ttm, v.pe_ttm_5y_median, v.pe_5y_band, v.pe_ttm_5y_pctl)
+                    String::new()
                 },
             ),
             (
                 "Forward P/E",
-                if v.forward_pe.is_none() && v.forward_pe_display.as_deref() == Some(">200x") {
+                if let Some(fpe) = v.forward_pe {
+                    if fpe > 200.0 {
+                        theme.muted(&fmt_pe_cli(fpe, v.forward_earnings_yield_pct))
+                    } else {
+                        fmt_f64(fpe, 1)
+                    }
+                } else if v.forward_pe_display.as_deref() == Some(">200x") {
                     let label = match v.forward_earnings_yield_pct {
-                        Some(ep) => format!(">200x (E/P {})", fmt_ep_pct(ep)),
+                        Some(ep) => format!(">200x ({ep:.2}% E/P)"),
                         None => ">200x (outlier cap)".to_string(),
                     };
                     theme.muted(&label)
                 } else {
-                    v.forward_pe.map_or_default(|x| fmt_f64(x, 1))
+                    String::new()
                 },
             ),
             (
@@ -990,6 +1010,44 @@ pub(super) fn render_sec_fundamentals_and_forensics(
         };
         kv_tone(out, "  ", "Acute SEC shock", &detail, Tone::Danger, theme);
     }
+    for ev in fc
+        .forensics
+        .acute_sec_events_90d
+        .iter()
+        .filter(|e| e.nt_filing_state.is_cured())
+    {
+        match &ev.nt_filing_state {
+            crate::stats::NtFilingState::CuredTimely { filed_date, .. } => {
+                kv_tone(
+                    out,
+                    "  ",
+                    "SEC filing status",
+                    &format!("{} cured {filed_date}", ev.form),
+                    Tone::Muted,
+                    theme,
+                );
+            }
+            crate::stats::NtFilingState::CuredLate {
+                filed_date,
+                grace_days,
+                ..
+            } => {
+                kv_tone(
+                    out,
+                    "  ",
+                    "SEC filing status",
+                    &format!(
+                        "{} cured late {filed_date} (past {grace_days}d window)",
+                        ev.form
+                    ),
+                    Tone::Warning,
+                    theme,
+                );
+            }
+            crate::stats::NtFilingState::None
+            | crate::stats::NtFilingState::DelinquentActive { .. } => {}
+        }
+    }
 }
 
 pub(super) fn render_filing_text_diffs_section(
@@ -1503,11 +1561,17 @@ pub(super) fn insider_signal(d: &TickerDossier, theme: &Theme) -> String {
     }
 }
 
-pub(super) fn fmt_ep_pct(ep: f64) -> String {
-    if ep.abs() < 0.1 && ep != 0.0 {
-        format!("{ep:.3}%")
+pub(crate) fn fmt_pe_cli(pe: f64, ep_yield_pct: Option<f64>) -> String {
+    if !pe.is_finite() {
+        return MISSING.to_string();
+    }
+    if pe > 200.0 {
+        let ep = ep_yield_pct
+            .filter(|v| v.is_finite())
+            .unwrap_or_else(|| 100.0 / pe);
+        format!(">200x ({ep:.2}% E/P)")
     } else {
-        format!("{ep:.2}%")
+        fmt_f64(pe, 1)
     }
 }
 
@@ -1517,11 +1581,11 @@ pub(super) fn valuation_signal(v: &ValuationStats, theme: &Theme) -> String {
     }
     if v.pe_ttm.is_some() || v.pe_ttm_5y_pctl.is_some() {
         let pe_label = if let Some(x) = v.pe_ttm {
-            Some(format!("P/E {}", fmt_f64(x, 1)))
+            Some(format!("P/E {}", fmt_pe_cli(x, v.earnings_yield_ttm_pct)))
         } else if v.pe_suppression_reason == Some(crate::stats::PeSuppressionReason::OutlierGt200)
             && let Some(ep) = v.earnings_yield_ttm_pct
         {
-            Some(format!("P/E >200x (E/P {})", fmt_ep_pct(ep)))
+            Some(format!("P/E >200x ({ep:.2}% E/P)"))
         } else {
             None
         };
@@ -1535,21 +1599,25 @@ pub(super) fn valuation_signal(v: &ValuationStats, theme: &Theme) -> String {
         let text = join_present(&[
             v.ev_ebitda.map(|x| format!("EV/EBITDA {}", fmt_f64(x, 1))),
             v.ev_ebitda_5y_pctl.map(|p| format!("{} (5y)", fmt_pctl(p))),
-            v.forward_pe.map(|x| format!("Fwd P/E {}", fmt_f64(x, 1))),
+            v.forward_pe
+                .map(|x| format!("Fwd P/E {}", fmt_pe_cli(x, v.forward_earnings_yield_pct))),
         ]);
         return style_valuation_band(v.ev_ebitda_5y_band, &text, theme);
     }
     if v.pe_suppression_reason == Some(crate::stats::PeSuppressionReason::OutlierGt200)
         && let Some(ep) = v.earnings_yield_ttm_pct
     {
-        return theme.muted(&format!("P/E >200x (E/P {})", fmt_ep_pct(ep)));
+        return theme.muted(&format!("P/E >200x ({ep:.2}% E/P)"));
     }
     if let Some(fpe) = v.forward_pe {
-        return format!("Forward P/E {}", fmt_f64(fpe, 1));
+        return format!(
+            "Forward P/E {}",
+            fmt_pe_cli(fpe, v.forward_earnings_yield_pct)
+        );
     }
     if v.forward_pe.is_none() && v.forward_pe_display.as_deref() == Some(">200x") {
         let label = match v.forward_earnings_yield_pct {
-            Some(ep) => format!("Forward P/E >200x (E/P {})", fmt_ep_pct(ep)),
+            Some(ep) => format!("Forward P/E >200x ({ep:.2}% E/P)"),
             None => "Forward P/E >200x (outlier cap)".to_string(),
         };
         return theme.muted(&label);
@@ -2302,5 +2370,142 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pe_gt_200_renders_cap_with_ep_and_cured_nt_moves_to_status_line() {
+        assert_eq!(
+            fmt_pe_cli(250.0, Some(0.4)),
+            ">200x (0.40% E/P)",
+            "P/E > 200 must display >200x with E/P yield"
+        );
+        assert_eq!(
+            fmt_pe_cli(250.0, None),
+            ">200x (0.40% E/P)",
+            "fmt_pe_cli must compute implied E/P when omitted"
+        );
+        assert_eq!(
+            fmt_pe_cli(200.0, Some(0.5)),
+            "200.0",
+            "P/E at exact 200.0 boundary must render exact multiple"
+        );
+
+        let val = ValuationStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: None,
+            sources: vec![],
+            confidence_flag: None,
+            market_cap_usd: None,
+            enterprise_value_usd: None,
+            pe_ttm: Some(250.0),
+            pe_ttm_5y_median: None,
+            pe_ttm_5y_pctl: Some(95.0),
+            forward_pe: Some(250.0),
+            pb: None,
+            pb_5y_median: None,
+            pb_5y_pctl: None,
+            ev_ebitda: None,
+            ev_ebitda_5y_median: None,
+            ev_ebitda_5y_pctl: None,
+            fcf_yield_pct: None,
+            operating_margin_ttm_pct: None,
+            net_cash_pct_mcap: None,
+            gross_buyback_yield_pct: None,
+            net_diluted_share_chg_yoy_pct: None,
+            week_52_high_usd: None,
+            week_52_low_usd: None,
+            ev_components: None,
+            fcf_yield_basis: None,
+            suppressed_multiples: vec![],
+            pe_5y_band: Some(PercentileBand::TopDecile),
+            pb_5y_band: None,
+            ev_ebitda_5y_band: None,
+            fcf_yield_tone: None,
+            buyback_yield_tone: None,
+            pe_suppression_reason: None,
+            earnings_yield_ttm_pct: Some(0.4),
+            pe_ttm_display: Some(">200x".to_string()),
+            forward_earnings_yield_pct: Some(0.4),
+            forward_pe_display: Some(">200x".to_string()),
+            valuation_history_basis: None,
+        };
+        let sig = valuation_signal(&val, &Theme::plain());
+        assert!(
+            sig.contains("P/E >200x (0.40% E/P)"),
+            "KEY SIGNALS Valuation must display >200x (0.40% E/P), got: {sig}"
+        );
+        assert!(
+            !sig.contains("n/a") && !sig.contains("Missing"),
+            "High positive P/E must never render as n/a or Missing: {sig}"
+        );
+
+        use crate::stats::{AcuteSecEventSummary, CapitalStats, ForensicsStats, NtFilingState};
+        let sec = SecFundamentalsStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-10-25".to_string()),
+            latest_quarterly_revenue_usd: Some(1.0e9),
+            latest_quarterly_eps_diluted_usd: Some(0.45),
+            yoy_revenue_growth_pct: Some(8.0),
+            recent_periods: None,
+            latest_period_basis_label: Some("Q3".to_string()),
+            latest_fiscal_period: Some("Q3".to_string()),
+            latest_form_type: Some("10-Q".to_string()),
+            latest_filed_date: Some("2026-12-09".to_string()),
+        };
+        let fc = FundamentalContext {
+            issuer_class: IssuerClass::GeneralCorporate,
+            forensics: ForensicsStats {
+                issuer_class: IssuerClass::GeneralCorporate,
+                sbc_fcf: MetricValue::unavailable(&["ocf"]),
+                dilution: MetricValue::unavailable(&["diluted_shares"]),
+                sloan_accruals: MetricValue::unavailable(&["current_assets"]),
+                piotroski: MetricValue::unavailable(&["net_income"]),
+                beneish: MetricValue::unavailable(&["revenue"]),
+                working_capital_divergence: MetricValue::unavailable(&["ar"]),
+                roic: MetricValue::unavailable(&["operating_income"]),
+                refinancing_cliff: MetricValue::unavailable(&["short_term_debt"]),
+                balance_sheet_delta: MetricValue::unavailable(&["total_debt"]),
+                acute_sec_shocks_90d: Vec::new(),
+                acute_sec_events_90d: vec![AcuteSecEventSummary {
+                    event_kind: crate::db::repo::SecAcuteEventKind::LateFilingNt10q,
+                    form: "NT 10-Q".to_string(),
+                    item_code: None,
+                    filing_date: "2026-12-04".to_string(),
+                    accession_no: "0001-26-000010".to_string(),
+                    edgar_url: None,
+                    is_distress_shock: false,
+                    label: "Notification of late quarterly filing".to_string(),
+                    nt_filing_state: NtFilingState::CuredTimely {
+                        filed_form: "10-Q".to_string(),
+                        filed_date: "2026-12-09".to_string(),
+                        grace_days: 5,
+                    },
+                    cure_annotation: Some("NT 10-Q cured 2026-12-09".to_string()),
+                }],
+            },
+            expectations: MetricValue::unavailable(&["market_cap"]),
+            capital: CapitalStats {
+                issuer_class: IssuerClass::GeneralCorporate,
+                waterfall_ttm: MetricValue::unavailable(&["ocf"]),
+                waterfall_period_basis: None,
+                buyback_efficiency: MetricValue::unavailable(&["buybacks"]),
+                shareholder_yield: MetricValue::unavailable(&["ocf"]),
+                refinancing: MetricValue::unavailable(&["total_debt"]),
+            },
+            filing_text_diffs: vec![],
+            forensic_summary: Default::default(),
+        };
+        let mut out = String::new();
+        render_sec_fundamentals_and_forensics(&mut out, &sec, &fc, &Theme::plain());
+        assert!(
+            out.contains("SEC filing status   NT 10-Q cured 2026-12-09"),
+            "Cured NT 10-Q must appear under SEC filing status: {out}"
+        );
+        assert!(
+            !out.contains("Acute SEC shock"),
+            "Cured NT 10-Q without restatement must NOT emit Acute SEC shock line: {out}"
+        );
     }
 }

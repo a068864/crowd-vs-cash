@@ -2965,7 +2965,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 7);
+    assert_eq!(user_ver, 8, "Db::open must migrate to latest schema v8");
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[
@@ -3943,7 +3943,7 @@ fn empirical_flags_doc_parity_is_exact() {
     }
     assert_eq!(
         emitted.len(),
-        44,
+        47,
         "EmpiricalFlag count changed ({}); update describe_flag and this expectation",
         emitted.len()
     );
@@ -7601,11 +7601,7 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
                     for eps_mode in [0u8, 1, 2] {
                         for insider_mode in [0u8, 1, 2, 3] {
                             for acute_mode in [0u8, 1, 2, 3] {
-                                let mut val = base_val(compressed, Some(100.0));
-                                if acute_mode == 2 {
-                                    // Material debt shock check requires confirmed net-debt posture.
-                                    val.net_cash_pct_mcap = Some(-15.0);
-                                }
+                                let val = base_val(compressed, Some(100.0));
                                 let quote = MarketQuoteStats {
                                     status: MetricStatus::Ok,
                                     reason: None,
@@ -7759,6 +7755,7 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
                                         item_code: Some("2.03".into()),
                                         filing_date: "2026-11-20".into(),
                                         acceptance_datetime: None,
+                                        obligation_principal_usd: Some(150_000_000.0),
                                         updated_at: 0,
                                         ..Default::default()
                                     }),

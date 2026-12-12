@@ -166,17 +166,17 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_TickerDossier",
             hash_json(&serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap()),
-            "f648f1893b37fcde5639e4f613ec46321bfa1a3cce6bfc99e4d881e1aca7ba59",
+            "bc057386fcc676d0bdbdf5611eb50deb4733983609e7ef94555c232fc55289ba",
         ),
         (
             "schema_FundamentalContext",
             hash_json(&serde_json::to_value(schemars::schema_for!(FundamentalContext)).unwrap()),
-            "781a61cd5805cecdb587cd87b9a0eb94e29fabddd098d45f7a95cf6d1131a3ef",
+            "b51c7f33bf0b217877ef1836bc50f22de8591595ddc1f800b7b4e12276993f23",
         ),
         (
             "schema_WatchlistScanRow",
             hash_json(&serde_json::to_value(schemars::schema_for!(WatchlistScanRow)).unwrap()),
-            "e3c185ae611ee99cb88bc04fee704071bb9d3732c666151d9b8a63a775354c87",
+            "889902dda0d39f9bfa3cd2724621fb8f51d9caffff9a5f09d1d13c5e19b7e593",
         ),
         (
             "schema_SnapshotDiffReport",
@@ -201,7 +201,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_ForensicsStats",
             hash_json(&serde_json::to_value(schemars::schema_for!(ForensicsStats)).unwrap()),
-            "123f7490fbf06607aa2e3064c59e29249515916dee45a3ba2b33f8e74fbfa3ff",
+            "b14fb33bd9223b271570240e2bb920ddbe0c14d0ed0a8ff01ce15c381159f838",
         ),
     ];
     for (name, actual, exp) in schemas {
@@ -547,7 +547,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_build_ticker_dossier",
         &hash_json(&d1_val),
-        "3940b7746a4e36aea099801158d9ec12aa1970c0b8298bcfcf76335afaf921cd",
+        "14bbffa54b10523056e4f8d99c0fefe25ae4317837ee9c805844d1df86fadeff",
     );
 
     let forensics_ctx = svc.get_fundamental_forensics("ACME").await.unwrap();
@@ -565,7 +565,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_scan_watchlist",
         &hash_json(&s_val),
-        "4b922547162c50a31dd41c3b4276d64f0ae4d61b55246f65b85757f92e534817",
+        "8c8f38c40b3ce343cfd6d3444ff3660eec935613b46bba6567f3662301cffe28",
     );
 
     // Insert a prior-week snapshot and test diff endpoints.

@@ -23,9 +23,9 @@ use crate::service::{
 use crate::stats::{
     AcuteSecEventSummary, CompactTable, CrowdState, EmpiricalFlagInputs, ForensicTrigger,
     IssuerClass, MacroCatalystDate, MacroDiffWindow, MacroHistoricalDiff, MacroRegimeSynthesis,
-    MetricValue, RegimeThresholds, SahmLaborDecomposition, ValuationState, classify_crowd,
-    classify_valuation_with_forensics, fred_level_band_anchors, has_cheap_valuation_anchor,
-    is_fomc_meeting_past, round1, round2,
+    MetricValue, NtFilingState, RegimeThresholds, SahmLaborDecomposition, ValuationState,
+    classify_crowd, classify_valuation_with_forensics, fred_level_band_anchors,
+    has_cheap_valuation_anchor, is_fomc_meeting_past, round1, round2,
 };
 
 const MAX_SUMMARY_PAYLOAD_BYTES: usize = 5_800;
@@ -340,6 +340,8 @@ struct McpAcuteEvent {
     accession_no: String,
     is_distress_shock: bool,
     label: String,
+    #[serde(skip_serializing_if = "NtFilingState::is_none")]
+    nt_filing_state: NtFilingState,
     #[serde(skip_serializing_if = "Option::is_none")]
     cure_annotation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1389,6 +1391,7 @@ fn project_acute_event(e: AcuteSecEventSummary) -> McpAcuteEvent {
         accession_no: e.accession_no,
         is_distress_shock: e.is_distress_shock,
         label: e.label,
+        nt_filing_state: e.nt_filing_state,
         cure_annotation: e.cure_annotation,
         edgar_url: e.edgar_url,
     }
@@ -3058,6 +3061,7 @@ mod tests {
                         accession_no: format!("0000123456-26-0000{i:02}"),
                         is_distress_shock: false,
                         label: format!("Long acute debt obligation event description #{i} with extensive detail"),
+                        nt_filing_state: NtFilingState::None,
                         cure_annotation: None,
                         edgar_url: Some(format!("https://www.sec.gov/Archives/edgar/data/123456/0000123456-26-0000{i:02}-index.htm")),
                     })
@@ -4318,9 +4322,18 @@ mod tests {
         assert_eq!(payload["forensics"]["forensic_gate_active"], true);
         assert_eq!(payload["valuation_state"], "rich");
         assert_eq!(payload["contrarian_regime"], "rich_multiple_divergence");
-        assert_eq!(
-            payload["valuation"]["pe_suppression_reason"],
-            "outlier_gt200"
+        assert!(
+            payload["valuation"]["pe_ttm_x"]
+                .as_f64()
+                .is_some_and(|pe| pe > 200.0),
+            "P/E > 200x must preserve exact numeric pe_ttm_x: {}",
+            payload["valuation"]
+        );
+        assert_eq!(payload["valuation"]["pe_ttm_display"], ">200x");
+        assert!(
+            payload["valuation"].get("pe_suppression_reason").is_none(),
+            "P/E > 200x must not set pe_suppression_reason: {}",
+            payload["valuation"]
         );
         assert_eq!(payload["attention"]["retail_chatter_status"], "thin");
         let verdicts = payload["allowed_verdicts"]

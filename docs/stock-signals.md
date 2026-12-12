@@ -145,12 +145,15 @@ Evaluated in `evaluate_empirical_flags_with_regime` (`src/stats/flags.rs`). All 
 
 | Flag (`snake_case`) | Exact Firing Condition | Guards & Mutual Exclusivity | Source |
 | --- | --- | --- | --- |
-| `sec_acute_distress_shock` | Any event within `[-1d, +90d]` of `as_of` matching `is_distress_shock()` (8-K `4.01`, `4.02`, `2.04`, `NT 10-K`, `NT 10-Q`) | Hard `ForensicTrigger` (`acute_accounting_or_distress_shock`) | `src/stats/regime.rs` |
-| `sec_debt_obligation_event` | Any 8-K Item `2.03` (`item_2_03_direct_financial_obligation`) within `[-1d, +90d]` of `as_of` | Informational unless `<= 45d` and net-debt + material `debt/EV >= 15%` (`material_sec_debt_shock`) | `src/stats/regime.rs` |
+| `sec_acute_distress_shock` | Any event within `[-1d, +90d]` of `as_of` matching `is_distress_shock()` (8-K `4.01`, `4.02`, `2.04`, or `NtFilingState::DelinquentActive` for `NT 10-K`, `NT 10-Q`) | Hard `ForensicTrigger` (`acute_accounting_or_distress_shock`); clears once periodic filing lands without restatement | `src/stats/regime.rs` |
+| `unresolved_icfr_or_enforcement_shock` | Material filing diff discloses ICFR/enforcement/restatement keywords (`material weakness`, `subpoena`, `restatement`, `non-reliance`, `wells notice`, `sec investigation`, `doj investigation`; excluding DEF 14A clawback boilerplate) | Persists independently of `NT 10-Q`/`NT 10-K` cure via `filing_diff_distress_keywords` | `src/stats/flags.rs` |
+| `sec_debt_obligation_event` | Any 8-K Item `2.03` (`item_2_03_direct_financial_obligation`) within `[-1d, +90d]` of `as_of` | Informational unless `<= 45d` and XBRL `gross_debt / EV >= 15%` or parsed Item 2.03 principal / (`live_market_cap` or `total_assets`) `>= 10%` (`material_sec_debt_shock`; fails closed when unavailable) | `src/stats/regime.rs` |
 | `form_144_supply_cluster` | Count `>= 2` `Form144PlannedSale` filings within `[-1d, +90d]` of `as_of` | Feeds `discretionary_insider_selling_or_144_supply` in contrarian regime | `src/stats/regime.rs` |
 | `contrarian_neglect` | `classify_contrarian_regime` returns `ContrarianRegime::ContrarianNeglect` | Mutually exclusive with all disconfirmed regimes | `src/stats/regime.rs` |
-| `crowded_value_trap` | `classify_contrarian_regime` returns `ContrarianRegime::CrowdedValueTrap` | `Cheap` + `Elevated` crowd + disconfirmed | `src/stats/regime.rs` |
-| `value_trap` | `classify_contrarian_regime` returns `ContrarianRegime::ValueTrap` | `Cheap` + non-elevated/unconfirmed crowd + disconfirmed | `src/stats/regime.rs` |
+| `crowded_contested_compounder` | `classify_contrarian_regime` returns `ContrarianRegime::CrowdedContestedCompounder` | `Cheap` + `Elevated` crowd + disconfirmed + `CompoundingMoat` (`roic_5y_median >= 15%`) + `adj_fcf_ttm > 0` | `src/stats/regime.rs` |
+| `contested_compounder` | `classify_contrarian_regime` returns `ContrarianRegime::ContestedCompounder` | `Cheap` + non-elevated/unconfirmed crowd + disconfirmed + `CompoundingMoat` (`roic_5y_median >= 15%`) + `adj_fcf_ttm > 0` | `src/stats/regime.rs` |
+| `crowded_value_trap` | `classify_contrarian_regime` returns `ContrarianRegime::CrowdedValueTrap` | `Cheap` + `Elevated` crowd + disconfirmed (when compounder criteria not met) | `src/stats/regime.rs` |
+| `value_trap` | `classify_contrarian_regime` returns `ContrarianRegime::ValueTrap` | `Cheap` + non-elevated/unconfirmed crowd + disconfirmed (when compounder criteria not met) | `src/stats/regime.rs` |
 | `crowded_rich_divergence` | `classify_contrarian_regime` returns `ContrarianRegime::CrowdedRichDivergence` | `Rich` + `Elevated` crowd + forensic gate active | `src/stats/regime.rs` |
 | `rich_multiple_divergence` | `classify_contrarian_regime` returns `ContrarianRegime::RichMultipleDivergence` | `Rich` + non-elevated/unconfirmed crowd + forensic gate active | `src/stats/regime.rs` |
 | `fundamental_deterioration` | `classify_contrarian_regime` returns `ContrarianRegime::FundamentalDeterioration` | `Neutral` or `Unobservable` valuation + forensic gate active | `src/stats/regime.rs` |
@@ -172,9 +175,9 @@ Decomposes classification into four orthogonal, strongly typed inputs configured
 3. **`ForensicGateAssessment` (`ForensicTrigger`)**:
    - Valuation-agnostic gate (`forensic_gate_active`) covering accounting, SBC/FCF (`sbc_turns_positive_fcf_negative`), `refinancing_stressed`, `negative_eps_revisions`, SEC filings, and positioning.
    - `SloanAccrualsHigh` (`>= +10%`) / `SloanAccrualsElevated` (`>= +5%`) fire on positive accruals only. Clean hypergrowth suppresses `beneish_m_manipulation_window`/`beneish_m_grey_zone` via `m_score_ex_hypergrowth` (`suppressed_metrics`).
-   - Splits `AcuteAccountingOrDistressShock` (`4.01`/`4.02`/`2.04`, uncured/unresolved `NT` in 90d; clean cures emit `nt_late_filing_cured`) from `MaterialDebtShock` (`2.03` `<= 45d`, net debt `>= 15%` EV), and Tier-1/realized `SevereFilingDistressKeywords` (`filing_diff_distress_keywords`) from modal Tier-2 terms (`filing_high_risk_churn`).
+   - Splits `AcuteAccountingOrDistressShock` (`4.01`/`4.02`/`2.04`, `NtFilingState::DelinquentActive` in 90d; timely/late cures without restatement emit `nt_late_filing_cured`) from `MaterialDebtShock` (`2.03` `<= 45d`, XBRL `gross_debt / EV >= 15%` or parsed principal / (`live_market_cap` or `total_assets`) `>= 10%`; fails closed when unavailable), and Tier-1/realized `SevereFilingDistressKeywords` (`filing_diff_distress_keywords` / `unresolved_icfr_or_enforcement_shock`) from modal Tier-2 terms (`filing_high_risk_churn`).
 4. **`ConfidenceCap` (`High | Moderate | Low`)**:
-   - Feeds into `classify_regime` so `ConfidenceCap::Low` degrades `CrowdedValueTrap` -> `ValueTrap`, `CrowdedRichDivergence` -> `RichMultipleDivergence`, suppresses `ContrarianNeglect`, and surfaces `confidence_capped = true`.
+   - Feeds into `classify_regime` so `ConfidenceCap::Low` degrades `CrowdedContestedCompounder` -> `ContestedCompounder`, `CrowdedValueTrap` -> `ValueTrap`, `CrowdedRichDivergence` -> `RichMultipleDivergence`, suppresses `ContrarianNeglect`, and surfaces `confidence_capped = true`.
 
 ### Triage Buckets (`TriageBucket`, `src/service/dossier.rs`)
 
@@ -197,7 +200,7 @@ Partitions `empirical_flags` into 5 named vectors:
 1. `crowd_attention_flags`: `wiki_attention_spike`, `news_volume_spike`, `news_narrative_spike_no_catalyst`, `news_volume_spike_catalyst_unavailable`, `retail_chatter_spike`.
 2. `positioning_flags`: `finra_short_top_decile`, `finra_short_bottom_decile`, `insider_cluster_buying`, `insider_heavy_selling`, `insider_exercise_financed_selling`, `form_144_supply_cluster`, `odds_sharp_move`.
 3. `valuation_consensus_flags`: `analyst_crowded_buy`, `analyst_crowded_sell_or_hold`, all 6 `valuation_*_quintile_5y` flags, `valuation_dislocation_positive_revisions`, `valuation_cheap_falling_estimates`, `valuation_rich_falling_estimates`, `contrarian_neglect`.
-4. `forensic_trap_flags`: `sloan_accruals_high`, `sloan_accruals_elevated`, `beneish_m_manipulation_window`, `beneish_m_grey_zone`, `piotroski_weak`, `high_sbc_burn`, `chronic_dilution`, `ar_outpacing_revenue`, `inventory_outpacing_revenue`, `sec_acute_distress_shock`, `sec_debt_obligation_event`, `crowded_value_trap`, `value_trap`, `crowded_rich_divergence`, `rich_multiple_divergence`, `fundamental_deterioration`, `buyback_mirage`, `uncovered_payout`, `refinancing_cliff`.
+4. `forensic_trap_flags`: `sloan_accruals_high`, `sloan_accruals_elevated`, `beneish_m_manipulation_window`, `beneish_m_grey_zone`, `piotroski_weak`, `high_sbc_burn`, `chronic_dilution`, `ar_outpacing_revenue`, `inventory_outpacing_revenue`, `sec_acute_distress_shock`, `unresolved_icfr_or_enforcement_shock`, `sec_debt_obligation_event`, `crowded_contested_compounder`, `contested_compounder`, `crowded_value_trap`, `value_trap`, `crowded_rich_divergence`, `rich_multiple_divergence`, `fundamental_deterioration`, `buyback_mirage`, `uncovered_payout`, `refinancing_cliff`.
 5. `quality_moat_flags`: `compounding_moat`.
 
 ---
@@ -293,7 +296,7 @@ Partitions `empirical_flags` into 5 named vectors:
   - `share_class_or_adr_mismatch`: triggers if `|(implied_xbrl_mcap / finnhub_mcap) - 1.0| > 0.15` OR quote price is `> 3x` outside Finnhub 52w low/high.
 - **Multiples & Yields (`(0.0, 200.0]` validity bounds on P/E, Forward P/E, P/B, EV/EBITDA)**:
   - `enterprise_value_usd`: `market_cap + total_debt + preferred + minority_interest - cash_st` (no debt zero-fill; excludes `BankOrInsurer` & ASC 842 operating leases, which are reported separately in `EvComponents`).
-- **`pe_ttm`**: Finnhub P/E fallback `market_cap / ttm_ni` (`<= 0` NI sets `pe_suppression_reason = NonPositiveEarnings`; `> 200x` sets `pe_suppression_reason = OutlierGt200`, `pe_ttm_display = ">200x"`, and exact `earnings_yield_ttm_pct` without degrading `valuation.status` to `Thin`).
+- **`pe_ttm` & `forward_pe`**: Preserve exact `Some(f64)` values for all positive-earnings issuers (including `> 200x`) in structs, JSON/DB, and yield percentiles (`<= 0` NI sets `pe_suppression_reason = NonPositiveEarnings`; `> 200x` sets `pe_ttm_display = ">200x"` / `forward_pe_display = ">200x"` and exact `earnings_yield_ttm_pct` / `forward_earnings_yield_pct`, while CLI renders `>200x ({ep:.2}% E/P)`).
   - `pb`: XBRL `market_cap / equity` fallback Finnhub P/B (`<= 0` equity suppresses; XBRL `> 200` blocks fallback).
   - `ev_ebitda`: `xbrl_ebitda = ttm_opinc + ttm_da`; XBRL `ev / ebitda` fallback Finnhub (`<= 0` EV/EBITDA suppresses; excluded for `BankOrInsurer` & `Reit`).
   - `fcf_yield_pct` **(pre-SBC)**: `(ttm_ocf - |ttm_capex|) / market_cap * 100` fallback `100.0 / finnhub_p_fcf` (excluded for `BankOrInsurer` & `Reit`).
@@ -366,7 +369,7 @@ Partitions `empirical_flags` into 5 named vectors:
 ### 8-K Priority Items & Acute 90-Day Shocks (`src/sources/edgar/filings.rs`, `src/db/repo/models.rs`, `src/stats/forensics/mod.rs`)
 
 - **14 Priority 8-K item codes (`is_priority_8k_item`)**: `1.01`, `1.02`, `1.03`, `1.05`, `2.01`, `2.02`, `2.03`, `2.04`, `2.05`, `2.06`, `4.01`, `4.02`, `5.02`, `8.01`. (`new_priority_8k_items` triggers on priority codes absent from all prior 8-Ks in the submissions window.)
-- **5 Distress shock kinds (`SecAcuteEventKind::is_distress_shock`)**: `Item401AuditorChange` (`4.01`), `Item402NonRelianceRestatement` (`4.02`), `Item204TriggeringEventAcceleration` (`2.04`), `LateFilingNt10k` (`NT 10-K`), `LateFilingNt10q` (`NT 10-Q`). `classify_nt_filing_cure` cures `NT` notices on timely (`5d`/`15d` + weekend/holiday roll), clean subsequent `10-Q`/`10-K` filings (`nt_late_filing_cured`). Both `compute_forensics` and `summarize_acute_events_90d` use `MAX_FUTURE_SKEW_DAYS = 1` (`[as_of - 90d, as_of + 1d]`).
+- **5 Distress shock kinds (`SecAcuteEventKind::is_distress_shock`)**: `Item401AuditorChange` (`4.01`), `Item402NonRelianceRestatement` (`4.02`), `Item204TriggeringEventAcceleration` (`2.04`), `LateFilingNt10k` (`NT 10-K`), `LateFilingNt10q` (`NT 10-Q`). `classify_nt_filing_state` classifies `NT` notices into orthogonal `NtFilingState` (`None | DelinquentActive | CuredTimely | CuredLate`) against `5d`/`15d` Rule 12b-25 deadlines (rolled past weekends/holidays) and subsequent `10-Q`/`10-K` filings (`nt_late_filing_cured`), clearing active filing-delinquency shock once filed without restatement while leaving unresolved ICFR/enforcement disclosures on `unresolved_icfr_or_enforcement_shock` / `filing_diff_distress_keywords`. Both `compute_forensics` and `summarize_acute_events_90d` use `MAX_FUTURE_SKEW_DAYS = 1` (`[as_of - 90d, as_of + 1d]`).
 
 ---
 

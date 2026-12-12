@@ -37,16 +37,17 @@ use crate::stats::{
     STORY_CLUSTER_JACCARD_THRESHOLD, STORY_CLUSTER_MIN_TOKENS, STORY_CLUSTER_WINDOW_SECS,
     SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus, SuppressedMetric,
     TriageBucket, ValuationStats, WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter,
-    classify_contrarian_regime, classify_nt_filing_cure, compute_analyst_rating_stats,
+    classify_contrarian_regime, classify_nt_filing_state, compute_analyst_rating_stats,
     compute_capital, compute_earnings_stats, compute_eps_revision_stats,
     compute_expectations_with_cagr_outcome, compute_finra_short_stats, compute_forensics,
     compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
     compute_quote_stats, compute_retail_chatter_stats, compute_sec_fundamentals_stats,
     compute_valuation_stats_with_history, compute_wiki_stats, detect_financial_co_movement,
     diff_snapshots, evaluate_empirical_flags_with_regime, evaluate_forensic_gate,
-    extract_publisher_name, fiscal_period_label, format_diff_baseline, is_retailer_leases,
-    is_severe_filing_distress_keyword, round1, round2, sbc_adjusted_fcf_cagr_5y_detailed,
-    sbc_adjusted_fcf_provenance, ttm_sbc_adjusted_fcf_usd, ttm_xbrl_sum,
+    extract_publisher_name, fiscal_period_label, format_diff_baseline,
+    is_restatement_disclosure_keyword, is_retailer_leases, round1, round2,
+    sbc_adjusted_fcf_cagr_5y_detailed, sbc_adjusted_fcf_provenance, ttm_sbc_adjusted_fcf_usd,
+    ttm_xbrl_sum,
 };
 
 use super::markets::build_cached_link_stats_from_snaps;
@@ -71,7 +72,7 @@ struct FundamentalContextInputs<'a> {
     acute_events: &'a [SecAcuteEventRecord],
     as_of_date: Option<&'a str>,
     periodic_filings: &'a [PeriodicFilingRef],
-    has_severe_filing_distress: bool,
+    has_restatement_disclosure: bool,
 }
 
 fn collect_periodic_filing_refs(
@@ -139,7 +140,7 @@ fn collect_periodic_filing_refs(
     out
 }
 
-fn diffs_have_severe_distress(diffs: &[FilingTextDiffSummary]) -> bool {
+fn diffs_have_restatement_disclosure(diffs: &[FilingTextDiffSummary]) -> bool {
     diffs.iter().filter(|d| d.is_material).any(|d| {
         d.risk_keywords.as_deref().is_some_and(|raw| {
             raw.split([',', ';']).map(str::trim).any(|kw| {
@@ -149,7 +150,7 @@ fn diffs_have_severe_distress(diffs: &[FilingTextDiffSummary]) -> bool {
                 let kw_low = kw.to_ascii_lowercase();
                 let proxy_clawback =
                     d.form == "DEF 14A" && d.item_code == "clawback" && kw_low == "restatement";
-                !proxy_clawback && is_severe_filing_distress_keyword(&kw_low)
+                !proxy_clawback && is_restatement_disclosure_keyword(&kw_low)
             })
         })
     })
@@ -176,7 +177,7 @@ fn compute_fundamental_stats(
         acute_events: extra.acute_events,
         as_of_date: extra.as_of_date,
         periodic_filings: extra.periodic_filings,
-        has_severe_filing_distress: extra.has_severe_filing_distress,
+        has_restatement_disclosure: extra.has_restatement_disclosure,
     });
     // Match equity valuation (market cap) to SBC-adjusted levered equity FCF (OCF - |CapEx| - SBC)
     // and equity hurdle rates (10%/12%).
@@ -340,6 +341,11 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
         &capital.refinancing,
     );
 
+    let latest_total_assets_usd = xbrl_rows
+        .iter()
+        .filter(|r| r.total_assets_usd.is_some_and(|v| v.is_finite() && v > 0.0))
+        .max_by(|a, b| a.period_end.cmp(&b.period_end))
+        .and_then(|r| r.total_assets_usd);
     let diff_gate_inputs = filing_diff_gate_inputs(filing_text_diffs);
     let gate = evaluate_forensic_gate(
         &EmpiricalFlagInputs {
@@ -349,6 +355,7 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
             acute_events: Some(acute_events),
             periodic_filings: Some(periodic_filings),
             filing_diffs: Some(&diff_gate_inputs),
+            total_assets_usd: latest_total_assets_usd,
             as_of,
             ..Default::default()
         },
@@ -444,7 +451,10 @@ fn compute_equity_divergence_context(
             | EmpiricalFlag::ArOutpacingRevenue
             | EmpiricalFlag::InventoryOutpacingRevenue
             | EmpiricalFlag::SecAcuteDistressShock
+            | EmpiricalFlag::UnresolvedIcfrOrEnforcementShock
             | EmpiricalFlag::SecDebtObligationEvent
+            | EmpiricalFlag::CrowdedContestedCompounder
+            | EmpiricalFlag::ContestedCompounder
             | EmpiricalFlag::CrowdedValueTrap
             | EmpiricalFlag::ValueTrap
             | EmpiricalFlag::CrowdedRichDivergence
@@ -925,7 +935,7 @@ impl CvcService {
         let filing_text_diffs =
             build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &q_rows);
         let periodic_filings = collect_periodic_filing_refs(&q_rows, &filing_text_diffs, None);
-        let has_severe_filing_distress = diffs_have_severe_distress(&filing_text_diffs);
+        let has_restatement_disclosure = diffs_have_restatement_disclosure(&filing_text_diffs);
         let (forensics, expectations, capital) = compute_fundamental_stats(
             valuation.market_cap_usd,
             quote_rec.as_ref(),
@@ -937,7 +947,7 @@ impl CvcService {
                 acute_events: &acute_events,
                 as_of_date: Some(&today_str),
                 periodic_filings: &periodic_filings,
-                has_severe_filing_distress,
+                has_restatement_disclosure,
             },
         );
         let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
@@ -1707,18 +1717,13 @@ impl CvcService {
 
         let all_diffs = build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &q_rows);
         let periodic_refs = collect_periodic_filing_refs(&q_rows, &all_diffs, Some(&raw_filings));
-        let has_severe_diff_distress = diffs_have_severe_distress(&all_diffs);
-        let has_non_nt_90d = acute_events.iter().any(|e| {
+        let has_restatement_diff = diffs_have_restatement_disclosure(&all_diffs);
+        let has_402_90d = acute_events.iter().any(|e| {
             NaiveDate::parse_from_str(e.filing_date.trim(), "%Y-%m-%d")
                 .is_ok_and(|d| d >= acute_window_start && d <= acute_window_end)
-                && e.event_kind.is_distress_shock()
-                && !matches!(
-                    e.event_kind,
-                    crate::db::repo::SecAcuteEventKind::LateFilingNt10q
-                        | crate::db::repo::SecAcuteEventKind::LateFilingNt10k
-                )
+                && e.event_kind == crate::db::repo::SecAcuteEventKind::Item402NonRelianceRestatement
         });
-        let has_unresolved = has_non_nt_90d || has_severe_diff_distress;
+        let has_restatement = has_402_90d || has_restatement_diff;
 
         let mut diffs: Vec<FilingTextDiffSummary> = all_diffs
             .into_iter()
@@ -1743,20 +1748,26 @@ impl CvcService {
                     .is_ok_and(|d| d >= acute_window_start && d <= acute_window_end)
             })
             .map(|e| {
-                let (is_distress_shock, cure_annotation) = if matches!(
+                let (nt_filing_state, is_distress_shock, cure_annotation) = if matches!(
                     e.event_kind,
                     crate::db::repo::SecAcuteEventKind::LateFilingNt10q
                         | crate::db::repo::SecAcuteEventKind::LateFilingNt10k
                 ) {
-                    let outcome = classify_nt_filing_cure(
+                    let state = classify_nt_filing_state(
                         e.event_kind,
                         &e.filing_date,
                         &periodic_refs,
-                        has_unresolved,
+                        has_restatement,
                     );
-                    (outcome.keeps_distress_shock(), outcome.annotation())
+                    let shock = state.is_delinquent_active();
+                    let note = state.annotation(&e.form);
+                    (state, shock, note)
                 } else {
-                    (e.event_kind.is_distress_shock(), None)
+                    (
+                        crate::stats::NtFilingState::None,
+                        e.event_kind.is_distress_shock(),
+                        None,
+                    )
                 };
                 AcuteSecEventSummary {
                     event_kind: e.event_kind,
@@ -1767,6 +1778,7 @@ impl CvcService {
                     edgar_url: edgar_filing_index_url(ticker.cik.as_deref(), &e.accession_no),
                     is_distress_shock,
                     label: e.event_kind.human_label().to_string(),
+                    nt_filing_state,
                     cure_annotation,
                 }
             })
@@ -2546,7 +2558,7 @@ fn assemble_ticker_state(
         &filing_text_diffs,
         Some(&inputs.raw_filings),
     );
-    let has_severe_filing_distress = diffs_have_severe_distress(&filing_text_diffs);
+    let has_restatement_disclosure = diffs_have_restatement_disclosure(&filing_text_diffs);
     let (forensics, expectations, capital) = compute_fundamental_stats(
         valuation.market_cap_usd,
         inputs.quote_rec.as_ref(),
@@ -2562,7 +2574,7 @@ fn assemble_ticker_state(
             acute_events: &inputs.acute_events,
             as_of_date: Some(today_str),
             periodic_filings: &periodic_filings,
-            has_severe_filing_distress,
+            has_restatement_disclosure,
         },
     );
 
@@ -2640,6 +2652,13 @@ fn assemble_ticker_state(
     );
     let diff_gate_inputs = filing_diff_gate_inputs(&filing_text_diffs);
 
+    let latest_total_assets_usd = inputs
+        .q_rows
+        .iter()
+        .filter(|r| r.total_assets_usd.is_some_and(|v| v.is_finite() && v > 0.0))
+        .max_by(|a, b| a.period_end.cmp(&b.period_end))
+        .and_then(|r| r.total_assets_usd);
+
     let flag_inputs = EmpiricalFlagInputs {
         wiki: Some(&wiki),
         finra: Some(&short_volume),
@@ -2656,6 +2675,7 @@ fn assemble_ticker_state(
         periodic_filings: Some(&periodic_filings),
         filing_diffs: Some(&diff_gate_inputs),
         quote: Some(&quote),
+        total_assets_usd: latest_total_assets_usd,
         as_of: Some(today_str),
         crowd_telemetry_degraded: is_crowd_telemetry_degraded(degraded_sources),
         confidence_cap: Some(confidence_cap),

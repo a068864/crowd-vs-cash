@@ -16,6 +16,8 @@ const MIGRATION_0004: &str = include_str!("../../migrations/0004_watchlist_separ
 const MIGRATION_0005: &str = include_str!("../../migrations/0005_audit_repairs.sql");
 const MIGRATION_0006: &str = include_str!("../../migrations/0006_daily_prices.sql");
 const MIGRATION_0007: &str = include_str!("../../migrations/0007_pit_valuation_inputs.sql");
+const MIGRATION_0008: &str =
+    include_str!("../../migrations/0008_item_203_obligation_principal.sql");
 
 #[derive(Debug, Clone)]
 pub struct Db {
@@ -115,6 +117,7 @@ fn configure_and_migrate(conn: &Connection, enable_wal: bool) -> rusqlite::Resul
     apply_migration(conn, 5, MIGRATION_0005)?;
     apply_migration(conn, 6, MIGRATION_0006)?;
     apply_migration(conn, 7, MIGRATION_0007)?;
+    apply_migration(conn, 8, MIGRATION_0008)?;
     Ok(())
 }
 

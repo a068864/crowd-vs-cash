@@ -299,8 +299,17 @@ pub(crate) fn compute_wc_divergence(
         p.cogs_usd,
         period_days,
     );
-    let is_divergent = is_ar_wc_divergent_vals(ar_stretch, delta_dso_days, 15.0, 5.0)
-        || is_inv_wc_divergent_vals(inv_stretch_rev, delta_dio_days, 15.0, 5.0);
+    let is_divergent = is_ar_wc_divergent_vals(
+        ar_stretch,
+        delta_dso_days,
+        WC_DIVERGENCE_MIN_STRETCH_PCT,
+        WC_DIVERGENCE_MIN_DAYS,
+    ) || is_inv_wc_divergent_vals(
+        inv_stretch_rev,
+        delta_dio_days,
+        WC_DIVERGENCE_MIN_STRETCH_PCT,
+        WC_DIVERGENCE_MIN_DAYS,
+    );
     MetricValue::Computed {
         value: WorkingCapitalDivergenceProfile {
             ar_stretch_pct: ar_stretch,
@@ -321,6 +330,11 @@ pub(crate) fn compute_wc_divergence(
         ),
     }
 }
+
+/// Joint working-capital divergence cutoffs: require both multiplicative stretch >= 15.0%
+/// and DSO/DIO expansion >= 5.0 days to filter out low-base calendar noise.
+pub(crate) const WC_DIVERGENCE_MIN_STRETCH_PCT: f64 = 15.0;
+pub(crate) const WC_DIVERGENCE_MIN_DAYS: f64 = 5.0;
 
 pub(crate) fn is_ar_wc_divergent_vals(
     ar_stretch_pct: f64,

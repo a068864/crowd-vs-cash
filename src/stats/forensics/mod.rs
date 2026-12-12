@@ -21,10 +21,13 @@ use chrono::{Duration, NaiveDate, Utc};
 use crate::stats::{IssuerClass, MetricValue};
 
 use accruals::{compute_beneish, compute_dilution, compute_sbc_fcf, compute_sloan_with_quarters};
+pub(crate) use balance_sheet::{
+    WC_DIVERGENCE_MIN_DAYS, WC_DIVERGENCE_MIN_STRETCH_PCT, is_ar_wc_divergent_vals,
+    is_inv_wc_divergent_vals,
+};
 use balance_sheet::{
     compute_balance_sheet_delta, compute_piotroski, compute_roic, compute_wc_divergence,
 };
-pub(crate) use balance_sheet::{is_ar_wc_divergent_vals, is_inv_wc_divergent_vals};
 
 pub use helpers::{
     FcfCagrOutcome, canonicalize_xbrl_rows, fcf_cagr_5y, fcf_cagr_5y_detailed, fcf_provenance,
@@ -101,28 +104,34 @@ pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
         NaiveDate::parse_from_str(filing_date.trim(), "%Y-%m-%d")
             .is_ok_and(|d| d >= window_start && d <= window_end)
     };
-    let has_non_nt_90d_shock = input.acute_events.iter().any(|e| {
-        in_90d_window(&e.filing_date)
-            && e.event_kind.is_distress_shock()
-            && !is_nt_event(e.event_kind)
-    });
-    let has_unresolved_distress = has_non_nt_90d_shock || input.has_severe_filing_distress;
+    let has_restatement_90d = input.has_restatement_disclosure
+        || input.acute_events.iter().any(|e| {
+            in_90d_window(&e.filing_date)
+                && e.event_kind == crate::db::repo::SecAcuteEventKind::Item402NonRelianceRestatement
+        });
 
     let mut acute_sec_events_90d: Vec<AcuteSecEventSummary> = input
         .acute_events
         .iter()
         .filter(|e| in_90d_window(&e.filing_date))
         .map(|e| {
-            let (is_distress_shock, cure_annotation) = if is_nt_event(e.event_kind) {
-                let outcome = super::regime::classify_nt_filing_cure(
+            let (nt_filing_state, is_distress_shock, cure_annotation) = if is_nt_event(e.event_kind)
+            {
+                let state = super::regime::classify_nt_filing_state(
                     e.event_kind,
                     &e.filing_date,
                     &periodic_refs,
-                    has_unresolved_distress,
+                    has_restatement_90d,
                 );
-                (outcome.keeps_distress_shock(), outcome.annotation())
+                let shock = state.is_delinquent_active();
+                let note = state.annotation(&e.form);
+                (state, shock, note)
             } else {
-                (e.event_kind.is_distress_shock(), None)
+                (
+                    super::regime::NtFilingState::None,
+                    e.event_kind.is_distress_shock(),
+                    None,
+                )
             };
             AcuteSecEventSummary {
                 event_kind: e.event_kind,
@@ -133,6 +142,7 @@ pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
                 edgar_url: crate::db::repo::edgar_filing_index_url(input.cik, &e.accession_no),
                 is_distress_shock,
                 label: e.event_kind.human_label().to_string(),
+                nt_filing_state,
                 cure_annotation,
             }
         })

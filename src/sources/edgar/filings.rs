@@ -560,6 +560,219 @@ pub fn extract_8k_one_line_summary(html: &str, item_codes: &[String]) -> Option<
     None
 }
 
+fn extract_item_section_lines(lines: &[String], item_code: &str) -> Vec<String> {
+    let needle = format!("item {item_code}");
+    let mut start_idx = None;
+    for (i, line) in lines.iter().enumerate() {
+        let low = line.trim().to_ascii_lowercase();
+        if low.starts_with(&needle)
+            || low.contains(&format!("{needle}."))
+            || low.contains(&format!("{needle} "))
+        {
+            start_idx = Some(i);
+            break;
+        }
+    }
+    let Some(start) = start_idx else {
+        return Vec::new();
+    };
+    let mut section = Vec::new();
+    for line in lines.iter().skip(start) {
+        let low = line.trim().to_ascii_lowercase();
+        if !section.is_empty()
+            && (is_other_item_heading(&low, &needle) || low.starts_with("signature"))
+        {
+            break;
+        }
+        section.push(line.clone());
+    }
+    section
+}
+
+fn is_other_item_heading(low_trimmed: &str, current_needle: &str) -> bool {
+    let Some(rest) = low_trimmed.strip_prefix("item ") else {
+        return false;
+    };
+    let starts_with_digit = rest.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    starts_with_digit && !low_trimmed.starts_with(current_needle)
+}
+
+fn line_has_obligation_context(low: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "principal",
+        "facility",
+        "credit",
+        "loan",
+        "note",
+        "debenture",
+        "bond",
+        "borrowing",
+        "debt",
+        "obligation",
+        "commitment",
+        "lease",
+        "indenture",
+        "financing",
+        "revolving",
+        "aggregate",
+        "tranche",
+        "bridge",
+        "draw",
+        "commercial paper",
+        "term loan",
+        "senior",
+    ];
+    KEYWORDS.iter().any(|k| low.contains(k))
+}
+
+fn local_context_window(line_low: &str, start_byte: usize, end_byte: usize) -> String {
+    let lo = line_low[..start_byte]
+        .char_indices()
+        .rev()
+        .nth(48)
+        .map_or(0, |(idx, _)| idx);
+    let hi = line_low[end_byte..]
+        .char_indices()
+        .nth(48)
+        .map_or(line_low.len(), |(idx, _)| end_byte + idx);
+    line_low[lo..hi].to_string()
+}
+
+fn extract_max_principal_usd(lines: &[String]) -> Option<f64> {
+    let section_has_context = lines
+        .iter()
+        .any(|l| line_has_obligation_context(&l.to_ascii_lowercase()));
+    let mut best: Option<f64> = None;
+
+    for line in lines {
+        let low = line.to_ascii_lowercase();
+        let line_ctx = line_has_obligation_context(&low);
+        if !line_ctx && !section_has_context {
+            continue;
+        }
+        let bytes = low.as_bytes();
+        let mut idx = 0usize;
+        while let Some(rel) = low[idx..].find('$') {
+            let dollar_pos = idx + rel;
+            let prefix = local_context_window(&low, dollar_pos, dollar_pos + 1);
+            let mut cursor = dollar_pos + 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            let num_start = cursor;
+            let mut saw_digit = false;
+            let mut saw_dot = false;
+            while cursor < bytes.len() {
+                let b = bytes[cursor];
+                if b.is_ascii_digit() {
+                    saw_digit = true;
+                    cursor += 1;
+                } else if b == b',' && saw_digit {
+                    cursor += 1;
+                } else if b == b'.' && !saw_dot && saw_digit {
+                    saw_dot = true;
+                    cursor += 1;
+                } else {
+                    break;
+                }
+            }
+            if !saw_digit {
+                idx = dollar_pos + 1;
+                continue;
+            }
+            let num_clean = low[num_start..cursor].replace(',', "");
+            let Ok(base) = num_clean.parse::<f64>() else {
+                idx = cursor;
+                continue;
+            };
+
+            let mut unit_start = cursor;
+            while unit_start < bytes.len()
+                && (bytes[unit_start].is_ascii_whitespace() || bytes[unit_start] == b'-')
+            {
+                unit_start += 1;
+            }
+            let mut unit_end = unit_start;
+            while unit_end < bytes.len() && bytes[unit_end].is_ascii_alphabetic() {
+                unit_end += 1;
+            }
+            let mult = match &low[unit_start..unit_end] {
+                "trillion" => 1_000_000_000_000.0,
+                "billion" | "bn" => 1_000_000_000.0,
+                "million" | "mm" | "mn" => 1_000_000.0,
+                "thousand" => 1_000.0,
+                _ => 1.0,
+            };
+            let end_byte = if mult > 1.0 { unit_end } else { cursor };
+            let win = local_context_window(&low, dollar_pos, end_byte);
+            let is_denomination_noise = prefix.trim_end().ends_with("per")
+                || win.contains("par value")
+                || win.contains("per share")
+                || win.contains("minimum denomination")
+                || win.contains("integral multiple")
+                || win.contains("increments of")
+                || win.contains("per $1,000")
+                || win.contains("per $1000");
+
+            let usd = base * mult;
+            if !is_denomination_noise && usd.is_finite() && usd >= 10_000.0 {
+                best = Some(best.map_or(usd, |cur| cur.max(usd)));
+            }
+            idx = end_byte.max(dollar_pos + 1);
+        }
+    }
+    best
+}
+
+/// Deterministically parses the largest direct financial obligation or facility principal (USD)
+/// disclosed under Form 8-K Item 2.03 (following Item 1.01 incorporation-by-reference when needed).
+/// Returns `None` when no concrete dollar obligation principal >= $10,000 can be extracted.
+#[must_use]
+pub fn parse_item_203_obligation_principal_usd(text_or_html: &str) -> Option<f64> {
+    let lines: Vec<String> = if text_or_html.contains('<') && text_or_html.contains('>') {
+        html_to_clean_lines(text_or_html)
+    } else {
+        text_or_html
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    if lines.is_empty() {
+        return None;
+    }
+
+    let item_203 = extract_item_section_lines(&lines, "2.03");
+    if !item_203.is_empty() {
+        if let Some(v) = extract_max_principal_usd(&item_203) {
+            return Some(v);
+        }
+        let incorporates_101 = item_203.iter().any(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("1.01") || low.contains("incorporated herein by reference")
+        });
+        if incorporates_101 {
+            let item_101 = extract_item_section_lines(&lines, "1.01");
+            if let Some(v) = extract_max_principal_usd(&item_101) {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+
+    let has_any_item_header = lines.iter().any(|l| {
+        let low = l.trim().to_ascii_lowercase();
+        low.strip_prefix("item ")
+            .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    });
+    if has_any_item_header {
+        return None;
+    }
+
+    extract_max_principal_usd(&lines)
+}
+
 /// Finds a relative `.htm` / `.html` Exhibit 99.1 href inside an 8-K HTML document.
 #[must_use]
 pub fn find_exhibit_99_1_href(html: &str) -> Option<String> {
@@ -733,6 +946,60 @@ mod tests {
     #[test]
     fn find_exhibit_99_1_href_skips_multibyte_char_after_href_without_panicking() {
         let html = "<a href=\u{201c}bad.htm\u{201d}>Curly</a><a href=\"ex99-1.htm\">99.1</a>";
-        assert_eq!(find_exhibit_99_1_href(html).as_deref(), Some("ex99-1.htm"));
+        assert_eq!(
+            find_exhibit_99_1_href(html).as_deref(),
+            Some("ex99-1.htm"),
+            "must find Exhibit 99.1 href cleanly"
+        );
+    }
+
+    #[test]
+    fn parse_item_203_obligation_principal_usd_extracts_facilities_and_skips_par_value() {
+        let html_8k = r#"<html><body>
+            <p>Common stock, $0.001 par value, issued at $25.00 per share.</p>
+            <p><b>Item 2.03 Creation of a Direct Financial Obligation or an Obligation under an Off-Balance Sheet Arrangement of a Registrant.</b></p>
+            <p>On December 1, 2026, the Company entered into a $5.0 billion revolving credit facility and issued $750 million of senior notes in minimum denominations of $2,000.</p>
+            <p>Item 9.01 Financial Statements and Exhibits.</p>
+        </body></html>"#;
+        let parsed = parse_item_203_obligation_principal_usd(html_8k);
+        assert!(
+            parsed.is_some_and(|v| (v - 5_000_000_000.0).abs() < 1.0),
+            "expected largest Item 2.03 principal ($5.0B), got {parsed:?}"
+        );
+
+        let incorp_101 = r#"
+Item 1.01 Entry into a Material Definitive Agreement.
+The Company entered into an indenture governing $1,500,000,000 aggregate principal amount of 5.25% senior unsecured notes due 2031, in denominations of $1,000.
+
+Item 2.03 Creation of a Direct Financial Obligation.
+The information set forth in Item 1.01 above is incorporated herein by reference.
+
+SIGNATURE
+"#;
+        let parsed_101 = parse_item_203_obligation_principal_usd(incorp_101);
+        assert!(
+            parsed_101.is_some_and(|v| (v - 1_500_000_000.0).abs() < 1.0),
+            "expected incorporated Item 1.01 principal ($1.5B), got {parsed_101:?}"
+        );
+
+        let par_only = r#"
+Item 2.03 Creation of a Direct Financial Obligation.
+The notes carry a par value of $0.001 per share and minimum denominations of $2,000.
+"#;
+        assert_eq!(
+            parse_item_203_obligation_principal_usd(par_only),
+            None,
+            "par value / minimum denomination noise must never count as facility principal"
+        );
+
+        let unrelated = r#"
+Item 5.02 Departure of Directors or Certain Officers.
+Approved a $20 million executive equity retention grant.
+"#;
+        assert_eq!(
+            parse_item_203_obligation_principal_usd(unrelated),
+            None,
+            "8-K without Item 2.03 must return None"
+        );
     }
 }

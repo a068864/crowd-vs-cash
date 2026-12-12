@@ -246,6 +246,8 @@ impl std::str::FromStr for ConfidenceCap {
 )]
 pub enum ContrarianRegime {
     ContrarianNeglect,
+    CrowdedContestedCompounder,
+    ContestedCompounder,
     CrowdedValueTrap,
     ValueTrap,
     CrowdedRichDivergence,
@@ -256,6 +258,8 @@ pub enum ContrarianRegime {
 impl ContrarianRegime {
     pub const ALL: &'static [Self] = &[
         Self::ContrarianNeglect,
+        Self::CrowdedContestedCompounder,
+        Self::ContestedCompounder,
         Self::CrowdedValueTrap,
         Self::ValueTrap,
         Self::CrowdedRichDivergence,
@@ -267,6 +271,8 @@ impl ContrarianRegime {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ContrarianNeglect => "contrarian_neglect",
+            Self::CrowdedContestedCompounder => "crowded_contested_compounder",
+            Self::ContestedCompounder => "contested_compounder",
             Self::CrowdedValueTrap => "crowded_value_trap",
             Self::ValueTrap => "value_trap",
             Self::CrowdedRichDivergence => "crowded_rich_divergence",
@@ -332,6 +338,8 @@ impl ContrarianRegimeAssessment {
                 }
                 _ => "Contrarian neglect (standard)",
             },
+            ContrarianRegime::CrowdedContestedCompounder => "Crowded contested compounder",
+            ContrarianRegime::ContestedCompounder => "Contested compounder",
             ContrarianRegime::CrowdedValueTrap => "Crowded value trap",
             ContrarianRegime::ValueTrap => "Value trap",
             ContrarianRegime::CrowdedRichDivergence => "Crowded hype / fundamental divergence",

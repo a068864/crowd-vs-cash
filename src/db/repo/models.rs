@@ -207,6 +207,8 @@ pub struct SecAcuteEventRecord {
     pub is_10b5_1: Option<bool>,
     #[serde(default)]
     pub xml_parsed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obligation_principal_usd: Option<f64>,
     pub updated_at: i64,
 }
 

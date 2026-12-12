@@ -107,7 +107,7 @@ pub struct ValuationStats {
     pub enterprise_value_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Trailing 12-month Price / Earnings multiple (null when TTM earnings <= 0 or > 200x)."
+        description = "Trailing 12-month Price / Earnings multiple (null when TTM earnings <= 0 or missing)."
     )]
     pub pe_ttm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1066,23 +1066,11 @@ pub fn compute_valuation_stats_with_history(
 
     // Multiples: prefer Finnhub normalized when available or non-USD, else compute entity-level from XBRL
     let non_pos_xbrl_ni = !is_currency_mismatch && ttm_ni.is_some_and(|ni| ni <= 0.0);
-    let mut xbrl_pe_outlier_gt_200 = false;
-    let mut xbrl_pe_unclamped: Option<f64> = None;
     let xbrl_pe = if !is_currency_mismatch {
         match (market_cap_usd, ttm_ni) {
             (Some(mc), Some(ni)) if ni.is_finite() && ni > 0.0 => {
                 let pe = mc / ni;
-                if pe.is_finite() && pe > 0.0 {
-                    xbrl_pe_unclamped = Some(pe);
-                }
-                if pe.is_finite() && pe > 0.0 && pe <= 200.0 {
-                    Some(round2(pe))
-                } else {
-                    if pe.is_finite() && pe > 200.0 {
-                        xbrl_pe_outlier_gt_200 = true;
-                    }
-                    None
-                }
+                (pe.is_finite() && pe > 0.0).then(|| round2(pe))
             }
             _ => None,
         }
@@ -1096,10 +1084,7 @@ pub fn compute_valuation_stats_with_history(
     let finnhub_pe_scaled_unclamped = finnhub_pe_raw
         .map(|v| v * mcap_drift_scale.unwrap_or(1.0))
         .filter(|v| v.is_finite() && *v > 0.0);
-    let finnhub_pe_outlier_gt_200 = finnhub_pe_scaled_unclamped.is_some_and(|v| v > 200.0);
-    let finnhub_pe_scaled = finnhub_pe_scaled_unclamped
-        .filter(|v| *v <= 200.0)
-        .map(round2);
+    let finnhub_pe_scaled = finnhub_pe_scaled_unclamped.map(round2);
     let mut pe_suppression_reason = None;
     let pe_ttm = if non_pos_xbrl_ni {
         notes.push("non-positive TTM net income in SEC XBRL; P/E nulled".to_string());
@@ -1109,25 +1094,8 @@ pub fn compute_valuation_stats_with_history(
         });
         pe_suppression_reason = Some(PeSuppressionReason::NonPositiveEarnings);
         None
-    } else if xbrl_pe_outlier_gt_200 {
-        notes.push("trailing P/E exceeds 200x outlier cap; reporting E/P yield".to_string());
-        suppressed_multiples.push(SuppressedMetric {
-            metric: "pe_ttm".to_string(),
-            reason: "TTM P/E exceeds 200x outlier cap".to_string(),
-        });
-        pe_suppression_reason = Some(PeSuppressionReason::OutlierGt200);
-        None
     } else {
-        let pe = xbrl_pe.or(finnhub_pe_scaled);
-        if pe.is_none() && finnhub_pe_outlier_gt_200 {
-            notes.push("trailing P/E exceeds 200x outlier cap; reporting E/P yield".to_string());
-            suppressed_multiples.push(SuppressedMetric {
-                metric: "pe_ttm".to_string(),
-                reason: "TTM P/E exceeds 200x outlier cap".to_string(),
-            });
-            pe_suppression_reason = Some(PeSuppressionReason::OutlierGt200);
-        }
-        pe
+        xbrl_pe.or(finnhub_pe_scaled)
     };
     let current_earnings_yield = if !is_currency_mismatch {
         match (market_cap_usd, ttm_ni) {
@@ -1139,8 +1107,7 @@ pub fn compute_valuation_stats_with_history(
     };
     let earnings_yield_ttm_pct =
         current_earnings_yield.and_then(|y| round_earnings_yield_pct(y * 100.0));
-    let pe_ttm_display = (pe_suppression_reason == Some(PeSuppressionReason::OutlierGt200))
-        .then(|| ">200x".to_string());
+    let pe_ttm_display = pe_ttm.filter(|&p| p > 200.0).map(|_| ">200x".to_string());
     if is_reit && pe_ttm.is_some() {
         notes.push(
             "REIT GAAP P/E is distorted by real-estate D&A; evaluate alongside FFO/AFFO"
@@ -1377,7 +1344,7 @@ pub fn compute_valuation_stats_with_history(
         None
     };
 
-    let pe_for_series = pe_ttm.or(xbrl_pe_unclamped).or(finnhub_pe_scaled_unclamped);
+    let pe_for_series = pe_ttm;
     let (pe_ttm_5y_median, pe_ttm_5y_pctl, pe_from_pit) = if let Some((pm, pp)) =
         pit_history.as_ref().and_then(|h| {
             h.pe_5y_pctl
@@ -1564,19 +1531,11 @@ fn resolve_forward_pe(
         let ntm_eps: f64 = upcoming[..4].iter().filter_map(|r| r.estimate_eps).sum();
         if ntm_eps.is_finite() && ntm_eps > 0.0 {
             let pe = px / ntm_eps;
-            let ep_pct = round_earnings_yield_pct((ntm_eps / px) * 100.0);
-            if pe.is_finite() && pe > 0.0 && pe <= 200.0 {
-                return (Some(round2(pe)), ep_pct, None);
+            if pe.is_finite() && pe > 0.0 {
+                let ep_pct = round_earnings_yield_pct((ntm_eps / px) * 100.0);
+                let display = (pe > 200.0).then(|| ">200x".to_string());
+                return (Some(round2(pe)), ep_pct, display);
             }
-            notes.push(
-                "NTM consensus forward P/E exceeds 200x outlier cap; reporting forward E/P yield"
-                    .to_string(),
-            );
-            suppressed_multiples.push(SuppressedMetric {
-                metric: "forward_pe".to_string(),
-                reason: "NTM consensus forward P/E exceeds 200x outlier cap".to_string(),
-            });
-            return (None, ep_pct, Some(">200x".to_string()));
         }
     }
 
@@ -1585,7 +1544,7 @@ fn resolve_forward_pe(
         // zero-fill: unit scale 1.0 when vendor market cap aligns with live market cap
         .map(|v| v * mcap_drift_scale.unwrap_or(1.0))
         .filter(|v| v.is_finite() && *v > 0.0);
-    let scaled_vendor = scaled_unclamped.filter(|v| *v <= 200.0).map(round2);
+    let scaled_vendor = scaled_unclamped.map(round2);
 
     if let (Some(px), Some(fpe)) = (live_px, scaled_unclamped)
         && !upcoming.is_empty()
@@ -1631,25 +1590,12 @@ fn resolve_forward_pe(
         }
     }
 
-    if let Some(fpe) = scaled_unclamped
-        && fpe > 200.0
-    {
-        notes.push("forward P/E exceeds 200x outlier cap; reporting forward E/P yield".to_string());
-        suppressed_multiples.push(SuppressedMetric {
-            metric: "forward_pe".to_string(),
-            reason: "forward P/E exceeds 200x outlier cap".to_string(),
-        });
-        return (
-            None,
-            round_earnings_yield_pct(100.0 / fpe),
-            Some(">200x".to_string()),
-        );
-    }
-
     (
         scaled_vendor,
         scaled_vendor.and_then(|v| round_earnings_yield_pct(100.0 / v)),
-        None,
+        scaled_vendor
+            .filter(|&v| v > 200.0)
+            .map(|_| ">200x".to_string()),
     )
 }
 

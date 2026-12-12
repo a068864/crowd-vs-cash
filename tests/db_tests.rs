@@ -1359,7 +1359,7 @@ async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() 
         .await
         .unwrap();
 
-    assert_eq!(ver, 7, "Db::open must migrate to latest schema v7");
+    assert_eq!(ver, 8, "Db::open must migrate to latest schema v8");
     assert_eq!(
         txs,
         vec![
@@ -1510,7 +1510,7 @@ async fn v2_database_migrates_to_v3_and_upgrades_filing_diff_index() {
         .await
         .unwrap();
 
-    assert_eq!(ver, 7, "Db::open must migrate to latest schema v7");
+    assert_eq!(ver, 8, "Db::open must migrate to latest schema v8");
     assert!(
         diff_plan.contains("idx_filing_diffs_symbol_date"),
         "{diff_plan}"
@@ -1571,7 +1571,7 @@ async fn migration_0003_to_0004_preserves_valid_watchlist_and_excludes_ghosts_an
         .await
         .unwrap();
 
-    assert_eq!(ver, 7, "Db::open must migrate to latest schema v7");
+    assert_eq!(ver, 8, "Db::open must migrate to latest schema v8");
     assert!(
         has_idx,
         "idx_tickers_watched_at must exist after v4 migration"

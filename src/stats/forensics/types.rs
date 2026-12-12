@@ -5,6 +5,7 @@ use crate::db::repo::{SecAcuteEventKind, SecAcuteEventRecord, SecXbrlQuarterReco
 
 use super::super::classifications::{AccrualBand, BeneishZone, DilutionBand};
 use super::super::issuers::{IssuerClass, MetricNullReason, MetricValue, PeriodBasis};
+use super::super::regime::NtFilingState;
 use super::refinancing::RefinancingCliffProfile;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -34,9 +35,14 @@ pub struct AcuteSecEventSummary {
     pub is_distress_shock: bool,
     #[schemars(description = "Human-readable event description.")]
     pub label: String,
+    #[serde(default, skip_serializing_if = "NtFilingState::is_none")]
+    #[schemars(
+        description = "Orthogonal SEC Rule 12b-25 filing lifecycle state for NT 10-Q / NT 10-K events."
+    )]
+    pub nt_filing_state: NtFilingState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "SEC Rule 12b-25 subsequent-filing cure note when applicable (e.g. 10-Q filed 2026-12-09)."
+        description = "SEC Rule 12b-25 subsequent-filing cure note when applicable (e.g. NT 10-Q cured 2026-12-09)."
     )]
     pub cure_annotation: Option<String>,
 }
@@ -411,5 +417,5 @@ pub struct ForensicsInput<'a> {
     pub acute_events: &'a [SecAcuteEventRecord],
     pub as_of_date: Option<&'a str>,
     pub periodic_filings: &'a [PeriodicFilingRef],
-    pub has_severe_filing_distress: bool,
+    pub has_restatement_disclosure: bool,
 }

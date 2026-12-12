@@ -57,9 +57,12 @@ pub enum EmpiricalFlag {
     UncoveredPayout,
     RefinancingCliff,
     SecAcuteDistressShock,
+    UnresolvedIcfrOrEnforcementShock,
     SecDebtObligationEvent,
     Form144SupplyCluster,
     ContrarianNeglect,
+    CrowdedContestedCompounder,
+    ContestedCompounder,
     CrowdedValueTrap,
     ValueTrap,
     CrowdedRichDivergence,
@@ -105,9 +108,12 @@ impl EmpiricalFlag {
         Self::UncoveredPayout,
         Self::RefinancingCliff,
         Self::SecAcuteDistressShock,
+        Self::UnresolvedIcfrOrEnforcementShock,
         Self::SecDebtObligationEvent,
         Self::Form144SupplyCluster,
         Self::ContrarianNeglect,
+        Self::CrowdedContestedCompounder,
+        Self::ContestedCompounder,
         Self::CrowdedValueTrap,
         Self::ValueTrap,
         Self::CrowdedRichDivergence,
@@ -156,9 +162,12 @@ impl EmpiricalFlag {
             Self::UncoveredPayout => "uncovered_payout",
             Self::RefinancingCliff => "refinancing_cliff",
             Self::SecAcuteDistressShock => "sec_acute_distress_shock",
+            Self::UnresolvedIcfrOrEnforcementShock => "unresolved_icfr_or_enforcement_shock",
             Self::SecDebtObligationEvent => "sec_debt_obligation_event",
             Self::Form144SupplyCluster => "form_144_supply_cluster",
             Self::ContrarianNeglect => "contrarian_neglect",
+            Self::CrowdedContestedCompounder => "crowded_contested_compounder",
+            Self::ContestedCompounder => "contested_compounder",
             Self::CrowdedValueTrap => "crowded_value_trap",
             Self::ValueTrap => "value_trap",
             Self::CrowdedRichDivergence => "crowded_rich_divergence",
@@ -219,9 +228,14 @@ impl std::str::FromStr for EmpiricalFlag {
             "uncovered_payout" => Ok(Self::UncoveredPayout),
             "refinancing_cliff" => Ok(Self::RefinancingCliff),
             "sec_acute_distress_shock" => Ok(Self::SecAcuteDistressShock),
+            "unresolved_icfr_or_enforcement_shock" | "filing_diff_distress_keywords" => {
+                Ok(Self::UnresolvedIcfrOrEnforcementShock)
+            }
             "sec_debt_obligation_event" => Ok(Self::SecDebtObligationEvent),
             "form_144_supply_cluster" => Ok(Self::Form144SupplyCluster),
             "contrarian_neglect" => Ok(Self::ContrarianNeglect),
+            "crowded_contested_compounder" => Ok(Self::CrowdedContestedCompounder),
+            "contested_compounder" => Ok(Self::ContestedCompounder),
             "crowded_value_trap" => Ok(Self::CrowdedValueTrap),
             "value_trap" => Ok(Self::ValueTrap),
             "crowded_rich_divergence" => Ok(Self::CrowdedRichDivergence),
@@ -249,6 +263,8 @@ pub struct EmpiricalFlagInputs<'a> {
     pub periodic_filings: Option<&'a [super::forensics::PeriodicFilingRef]>,
     pub filing_diffs: Option<&'a [FilingDiffGateInput<'a>]>,
     pub quote: Option<&'a MarketQuoteStats>,
+    /// Latest XBRL balance-sheet total assets (USD), used as fallback denominator for Item 2.03 materiality.
+    pub total_assets_usd: Option<f64>,
     /// Reference date (YYYY-MM-DD, typically the latest market-data date) used
     /// to suppress stale-window insider flags; `None` keeps legacy behavior.
     pub as_of: Option<&'a str>,
@@ -697,6 +713,25 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
     {
         push(EmpiricalFlag::SecAcuteDistressShock);
     }
+    if let Some(diffs) = inputs.filing_diffs {
+        let has_icfr_or_enforcement = diffs.iter().filter(|d| d.is_material).any(|d| {
+            d.risk_keywords.is_some_and(|raw| {
+                raw.split([',', ';'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .any(|kw| {
+                        let kw_low = kw.to_ascii_lowercase();
+                        let proxy_clawback = d.form == "DEF 14A"
+                            && d.item_code == "clawback"
+                            && kw_low == "restatement";
+                        !proxy_clawback && super::regime::is_icfr_or_enforcement_keyword(&kw_low)
+                    })
+            })
+        });
+        if has_icfr_or_enforcement {
+            push(EmpiricalFlag::UnresolvedIcfrOrEnforcementShock);
+        }
+    }
     if let Some(events) = inputs.acute_events {
         let (_, has_debt_obligation, form_144_count) =
             summarize_acute_events_90d(events, as_of_date);
@@ -710,6 +745,10 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
 
     match regime.regime {
         Some(ContrarianRegime::ContrarianNeglect) => push(EmpiricalFlag::ContrarianNeglect),
+        Some(ContrarianRegime::CrowdedContestedCompounder) => {
+            push(EmpiricalFlag::CrowdedContestedCompounder);
+        }
+        Some(ContrarianRegime::ContestedCompounder) => push(EmpiricalFlag::ContestedCompounder),
         Some(ContrarianRegime::CrowdedValueTrap) => push(EmpiricalFlag::CrowdedValueTrap),
         Some(ContrarianRegime::ValueTrap) => push(EmpiricalFlag::ValueTrap),
         Some(ContrarianRegime::CrowdedRichDivergence) => {
@@ -915,13 +954,13 @@ pub fn describe_flag(code: &str) -> FlagDescriptor {
         "ar_outpacing_revenue" => FlagDescriptor {
             code: "ar_outpacing_revenue",
             label: "Receivables outpacing revenue",
-            plain_english: "Accounts receivable grew at least 10 percentage points faster than revenue YoY, signaling potential channel stuffing or slower collections.",
+            plain_english: "Accounts receivable stretched at least 15% faster than revenue YoY with DSO expanding at least 5.0 days, signaling potential channel stuffing or slower collections.",
             tone: SignalTone::Warning,
         },
         "inventory_outpacing_revenue" => FlagDescriptor {
             code: "inventory_outpacing_revenue",
             label: "Inventory outpacing revenue",
-            plain_english: "Inventory grew at least 10 percentage points faster than revenue YoY, raising demand-slowdown or obsolescence risk.",
+            plain_english: "Inventory stretched at least 15% faster than revenue YoY with DIO expanding at least 5.0 days, raising demand-slowdown or obsolescence risk.",
             tone: SignalTone::Warning,
         },
         "compounding_moat" => FlagDescriptor {
@@ -951,7 +990,13 @@ pub fn describe_flag(code: &str) -> FlagDescriptor {
         "sec_acute_distress_shock" => FlagDescriptor {
             code: "sec_acute_distress_shock",
             label: "Acute SEC distress/governance shock (90d)",
-            plain_english: "Trailing 90-day submissions contain an 8-K Item 4.01 (auditor change), 4.02 (non-reliance/restatement), 2.04 (debt acceleration), or late-filing NT 10-K/10-Q notice.",
+            plain_english: "Trailing 90-day submissions contain an 8-K Item 4.01 (auditor change), 4.02 (non-reliance/restatement), 2.04 (debt acceleration), or uncured late-filing NT 10-K/10-Q notice.",
+            tone: SignalTone::Danger,
+        },
+        "unresolved_icfr_or_enforcement_shock" => FlagDescriptor {
+            code: "unresolved_icfr_or_enforcement_shock",
+            label: "Unresolved ICFR / enforcement / restatement disclosure",
+            plain_english: "Material SEC filing diff discloses unresolved internal-control weakness, regulatory subpoena/investigation, or accounting restatement.",
             tone: SignalTone::Danger,
         },
         "sec_debt_obligation_event" => FlagDescriptor {
@@ -971,6 +1016,18 @@ pub fn describe_flag(code: &str) -> FlagDescriptor {
             label: "Contrarian neglect (cheap multiples + muted attention + intact fundamentals)",
             plain_english: "Compressed valuation coincides with intact cash-conversion/accrual forensics, zero 90-day acute SEC distress shocks, and muted retail chatter.",
             tone: SignalTone::Positive,
+        },
+        "crowded_contested_compounder" => FlagDescriptor {
+            code: "crowded_contested_compounder",
+            label: "Crowded contested compounder (cheap high-ROIC compounder + elevated attention + forensic disconfirmation)",
+            plain_english: "Low multiples on a high-ROIC cash-generative compounder (5y ROIC >= 15% and positive SBC-adjusted FCF) coincide with baseline-elevated crowd attention and active forensic or positioning disconfirmation.",
+            tone: SignalTone::Warning,
+        },
+        "contested_compounder" => FlagDescriptor {
+            code: "contested_compounder",
+            label: "Contested compounder (cheap high-ROIC compounder + forensic disconfirmation)",
+            plain_english: "Low multiples on a high-ROIC cash-generative compounder (5y ROIC >= 15% and positive SBC-adjusted FCF) coincide with active forensic or positioning disconfirmation without baseline-elevated crowd attention.",
+            tone: SignalTone::Warning,
         },
         "crowded_value_trap" => FlagDescriptor {
             code: "crowded_value_trap",

@@ -85,7 +85,10 @@ pub(crate) fn render_scan_with_freshness(
         let short_raw = fmt_opt_pctl_short(r.finra_short_90d_pctl);
         let buys_raw = fmt_opt_compact_usd(r.insider_discretionary_buys_usd_90d);
         let buy_ratings_raw = fmt_opt_pct(r.analyst_buy_pct);
-        let pe_raw = fmt_opt_f64(r.pe_ttm, 1);
+        let pe_raw = match r.pe_ttm {
+            Some(pe) if pe.is_finite() && pe > 200.0 => ">200x".to_string(),
+            other => fmt_opt_f64(other, 1),
+        };
 
         let attention_tone = if r.wiki_status == MetricStatus::Suspect {
             Tone::Warning

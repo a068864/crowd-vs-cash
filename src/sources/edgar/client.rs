@@ -401,6 +401,7 @@ pub async fn fetch_form4_transactions(
     .await;
     let mut material_filings = extract_material_filings_from_entries(&entries, symbol, cik_num);
     enrich_recent_8k_summaries(clients, db, &entries, cik_num, &mut material_filings).await;
+    enrich_item203_acute_events(clients, db, &entries, cik_num, &cutoff, &mut acute_events).await;
 
     Ok(Form4SyncData {
         cutoff_date: effective_cutoff,
@@ -634,6 +635,56 @@ async fn enrich_recent_8k_summaries(
                 220,
             );
         }
+    }
+}
+
+async fn enrich_item203_acute_events(
+    clients: &SourceClients,
+    db: &Db,
+    entries: &[FilingIndexEntry],
+    cik_num: u64,
+    cutoff: &str,
+    acute_events: &mut [SecAcuteEventRecord],
+) {
+    if cik_num == 0 || acute_events.is_empty() {
+        return;
+    }
+    let entry_by_acc: HashMap<&str, &FilingIndexEntry> = entries
+        .iter()
+        .map(|e| (e.accession_number.as_str(), e))
+        .collect();
+
+    for ev in acute_events.iter_mut() {
+        if ev.event_kind != crate::db::repo::SecAcuteEventKind::Item203DirectFinancialObligation
+            || ev.filing_date.as_str() < cutoff
+            || ev.obligation_principal_usd.is_some()
+        {
+            continue;
+        }
+        let Some(entry) = entry_by_acc.get(ev.accession_no.as_str()) else {
+            continue;
+        };
+        let Some(primary_doc) = sec_path_filename(&entry.primary_document) else {
+            continue;
+        };
+        let acc = ev.accession_no.as_str();
+        let acc_nodashes = acc.replace('-', "");
+        let primary_url = format!(
+            "https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{primary_doc}"
+        );
+        let cache_key = format!("sec:8k_primary:{acc}");
+        let Ok((html, _)) = clients
+            .cached_get_text(
+                db,
+                HttpProfile::Sec,
+                Some(&clients.sec_limiter),
+                FetchSpec::new("edgar_8k", &cache_key, &primary_url, TTL_8K_DOC_SECS, false),
+            )
+            .await
+        else {
+            continue;
+        };
+        ev.obligation_principal_usd = super::parse_item_203_obligation_principal_usd(&html);
     }
 }
 

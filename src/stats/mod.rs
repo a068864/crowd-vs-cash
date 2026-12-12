@@ -118,10 +118,12 @@ pub use positioning::{
     compute_insider_stats, count_14d_clusters,
 };
 pub use regime::{
-    FilingDiffGateInput, ForensicGateAssessment, NtCureOutcome, RegimeThresholds,
-    beneish_hypergrowth_suppression, classify_crowd, classify_nt_filing_cure, classify_regime,
-    classify_valuation, classify_valuation_with_forensics, evaluate_forensic_gate,
-    has_cheap_valuation_anchor, is_severe_filing_distress_keyword,
+    DebtObligationMateriality, FilingDiffGateInput, ForensicGateAssessment, NtFilingState,
+    RegimeThresholds, assess_debt_obligation_materiality, beneish_hypergrowth_suppression,
+    classify_crowd, classify_nt_filing_state, classify_regime, classify_valuation,
+    classify_valuation_with_forensics, evaluate_forensic_gate, has_cheap_valuation_anchor,
+    is_icfr_or_enforcement_keyword, is_restatement_disclosure_keyword,
+    is_severe_filing_distress_keyword,
 };
 pub use retail_chatter::{RetailChatterStats, compute_retail_chatter_stats};
 pub(crate) use valuation::ttm_xbrl_sum;

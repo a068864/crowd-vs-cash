@@ -1327,25 +1327,54 @@ fn wc_joint_gate_and_pe_gt_200_display_boundary_grid() {
 
     // Case A: high % stretch (20%) on tiny DSO base (10d -> 12d, delta = +2.0d < 5.0d) -> false
     let (wc_a, fl_a) = check_wc(365.0, 365.0, 10.0, 12.0, 10.0, 10.0);
-    assert!(!wc_a.is_divergent && !fl_a.contains(&"ar_outpacing_revenue".to_string()));
+    assert!(
+        !wc_a.is_divergent && !fl_a.contains(&"ar_outpacing_revenue".to_string()),
+        "high AR % stretch with <5d delta must be suppressed"
+    );
 
     // Case B: large delta_days (+10d from 70d -> 80d) with 14.29% stretch (< 15.0%) -> false
     let (wc_b, fl_b) = check_wc(365.0, 365.0, 70.0, 80.0, 10.0, 10.0);
-    assert!(!wc_b.is_divergent && !fl_b.contains(&"ar_outpacing_revenue".to_string()));
+    assert!(
+        !wc_b.is_divergent && !fl_b.contains(&"ar_outpacing_revenue".to_string()),
+        "large AR day delta with <15% stretch must be suppressed"
+    );
 
     // Case C: exactly 15.0% stretch on 30d base -> delta = +4.5d (< 5.0d) -> false
     let (wc_c, fl_c) = check_wc(365.0, 365.0, 30.0, 34.5, 10.0, 10.0);
-    assert!(!wc_c.is_divergent && !fl_c.contains(&"ar_outpacing_revenue".to_string()));
+    assert!(
+        !wc_c.is_divergent && !fl_c.contains(&"ar_outpacing_revenue".to_string()),
+        "15% AR stretch with 4.5d (<5d) delta must be suppressed"
+    );
 
-    // Case D: >= 15.0% stretch AND >= 5.0d delta (35d -> 40.25d => +15.0%, +5.25d) -> true
-    let (wc_d, fl_d) = check_wc(365.0, 365.0, 35.0, 40.25, 10.0, 10.0);
-    assert!(wc_d.is_divergent && fl_d.contains(&"ar_outpacing_revenue".to_string()));
+    // Case D: exact joint AR boundary: 15.0% stretch AND +5.0d DSO -> true
+    // With COGS=0.5*Rev and Rev=365, AR0=100/3 (~33.33d) -> AR1=115/3 (15.0%, +5.0d DSO)
+    let (wc_d_exact, fl_d_exact) = check_wc(365.0, 365.0, 100.0 / 3.0, 115.0 / 3.0, 10.0, 10.0);
+    assert!(
+        wc_d_exact.is_divergent && fl_d_exact.contains(&"ar_outpacing_revenue".to_string()),
+        "exact 15.0% AR stretch AND +5.0d DSO must fire: wc={wc_d_exact:?}, flags={fl_d_exact:?}"
+    );
 
-    // Case E: Inventory joint gate: >= 15.0% vs rev AND >= 5.0d DIO (COGS=50% rev => 20 -> 24 => +20% and +8d) -> true
-    let (wc_e, fl_e) = check_wc(365.0, 365.0, 10.0, 10.0, 20.0, 24.0);
-    assert!(wc_e.is_divergent && fl_e.contains(&"inventory_outpacing_revenue".to_string()));
+    // Case E: Inventory joint gate negative controls + exact boundary (COGS = 0.5 * Rev)
+    // E1: high Inv stretch (+20%) on low DIO base (5d -> 6d, +1.0d < 5.0d) -> false
+    let (wc_e1, fl_e1) = check_wc(365.0, 365.0, 10.0, 10.0, 2.5, 3.0);
+    assert!(
+        !wc_e1.is_divergent && !fl_e1.contains(&"inventory_outpacing_revenue".to_string()),
+        "high inventory % stretch with <5d DIO delta must be suppressed"
+    );
+    // E2: large DIO delta (+10d from 70d -> 80d) with 14.29% stretch (< 15.0%) -> false
+    let (wc_e2, fl_e2) = check_wc(365.0, 365.0, 10.0, 10.0, 35.0, 40.0);
+    assert!(
+        !wc_e2.is_divergent && !fl_e2.contains(&"inventory_outpacing_revenue".to_string()),
+        "large DIO day delta with <15% stretch must be suppressed"
+    );
+    // E3: exact Inventory boundary (+15.0% vs rev AND +5.0d DIO: Inv 50/3 -> 57.5/3 on COGS=182.5) -> true
+    let (wc_e3, fl_e3) = check_wc(365.0, 365.0, 10.0, 10.0, 50.0 / 3.0, 57.5 / 3.0);
+    assert!(
+        wc_e3.is_divergent && fl_e3.contains(&"inventory_outpacing_revenue".to_string()),
+        "exact 15.0% inventory stretch AND +5.0d DIO must fire: wc={wc_e3:?}, flags={fl_e3:?}"
+    );
 
-    // 2. P/E > 200x display vs negative vs missing earnings.
+    // 2. P/E > 200x retention in domain math vs display cap vs negative/suppressed/missing earnings.
     let quote = MarketQuoteRecord {
         symbol: "GROW".into(),
         source: "finnhub".into(),
@@ -1363,29 +1392,171 @@ fn wc_joint_gate_and_pe_gt_200_display_boundary_grid() {
     fy_hi.basic_shares = Some(1_000_000.0);
     fy_hi.diluted_shares = Some(1_000_000.0);
     fy_hi.net_income_usd = Some(1_000_000.0); // Mcap = 250M, NI = 1M => P/E = 250x, E/P = 0.40%
-    let v_hi = compute_valuation_stats(Some(&quote), None, &[fy_hi.clone()]);
-    assert_eq!(v_hi.pe_ttm, None);
-    assert_eq!(v_hi.pe_ttm_display.as_deref(), Some(">200x"));
-    assert_eq!(v_hi.earnings_yield_ttm_pct, Some(0.4));
+    let fwd_cache = CompanyValuationRecord {
+        symbol: "GROW".into(),
+        source: "finnhub".into(),
+        market_cap_usd: Some(250_000_000.0),
+        shares_outstanding: Some(1_000_000.0),
+        pe_ttm: Some(250.0),
+        pb_annual: None,
+        ev_to_ebitda_ttm: None,
+        equity_p_fcf_ttm: None,
+        forward_pe: Some(250.0),
+        operating_margin_ttm_pct: None,
+        week_52_high: None,
+        week_52_low: None,
+        finnhub_industry: None,
+        currency: Some("USD".into()),
+        series_json: None,
+        updated_at: 1_797_000_000,
+    };
+    let v_hi = compute_valuation_stats_with_earnings(
+        Some(&quote),
+        Some(&fwd_cache),
+        &[fy_hi.clone()],
+        IssuerClass::GeneralCorporate,
+        &[],
+    );
     assert_eq!(
-        v_hi.pe_suppression_reason,
-        Some(PeSuppressionReason::OutlierGt200)
+        v_hi.pe_ttm,
+        Some(250.0),
+        "P/E > 200 must preserve exact Some(250.0) in domain stats"
+    );
+    assert_eq!(
+        v_hi.pe_ttm_display.as_deref(),
+        Some(">200x"),
+        "P/E > 200 must set display marker >200x"
+    );
+    assert_eq!(
+        v_hi.earnings_yield_ttm_pct,
+        Some(0.4),
+        "P/E = 250 must yield 0.40% E/P"
+    );
+    assert_eq!(
+        v_hi.pe_suppression_reason, None,
+        "Positive P/E > 200 must not set pe_suppression_reason"
+    );
+    assert_eq!(
+        v_hi.forward_pe,
+        Some(250.0),
+        "Forward P/E > 200 must preserve exact Some(250.0) in domain stats"
+    );
+    assert_eq!(
+        v_hi.forward_pe_display.as_deref(),
+        Some(">200x"),
+        "Forward P/E > 200 must set display marker >200x"
+    );
+    assert_eq!(
+        v_hi.forward_earnings_yield_pct,
+        Some(0.4),
+        "Forward P/E = 250 must yield 0.40% forward E/P"
+    );
+
+    // Cross-basis contradiction suppression on forward_pe still returns None.
+    let conflicting_earnings = vec![
+        EarningsRecord {
+            symbol: "GROW".into(),
+            record_type: "upcoming".into(),
+            period: "2027-03-31".into(),
+            quarter: Some(1),
+            year: Some(2027),
+            estimate_eps: Some(5.0),
+            actual_eps: None,
+            surprise: None,
+            surprise_pct: None,
+            revenue_estimate: None,
+            revenue_actual: None,
+            hour: None,
+            updated_at: 1_797_000_000,
+        },
+        EarningsRecord {
+            symbol: "GROW".into(),
+            record_type: "surprise".into(),
+            period: "2026-06-30".into(),
+            quarter: Some(2),
+            year: Some(2026),
+            estimate_eps: Some(4.0),
+            actual_eps: Some(4.0),
+            surprise: None,
+            surprise_pct: None,
+            revenue_estimate: None,
+            revenue_actual: None,
+            hour: None,
+            updated_at: 1_797_000_000,
+        },
+        EarningsRecord {
+            symbol: "GROW".into(),
+            record_type: "surprise".into(),
+            period: "2026-03-31".into(),
+            quarter: Some(1),
+            year: Some(2026),
+            estimate_eps: Some(4.0),
+            actual_eps: Some(4.0),
+            surprise: None,
+            surprise_pct: None,
+            revenue_estimate: None,
+            revenue_actual: None,
+            hour: None,
+            updated_at: 1_797_000_000,
+        },
+        EarningsRecord {
+            symbol: "GROW".into(),
+            record_type: "surprise".into(),
+            period: "2025-12-31".into(),
+            quarter: Some(4),
+            year: Some(2025),
+            estimate_eps: Some(4.0),
+            actual_eps: Some(4.0),
+            surprise: None,
+            surprise_pct: None,
+            revenue_estimate: None,
+            revenue_actual: None,
+            hour: None,
+            updated_at: 1_797_000_000,
+        },
+    ];
+    let v_suppressed_fwd = compute_valuation_stats_with_earnings(
+        Some(&quote),
+        Some(&fwd_cache),
+        &[fy_hi.clone()],
+        IssuerClass::GeneralCorporate,
+        &conflicting_earnings,
+    );
+    assert_eq!(
+        v_suppressed_fwd.forward_pe, None,
+        "Cross-basis contradiction on vendor forward_pe must still suppress to None"
     );
 
     let mut fy_neg = fy_hi.clone();
     fy_neg.net_income_usd = Some(-1_000_000.0);
     let v_neg = compute_valuation_stats(Some(&quote), None, &[fy_neg]);
-    assert_eq!(v_neg.pe_ttm, None);
-    assert_eq!(v_neg.pe_ttm_display, None);
+    assert_eq!(
+        v_neg.pe_ttm, None,
+        "non-positive earnings must yield None for pe_ttm"
+    );
+    assert_eq!(
+        v_neg.pe_ttm_display, None,
+        "non-positive earnings must yield None display"
+    );
     assert_eq!(
         v_neg.pe_suppression_reason,
-        Some(PeSuppressionReason::NonPositiveEarnings)
+        Some(PeSuppressionReason::NonPositiveEarnings),
+        "non-positive earnings must report NonPositiveEarnings"
     );
 
     let mut fy_none = fy_hi;
     fy_none.net_income_usd = None;
     let v_none = compute_valuation_stats(Some(&quote), None, &[fy_none]);
-    assert_eq!(v_none.pe_ttm, None);
-    assert_eq!(v_none.pe_ttm_display, None);
-    assert_eq!(v_none.pe_suppression_reason, None);
+    assert_eq!(
+        v_none.pe_ttm, None,
+        "missing earnings must yield None pe_ttm"
+    );
+    assert_eq!(
+        v_none.pe_ttm_display, None,
+        "missing earnings must yield None display"
+    );
+    assert_eq!(
+        v_none.pe_suppression_reason, None,
+        "missing earnings must yield None suppression reason"
+    );
 }
