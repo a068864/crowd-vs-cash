@@ -70,9 +70,6 @@ pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
                 .max()
         })
         .unwrap_or_else(|| Utc::now().date_naive());
-    let window_start = as_of - Duration::days(90);
-    let window_end = as_of + Duration::days(super::flags::MAX_FUTURE_SKEW_DAYS);
-
     let mut periodic_refs: Vec<PeriodicFilingRef> = canonical_input.periodic_filings.to_vec();
     for r in &canonical {
         if let Some(filed) = &r.filed_date {
@@ -93,66 +90,13 @@ pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
         }
     }
 
-    let is_nt_event = |kind: crate::db::repo::SecAcuteEventKind| {
-        matches!(
-            kind,
-            crate::db::repo::SecAcuteEventKind::LateFilingNt10q
-                | crate::db::repo::SecAcuteEventKind::LateFilingNt10k
-        )
-    };
-    let in_90d_window = |filing_date: &str| {
-        NaiveDate::parse_from_str(filing_date.trim(), "%Y-%m-%d")
-            .is_ok_and(|d| d >= window_start && d <= window_end)
-    };
-    let has_restatement_90d = input.has_restatement_disclosure
-        || input.acute_events.iter().any(|e| {
-            in_90d_window(&e.filing_date)
-                && e.event_kind == crate::db::repo::SecAcuteEventKind::Item402NonRelianceRestatement
-        });
-
-    let mut acute_sec_events_90d: Vec<AcuteSecEventSummary> = input
-        .acute_events
-        .iter()
-        .filter(|e| in_90d_window(&e.filing_date))
-        .map(|e| {
-            let (nt_filing_state, is_distress_shock, cure_annotation) = if is_nt_event(e.event_kind)
-            {
-                let state = super::regime::classify_nt_filing_state(
-                    e.event_kind,
-                    &e.filing_date,
-                    &periodic_refs,
-                    has_restatement_90d,
-                );
-                let shock = state.is_delinquent_active();
-                let note = state.annotation(&e.form);
-                (state, shock, note)
-            } else {
-                (
-                    super::regime::NtFilingState::None,
-                    e.event_kind.is_distress_shock(),
-                    None,
-                )
-            };
-            AcuteSecEventSummary {
-                event_kind: e.event_kind,
-                form: e.form.clone(),
-                item_code: e.item_code.clone(),
-                filing_date: e.filing_date.clone(),
-                accession_no: e.accession_no.clone(),
-                edgar_url: crate::db::repo::edgar_filing_index_url(input.cik, &e.accession_no),
-                is_distress_shock,
-                label: e.event_kind.human_label().to_string(),
-                nt_filing_state,
-                cure_annotation,
-            }
-        })
-        .collect();
-    acute_sec_events_90d.sort_by(|a, b| {
-        b.filing_date
-            .cmp(&a.filing_date)
-            .then_with(|| b.is_distress_shock.cmp(&a.is_distress_shock))
-            .then_with(|| a.accession_no.cmp(&b.accession_no))
-    });
+    let acute_sec_events_90d = summarize_acute_sec_events_90d(
+        input.acute_events,
+        as_of,
+        input.cik,
+        &periodic_refs,
+        input.has_restatement_disclosure,
+    );
     let acute_sec_shocks_90d: Vec<AcuteSecEventSummary> = acute_sec_events_90d
         .iter()
         .filter(|e| e.is_distress_shock)
@@ -201,4 +145,71 @@ pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
         acute_sec_shocks_90d,
         acute_sec_events_90d,
     }
+}
+
+pub(crate) fn summarize_acute_sec_events_90d(
+    acute_events: &[crate::db::repo::SecAcuteEventRecord],
+    as_of: NaiveDate,
+    cik: Option<&str>,
+    periodic_refs: &[PeriodicFilingRef],
+    has_restatement_disclosure: bool,
+) -> Vec<AcuteSecEventSummary> {
+    let window_start = as_of - Duration::days(90);
+    let window_end = as_of + Duration::days(super::flags::MAX_FUTURE_SKEW_DAYS);
+    let in_90d_window = |filing_date: &str| {
+        NaiveDate::parse_from_str(filing_date.trim(), "%Y-%m-%d")
+            .is_ok_and(|d| d >= window_start && d <= window_end)
+    };
+    let has_restatement_90d = has_restatement_disclosure
+        || acute_events.iter().any(|e| {
+            in_90d_window(&e.filing_date)
+                && e.event_kind == crate::db::repo::SecAcuteEventKind::Item402NonRelianceRestatement
+        });
+
+    let mut summaries: Vec<AcuteSecEventSummary> = acute_events
+        .iter()
+        .filter(|e| in_90d_window(&e.filing_date))
+        .map(|e| {
+            let (nt_filing_state, is_distress_shock, cure_annotation) = if matches!(
+                e.event_kind,
+                crate::db::repo::SecAcuteEventKind::LateFilingNt10q
+                    | crate::db::repo::SecAcuteEventKind::LateFilingNt10k
+            ) {
+                let state = super::regime::classify_nt_filing_state(
+                    e.event_kind,
+                    &e.filing_date,
+                    periodic_refs,
+                    has_restatement_90d,
+                );
+                let shock = state.is_delinquent_active();
+                let note = state.annotation(&e.form);
+                (state, shock, note)
+            } else {
+                (
+                    super::regime::NtFilingState::None,
+                    e.event_kind.is_distress_shock(),
+                    None,
+                )
+            };
+            AcuteSecEventSummary {
+                event_kind: e.event_kind,
+                form: e.form.clone(),
+                item_code: e.item_code.clone(),
+                filing_date: e.filing_date.clone(),
+                accession_no: e.accession_no.clone(),
+                edgar_url: crate::db::repo::edgar_filing_index_url(cik, &e.accession_no),
+                is_distress_shock,
+                label: e.event_kind.human_label().to_string(),
+                nt_filing_state,
+                cure_annotation,
+            }
+        })
+        .collect();
+    summaries.sort_by(|a, b| {
+        b.filing_date
+            .cmp(&a.filing_date)
+            .then_with(|| b.is_distress_shock.cmp(&a.is_distress_shock))
+            .then_with(|| a.accession_no.cmp(&b.accession_no))
+    });
+    summaries
 }

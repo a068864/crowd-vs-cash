@@ -37,12 +37,11 @@ use crate::stats::{
     STORY_CLUSTER_JACCARD_THRESHOLD, STORY_CLUSTER_MIN_TOKENS, STORY_CLUSTER_WINDOW_SECS,
     SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus, SuppressedMetric,
     TriageBucket, ValuationStats, WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter,
-    classify_contrarian_regime, classify_nt_filing_state, compute_analyst_rating_stats,
-    compute_capital, compute_earnings_stats_with_alignment,
-    compute_eps_revision_stats_with_alignment, compute_expectations_with_cagr_outcome,
-    compute_finra_short_stats, compute_forensics, compute_insider_stats,
-    compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
-    compute_retail_chatter_stats, compute_sec_fundamentals_stats,
+    classify_contrarian_regime, compute_analyst_rating_stats, compute_capital,
+    compute_earnings_stats_with_alignment, compute_eps_revision_stats_with_alignment,
+    compute_expectations_with_cagr_outcome, compute_finra_short_stats, compute_forensics,
+    compute_insider_stats, compute_news_velocity_stats, compute_prediction_markets_stats,
+    compute_quote_stats, compute_retail_chatter_stats, compute_sec_fundamentals_stats,
     compute_valuation_stats_with_history, compute_wiki_stats, detect_financial_co_movement,
     diff_snapshots, evaluate_empirical_flags_with_regime, evaluate_forensic_gate,
     extract_publisher_name, fiscal_period_label, format_diff_baseline,
@@ -1687,9 +1686,7 @@ impl CvcService {
     > {
         let symbol = normalize_symbol(raw_symbol)?;
         let today = Utc::now().date_naive();
-        let acute_window_start = today - Duration::days(90);
-        let acute_window_end = today + Duration::days(crate::stats::MAX_FUTURE_SKEW_DAYS);
-        let acute_since = acute_window_start.format("%Y-%m-%d").to_string();
+        let acute_since = (today - Duration::days(90)).format("%Y-%m-%d").to_string();
         let sym_q = symbol.clone();
         let loaded = self
             .db
@@ -1719,12 +1716,6 @@ impl CvcService {
         let all_diffs = build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &q_rows);
         let periodic_refs = collect_periodic_filing_refs(&q_rows, &all_diffs, Some(&raw_filings));
         let has_restatement_diff = diffs_have_restatement_disclosure(&all_diffs);
-        let has_402_90d = acute_events.iter().any(|e| {
-            NaiveDate::parse_from_str(e.filing_date.trim(), "%Y-%m-%d")
-                .is_ok_and(|d| d >= acute_window_start && d <= acute_window_end)
-                && e.event_kind == crate::db::repo::SecAcuteEventKind::Item402NonRelianceRestatement
-        });
-        let has_restatement = has_402_90d || has_restatement_diff;
 
         let mut diffs: Vec<FilingTextDiffSummary> = all_diffs
             .into_iter()
@@ -1742,54 +1733,13 @@ impl CvcService {
         let total_matching = diffs.len();
         diffs.truncate(limit.clamp(1, 20));
 
-        let mut acute_summaries: Vec<AcuteSecEventSummary> = acute_events
-            .into_iter()
-            .filter(|e| {
-                NaiveDate::parse_from_str(e.filing_date.trim(), "%Y-%m-%d")
-                    .is_ok_and(|d| d >= acute_window_start && d <= acute_window_end)
-            })
-            .map(|e| {
-                let (nt_filing_state, is_distress_shock, cure_annotation) = if matches!(
-                    e.event_kind,
-                    crate::db::repo::SecAcuteEventKind::LateFilingNt10q
-                        | crate::db::repo::SecAcuteEventKind::LateFilingNt10k
-                ) {
-                    let state = classify_nt_filing_state(
-                        e.event_kind,
-                        &e.filing_date,
-                        &periodic_refs,
-                        has_restatement,
-                    );
-                    let shock = state.is_delinquent_active();
-                    let note = state.annotation(&e.form);
-                    (state, shock, note)
-                } else {
-                    (
-                        crate::stats::NtFilingState::None,
-                        e.event_kind.is_distress_shock(),
-                        None,
-                    )
-                };
-                AcuteSecEventSummary {
-                    event_kind: e.event_kind,
-                    form: e.form,
-                    item_code: e.item_code,
-                    filing_date: e.filing_date,
-                    accession_no: e.accession_no.clone(),
-                    edgar_url: edgar_filing_index_url(ticker.cik.as_deref(), &e.accession_no),
-                    is_distress_shock,
-                    label: e.event_kind.human_label().to_string(),
-                    nt_filing_state,
-                    cure_annotation,
-                }
-            })
-            .collect();
-        acute_summaries.sort_by(|a, b| {
-            b.filing_date
-                .cmp(&a.filing_date)
-                .then_with(|| b.is_distress_shock.cmp(&a.is_distress_shock))
-                .then_with(|| a.accession_no.cmp(&b.accession_no))
-        });
+        let acute_summaries = crate::stats::summarize_acute_sec_events_90d(
+            &acute_events,
+            today,
+            ticker.cik.as_deref(),
+            &periodic_refs,
+            has_restatement_diff,
+        );
 
         Ok(Some((ticker, diffs, acute_summaries, total_matching)))
     }
@@ -1835,6 +1785,60 @@ fn evaluate_ticker_freshness(
     (market_age, sec_age, effective_age, is_stale)
 }
 
+const MARKET_CACHE_QUERIES: &[(&str, &str)] = &[
+    (
+        "SELECT symbol, MAX(updated_at) FROM daily_metrics GROUP BY symbol",
+        "SELECT MAX(updated_at) FROM daily_metrics WHERE symbol = ?1",
+    ),
+    (
+        "SELECT symbol, MAX(updated_at) FROM market_quotes GROUP BY symbol",
+        "SELECT MAX(updated_at) FROM market_quotes WHERE symbol = ?1",
+    ),
+    (
+        "SELECT symbol, MAX(updated_at) FROM company_valuation_cache GROUP BY symbol",
+        "SELECT MAX(updated_at) FROM company_valuation_cache WHERE symbol = ?1",
+    ),
+    (
+        "SELECT symbol, MAX(updated_at) FROM analyst_recommendations GROUP BY symbol",
+        "SELECT MAX(updated_at) FROM analyst_recommendations WHERE symbol = ?1",
+    ),
+    (
+        "SELECT symbol, MAX(updated_at) FROM earnings_records GROUP BY symbol",
+        "SELECT MAX(updated_at) FROM earnings_records WHERE symbol = ?1",
+    ),
+    (
+        "SELECT symbol, MAX(updated_at) FROM retail_chatter_daily GROUP BY symbol",
+        "SELECT MAX(updated_at) FROM retail_chatter_daily WHERE symbol = ?1",
+    ),
+    (
+        "SELECT l.symbol, MAX(ps.captured_at) FROM prediction_snapshots ps \
+         JOIN ticker_event_links l ON ps.link_id = l.id \
+         WHERE l.active = 1 GROUP BY l.symbol",
+        "SELECT MAX(ps.captured_at) FROM prediction_snapshots ps \
+         JOIN ticker_event_links l ON ps.link_id = l.id \
+         WHERE l.symbol = ?1 AND l.active = 1",
+    ),
+];
+
+const SEC_CACHE_QUERIES: &[(&str, &str)] = &[
+    (
+        "SELECT symbol, MAX(updated_at) FROM sec_xbrl_quarters GROUP BY symbol",
+        "SELECT MAX(updated_at) FROM sec_xbrl_quarters WHERE symbol = ?1",
+    ),
+    (
+        "SELECT symbol, MAX(updated_at) FROM insider_sync_meta GROUP BY symbol",
+        "SELECT MAX(updated_at) FROM insider_sync_meta WHERE symbol = ?1",
+    ),
+    (
+        "SELECT symbol, MAX(updated_at) FROM edgar_filing_text_diffs GROUP BY symbol",
+        "SELECT MAX(updated_at) FROM edgar_filing_text_diffs WHERE symbol = ?1",
+    ),
+    (
+        "SELECT symbol, MAX(updated_at) FROM sec_acute_events GROUP BY symbol",
+        "SELECT MAX(updated_at) FROM sec_acute_events WHERE symbol = ?1",
+    ),
+];
+
 fn watchlist_cache_timestamps_conn(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Vec<(Option<i64>, Option<i64>)>> {
@@ -1860,17 +1864,7 @@ fn watchlist_cache_timestamps_conn(
         Ok(())
     };
 
-    for sql in [
-        "SELECT symbol, MAX(updated_at) FROM daily_metrics GROUP BY symbol",
-        "SELECT symbol, MAX(updated_at) FROM market_quotes GROUP BY symbol",
-        "SELECT symbol, MAX(updated_at) FROM company_valuation_cache GROUP BY symbol",
-        "SELECT symbol, MAX(updated_at) FROM analyst_recommendations GROUP BY symbol",
-        "SELECT symbol, MAX(updated_at) FROM earnings_records GROUP BY symbol",
-        "SELECT symbol, MAX(updated_at) FROM retail_chatter_daily GROUP BY symbol",
-        "SELECT l.symbol, MAX(ps.captured_at) FROM prediction_snapshots ps \
-         JOIN ticker_event_links l ON ps.link_id = l.id \
-         WHERE l.active = 1 GROUP BY l.symbol",
-    ] {
+    for &(sql, _) in MARKET_CACHE_QUERIES {
         record_max_i64(sql, &mut market_map)?;
     }
 
@@ -1896,12 +1890,7 @@ fn watchlist_cache_timestamps_conn(
     }
 
     let mut sec_map: HashMap<String, i64> = HashMap::new();
-    for sql in [
-        "SELECT symbol, MAX(updated_at) FROM sec_xbrl_quarters GROUP BY symbol",
-        "SELECT symbol, MAX(updated_at) FROM insider_sync_meta GROUP BY symbol",
-        "SELECT symbol, MAX(updated_at) FROM edgar_filing_text_diffs GROUP BY symbol",
-        "SELECT symbol, MAX(updated_at) FROM sec_acute_events GROUP BY symbol",
-    ] {
+    for &(sql, _) in SEC_CACHE_QUERIES {
         record_max_i64(sql, &mut sec_map)?;
     }
 
@@ -1926,6 +1915,15 @@ fn ticker_cache_timestamps_conn(
         conn.prepare_cached(sql)?
             .query_row(params![sym], |r| r.get::<_, Option<i64>>(0))
     };
+    let max_across = |queries: &[(&str, &str)]| -> rusqlite::Result<Option<i64>> {
+        let mut best: Option<i64> = None;
+        for &(_, sql) in queries {
+            if let Some(ts) = max_i64(sql)? {
+                best = Some(best.map_or(ts, |prev| prev.max(ts)));
+            }
+        }
+        Ok(best)
+    };
 
     let snap_ts: Option<i64> = conn
         .prepare_cached(
@@ -1936,91 +1934,49 @@ fn ticker_cache_timestamps_conn(
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
         .map(|dt| dt.timestamp());
 
-    let market_ts = [
-        max_i64("SELECT MAX(updated_at) FROM daily_metrics WHERE symbol = ?1")?,
-        max_i64("SELECT MAX(updated_at) FROM market_quotes WHERE symbol = ?1")?,
-        max_i64("SELECT MAX(updated_at) FROM company_valuation_cache WHERE symbol = ?1")?,
-        max_i64("SELECT MAX(updated_at) FROM analyst_recommendations WHERE symbol = ?1")?,
-        max_i64("SELECT MAX(updated_at) FROM earnings_records WHERE symbol = ?1")?,
-        max_i64("SELECT MAX(updated_at) FROM retail_chatter_daily WHERE symbol = ?1")?,
-        max_i64(
-            "SELECT MAX(ps.captured_at) FROM prediction_snapshots ps \
-             JOIN ticker_event_links l ON ps.link_id = l.id \
-             WHERE l.symbol = ?1 AND l.active = 1",
-        )?,
-        snap_ts,
-    ]
-    .into_iter()
-    .flatten()
-    .max();
+    let market_ts = [max_across(MARKET_CACHE_QUERIES)?, snap_ts]
+        .into_iter()
+        .flatten()
+        .max();
+    let sec_ts = max_across(SEC_CACHE_QUERIES)?;
 
-    let sec_ts = [
-        max_i64("SELECT MAX(updated_at) FROM sec_xbrl_quarters WHERE symbol = ?1")?,
-        max_i64("SELECT MAX(updated_at) FROM insider_sync_meta WHERE symbol = ?1")?,
-        max_i64("SELECT MAX(updated_at) FROM edgar_filing_text_diffs WHERE symbol = ?1")?,
-        max_i64("SELECT MAX(updated_at) FROM sec_acute_events WHERE symbol = ?1")?,
-    ]
-    .into_iter()
-    .flatten()
-    .max();
+    let latest_acc = |sql: &str| -> rusqlite::Result<Option<(String, String, i64)>> {
+        conn.prepare_cached(sql)?
+            .query_row(params![sym], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .optional()
+    };
 
     let acc_candidates = [
-        conn.prepare_cached(
+        latest_acc(
             "SELECT accession_no, COALESCE(filed_date, period_end), updated_at \
              FROM sec_xbrl_quarters \
              WHERE symbol = ?1 AND accession_no IS NOT NULL AND accession_no != '' \
              ORDER BY COALESCE(filed_date, period_end) DESC, updated_at DESC LIMIT 1",
-        )?
-        .query_row(params![sym], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })
-        .optional()?,
-        conn.prepare_cached(
+        )?,
+        latest_acc(
             "SELECT accession_no, filing_date, updated_at \
              FROM edgar_filing_text_diffs \
              WHERE symbol = ?1 AND accession_no != '' \
              ORDER BY filing_date DESC, updated_at DESC LIMIT 1",
-        )?
-        .query_row(params![sym], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })
-        .optional()?,
-        conn.prepare_cached(
+        )?,
+        latest_acc(
             "SELECT accession_no, filing_date, updated_at \
              FROM sec_acute_events \
              WHERE symbol = ?1 AND accession_no != '' \
              ORDER BY filing_date DESC, updated_at DESC LIMIT 1",
-        )?
-        .query_row(params![sym], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })
-        .optional()?,
-        conn.prepare_cached(
+        )?,
+        latest_acc(
             "SELECT accession_no, filing_date, 0 \
              FROM insider_transactions \
              WHERE symbol = ?1 AND accession_no != '' \
              ORDER BY filing_date DESC, accession_no DESC LIMIT 1",
-        )?
-        .query_row(params![sym], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })
-        .optional()?,
+        )?,
     ];
 
     let last_synced_accession = acc_candidates
@@ -2144,61 +2100,40 @@ fn enrich_diff_baselines(diffs: &mut [FilingTextDiffSummary], q_rows: &[SecXbrlQ
                             known_pe: Option<&str>,
                             form: &str|
      -> (Option<String>, Option<String>) {
-        let matched: Vec<&SecXbrlQuarterRecord> = if form == "10-Q" {
-            let quarterly = |r: &&SecXbrlQuarterRecord| r.fiscal_period != "FY";
-            let by_acc: Vec<&SecXbrlQuarterRecord> = acc
-                .map(|a| {
-                    q_rows
-                        .iter()
-                        .filter(|r| quarterly(r) && r.accession_no.as_deref() == Some(a))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !by_acc.is_empty() {
-                by_acc
-            } else if let Some(pe) = known_pe {
-                q_rows
-                    .iter()
-                    .filter(|r| quarterly(r) && r.period_end == pe)
-                    .collect()
-            } else if let Some(f) = filed {
-                q_rows
-                    .iter()
-                    .filter(|r| quarterly(r) && r.filed_date.as_deref() == Some(f))
-                    .collect()
+        let is_10q = form == "10-Q";
+        let in_scope = |r: &&SecXbrlQuarterRecord| {
+            if is_10q {
+                r.fiscal_period != "FY"
             } else {
-                Vec::new()
-            }
-        } else {
-            let annual = |r: &&SecXbrlQuarterRecord| {
                 r.form == form || (form == "10-K" && r.fiscal_period == "FY")
-            };
-            let by_acc: Vec<&SecXbrlQuarterRecord> = acc
-                .map(|a| {
-                    q_rows
-                        .iter()
-                        .filter(|r| annual(r) && r.accession_no.as_deref() == Some(a))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !by_acc.is_empty() {
-                by_acc
-            } else if let Some(f) = filed {
-                q_rows
-                    .iter()
-                    .filter(|r| annual(r) && r.filed_date.as_deref() == Some(f))
-                    .collect()
-            } else {
-                Vec::new()
             }
         };
+        let collect_matching =
+            |pred: &dyn Fn(&SecXbrlQuarterRecord) -> bool| -> Vec<&SecXbrlQuarterRecord> {
+                q_rows.iter().filter(|r| in_scope(r) && pred(r)).collect()
+            };
+
+        let mut matched = acc
+            .map(|a| collect_matching(&|r| r.accession_no.as_deref() == Some(a)))
+            .unwrap_or_default();
+        if matched.is_empty()
+            && is_10q
+            && let Some(pe) = known_pe
+        {
+            matched = collect_matching(&|r| r.period_end == pe);
+        }
+        if matched.is_empty()
+            && let Some(f) = filed
+        {
+            matched = collect_matching(&|r| r.filed_date.as_deref() == Some(f));
+        }
 
         let pe = matched
             .iter()
             .map(|r| r.period_end.as_str())
             .max()
             .map(str::to_string);
-        let fp = if form == "10-Q" {
+        let fp = if is_10q {
             pe.as_deref().and_then(|target_pe| {
                 let fps: BTreeSet<&str> = matched
                     .iter()
@@ -2208,11 +2143,9 @@ fn enrich_diff_baselines(diffs: &mut [FilingTextDiffSummary], q_rows: &[SecXbrlQ
                     })
                     .map(|r| r.fiscal_period.as_str())
                     .collect();
-                if fps.len() == 1 {
-                    fps.into_iter().next().map(str::to_string)
-                } else {
-                    None
-                }
+                (fps.len() == 1)
+                    .then(|| fps.into_iter().next().map(str::to_string))
+                    .flatten()
             })
         } else {
             None
@@ -2239,40 +2172,34 @@ fn enrich_diff_baselines(diffs: &mut [FilingTextDiffSummary], q_rows: &[SecXbrlQ
             None,
             &d.form,
         );
-        if d.form == "10-Q" {
-            if let (Some(cpe), Some(cfp), Some(ppe), Some(pfp)) = (
+        if d.form == "10-Q"
+            && let (Some(cpe), Some(cfp), Some(ppe), Some(pfp)) = (
                 d.period_end.as_deref(),
                 curr_fp.as_deref(),
                 prev_pe.as_deref(),
                 prev_fp.as_deref(),
-            ) {
-                let curr_label = fiscal_period_label(cpe, cfp, q_rows);
-                let prev_label = fiscal_period_label(ppe, pfp, q_rows);
-                d.diff_baseline = Some(format!("{curr_label} vs {prev_label}"));
-                continue;
-            }
-            if d.period_end.is_some() || prev_pe.is_some() || d.prev_filing_date.is_some() {
-                let prev_filed = d.prev_filing_date.as_deref().unwrap_or("");
-                d.diff_baseline = Some(format_diff_baseline(
-                    &d.form,
-                    d.period_end.as_deref(),
-                    &d.filing_date,
-                    prev_pe.as_deref(),
-                    prev_filed,
-                ));
-            }
+            )
+        {
+            let curr_label = fiscal_period_label(cpe, cfp, q_rows);
+            let prev_label = fiscal_period_label(ppe, pfp, q_rows);
+            d.diff_baseline = Some(format!("{curr_label} vs {prev_label}"));
+            continue;
+        }
+        let use_fallback = if d.form == "10-Q" {
+            d.period_end.is_some() || prev_pe.is_some() || d.prev_filing_date.is_some()
         } else {
             let needs_baseline = d.diff_baseline.as_deref().is_none_or(|b| !b.contains("FY"));
-            if needs_baseline && (d.period_end.is_some() || prev_pe.is_some()) {
-                let prev_filed = d.prev_filing_date.as_deref().unwrap_or("");
-                d.diff_baseline = Some(format_diff_baseline(
-                    &d.form,
-                    d.period_end.as_deref(),
-                    &d.filing_date,
-                    prev_pe.as_deref(),
-                    prev_filed,
-                ));
-            }
+            needs_baseline && (d.period_end.is_some() || prev_pe.is_some())
+        };
+        if use_fallback {
+            let prev_filed = d.prev_filing_date.as_deref().unwrap_or("");
+            d.diff_baseline = Some(format_diff_baseline(
+                &d.form,
+                d.period_end.as_deref(),
+                &d.filing_date,
+                prev_pe.as_deref(),
+                prev_filed,
+            ));
         }
     }
 }
