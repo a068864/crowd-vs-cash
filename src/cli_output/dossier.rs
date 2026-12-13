@@ -189,15 +189,21 @@ pub(crate) fn render_dossier_with_freshness(
     } else {
         // Populated rows render normally; absent fields collapse onto one
         // muted "Missing:" line instead of rows of dashes.
+        let mult_row_display = |cur: Option<String>,
+                                med: Option<f64>,
+                                band: Option<PercentileBand>,
+                                pctl: Option<f64>| {
+            join_present(&[
+                cur,
+                med.map(|x| format!("5y median {}", fmt_f64(x, 1))),
+                pctl.map(|p| style_valuation_band(band, &fmt_pctl(p), theme)),
+            ])
+        };
         let mult_row = |cur: Option<f64>,
                         med: Option<f64>,
                         band: Option<PercentileBand>,
                         pctl: Option<f64>| {
-            join_present(&[
-                cur.map(|x| fmt_f64(x, 1)),
-                med.map(|x| format!("5y median {}", fmt_f64(x, 1))),
-                pctl.map(|p| style_valuation_band(band, &fmt_pctl(p), theme)),
-            ])
+            mult_row_display(cur.map(|x| fmt_f64(x, 1)), med, band, pctl)
         };
         let rows: Vec<(&str, String)> = vec![
             (
@@ -212,32 +218,23 @@ pub(crate) fn render_dossier_with_freshness(
                 "P/E",
                 if let Some(pe) = v.pe_ttm {
                     if pe > 200.0 {
-                        join_present(&[
+                        mult_row_display(
                             Some(theme.muted(&fmt_pe_cli(pe, v.earnings_yield_ttm_pct))),
-                            v.pe_ttm_5y_median
-                                .map(|x| format!("5y median {}", fmt_f64(x, 1))),
-                            v.pe_ttm_5y_pctl
-                                .map(|p| style_valuation_band(v.pe_5y_band, &fmt_pctl(p), theme)),
-                        ])
+                            v.pe_ttm_5y_median,
+                            v.pe_5y_band,
+                            v.pe_ttm_5y_pctl,
+                        )
                     } else {
                         mult_row(Some(pe), v.pe_ttm_5y_median, v.pe_5y_band, v.pe_ttm_5y_pctl)
                     }
                 } else if let Some(sup) = v.pe_suppression_reason {
                     match sup {
-                        crate::stats::PeSuppressionReason::OutlierGt200 => {
-                            let label = match v.earnings_yield_ttm_pct {
-                                Some(ep) => format!(">200x ({ep:.2}% E/P)"),
-                                None => ">200x (outlier cap)".to_string(),
-                            };
-                            join_present(&[
-                                Some(theme.muted(&label)),
-                                v.pe_ttm_5y_median
-                                    .map(|x| format!("5y median {}", fmt_f64(x, 1))),
-                                v.pe_ttm_5y_pctl.map(|p| {
-                                    style_valuation_band(v.pe_5y_band, &fmt_pctl(p), theme)
-                                }),
-                            ])
-                        }
+                        crate::stats::PeSuppressionReason::OutlierGt200 => mult_row_display(
+                            Some(theme.muted(&fmt_pe_outlier_cap(v.earnings_yield_ttm_pct))),
+                            v.pe_ttm_5y_median,
+                            v.pe_5y_band,
+                            v.pe_ttm_5y_pctl,
+                        ),
                         crate::stats::PeSuppressionReason::NonPositiveEarnings => {
                             theme.muted("n/m (negative earnings)")
                         }
@@ -255,11 +252,7 @@ pub(crate) fn render_dossier_with_freshness(
                         fmt_f64(fpe, 1)
                     }
                 } else if v.forward_pe_display.as_deref() == Some(">200x") {
-                    let label = match v.forward_earnings_yield_pct {
-                        Some(ep) => format!(">200x ({ep:.2}% E/P)"),
-                        None => ">200x (outlier cap)".to_string(),
-                    };
-                    theme.muted(&label)
+                    theme.muted(&fmt_pe_outlier_cap(v.forward_earnings_yield_pct))
                 } else {
                     String::new()
                 },
@@ -948,42 +941,20 @@ pub(super) fn render_sec_fundamentals_and_forensics(
     }
 
     if let MetricValue::Computed { value: bs, .. } = &f.balance_sheet_delta {
-        let debt_leg = match (
+        let debt_leg = fmt_bs_delta_leg(
+            "Gross debt",
             bs.gross_debt_prev_usd,
             bs.gross_debt_curr_usd,
             bs.gross_debt_delta_usd,
-        ) {
-            (Some(p), Some(c), Some(d)) => {
-                let pct = bs
-                    .gross_debt_delta_pct
-                    .map_or_else(String::new, |x| format!(", {x:+.1}%"));
-                Some(format!(
-                    "Gross debt {} → {} ({}{pct})",
-                    fmt_compact_usd(p),
-                    fmt_compact_usd(c),
-                    fmt_signed_compact_usd(d)
-                ))
-            }
-            _ => None,
-        };
-        let lease_leg = match (
+            bs.gross_debt_delta_pct,
+        );
+        let lease_leg = fmt_bs_delta_leg(
+            "Op. leases",
             bs.operating_lease_prev_usd,
             bs.operating_lease_curr_usd,
             bs.operating_lease_delta_usd,
-        ) {
-            (Some(p), Some(c), Some(d)) => {
-                let pct = bs
-                    .operating_lease_delta_pct
-                    .map_or_else(String::new, |x| format!(", {x:+.1}%"));
-                Some(format!(
-                    "Op. leases {} → {} ({}{pct})",
-                    fmt_compact_usd(p),
-                    fmt_compact_usd(c),
-                    fmt_signed_compact_usd(d)
-                ))
-            }
-            _ => None,
-        };
+            bs.operating_lease_delta_pct,
+        );
         let joined = join_present(&[debt_leg, lease_leg]);
         if !joined.is_empty() {
             kv(
@@ -1563,6 +1534,32 @@ pub(super) fn insider_signal(d: &TickerDossier, theme: &Theme) -> String {
     }
 }
 
+fn fmt_bs_delta_leg(
+    label: &str,
+    prev: Option<f64>,
+    curr: Option<f64>,
+    delta: Option<f64>,
+    pct: Option<f64>,
+) -> Option<String> {
+    let (Some(p), Some(c), Some(d)) = (prev, curr, delta) else {
+        return None;
+    };
+    let pct_str = pct.map_or_else(String::new, |x| format!(", {x:+.1}%"));
+    Some(format!(
+        "{label} {} → {} ({}{pct_str})",
+        fmt_compact_usd(p),
+        fmt_compact_usd(c),
+        fmt_signed_compact_usd(d)
+    ))
+}
+
+fn fmt_pe_outlier_cap(ep_yield_pct: Option<f64>) -> String {
+    match ep_yield_pct {
+        Some(ep) => format!(">200x ({ep:.2}% E/P)"),
+        None => ">200x (outlier cap)".to_string(),
+    }
+}
+
 pub(crate) fn fmt_pe_cli(pe: f64, ep_yield_pct: Option<f64>) -> String {
     if !pe.is_finite() {
         return MISSING.to_string();
@@ -1618,11 +1615,10 @@ pub(super) fn valuation_signal(v: &ValuationStats, theme: &Theme) -> String {
         );
     }
     if v.forward_pe.is_none() && v.forward_pe_display.as_deref() == Some(">200x") {
-        let label = match v.forward_earnings_yield_pct {
-            Some(ep) => format!("Forward P/E >200x ({ep:.2}% E/P)"),
-            None => "Forward P/E >200x (outlier cap)".to_string(),
-        };
-        return theme.muted(&label);
+        return theme.muted(&format!(
+            "Forward P/E {}",
+            fmt_pe_outlier_cap(v.forward_earnings_yield_pct)
+        ));
     }
     if v.pb.is_some() || v.pb_5y_pctl.is_some() {
         let text = join_present(&[
