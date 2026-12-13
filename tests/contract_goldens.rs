@@ -38,6 +38,14 @@ fn normalize_dynamic_fields(val: &mut Value, today_str: &str) {
                             *v = Value::String("<TODAY>".to_string());
                         }
                     }
+                    "window_start" => {
+                        if let (Some(today), Some(s)) = (today_date, v.as_str())
+                            && let Ok(dt) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                        {
+                            let days_ago = (today - dt).num_days();
+                            *v = Value::String(format!("<TODAY-{days_ago}d>"));
+                        }
+                    }
                     "sources" => {
                         if let Value::Array(arr) = v {
                             arr.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
@@ -222,7 +230,11 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     let now = Utc::now();
     let today = now.date_naive();
     let today_str = today.format("%Y-%m-%d").to_string();
-    let fixed_ts = today.and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp();
+    let fixed_ts = (today - Duration::days(1))
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
     let now_ts = now.timestamp();
 
     let acme = db
@@ -547,7 +559,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_build_ticker_dossier",
         &hash_json(&d1_val),
-        "14bbffa54b10523056e4f8d99c0fefe25ae4317837ee9c805844d1df86fadeff",
+        "73652099c0bdd157c1a88d949631817ee1bd6a7a28ff827b42f4c8887cff54e2",
     );
 
     let forensics_ctx = svc.get_fundamental_forensics("ACME").await.unwrap();
