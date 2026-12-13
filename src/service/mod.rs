@@ -1,4 +1,5 @@
 mod dossier;
+mod headlines;
 mod markets;
 mod models;
 mod sync;
@@ -16,7 +17,8 @@ use crate::db::repo::{
 use crate::error::{CvcError, Result};
 use sync::SourceCircuitBreaker;
 
-pub use dossier::{build_untrusted_text_table, validate_snapshot_since};
+pub use dossier::validate_snapshot_since;
+pub use headlines::build_untrusted_text_table;
 pub use markets::{
     MarketSearchOptions, filter_macro_market_candidates, rank_and_dedupe_candidates,
     rank_and_dedupe_candidates_by,
