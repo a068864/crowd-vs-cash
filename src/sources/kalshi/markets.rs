@@ -10,7 +10,10 @@ use crate::sources::polymarket::{
     MACRO_MARKETS_PER_CATEGORY, MarketQuote, MarketSignals, PredictionMarketCandidate,
     days_to_close,
 };
-use crate::sources::{SourceClients, collect_macro_category_markets, parse_source_json};
+use crate::sources::{
+    SourceClients, collect_macro_category_markets, parse_source_json,
+    sort_candidates_by_volume_desc,
+};
 
 use super::catalog::{MAX_SERIES_TO_FETCH, load_series_catalog, match_series_entries};
 use super::kalshi_get;
@@ -117,7 +120,7 @@ pub async fn search_markets_with_cache(
         .await
             && !list.is_empty()
         {
-            crate::sources::sort_candidates_by_volume_desc(&mut list);
+            sort_candidates_by_volume_desc(&mut list);
             list.truncate(limit);
             return Ok(list);
         }
@@ -332,16 +335,6 @@ pub(super) fn parse_kalshi_single_market(
     let yes_prob = extract_kalshi_prob(&market)
         .ok_or_else(|| CvcError::source("kalshi", format!("no price fields on {market_ticker}")))?;
     Ok((market, yes_prob))
-}
-
-fn sort_candidates_by_volume_desc(list: &mut [PredictionMarketCandidate]) {
-    list.sort_by(|a, b| {
-        b.volume_usd
-            .unwrap_or(0.0)
-            .partial_cmp(&a.volume_usd.unwrap_or(0.0))
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.external_id.cmp(&b.external_id))
-    });
 }
 
 /// Merges open markets across multiple matched series without letting a single
