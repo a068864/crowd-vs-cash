@@ -2988,7 +2988,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 9, "Db::open must migrate to latest schema v9");
+    assert_eq!(user_ver, 10, "Db::open must migrate to latest schema v10");
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[
@@ -6361,6 +6361,8 @@ fn audit_xbrl_row(
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
         first_filed_date: None,
+        effective_filed_date: String::new(),
+        real_estate_gain_on_sale_usd: None,
         repurchased_shares: None,
         commercial_paper_usd: None,
         updated_at: 1,

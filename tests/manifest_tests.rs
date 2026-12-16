@@ -83,7 +83,11 @@ fn mcp_server_config_parity() {
     let gemini = read_json("gemini-extension.json");
     let ref_cfg = &dot_mcp["mcpServers"]["crowd-vs-cash"];
     assert_eq!(ref_cfg["type"].as_str(), Some("stdio"), ".mcp.json type");
-    assert_eq!(ref_cfg["command"].as_str(), Some("cvc"), ".mcp.json command");
+    assert_eq!(
+        ref_cfg["command"].as_str(),
+        Some("cvc"),
+        ".mcp.json command"
+    );
     assert_eq!(ref_cfg["args"][0].as_str(), Some("mcp"), ".mcp.json args");
 
     for (label, cfg) in [
@@ -290,6 +294,108 @@ fn is_snake_case_identifier(s: &str) -> bool {
         && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
 }
 
+fn is_lower_wire_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('_')
+        && !s.ends_with('_')
+        && !s.contains("__")
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && s.bytes().any(|b| b.is_ascii_lowercase())
+}
+
+#[derive(Debug, Clone)]
+enum ArgConstraint {
+    Enum(std::collections::BTreeSet<String>),
+    Bool,
+    Free,
+}
+
+fn parse_arg_constraint(prop_obj: &serde_json::Value) -> ArgConstraint {
+    if let Some(arr) = prop_obj.get("enum").and_then(serde_json::Value::as_array) {
+        let vals = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        return ArgConstraint::Enum(vals);
+    }
+    if prop_obj.get("type").and_then(serde_json::Value::as_str) == Some("boolean")
+        || prop_obj
+            .get("type")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some("boolean")))
+    {
+        return ArgConstraint::Bool;
+    }
+    if let Some(any_of) = prop_obj.get("anyOf").and_then(serde_json::Value::as_array) {
+        for branch in any_of {
+            if let Some(arr) = branch.get("enum").and_then(serde_json::Value::as_array) {
+                let vals = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                return ArgConstraint::Enum(vals);
+            }
+            if branch.get("type").and_then(serde_json::Value::as_str) == Some("boolean") {
+                return ArgConstraint::Bool;
+            }
+        }
+    }
+    ArgConstraint::Free
+}
+
+fn build_tool_arg_schemas() -> (
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, ArgConstraint>>,
+    std::collections::BTreeMap<String, ArgConstraint>,
+) {
+    use std::collections::BTreeMap;
+
+    let mut per_tool: BTreeMap<String, BTreeMap<String, ArgConstraint>> = BTreeMap::new();
+    let mut merged: BTreeMap<String, ArgConstraint> = BTreeMap::new();
+    for tool in crowd_vs_cash::mcp::list_tools_for_test() {
+        let mut tool_args = BTreeMap::new();
+        if let Some(props) = tool
+            .input_schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (k, v) in props {
+                let c = parse_arg_constraint(v);
+                tool_args.insert(k.clone(), c.clone());
+                match merged.get_mut(k) {
+                    Some(ArgConstraint::Enum(existing)) => {
+                        if let ArgConstraint::Enum(more) = &c {
+                            existing.extend(more.iter().cloned());
+                        } else {
+                            *merged.get_mut(k).unwrap() = ArgConstraint::Free;
+                        }
+                    }
+                    Some(ArgConstraint::Bool) => {
+                        if !matches!(c, ArgConstraint::Bool) {
+                            *merged.get_mut(k).unwrap() = ArgConstraint::Free;
+                        }
+                    }
+                    Some(ArgConstraint::Free) => {}
+                    None => {
+                        merged.insert(k.clone(), c);
+                    }
+                }
+            }
+        }
+        per_tool.insert(tool.name.to_string(), tool_args);
+    }
+    (per_tool, merged)
+}
+
+fn validate_arg_value(constraint: &ArgConstraint, raw_val: &str) -> bool {
+    let val = raw_val.trim().trim_matches('"');
+    match constraint {
+        ArgConstraint::Enum(allowed) => allowed.contains(val),
+        ArgConstraint::Bool => matches!(val, "true" | "false"),
+        ArgConstraint::Free => !val.is_empty(),
+    }
+}
+
 fn build_mcp_wire_identifier_set() -> std::collections::BTreeSet<String> {
     use std::collections::BTreeSet;
 
@@ -315,8 +421,8 @@ fn build_mcp_wire_identifier_set() -> std::collections::BTreeSet<String> {
     // (b) MCP tool names & inputSchema parameter/enum names
     for tool in crowd_vs_cash::mcp::list_tools_for_test() {
         wire_ids.insert(tool.name.to_string());
-        let input_schema = serde_json::to_value(&tool.input_schema)
-            .expect("MCP tool input_schema must serialize");
+        let input_schema =
+            serde_json::to_value(&tool.input_schema).expect("MCP tool input_schema must serialize");
         collect_schema_tokens(&input_schema, &mut wire_ids);
     }
 
@@ -358,17 +464,142 @@ fn build_mcp_wire_identifier_set() -> std::collections::BTreeSet<String> {
     wire_ids
 }
 
+fn is_non_wire_allowlisted_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "cvc"
+            | "payload"
+            | "pp"
+            | "bps"
+            | "days"
+            | "4w"
+            | "5y"
+            | "90d"
+            | "10d"
+            | "3d"
+            | "24h"
+            | "true"
+            | "false"
+            | "null"
+    )
+}
+
 fn unknown_doc_identifiers(
     raw: &str,
     wire_ids: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let (per_tool, merged) = build_tool_arg_schemas();
+    unknown_doc_wire_tokens(raw, wire_ids, &per_tool, &merged)
+}
+
+fn unknown_doc_wire_tokens(
+    raw: &str,
+    wire_ids: &std::collections::BTreeSet<String>,
+    per_tool: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, ArgConstraint>,
+    >,
+    merged: &std::collections::BTreeMap<String, ArgConstraint>,
 ) -> Vec<String> {
     let mut unknown = Vec::new();
     let mut parts = raw.split('`');
     let _ = parts.next();
     while let Some(span) = parts.next() {
-        if is_snake_case_identifier(span) && !wire_ids.contains(span) {
-            unknown.push(span.to_string());
+        let trimmed = span.trim();
+        let mut handled = false;
+
+        // 1. Tool call invocation: tool_name(arg1, key=val, ...)
+        if let Some((head, rest)) = trimmed.split_once('(')
+            && let Some(inner) = rest.strip_suffix(')')
+            && let Some(tool_args) = per_tool.get(head.trim())
+        {
+            handled = true;
+            for item in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((k, v)) = item.split_once('=') {
+                    let key = k.trim();
+                    let Some(constraint) = tool_args.get(key) else {
+                        unknown.push(format!("{head}.{key}"));
+                        continue;
+                    };
+                    if !validate_arg_value(constraint, v) {
+                        unknown.push(format!("{head}.{key}={}", v.trim()));
+                    }
+                } else if !tool_args.contains_key(item) {
+                    unknown.push(format!("{head}.{item}"));
+                }
+            }
         }
+
+        // 2. Standalone key=val assignment (excluding ==, <=, >=, !=)
+        if !handled
+            && !trimmed.contains("==")
+            && !trimmed.contains("<=")
+            && !trimmed.contains(">=")
+            && !trimmed.contains("!=")
+            && let Some((k, v)) = trimmed.split_once('=')
+        {
+            let key = k.trim();
+            let val = v.trim();
+            if is_lower_wire_token(key) {
+                handled = true;
+                if !wire_ids.contains(key) {
+                    unknown.push(key.to_string());
+                } else if let Some(constraint) = merged.get(key)
+                    && !validate_arg_value(constraint, val)
+                {
+                    unknown.push(format!("{key}={val}"));
+                }
+            }
+        }
+
+        // 3. Equality comparison: lhs == rhs
+        if !handled && let Some((l, r)) = trimmed.split_once("==") {
+            let lhs = l.trim();
+            let rhs = r.trim();
+            if is_lower_wire_token(lhs) {
+                handled = true;
+                if !wire_ids.contains(lhs) {
+                    unknown.push(lhs.to_string());
+                }
+                if is_lower_wire_token(rhs)
+                    && !matches!(rhs, "true" | "false" | "null")
+                    && !wire_ids.contains(rhs)
+                {
+                    unknown.push(rhs.to_string());
+                }
+            }
+        }
+
+        // 4. Dotted lowercase wire paths: e.g. untrusted_text.headlines, top_moves[].unit
+        if !handled && trimmed.contains('.') {
+            let segs: Vec<&str> = trimmed
+                .split('.')
+                .map(|s| s.strip_suffix("[]").unwrap_or(s))
+                .collect();
+            if segs.len() >= 2 && segs.iter().all(|s| is_lower_wire_token(s)) {
+                handled = true;
+                for seg in segs {
+                    if !wire_ids.contains(seg) {
+                        unknown.push(seg.to_string());
+                    }
+                }
+            }
+        }
+
+        // 5. Single-word or snake_case lowercase token (optionally quoted, e.g. `"fred"` or `band`)
+        if !handled {
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(trimmed);
+            if (is_snake_case_identifier(unquoted) || is_lower_wire_token(unquoted))
+                && !is_non_wire_allowlisted_token(unquoted)
+                && !wire_ids.contains(unquoted)
+            {
+                unknown.push(unquoted.to_string());
+            }
+        }
+
         let _ = parts.next();
     }
     unknown
@@ -438,13 +669,24 @@ fn wire_identifier_validator_rejects_cli_only_and_phantom_fields() {
         "ar_vs_rev_pp",
         "inv_vs_rev_pp",
         "level_band",
+        "value",
+        "series",
+        "lookback",
+        "score",
+        "\"bogus\"",
+        "get_dossier(ticker, section=\"bogus\")",
+        "since=\"90d\"",
+        "diff=\"90d\"",
+        "watch=\"yes\"",
+        "get_dossier(ticker, window=\"30d\")",
+        "get_macro_regime(section=\"unknown\")",
+        "fred_series.level_band",
     ] {
         let sample = format!("Check `{bad}` before concluding.");
         let unknown = unknown_doc_identifiers(&sample, &wire_ids);
-        assert_eq!(
-            unknown,
-            vec![bad.to_string()],
-            "validator must reject CLI-only/phantom identifier `{bad}`"
+        assert!(
+            !unknown.is_empty(),
+            "validator must reject CLI-only/phantom token `{bad}`"
         );
     }
 }
@@ -532,10 +774,17 @@ fn rules_and_skills_preserve_provenance_without_legacy_prose_clamps() {
         "analyst buy rating",
         "quant_prior_verdict",
         "downgrade_triggers",
+        "edgar_url_base",
+        "\"no data\"",
+        "\"no red flags\"",
+        "not_applicable",
+        "CompactTable",
+        "Zero mental math",
+        "non-advisory disclaimer",
     ] {
         assert!(
             equity_skill.contains(term),
-            "skills/expectations-audit/SKILL.md missing required terminology `{term}`"
+            "skills/expectations-audit/SKILL.md missing required invariant `{term}`"
         );
     }
     assert!(
@@ -546,7 +795,16 @@ fn rules_and_skills_preserve_provenance_without_legacy_prose_clamps() {
 
     let macro_skill = std::fs::read_to_string(root().join("skills/macro-regime/SKILL.md"))
         .expect("skills/macro-regime/SKILL.md must exist");
-    for term in ["quant_prior_regime", "`band`"] {
+    for term in [
+        "quant_prior_regime",
+        "`band`",
+        "\"no data\"",
+        "\"no red flags\"",
+        "not_applicable",
+        "CompactTable",
+        "Zero mental math",
+        "non-advisory disclaimer",
+    ] {
         assert!(
             macro_skill.contains(term),
             "skills/macro-regime/SKILL.md missing required guard `{term}`"

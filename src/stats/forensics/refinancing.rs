@@ -135,9 +135,13 @@ pub fn compute_refinancing_cliff(
         let interest = sum_4q_field(&fq, |r| r.interest_expense_usd.map(f64::abs));
         let latest = fq.last().copied();
         let cash_flow = if is_reit {
+            let re_gain_on_sale: f64 = fq
+                .iter()
+                .filter_map(|r| r.real_estate_gain_on_sale_usd.filter(|v| v.is_finite()))
+                .sum();
             sum_4q_field(&fq, |r| r.net_income_usd)
                 .zip(da)
-                .map(|(ni, d)| ni + d)
+                .map(|(ni, d)| ni + d - re_gain_on_sale)
         } else {
             ttm_fcf_from_quarters(&fq)
         };
@@ -171,7 +175,12 @@ pub fn compute_refinancing_cliff(
                     return unavailable_fields(&["operating_income", "da"]);
                 }
                 return if is_reit {
-                    unavailable_fields(&["operating_income", "da", "interest_expense", "total_debt"])
+                    unavailable_fields(&[
+                        "operating_income",
+                        "da",
+                        "interest_expense",
+                        "total_debt",
+                    ])
                 } else {
                     unavailable_fields(&["operating_income", "interest_expense", "total_debt"])
                 };
@@ -198,10 +207,14 @@ pub fn compute_refinancing_cliff(
                 ) else {
                     return unavailable_fields(&["operating_income", "da"]);
                 };
+                let re_gain_on_sale = latest
+                    .real_estate_gain_on_sale_usd
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
                 let ffo_proxy = latest
                     .net_income_usd
                     .filter(|v| v.is_finite())
-                    .map(|ni| ni + da);
+                    .map(|ni| ni + da - re_gain_on_sale);
                 (ebit + da, ffo_proxy)
             } else {
                 let Some(ebit) = latest.operating_income_usd.filter(|v| v.is_finite()) else {
@@ -340,8 +353,9 @@ pub fn compute_refinancing_cliff(
         .filter(|v| v.is_finite() && *v > 0.0)
         .map(round2);
 
-    let negative_fcf_burden =
-        cash_flow_ttm.is_some_and(|f| f <= 0.0) && incremental_interest > 0.0 && pro_forma_cov_raw < 2.5;
+    let negative_fcf_burden = cash_flow_ttm.is_some_and(|f| f <= 0.0)
+        && incremental_interest > 0.0
+        && pro_forma_cov_raw < 2.5;
     let refinancing_cliff = !net_cash_balance_sheet
         && near_term_debt > 0.0
         && trailing_cov_raw >= 1.75
@@ -355,6 +369,7 @@ pub fn compute_refinancing_cliff(
             &[
                 "operating_income",
                 "da",
+                "real_estate_gain_on_sale",
                 "interest_expense",
                 "total_debt",
                 "short_term_debt",

@@ -64,9 +64,6 @@ pub use flags::{
     evaluate_macro_regime_synthesis, evaluate_macro_regime_synthesis_as_of,
     fred_series_max_age_days, is_wiki_spiking,
 };
-pub(crate) use forensics::{
-    apply_material_debt_shock_to_acute_events, summarize_acute_sec_events_90d,
-};
 pub use forensics::{
     AcuteSecEventSummary, BalanceSheetDeltaProfile, BeneishComponents, BeneishProfile,
     DilutionProfile, FcfCagrOutcome, ForensicsInput, ForensicsStats, PeriodicFilingRef,
@@ -76,6 +73,9 @@ pub use forensics::{
     fcf_cagr_5y_detailed, fcf_provenance, fiscal_period_label, sbc_adjusted_fcf_cagr_5y,
     sbc_adjusted_fcf_cagr_5y_detailed, sbc_adjusted_fcf_provenance, ttm_fcf_usd,
     ttm_sbc_adjusted_fcf_usd,
+};
+pub(crate) use forensics::{
+    apply_material_debt_shock_to_acute_events, summarize_acute_sec_events_90d,
 };
 pub use fundamentals::{
     AnalystRatingStats, EarningsStats, MarketQuoteStats, RecentFilingsStats, SecFundamentalsStats,

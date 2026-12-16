@@ -14,8 +14,9 @@ use crate::stats::{
 
 use super::{MCP_UNTRUSTED_TEXT_BOUNDARY, MacroSectionArg, enum_snake, is_false};
 
-pub(super) const FRED_SERIES_COLUMNS: &[&str] =
-    &["id", "obs_date", "val", "unit", "chg_4w", "pctl_52w", "band"];
+pub(super) const FRED_SERIES_COLUMNS: &[&str] = &[
+    "id", "obs_date", "val", "unit", "chg_4w", "pctl_52w", "band",
+];
 pub(super) const HIST_FRED_DIFF_COLUMNS: &[&str] = &[
     "id",
     "unit",
@@ -645,7 +646,8 @@ pub(super) fn project_mcp_macro(
         historical_diff,
         truncated: false,
         truncated_fields: Vec::new(),
-        trust_boundary: (!macro_headlines.is_empty()).then(|| MCP_UNTRUSTED_TEXT_BOUNDARY.to_string()),
+        trust_boundary: (!macro_headlines.is_empty())
+            .then(|| MCP_UNTRUSTED_TEXT_BOUNDARY.to_string()),
         macro_headlines,
     }
 }
@@ -723,8 +725,7 @@ fn has_conflicting_macro_transmission_signals(
     synthesis: &McpMacroSynthesis,
 ) -> bool {
     let ts_conflict = transmission_states.is_some_and(|ts| {
-        let benign_labor =
-            labor_status == "benign_expansion" || ts.labor_demand == "benign";
+        let benign_labor = labor_status == "benign_expansion" || ts.labor_demand == "benign";
         let any_tightening = [
             ts.policy_and_rates.as_str(),
             ts.credit_and_plumbing.as_str(),
@@ -735,18 +736,15 @@ fn has_conflicting_macro_transmission_signals(
         .any(|s| {
             matches!(
                 s,
-                "stressed"
-                    | "tightening"
-                    | "inverted"
-                    | "inverted_and_restrictive"
-                    | "divergent"
+                "stressed" | "tightening" | "inverted" | "inverted_and_restrictive" | "divergent"
             )
         });
         benign_labor && any_tightening
     });
-    let synthesis_conflict = synthesis.divergence_flags.iter().any(|f| {
-        f.starts_with("Narrative vs. labor:") || f.starts_with("Credit vs. funding:")
-    });
+    let synthesis_conflict = synthesis
+        .divergence_flags
+        .iter()
+        .any(|f| f.starts_with("Narrative vs. labor:") || f.starts_with("Credit vs. funding:"));
     ts_conflict || synthesis_conflict
 }
 
@@ -766,8 +764,8 @@ fn project_historical_diff(diff: MacroHistoricalDiff) -> McpMacroHistoricalDiff 
             ]
         })
         .collect();
-    let fred_changes = (!fred_rows.is_empty())
-        .then(|| CompactTable::new(HIST_FRED_DIFF_COLUMNS, fred_rows));
+    let fred_changes =
+        (!fred_rows.is_empty()).then(|| CompactTable::new(HIST_FRED_DIFF_COLUMNS, fred_rows));
 
     let cot_rows: Vec<Vec<Value>> = diff
         .cot_changes
@@ -783,8 +781,8 @@ fn project_historical_diff(diff: MacroHistoricalDiff) -> McpMacroHistoricalDiff 
             ]
         })
         .collect();
-    let cot_changes = (!cot_rows.is_empty())
-        .then(|| CompactTable::new(HIST_COT_DIFF_COLUMNS, cot_rows));
+    let cot_changes =
+        (!cot_rows.is_empty()).then(|| CompactTable::new(HIST_COT_DIFF_COLUMNS, cot_rows));
 
     McpMacroHistoricalDiff {
         window: diff.window,

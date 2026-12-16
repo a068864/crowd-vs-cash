@@ -882,7 +882,7 @@ impl CvcService {
                 let Some(ticker) = get_ticker_conn(conn, &sym_q)? else {
                     return Ok(None);
                 };
-                let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 64)?;
+                let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 256)?;
                 let daily_prices = get_equity_daily_prices_conn(conn, &ticker.symbol, 1900)?;
                 let quote_rec = get_market_quote_conn(conn, &ticker.symbol)?;
                 let val_cache = get_company_valuation_conn(conn, &ticker.symbol)?;
@@ -1708,7 +1708,7 @@ impl CvcService {
                     return Ok(None);
                 };
                 let diff_rows = list_filing_text_diffs_conn(conn, &ticker.symbol, 64)?;
-                let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 64)?;
+                let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 256)?;
                 let raw_filings =
                     query_text_evidence_conn(conn, &ticker.symbol, &["sec_filing"], None, 16)?;
                 let acute_events =
@@ -2390,7 +2390,7 @@ fn load_ticker_inputs_conn(
         Some(tp) => get_eps_estimate_snapshots_conn(conn, &ticker.symbol, tp)?,
         None => Vec::new(),
     };
-    let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 64)?;
+    let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 256)?;
     let daily_prices = get_equity_daily_prices_conn(conn, &ticker.symbol, 1900)?;
     let issuer_class = get_issuer_class_conn(conn, &ticker.symbol)?
         .and_then(|label| IssuerClass::from_label(&label))

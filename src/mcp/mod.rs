@@ -540,31 +540,36 @@ pub async fn invoke_get_dossier_with_since_for_test(
 ) -> CallToolResult {
     let parsed_section = match section.map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
-        Some(raw) => match serde_json::from_value::<DossierSection>(Value::String(raw.to_ascii_lowercase())) {
-            Ok(s) => Some(s),
-            Err(_) => {
-                return mcp_error(
-                    "invalid_argument",
-                    format!("unsupported section '{raw}'"),
-                    None,
-                    None,
-                );
+        Some(raw) => {
+            match serde_json::from_value::<DossierSection>(Value::String(raw.to_ascii_lowercase()))
+            {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    return mcp_error(
+                        "invalid_argument",
+                        format!("unsupported section '{raw}'"),
+                        None,
+                        None,
+                    );
+                }
             }
-        },
+        }
     };
     let parsed_since = match since.map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
-        Some(raw) => match serde_json::from_value::<DiffWindow>(Value::String(raw.to_ascii_lowercase())) {
-            Ok(w) => Some(w),
-            Err(_) => {
-                return mcp_error(
-                    "invalid_argument",
-                    format!("unsupported since '{raw}'"),
-                    None,
-                    None,
-                );
+        Some(raw) => {
+            match serde_json::from_value::<DiffWindow>(Value::String(raw.to_ascii_lowercase())) {
+                Ok(w) => Some(w),
+                Err(_) => {
+                    return mcp_error(
+                        "invalid_argument",
+                        format!("unsupported since '{raw}'"),
+                        None,
+                        None,
+                    );
+                }
             }
-        },
+        }
     };
     CvcMcpServer::new(service)
         .get_dossier(Parameters(GetDossierArgs {
@@ -603,31 +608,36 @@ pub async fn invoke_get_macro_regime_for_test(
 ) -> CallToolResult {
     let parsed_section = match section.map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
-        Some(raw) => match serde_json::from_value::<MacroSectionArg>(Value::String(raw.to_ascii_lowercase())) {
-            Ok(s) => Some(s),
-            Err(_) => {
-                return mcp_error(
-                    "invalid_argument",
-                    format!("unsupported section '{raw}'"),
-                    None,
-                    None,
-                );
+        Some(raw) => {
+            match serde_json::from_value::<MacroSectionArg>(Value::String(raw.to_ascii_lowercase()))
+            {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    return mcp_error(
+                        "invalid_argument",
+                        format!("unsupported section '{raw}'"),
+                        None,
+                        None,
+                    );
+                }
             }
-        },
+        }
     };
     let parsed_diff = match diff.map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
-        Some(raw) => match serde_json::from_value::<MacroDiffArg>(Value::String(raw.to_ascii_lowercase())) {
-            Ok(d) => Some(d),
-            Err(_) => {
-                return mcp_error(
-                    "invalid_argument",
-                    format!("unsupported diff '{raw}'"),
-                    None,
-                    None,
-                );
+        Some(raw) => {
+            match serde_json::from_value::<MacroDiffArg>(Value::String(raw.to_ascii_lowercase())) {
+                Ok(d) => Some(d),
+                Err(_) => {
+                    return mcp_error(
+                        "invalid_argument",
+                        format!("unsupported diff '{raw}'"),
+                        None,
+                        None,
+                    );
+                }
             }
-        },
+        }
     };
     CvcMcpServer::new(service)
         .get_macro_regime(Parameters(GetMacroRegimeArgs {
@@ -688,7 +698,11 @@ impl CvcMcpServer {
         }
 
         let limit = args.limit.clamp(1, 50);
-        let rows = match self.service.scan_watchlist(args.sort_by.as_str(), limit).await {
+        let rows = match self
+            .service
+            .scan_watchlist(args.sort_by.as_str(), limit)
+            .await
+        {
             Ok(r) => r,
             Err(e) => return service_error(&e),
         };
@@ -1280,10 +1294,7 @@ mod tests {
 
         let bad_sort = invoke_scan_watchlist_for_test(svc.clone(), "bogus", 10, Some(true)).await;
         let bad_sort_json = parse_err_json(&bad_sort);
-        assert_eq!(
-            bad_sort_json["code"], "invalid_argument",
-            "{bad_sort_json}"
-        );
+        assert_eq!(bad_sort_json["code"], "invalid_argument", "{bad_sort_json}");
 
         // Missing ticker dossier -> isError: true with structured JSON error
         let dos_err = invoke_get_dossier_for_test(svc.clone(), "AAPL", None, Some(false)).await;
@@ -1560,7 +1571,11 @@ mod tests {
         assert_eq!(sum_res.is_error, Some(false), "summary must succeed");
         let sum_val: Value =
             serde_json::from_str(&sum_res.content[0].as_text().unwrap().text).unwrap();
-        assert_eq!(sum_val.get("truncated"), None, "truncated must be false/omitted");
+        assert_eq!(
+            sum_val.get("truncated"),
+            None,
+            "truncated must be false/omitted"
+        );
         assert_eq!(
             sum_val["edgar_url_base"],
             "https://www.sec.gov/Archives/edgar/data/123456/"
@@ -1654,7 +1669,11 @@ mod tests {
             Some(true),
         )
         .await;
-        assert_eq!(diff_res.is_error, Some(false), "diff since=30d must succeed");
+        assert_eq!(
+            diff_res.is_error,
+            Some(false),
+            "diff since=30d must succeed"
+        );
         let diff_val: Value =
             serde_json::from_str(&diff_res.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(
@@ -2047,12 +2066,18 @@ mod tests {
             optional_enhancers_inactive: vec![],
         };
 
-        let projected = project_mcp_macro(report.clone(), Some(1.0), false, MacroSectionArg::Summary);
+        let projected =
+            project_mcp_macro(report.clone(), Some(1.0), false, MacroSectionArg::Summary);
         assert!(projected.real_economy_data_available);
-        let fred_tbl = projected.fred_series.as_ref().expect("fred_series CompactTable");
+        let fred_tbl = projected
+            .fred_series
+            .as_ref()
+            .expect("fred_series CompactTable");
         assert_eq!(
             fred_tbl.columns,
-            ["id", "obs_date", "val", "unit", "chg_4w", "pctl_52w", "band"]
+            [
+                "id", "obs_date", "val", "unit", "chg_4w", "pctl_52w", "band"
+            ]
         );
         assert!(fred_tbl.rows.iter().any(|r| r[0] == "CCSA"));
         assert_eq!(projected.news_velocity_status.as_deref(), Some("ok"));
@@ -2074,23 +2099,41 @@ mod tests {
         assert_eq!(odds.contracts.len(), 1);
         assert_eq!(odds.contracts[0].contract_id, "active-pm");
         assert!(projected.expired_or_stale_contracts.len() >= 4);
-        assert_eq!(projected.macro_headlines.len(), 5, "summary bounds headlines to 5");
-        assert!(projected.historical_diff.is_some(), "historical_diff must not be popped");
-        assert_eq!(projected.cot_positioning.len(), 5, "cot_positioning must not be popped");
-        assert_eq!(projected.upcoming_catalysts.len(), 1, "upcoming_catalysts must not be popped");
+        assert_eq!(
+            projected.macro_headlines.len(),
+            5,
+            "summary bounds headlines to 5"
+        );
+        assert!(
+            projected.historical_diff.is_some(),
+            "historical_diff must not be popped"
+        );
+        assert_eq!(
+            projected.cot_positioning.len(),
+            5,
+            "cot_positioning must not be popped"
+        );
+        assert_eq!(
+            projected.upcoming_catalysts.len(),
+            1,
+            "upcoming_catalysts must not be popped"
+        );
         assert!(!projected.truncated, "truncated must remain false");
 
         let json = serde_json::to_string(&projected).unwrap();
-        assert!(
-            json.len() <= 7_500,
-            "macro {} > 7500",
-            json.len()
-        );
+        assert!(json.len() <= 7_500, "macro {} > 7500", json.len());
         let val: Value = serde_json::from_str(&json).unwrap();
-        assert!(val["synthesis"].get("banner_lines").is_none(), "banner_lines must be omitted");
+        assert!(
+            val["synthesis"].get("banner_lines").is_none(),
+            "banner_lines must be omitted"
+        );
 
         let news_proj = project_mcp_macro(report, Some(1.0), false, MacroSectionArg::News);
-        assert_eq!(news_proj.macro_headlines.len(), 8, "news view keeps all <=12 headlines");
+        assert_eq!(
+            news_proj.macro_headlines.len(),
+            8,
+            "news view keeps all <=12 headlines"
+        );
     }
 
     #[tokio::test]
@@ -2889,22 +2932,23 @@ mod tests {
             SahmLaborDecomposition, TransmissionLink,
         };
 
-        let make_fred = |id: &str, val: f64, chg_4w: Option<f64>, band: Option<&str>| FredSeriesSummary {
-            series_id: id.into(),
-            label: id.into(),
-            category: "Test".into(),
-            unit: "%".into(),
-            observation_date: "2026-12-08".into(),
-            latest_value: val,
-            change_4w: chg_4w,
-            change_13w: None,
-            percentile_52w: Some(50.0),
-            level_band: band.map(String::from),
-            percentile_band: None,
-            change_4w_tone: None,
-            change_13w_tone: None,
-            show_13w_change: false,
-        };
+        let make_fred =
+            |id: &str, val: f64, chg_4w: Option<f64>, band: Option<&str>| FredSeriesSummary {
+                series_id: id.into(),
+                label: id.into(),
+                category: "Test".into(),
+                unit: "%".into(),
+                observation_date: "2026-12-08".into(),
+                latest_value: val,
+                change_4w: chg_4w,
+                change_13w: None,
+                percentile_52w: Some(50.0),
+                level_band: band.map(String::from),
+                percentile_band: None,
+                change_4w_tone: None,
+                change_13w_tone: None,
+                show_13w_change: false,
+            };
 
         let base_report = |cap: &str,
                            real_econ: bool,
@@ -3109,9 +3153,7 @@ mod tests {
             "sahm_active_layoff_confirmed must lock Layoff-Confirmed Cooling"
         );
         assert!(
-            layoff
-                .allowed_verdicts
-                .contains(&layoff.quant_prior_regime),
+            layoff.allowed_verdicts.contains(&layoff.quant_prior_regime),
             "layoff quant_prior_regime must be in allowed_verdicts"
         );
 
@@ -3132,8 +3174,7 @@ mod tests {
             MacroSectionArg::Summary,
         );
         assert_eq!(
-            confounder.quant_prior_regime,
-            "Mechanical Rule Confounder (Supply vs. Demand)",
+            confounder.quant_prior_regime, "Mechanical Rule Confounder (Supply vs. Demand)",
             "sahm_active_unconfirmed_by_layoffs must select Mechanical Rule Confounder"
         );
 
@@ -3183,8 +3224,8 @@ mod tests {
     #[tokio::test]
     async fn dossier_quant_prior_verdict_and_downgrade_triggers_behavior() {
         use crate::db::repo::{
-            CompanyValuationRecord, FilingTextDiffRecord, MarketQuoteRecord,
-            SecAcuteEventKind, SecAcuteEventRecord, SecXbrlQuarterRecord, TickerMetadata,
+            CompanyValuationRecord, FilingTextDiffRecord, MarketQuoteRecord, SecAcuteEventKind,
+            SecAcuteEventRecord, SecXbrlQuarterRecord, TickerMetadata,
         };
 
         let db = Db::open_in_memory().await.unwrap();
@@ -3303,8 +3344,13 @@ mod tests {
         .await
         .unwrap();
 
-        let clean_res = invoke_get_dossier_for_test(svc.clone(), "CLEAN", Some("all"), Some(true)).await;
-        assert_eq!(clean_res.is_error, Some(false), "CLEAN dossier must succeed");
+        let clean_res =
+            invoke_get_dossier_for_test(svc.clone(), "CLEAN", Some("all"), Some(true)).await;
+        assert_eq!(
+            clean_res.is_error,
+            Some(false),
+            "CLEAN dossier must succeed"
+        );
         let clean_val: Value =
             serde_json::from_str(&clean_res.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(
@@ -3354,8 +3400,13 @@ mod tests {
         .await
         .unwrap();
 
-        let flagged_res = invoke_get_dossier_for_test(svc, "CLEAN", Some("summary"), Some(true)).await;
-        assert_eq!(flagged_res.is_error, Some(false), "flagged CLEAN must succeed");
+        let flagged_res =
+            invoke_get_dossier_for_test(svc, "CLEAN", Some("summary"), Some(true)).await;
+        assert_eq!(
+            flagged_res.is_error,
+            Some(false),
+            "flagged CLEAN must succeed"
+        );
         let flagged_val: Value =
             serde_json::from_str(&flagged_res.content[0].as_text().unwrap().text).unwrap();
         let triggers: Vec<&str> = flagged_val["downgrade_triggers"]

@@ -94,6 +94,7 @@ fn canonicalize_xbrl_records(records: &mut [SecXbrlQuarterRecord]) {
         b.period_end
             .cmp(&a.period_end)
             .then_with(|| a.fiscal_period.cmp(&b.fiscal_period))
+            .then_with(|| b.effective_filed_date.cmp(&a.effective_filed_date))
     });
 }
 
@@ -139,27 +140,27 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
     let expected_xbrl = [
         (
             "bank",
-            "3942b31cae1e03780a4bd280d1735612b6446e5287585fc1ec49e84aabeeab53",
+            "895e9a3750557a5594b9377a7784fe10355706ab7f948288ca634206e6a5895e",
             "c7b3f2950ee309211e974880a37ab358f56eff3c8c860075b4ba4e80fa065752",
         ),
         (
             "industrial",
-            "e7d203bff2f71c42c4ed8aa3241870e864efd3fc95328620567527bc9073e73b",
+            "0105ef60dad102cac146df1f46152962bab95ad214e56190f322073081970395",
             "9a089eee500d84885752144bd61235ef42e01dc4955ffd6bda03504bc487f4bb",
         ),
         (
             "reit",
-            "d28e73b69f5ab2cbae320f49730508e5727dcb28174428543167457c3abac978",
+            "6ff79beb061ed42c6348778f422eb9421723d1f1df1912b68395f5084e0a6cdb",
             "b563caf58199b5f3f78c76597f31618000e337eae71cef39a34befecb3e8ce3b",
         ),
         (
             "retailer_leases",
-            "2102f954f58cd0b93ceab3b2ed4911a5f000e9f6195c55607eb2e0bf132e6ed9",
+            "07ec71f5266b296b9104bbe551f5fab8d63dbb13bed5ab580656cb32dd04ecc7",
             "b176877914651b66aea9046482e8bbe10346b45cb44c583d1ca648775c473e78",
         ),
         (
             "saas_high_sbc",
-            "d79e6b26e4943631238de3c6a753e0c826c013e1be0c12f9051d721f0f4c9de2",
+            "6624265ff831a97e49cb69ef7ecba8f408b2869986043a4cd9b3e99795442773",
             "38ef0733e27c845c6cfd29ef1afcd5e0305aab6a995fb4cade984f28af99155b",
         ),
     ];
@@ -412,6 +413,8 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
         currency: Some("USD".into()),
         filed_date: Some("2025-02-15".into()),
         first_filed_date: None,
+        effective_filed_date: String::new(),
+        real_estate_gain_on_sale_usd: None,
         repurchased_shares: None,
         commercial_paper_usd: None,
         updated_at: now_ts,
@@ -709,6 +712,8 @@ async fn presentation_parity_cli_publisher_and_mcp_emit_identical_flags() {
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
         first_filed_date: None,
+        effective_filed_date: String::new(),
+        real_estate_gain_on_sale_usd: None,
         repurchased_shares: None,
         commercial_paper_usd: None,
         updated_at: now_ts,
@@ -1224,6 +1229,8 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
             repurchased_shares: None,
             commercial_paper_usd: None,
             first_filed_date: None,
+            effective_filed_date: String::new(),
+            real_estate_gain_on_sale_usd: None,
             updated_at: now_ts,
         };
         db.upsert_sec_xbrl_quarters(&[make_fy("2024-12-31"), make_fy("2025-12-31")])
@@ -1443,7 +1450,14 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
     assert!(dos_val["as_of_utc"].is_string());
     assert!(dos_val["cache_age_hours"].is_number());
     assert_eq!(dos_val["is_stale"], false);
-    assert!(dos_val.get("truncated").is_none(), "truncated must be false/omitted");
+    assert!(
+        dos_val["attention"]["wiki_as_of"].is_string(),
+        "ACME must emit wiki_as_of"
+    );
+    assert!(
+        dos_val.get("truncated").is_none(),
+        "truncated must be false/omitted"
+    );
     assert!(
         !dos_val["filing_diffs_preview"]
             .as_array()
@@ -1598,15 +1612,23 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
         macro_txt.len()
     );
     let macro_val: Value = serde_json::from_str(macro_txt).unwrap();
-    assert!(macro_val.get("truncated").is_none(), "truncated must be false/omitted");
-    assert!(macro_val["historical_diff"].is_object(), "historical_diff must be present");
+    assert!(
+        macro_val.get("truncated").is_none(),
+        "truncated must be false/omitted"
+    );
+    assert!(
+        macro_val["historical_diff"].is_object(),
+        "historical_diff must be present"
+    );
     assert!(
         !macro_val["cot_positioning"].as_array().unwrap().is_empty(),
         "cot_positioning must remain intact"
     );
     assert_eq!(
         macro_val["fred_series"]["columns"],
-        serde_json::json!(["id", "obs_date", "val", "unit", "chg_4w", "pctl_52w", "band"])
+        serde_json::json!([
+            "id", "obs_date", "val", "unit", "chg_4w", "pctl_52w", "band"
+        ])
     );
     assert!(macro_val["synthesis"].get("banner_lines").is_none());
     assert!(
@@ -1616,11 +1638,9 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
         "macro must emit allowed_verdicts"
     );
     assert!(
-        macro_val["active_warnings"]
-            .as_array()
-            .is_some_and(|a| a
-                .iter()
-                .any(|v| v.as_str().is_some_and(|s| s.starts_with("confidence_cap=")))),
+        macro_val["active_warnings"].as_array().is_some_and(|a| a
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.starts_with("confidence_cap=")))),
         "degraded macro must emit active_warnings"
     );
     assert!(
@@ -1651,7 +1671,10 @@ async fn mcp_staleness_gate_returns_is_error_and_allows_stale_override() {
         serde_json::from_str(&miss_res.content[0].as_text().unwrap().text).unwrap();
     assert_eq!(miss_err["code"], "cache_missing", "{miss_err}");
     assert_eq!(miss_err["retry_with"]["tool"], "sync_ticker", "{miss_err}");
-    assert_eq!(miss_err["retry_with"]["args"]["ticker"], "MISS", "{miss_err}");
+    assert_eq!(
+        miss_err["retry_with"]["args"]["ticker"], "MISS",
+        "{miss_err}"
+    );
     assert_eq!(miss_err["retry_with"]["or_allow_stale"], true, "{miss_err}");
 
     // 2. Stale market cache (36h > 24h) -> isError: true when allow_stale=false, ok + is_stale=true when true
@@ -1926,11 +1949,9 @@ async fn mcp_retailer_leases_emits_lease_adjusted_net_cash() {
         "dossier must emit allowed_verdicts"
     );
     assert!(
-        retl_val["active_warnings"]
-            .as_array()
-            .is_some_and(|a| a
-                .iter()
-                .any(|v| v.as_str().is_some_and(|s| s.starts_with("confidence_cap=")))),
+        retl_val["active_warnings"].as_array().is_some_and(|a| a
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.starts_with("confidence_cap=")))),
         "degraded dossier must emit active_warnings"
     );
     assert!(
@@ -2009,4 +2030,372 @@ async fn mcp_retailer_leases_emits_lease_adjusted_net_cash() {
             .is_none(),
         "issuer without operating leases must omit net_debt_lease_adjusted_usd"
     );
+}
+
+#[tokio::test]
+async fn skill_dry_run_payload_keys_align_with_memo_structure() {
+    use crowd_vs_cash::db::repo::{CftcCotRecord, SecAcuteEventKind, SecAcuteEventRecord};
+    use crowd_vs_cash::mcp::{
+        invoke_get_dossier_for_test, invoke_get_filing_diff_for_test,
+        invoke_get_macro_regime_for_test,
+    };
+
+    let db = common::db().await;
+    let svc = common::svc_with_config(
+        AppConfig {
+            finnhub_api_key: Some("test-fh".into()),
+            fred_api_key: Some("test-fred".into()),
+            ..AppConfig::default()
+        },
+        db.clone(),
+    );
+    let now = Utc::now();
+    let today = now.date_naive();
+    let now_ts = now.timestamp();
+
+    for (sym, name, cik, cls) in [
+        ("ACME", "Acme Corp", "0000123456", "general_corporate"),
+        ("BANK", "First Bank Corp", "0000654321", "bank_or_insurer"),
+        ("REIT", "Sample REIT", "0000777777", "reit"),
+    ] {
+        db.watch_ticker(
+            &TickerMetadata {
+                symbol: sym.into(),
+                name: name.into(),
+                cik: Some(cik.into()),
+                wiki_slug: Some(format!("{sym}_Corp")),
+                added_at: now_ts - 40 * 86_400,
+            },
+            "2026-12-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        db.set_issuer_class(sym, Some(cls)).await.unwrap();
+        let daily: Vec<(String, i64)> = (0..35)
+            .map(|i| {
+                (
+                    (today - Duration::days(35 - i))
+                        .format("%Y-%m-%d")
+                        .to_string(),
+                    1_500,
+                )
+            })
+            .collect();
+        db.upsert_wiki_views(sym, &daily).await.unwrap();
+        let finra: Vec<(String, String, f64, f64, f64)> = (0..25)
+            .map(|i| {
+                (
+                    sym.into(),
+                    (today - Duration::days(25 - i))
+                        .format("%Y-%m-%d")
+                        .to_string(),
+                    520.0,
+                    1_000.0,
+                    0.52,
+                )
+            })
+            .collect();
+        db.upsert_finra_short_rows(&finra).await.unwrap();
+        db.upsert_analyst_recommendations(&[AnalystRecommendationRecord {
+            symbol: sym.into(),
+            period: today.format("%Y-%m-%d").to_string(),
+            strong_buy: 4,
+            buy: 4,
+            hold: 2,
+            sell: 0,
+            strong_sell: 0,
+            updated_at: now_ts,
+        }])
+        .await
+        .unwrap();
+        db.upsert_market_quote(&MarketQuoteRecord {
+            symbol: sym.into(),
+            source: "finnhub".into(),
+            price: 105.0,
+            change: Some(2.0),
+            change_pct: Some(1.94),
+            high: Some(106.0),
+            low: Some(102.0),
+            open: Some(103.0),
+            prev_close: Some(103.0),
+            quote_ts: Some(now_ts),
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_company_valuation(&CompanyValuationRecord {
+            symbol: sym.into(),
+            source: "finnhub".into(),
+            currency: Some("USD".into()),
+            finnhub_industry: Some(if sym == "REIT" { "REIT" } else { "Machinery" }.into()),
+            market_cap_usd: Some(10_500_000_000.0),
+            shares_outstanding: Some(100_000_000.0),
+            pe_ttm: Some(20.0),
+            forward_pe: Some(18.0),
+            pb_annual: Some(2.5),
+            equity_p_fcf_ttm: Some(22.0),
+            ev_to_ebitda_ttm: Some(14.0),
+            operating_margin_ttm_pct: Some(20.0),
+            week_52_high: Some(120.0),
+            week_52_low: Some(80.0),
+            series_json: None,
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_insider_sync_meta(&InsiderSyncMetaRecord {
+            symbol: sym.into(),
+            skipped_non_issuer_filings: 0,
+            truncated_by_fetch_cap: false,
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+    }
+
+    for sym in ["ACME", "BANK"] {
+        let make_fy = |pe: &str| SecXbrlQuarterRecord {
+            symbol: sym.into(),
+            period_end: pe.into(),
+            fiscal_period: "FY".into(),
+            form: "10-K".into(),
+            revenue_usd: Some(1_000_000_000.0),
+            operating_income_usd: Some(200_000_000.0),
+            da_usd: Some(50_000_000.0),
+            net_income_usd: Some(110_000_000.0),
+            ocf_usd: Some(250_000_000.0),
+            capex_usd: Some(60_000_000.0),
+            cash_st_inv_usd: Some(300_000_000.0),
+            total_debt_usd: Some(500_000_000.0),
+            short_term_debt_usd: Some(50_000_000.0),
+            equity_usd: Some(900_000_000.0),
+            diluted_shares: Some(100_000_000.0),
+            total_assets_usd: Some(2_000_000_000.0),
+            sbc_usd: Some(30_000_000.0),
+            interest_expense_usd: Some(20_000_000.0),
+            dividends_paid_usd: Some(10_000_000.0),
+            accession_no: Some(format!("0000{sym}-26-000002")),
+            currency: Some("USD".into()),
+            filed_date: Some("2026-02-15".into()),
+            effective_filed_date: "2026-02-15".into(),
+            updated_at: now_ts,
+            ..Default::default()
+        };
+        db.upsert_sec_xbrl_quarters(&[make_fy("2024-12-31"), make_fy("2025-12-31")])
+            .await
+            .unwrap();
+    }
+    let reit_json = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/xbrl/reit/companyfacts.json"),
+    )
+    .unwrap();
+    let reit_rows: Vec<SecXbrlQuarterRecord> = parse_xbrl_company_facts_json(&reit_json, "REIT")
+        .unwrap()
+        .into_iter()
+        .map(|mut r| {
+            r.updated_at = now_ts;
+            r
+        })
+        .collect();
+    db.upsert_sec_xbrl_quarters(&reit_rows).await.unwrap();
+
+    db.upsert_filing_text_diffs(&[FilingTextDiffRecord {
+        symbol: "ACME".into(),
+        form: "10-K".into(),
+        period_key: "FY2025".into(),
+        item_code: "risk_factors".into(),
+        accession_no: "0000123456-26-000010".into(),
+        prev_accession: Some("0000123456-25-000010".into()),
+        filing_date: "2026-02-20".into(),
+        added_paragraphs: 2,
+        removed_paragraphs: 1,
+        jaccard_churn: Some(0.18),
+        risk_keywords: Some("going concern".into()),
+        excerpt: Some("Added risk factor.".into()),
+        thesis_drift_excerpt: Some("Thesis drift.".into()),
+        extraction_confidence: "full".into(),
+        provenance_json: "{}".into(),
+        updated_at: now_ts,
+        ..Default::default()
+    }])
+    .await
+    .unwrap();
+    db.upsert_sec_acute_events(&[SecAcuteEventRecord {
+        symbol: "ACME".into(),
+        accession_no: "0000123456-26-000203".into(),
+        event_kind: SecAcuteEventKind::Item203DirectFinancialObligation,
+        form: "8-K".into(),
+        item_code: Some("2.03".into()),
+        filing_date: (today - Duration::days(2)).format("%Y-%m-%d").to_string(),
+        obligation_principal_usd: Some(150_000_000.0),
+        obligation_distress_indicator: Some(true),
+        updated_at: now_ts,
+        ..Default::default()
+    }])
+    .await
+    .unwrap();
+    db.upsert_text_evidence(&[
+        TextEvidenceRecord {
+            id: "news1".into(),
+            symbol: "ACME".into(),
+            source: "google_news".into(),
+            published_at: now_ts - 3600,
+            title_or_text: "Acme Corp updates guidance - Outlet1".into(),
+            url: None,
+        },
+        TextEvidenceRecord {
+            id: "bank-n-1".into(),
+            symbol: "BANK".into(),
+            source: "google_news".into(),
+            published_at: now_ts - 35 * 86_400,
+            title_or_text: "First Bank Corp reports steady regional deposits - OutletA".into(),
+            url: None,
+        },
+        TextEvidenceRecord {
+            id: "bank-n-2".into(),
+            symbol: "BANK".into(),
+            source: "google_news".into(),
+            published_at: now_ts - 3_600,
+            title_or_text: "First Bank Corp declares quarterly dividend - OutletB".into(),
+            url: None,
+        },
+    ])
+    .await
+    .unwrap();
+    db.upsert_macro_series_observations(&[
+        MacroSeriesObservationRecord {
+            series_id: "BAMLH0A0HYM2".into(),
+            observation_date: (today - Duration::days(30)).format("%Y-%m-%d").to_string(),
+            value: 3.00,
+            fetched_at: now_ts,
+        },
+        MacroSeriesObservationRecord {
+            series_id: "BAMLH0A0HYM2".into(),
+            observation_date: today.format("%Y-%m-%d").to_string(),
+            value: 3.25,
+            fetched_at: now_ts,
+        },
+    ])
+    .await
+    .unwrap();
+    db.upsert_cftc_cot_reports(&[
+        CftcCotRecord {
+            contract_code: "13874A".into(),
+            report_date: (today - Duration::days(32)).format("%Y-%m-%d").to_string(),
+            market_name: "E-MINI S&P 500".into(),
+            open_interest: 2_000_000.0,
+            noncomm_long: 380_000.0,
+            noncomm_short: 360_000.0,
+            noncomm_net: 20_000.0,
+            updated_at: now_ts,
+            ..Default::default()
+        },
+        CftcCotRecord {
+            contract_code: "13874A".into(),
+            report_date: (today - Duration::days(4)).format("%Y-%m-%d").to_string(),
+            market_name: "E-MINI S&P 500".into(),
+            open_interest: 2_000_000.0,
+            noncomm_long: 400_000.0,
+            noncomm_short: 350_000.0,
+            noncomm_net: 50_000.0,
+            updated_at: now_ts,
+            ..Default::default()
+        },
+    ])
+    .await
+    .unwrap();
+
+    // Case 1: ACME summary + get_filing_diff
+    let acme: Value = serde_json::from_str(
+        &invoke_get_dossier_for_test(svc.clone(), "ACME", Some("summary"), None)
+            .await
+            .content[0]
+            .as_text()
+            .unwrap()
+            .text,
+    )
+    .unwrap();
+    assert!(acme["allowed_verdicts"].is_array());
+    assert!(acme["quant_prior_verdict"].is_string());
+    assert!(acme["downgrade_triggers"].is_array());
+    assert!(acme["falsification_anchors"].is_array());
+    assert!(acme["edgar_url_base"].is_string());
+    assert!(acme.get("recommended_verdict").is_none());
+    let fdiff: Value = serde_json::from_str(
+        &invoke_get_filing_diff_for_test(svc.clone(), "ACME", None, Some(5), None)
+            .await
+            .content[0]
+            .as_text()
+            .unwrap()
+            .text,
+    )
+    .unwrap();
+    assert!(fdiff["diffs"][0]["modal_hardening_count"].is_number());
+    assert!(fdiff["diffs"][0]["prev_accession"].is_string());
+    assert!(fdiff["diffs"][0].get("edgar_url").is_none());
+
+    // Case 2: BANK & REIT summary (healthy BANK omits active_warnings; REIT has reit_ffo_proxy_usd)
+    let bank: Value = serde_json::from_str(
+        &invoke_get_dossier_for_test(svc.clone(), "BANK", Some("summary"), None)
+            .await
+            .content[0]
+            .as_text()
+            .unwrap()
+            .text,
+    )
+    .unwrap();
+    assert!(bank.get("active_warnings").is_none());
+    assert!(!bank["not_applicable"].as_array().unwrap().is_empty());
+    let reit: Value = serde_json::from_str(
+        &invoke_get_dossier_for_test(svc.clone(), "REIT", Some("summary"), None)
+            .await
+            .content[0]
+            .as_text()
+            .unwrap()
+            .text,
+    )
+    .unwrap();
+    assert!(reit["forensics"]["reit_ffo_proxy_usd"].is_number());
+
+    // Case 3: MISS (isError=true -> allow_stale=true)
+    let miss_err = invoke_get_dossier_for_test(svc.clone(), "MISS", None, Some(false)).await;
+    assert_eq!(miss_err.is_error, Some(true));
+    let miss_err_v: Value =
+        serde_json::from_str(&miss_err.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(miss_err_v["code"], "cache_missing");
+    assert!(miss_err_v["retry_with"].is_object());
+    let miss_stale: Value = serde_json::from_str(
+        &invoke_get_dossier_for_test(svc.clone(), "MISS", None, Some(true))
+            .await
+            .content[0]
+            .as_text()
+            .unwrap()
+            .text,
+    )
+    .unwrap();
+    assert_eq!(miss_stale["issuer_class"], "unknown_uncached");
+    assert_eq!(miss_stale["triage_bucket"], "uncached_sync_required");
+    assert!(miss_stale["active_warnings"].is_array());
+
+    // Case 4: Macro 30d
+    let mac: Value = serde_json::from_str(
+        &invoke_get_macro_regime_for_test(svc, Some("summary"), Some("30d"), None)
+            .await
+            .content[0]
+            .as_text()
+            .unwrap()
+            .text,
+    )
+    .unwrap();
+    assert!(mac["allowed_verdicts"].is_array());
+    assert!(mac["quant_prior_regime"].is_string());
+    assert_eq!(
+        mac["fred_series"]["columns"],
+        serde_json::json!([
+            "id", "obs_date", "val", "unit", "chg_4w", "pctl_52w", "band"
+        ])
+    );
+    assert!(mac["historical_diff"]["fred_changes"]["columns"].is_array());
+    assert!(mac["historical_diff"]["cot_changes"]["columns"].is_array());
+    assert!(mac["synthesis"].get("banner_lines").is_none());
 }
