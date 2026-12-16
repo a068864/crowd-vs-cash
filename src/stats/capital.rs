@@ -557,9 +557,18 @@ fn compute_shareholder_yield(
 
     let (sbc_adjusted_fcf_ttm_usd, reit_ffo_proxy_usd, payout_coverage_basis, uncovered_payout) =
         if issuer == IssuerClass::Reit {
+            let re_gain_on_sale: f64 = recs
+                .iter()
+                .filter_map(|r| r.real_estate_gain_on_sale_usd.filter(|v| v.is_finite()))
+                .sum();
+            let da_abs = recs
+                .iter()
+                .map(|r| r.da_usd.filter(|v| v.is_finite()).map(f64::abs))
+                .sum::<Option<f64>>()
+                .filter(|v| v.is_finite());
             let ffo = sum_opt(|r| r.net_income_usd)
-                .zip(sum_opt(|r| r.da_usd))
-                .map(|(ni, da)| round2(ni + da));
+                .zip(da_abs)
+                .map(|(ni, da)| round2(ni + da - re_gain_on_sale));
             let uncovered =
                 cash_dividends > 0.0 && ffo.is_some_and(|v| v <= 0.0 || cash_dividends > v);
             (None, ffo, "reit_ffo_proxy".to_string(), uncovered)
@@ -602,18 +611,33 @@ fn compute_shareholder_yield(
         .map(|(m, delta_pct)| round2(-delta_pct + (cash_dividends / m) * 100.0));
 
     let prov = recs.last().copied().and_then(|r| {
-        provenance(
-            r,
-            &[
-                "ocf",
-                "capex",
-                "sbc",
-                "buybacks",
-                "dividends_paid",
-                "diluted_shares",
-            ],
-            cik,
-        )
+        if issuer == IssuerClass::Reit {
+            provenance(
+                r,
+                &[
+                    "net_income",
+                    "da",
+                    "real_estate_gain_on_sale",
+                    "buybacks",
+                    "dividends_paid",
+                    "diluted_shares",
+                ],
+                cik,
+            )
+        } else {
+            provenance(
+                r,
+                &[
+                    "ocf",
+                    "capex",
+                    "sbc",
+                    "buybacks",
+                    "dividends_paid",
+                    "diluted_shares",
+                ],
+                cik,
+            )
+        }
     });
 
     MetricValue::Computed {
@@ -889,6 +913,31 @@ mod tests {
             Some(90.0),
             "episodic debt_issuance must still sum"
         );
+    }
+
+    #[test]
+    fn reit_ffo_proxy_normalizes_negative_da_with_abs() {
+        let mut neg_da = row("2025-12-31", "FY");
+        neg_da.net_income_usd = Some(100_000_000.0);
+        neg_da.da_usd = Some(-80_000_000.0);
+        neg_da.real_estate_gain_on_sale_usd = Some(20_000_000.0);
+
+        let mut pos_da = neg_da.clone();
+        pos_da.da_usd = Some(80_000_000.0);
+
+        for rec in [neg_da, pos_da] {
+            let stats = compute_capital(CapitalInput {
+                rows: &[rec],
+                issuer: IssuerClass::Reit,
+                cik: Some("0000726728"),
+                ..Default::default()
+            });
+            let sy = match &stats.shareholder_yield {
+                MetricValue::Computed { value, .. } => value,
+                other => panic!("expected computed shareholder_yield, got {other:?}"),
+            };
+            assert_eq!(sy.reit_ffo_proxy_usd, Some(160_000_000.0));
+        }
     }
 
     #[test]

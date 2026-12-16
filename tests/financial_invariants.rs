@@ -18,7 +18,8 @@ use crowd_vs_cash::stats::{
     ContrarianRegime, EmpiricalFlagInputs, FcfCagrOutcome, ForensicsInput, IssuerClass,
     MetricNullReason, MetricStatus, PeSuppressionReason, ShareClassAlignment, as_of_filed_xbrl,
     classify_contrarian_regime, compute_earnings_stats_with_alignment,
-    compute_eps_revision_stats_with_alignment, compute_forensics, compute_valuation_stats,
+    compute_eps_revision_stats_with_alignment, compute_forensics,
+    compute_pit_5y_valuation_percentiles, compute_valuation_stats,
     compute_valuation_stats_with_earnings, compute_valuation_stats_with_history,
     compute_wiki_stats, detect_share_class_alignment, detect_vendor_per_share_alignment,
     empirical_percentile, evaluate_empirical_flags, fcf_cagr_5y_detailed, log_mad_z, round2,
@@ -1300,6 +1301,187 @@ fn a07_pit_5y_valuation_percentiles_split_and_refiling_invariance() {
         val_mismatch.valuation_history_basis.as_deref(),
         Some("pit_sec_xbrl")
     );
+}
+
+#[test]
+fn bitemporal_restatement_preserves_as_reported_pre_amendment_and_updates_post_amendment() {
+    // Seed 5+ years of quarterly & annual XBRL rows (2018..=2022):
+    // - 2018..=2021: NI = 80M (20M/q -> E/P = 0.08, P/E = 12.5x at $100 * 10M = $1B mcap)
+    // - FY2022 as-reported (filed 2023-02-15): NI = 100M (25M/q -> E/P = 0.10, P/E = 10.0x)
+    // - FY2022 restated via 10-K/A (filed 2025-02-15): NI = 50M (Q4 = -25M -> E/P = 0.05, P/E = 20.0x)
+    let mut xbrl_rows = Vec::new();
+    for y in 2018..=2022_i32 {
+        let (fy_ni, q_ni) = if y == 2022 {
+            (100_000_000.0, 25_000_000.0)
+        } else {
+            (80_000_000.0, 20_000_000.0)
+        };
+        let fy_end = format!("{y}-12-31");
+        let fy_filed = format!("{}-02-15", y + 1);
+        let mut fy = blank_xbrl_row(&fy_end, "FY", &fy_filed);
+        fy.first_filed_date = Some(fy_filed.clone());
+        fy.effective_filed_date = fy_filed;
+        fy.net_income_usd = Some(fy_ni);
+        fy.equity_usd = Some(500_000_000.0);
+        fy.basic_shares = Some(10_000_000.0);
+        fy.diluted_shares = Some(10_000_000.0);
+        xbrl_rows.push(fy);
+
+        for (mmdd, fp, f_mmdd, next_yr) in [
+            ("03-31", "Q1", "05-01", false),
+            ("06-30", "Q2", "08-01", false),
+            ("09-30", "Q3", "11-01", false),
+            ("12-31", "Q4", "02-15", true),
+        ] {
+            let q_end = format!("{y}-{mmdd}");
+            let q_filed = format!("{}-{f_mmdd}", if next_yr { y + 1 } else { y });
+            let mut q = blank_xbrl_row(&q_end, fp, &q_filed);
+            q.first_filed_date = Some(q_filed.clone());
+            q.effective_filed_date = q_filed;
+            q.net_income_usd = Some(q_ni);
+            q.equity_usd = Some(500_000_000.0);
+            q.basic_shares = Some(10_000_000.0);
+            q.diluted_shares = Some(10_000_000.0);
+            xbrl_rows.push(q);
+        }
+    }
+
+    // Add 10-K/A restatement of FY2022 (and Q4 2022) filed 2025-02-15 (FY NI = 50M, Q4 NI = -25M).
+    let mut fy22_restated = blank_xbrl_row("2022-12-31", "FY", "2025-02-15");
+    fy22_restated.form = "10-K/A".to_string();
+    fy22_restated.first_filed_date = Some("2023-02-15".to_string());
+    fy22_restated.effective_filed_date = "2025-02-15".to_string();
+    fy22_restated.net_income_usd = Some(50_000_000.0);
+    fy22_restated.equity_usd = Some(450_000_000.0);
+    fy22_restated.basic_shares = Some(10_000_000.0);
+    fy22_restated.diluted_shares = Some(10_000_000.0);
+    xbrl_rows.push(fy22_restated);
+
+    let mut q4_22_restated = blank_xbrl_row("2022-12-31", "Q4", "2025-02-15");
+    q4_22_restated.form = "10-K/A".to_string();
+    q4_22_restated.first_filed_date = Some("2023-02-15".to_string());
+    q4_22_restated.effective_filed_date = "2025-02-15".to_string();
+    q4_22_restated.net_income_usd = Some(-25_000_000.0);
+    q4_22_restated.equity_usd = Some(450_000_000.0);
+    q4_22_restated.basic_shares = Some(10_000_000.0);
+    q4_22_restated.diluted_shares = Some(10_000_000.0);
+    xbrl_rows.push(q4_22_restated);
+
+    // 1. Pre-amendment PIT slice on 2024-06-30 must see FY2022 NI = Some(100M) (NOT 50M and NOT None).
+    let pre_amend = as_of_filed_xbrl(&xbrl_rows, "2024-06-30");
+    let pre_fy22 = pre_amend
+        .iter()
+        .find(|r| r.period_end == "2022-12-31" && r.fiscal_period == "FY")
+        .expect("FY2022 must exist pre-amendment");
+    assert_eq!(pre_fy22.net_income_usd, Some(100_000_000.0));
+
+    // 2. Post-amendment PIT slice on 2025-03-01 must see FY2022 NI = Some(50M).
+    let post_amend = as_of_filed_xbrl(&xbrl_rows, "2025-03-01");
+    let post_fy22 = post_amend
+        .iter()
+        .find(|r| r.period_end == "2022-12-31" && r.fiscal_period == "FY")
+        .expect("FY2022 must exist post-amendment");
+    assert_eq!(post_fy22.net_income_usd, Some(50_000_000.0));
+
+    // 3. Direct 5y PIT valuation on RAW multi-version xbrl_rows (containing both 2023-02-15 and 2025-02-15):
+    let build_prices = |end_dt: NaiveDate| {
+        let mut out = Vec::new();
+        let mut cur = NaiveDate::from_ymd_opt(2019, 1, 15).expect("valid");
+        while cur <= end_dt {
+            out.push(EquityDailyPriceRecord {
+                symbol: "PROP".into(),
+                trade_date: cur.format("%Y-%m-%d").to_string(),
+                close_usd: 100.0,
+                adj_close_usd: Some(100.0),
+                split_factor: 1.0,
+                source: "yahoo".into(),
+                updated_at: 1,
+            });
+            cur += Duration::days(7);
+        }
+        out
+    };
+    let prices_pre = build_prices(NaiveDate::from_ymd_opt(2024, 6, 30).expect("valid"));
+    let prices_post = build_prices(NaiveDate::from_ymd_opt(2025, 3, 1).expect("valid"));
+
+    // Pre-amendment (ending 2024-06-30): E/P = 0.09 sits strictly between 0.08 (2019-2022) and 0.10 (2023-02..2024-06),
+    // proving 100M WAS active (would be 0.0 if None/stale 80M or leaked 50M).
+    let pit_pre_mid = compute_pit_5y_valuation_percentiles(
+        &prices_pre,
+        &xbrl_rows,
+        IssuerClass::GeneralCorporate,
+        Some(0.09),
+        None,
+        None,
+    )
+    .expect("pit pre mid");
+    let pctl_mid = pit_pre_mid.pe_5y_pctl.expect("pe_5y_pctl");
+    assert!(
+        pctl_mid > 15.0 && pctl_mid < 50.0,
+        "expected 100M (E/P=0.10) active for 2023-02..2024-06, got pctl={pctl_mid}"
+    );
+
+    // Pre-amendment: E/P = 0.06 must be 100th percentile (most expensive) because zero 50M (E/P=0.05) points exist <= 2024-06-30.
+    let pit_pre_low = compute_pit_5y_valuation_percentiles(
+        &prices_pre,
+        &xbrl_rows,
+        IssuerClass::GeneralCorporate,
+        Some(0.06),
+        None,
+        None,
+    )
+    .expect("pit pre low");
+    assert_eq!(pit_pre_low.pe_5y_pctl, Some(100.0));
+
+    // Post-amendment (ending 2025-03-01): post-2025-02-15 monthly points switch to restated 50M (E/P=0.05),
+    // so E/P = 0.06 is now strictly cheaper than 100th percentile.
+    let pit_post_low = compute_pit_5y_valuation_percentiles(
+        &prices_post,
+        &xbrl_rows,
+        IssuerClass::GeneralCorporate,
+        Some(0.06),
+        None,
+        None,
+    )
+    .expect("pit post low");
+    let pctl_post = pit_post_low.pe_5y_pctl.expect("pe_5y_pctl post");
+    assert!(
+        pctl_post < 100.0,
+        "expected post-amendment 50M (E/P=0.05) to pull E/P=0.06 below 100th pctl, got {pctl_post}"
+    );
+
+    let quote = MarketQuoteRecord {
+        symbol: "PROP".into(),
+        source: "finnhub".into(),
+        price: 100.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(1_797_000_000),
+        updated_at: 1_797_000_000,
+    };
+    let val_pre = compute_valuation_stats_with_history(
+        Some(&quote),
+        None,
+        &pre_amend,
+        IssuerClass::GeneralCorporate,
+        &[],
+        &prices_pre,
+    );
+    assert_eq!(val_pre.pe_ttm, Some(10.0));
+
+    let val_post = compute_valuation_stats_with_history(
+        Some(&quote),
+        None,
+        &post_amend,
+        IssuerClass::GeneralCorporate,
+        &[],
+        &prices_post,
+    );
+    assert_eq!(val_post.pe_ttm, Some(20.0));
 }
 
 #[test]
@@ -3109,7 +3291,8 @@ async fn falsification_anchors_deserialize_into_live_enums() {
     let now_ts = Utc::now().timestamp();
 
     // 1. D-09: Uncached ticker with allow_stale=true returns explicit unknown_uncached + safe verdicts.
-    let uncached = invoke_get_dossier_for_test(svc.clone(), "UNCA", Some("summary"), Some(true)).await;
+    let uncached =
+        invoke_get_dossier_for_test(svc.clone(), "UNCA", Some("summary"), Some(true)).await;
     assert_eq!(
         uncached.is_error,
         Some(false),
@@ -3169,7 +3352,9 @@ async fn falsification_anchors_deserialize_into_live_enums() {
     fy.net_income_usd = Some(30_000_000.0);
     fy.total_assets_usd = Some(500_000_000.0);
     fy.updated_at = now_ts;
-    db.upsert_sec_xbrl_quarters(std::slice::from_ref(&fy)).await.unwrap();
+    db.upsert_sec_xbrl_quarters(std::slice::from_ref(&fy))
+        .await
+        .unwrap();
 
     let dos = invoke_get_dossier_for_test(svc, "UNOB", Some("summary"), Some(true)).await;
     assert_eq!(dos.is_error, Some(false), "cached dossier must succeed");
@@ -3208,9 +3393,8 @@ async fn falsification_anchors_deserialize_into_live_enums() {
         ins_anchor, "heavy_selling",
         "D-01: impossible heavy_selling falsifier must be removed"
     );
-    let parsed_ins: InsiderRegime =
-        serde_json::from_value(Value::String(ins_anchor.to_string()))
-            .expect("ins_regime falsification anchor must deserialize into InsiderRegime");
+    let parsed_ins: InsiderRegime = serde_json::from_value(Value::String(ins_anchor.to_string()))
+        .expect("ins_regime falsification anchor must deserialize into InsiderRegime");
     assert_eq!(
         parsed_ins,
         InsiderRegime::ClusteredSelling,
@@ -3551,7 +3735,10 @@ fn sparse_apewisdom_mentions_with_missing_wiki_news_yields_unconfirmed_crowd() {
         "sparse ApeWisdom (<5 positive days) must null mentions_log_mad_z"
     );
     assert!(
-        chatter.reason.as_deref().is_some_and(|r| r.contains("sparse")),
+        chatter
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("sparse")),
         "sparse ApeWisdom must emit explicit sparse reason: {:?}",
         chatter.reason
     );
@@ -3768,7 +3955,9 @@ async fn item_203_small_principal_with_distress_indicator_escalates() {
     .await
     .unwrap();
     fy.updated_at = now_ts;
-    db.upsert_sec_xbrl_quarters(std::slice::from_ref(&fy)).await.unwrap();
+    db.upsert_sec_xbrl_quarters(std::slice::from_ref(&fy))
+        .await
+        .unwrap();
     db.upsert_market_quote(&MarketQuoteRecord {
         symbol: "DSTR".into(),
         source: "finnhub".into(),
@@ -3888,7 +4077,8 @@ async fn item_203_small_principal_with_distress_indicator_escalates() {
     .unwrap();
     let bigd_res = invoke_get_dossier_for_test(svc, "BIGD", Some("all"), Some(true)).await;
     assert_eq!(bigd_res.is_error, Some(false), "BIGD dossier must succeed");
-    let bigd_val: Value = serde_json::from_str(&bigd_res.content[0].as_text().unwrap().text).unwrap();
+    let bigd_val: Value =
+        serde_json::from_str(&bigd_res.content[0].as_text().unwrap().text).unwrap();
     assert_eq!(
         bigd_val["forensics"]["acute_events_90d"][0]["is_distress_shock"], true,
         "BIGD large-principal MaterialDebtShock Item 2.03 must project is_distress_shock=true"
@@ -3911,8 +4101,20 @@ async fn lease_adjusted_net_debt_obeys_additive_sign_identity() {
     // 2. Net-cash issuer with operating leases
     // 3. Issuer with operating_lease == 0.0 -> omitted
     for (sym, cik, debt, cash, lease) in [
-        ("LEVR", "0000888001", 2_000_000_000.0, 500_000_000.0, 100_000_000.0),
-        ("NCAS", "0000888002", 200_000_000.0, 1_000_000_000.0, 150_000_000.0),
+        (
+            "LEVR",
+            "0000888001",
+            2_000_000_000.0,
+            500_000_000.0,
+            100_000_000.0,
+        ),
+        (
+            "NCAS",
+            "0000888002",
+            200_000_000.0,
+            1_000_000_000.0,
+            150_000_000.0,
+        ),
         ("NOLZ", "0000888003", 500_000_000.0, 100_000_000.0, 0.0),
     ] {
         db.upsert_cached_ticker(&TickerMetadata {
@@ -3968,12 +4170,18 @@ async fn lease_adjusted_net_debt_obeys_additive_sign_identity() {
         db.upsert_sec_xbrl_quarters(&[fy]).await.unwrap();
     }
 
-    for (sym, expected_adj) in [("LEVR", Some(1_600_000_000.0)), ("NCAS", Some(-650_000_000.0))] {
-        let res = invoke_get_dossier_for_test(svc.clone(), sym, Some("valuation"), Some(true)).await;
+    for (sym, expected_adj) in [
+        ("LEVR", Some(1_600_000_000.0)),
+        ("NCAS", Some(-650_000_000.0)),
+    ] {
+        let res =
+            invoke_get_dossier_for_test(svc.clone(), sym, Some("valuation"), Some(true)).await;
         assert_eq!(res.is_error, Some(false), "{sym} dossier must succeed");
         let val: Value = serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
         let nd = val["valuation"]["net_debt_mrq_usd"].as_f64().unwrap();
-        let lease = val["valuation"]["operating_lease_mrq_usd"].as_f64().unwrap();
+        let lease = val["valuation"]["operating_lease_mrq_usd"]
+            .as_f64()
+            .unwrap();
         let adj = val["valuation"]["net_debt_lease_adjusted_usd"]
             .as_f64()
             .expect("issuer with operating_lease > 0 must emit net_debt_lease_adjusted_usd");
@@ -3989,7 +4197,9 @@ async fn lease_adjusted_net_debt_obeys_additive_sign_identity() {
             "{sym}: expected {expected_adj:?}, got {adj}"
         );
         assert!(
-            val["valuation"].get("net_cash_lease_adjusted_usd").is_none(),
+            val["valuation"]
+                .get("net_cash_lease_adjusted_usd")
+                .is_none(),
             "{sym}: deprecated net_cash_lease_adjusted_usd must not be emitted"
         );
     }

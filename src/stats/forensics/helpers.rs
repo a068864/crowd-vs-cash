@@ -123,7 +123,8 @@ fn ttm_fcf_with_source(rows: &[SecXbrlQuarterRecord]) -> Option<(f64, &SecXbrlQu
 /// TTM free cash flow (OCF minus |capex|) from the best available window:
 /// summed TTM quarterly rows (when complete and not shadowed by a newer FY), else the latest FY row.
 pub fn ttm_fcf_usd(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
-    ttm_fcf_with_source(rows).map(|(fcf, _)| fcf)
+    let canonical = canonicalize_xbrl_rows(rows);
+    ttm_fcf_with_source(&canonical).map(|(fcf, _)| fcf)
 }
 
 /// Typed classification of 5-year FCF CAGR evaluation so callers can distinguish
@@ -253,7 +254,8 @@ pub fn fcf_cagr_5y(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
 
 /// Audit-trail provenance for the FCF base: OCF + capex provenance of the active window row.
 pub fn fcf_provenance(rows: &[SecXbrlQuarterRecord], cik: Option<&str>) -> Option<Provenance> {
-    let (_, rec) = ttm_fcf_with_source(rows)?;
+    let canonical = canonicalize_xbrl_rows(rows);
+    let (_, rec) = ttm_fcf_with_source(&canonical)?;
     provenance(rec, &["ocf", "capex"], cik)
 }
 
@@ -301,7 +303,8 @@ fn ttm_sbc_adjusted_fcf_with_source(
 /// TTM SBC-adjusted free cash flow (`OCF - |CapEx| - SBC`) when SBC is reported,
 /// falling back to headline FCF (`OCF - |CapEx|`) when SBC is absent.
 pub fn ttm_sbc_adjusted_fcf_usd(rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
-    ttm_sbc_adjusted_fcf_with_source(rows).map(|(fcf, _, _)| fcf)
+    let canonical = canonicalize_xbrl_rows(rows);
+    ttm_sbc_adjusted_fcf_with_source(&canonical).map(|(fcf, _, _)| fcf)
 }
 
 /// Detailed realized SBC-adjusted free-cash-flow CAGR (fraction) requiring 6 annual points
@@ -414,7 +417,8 @@ pub fn sbc_adjusted_fcf_provenance(
     rows: &[SecXbrlQuarterRecord],
     cik: Option<&str>,
 ) -> Option<Provenance> {
-    let (_, rec, used_sbc) = ttm_sbc_adjusted_fcf_with_source(rows)?;
+    let canonical = canonicalize_xbrl_rows(rows);
+    let (_, rec, used_sbc) = ttm_sbc_adjusted_fcf_with_source(&canonical)?;
     if used_sbc {
         provenance(rec, &["ocf", "capex", "sbc"], cik)
     } else {
@@ -535,9 +539,28 @@ fn derive_quarter_from_fy_anchors(
     }
 }
 
+pub(crate) fn row_effective_filed_date(r: &SecXbrlQuarterRecord) -> &str {
+    let eff = r.effective_filed_date.trim();
+    if !eff.is_empty() {
+        return eff;
+    }
+    r.first_filed_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            r.filed_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+}
+
 /// Canonicalizes persisted SEC XBRL rows on read: repairs share-scale unit omissions,
-/// derives non-calendar fiscal quarters from FY anchors, and merges duplicate non-FY
-/// rows sharing the same `period_end` (preventing calendar-`frame` vs `fp` split rows).
+/// derives non-calendar fiscal quarters from FY anchors, keeps the latest
+/// `effective_filed_date` version per `(period_end, is_fy)`, and merges duplicate non-FY
+/// rows sharing the same `effective_filed_date` (preventing calendar-`frame` vs `fp` split rows).
 #[must_use]
 pub fn canonicalize_xbrl_rows(rows: &[SecXbrlQuarterRecord]) -> Vec<SecXbrlQuarterRecord> {
     if rows.is_empty() {
@@ -551,32 +574,52 @@ pub fn canonicalize_xbrl_rows(rows: &[SecXbrlQuarterRecord]) -> Vec<SecXbrlQuart
     fy_anchors.sort();
     fy_anchors.dedup();
 
+    let mut normalized: Vec<(bool, SecXbrlQuarterRecord)> = rows
+        .iter()
+        .map(|raw| {
+            let mut r = raw.clone();
+            r.diluted_shares = normalized_diluted_shares(&r);
+            r.basic_shares = normalized_basic_shares(&r);
+            let is_fy = r.fiscal_period == "FY";
+            if !is_fy && let Some(fp) = derive_quarter_from_fy_anchors(&r.period_end, &fy_anchors) {
+                r.fiscal_period = fp.to_string();
+            }
+            (is_fy, r)
+        })
+        .collect();
+
+    // Sort descending by (period_end, is_fy, effective_filed_date, filed_date, is_amendment, accession_no)
+    // so the latest bitemporal version is deterministically selected as primary.
+    normalized.sort_by(|(a_fy, a), (b_fy, b)| {
+        b.period_end
+            .cmp(&a.period_end)
+            .then_with(|| b_fy.cmp(a_fy))
+            .then_with(|| row_effective_filed_date(b).cmp(row_effective_filed_date(a)))
+            .then_with(|| {
+                b.filed_date
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(a.filed_date.as_deref().unwrap_or(""))
+            })
+            .then_with(|| {
+                b.form
+                    .trim()
+                    .ends_with("/A")
+                    .cmp(&a.form.trim().ends_with("/A"))
+            })
+            .then_with(|| {
+                b.accession_no
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(a.accession_no.as_deref().unwrap_or(""))
+            })
+    });
+
     let mut by_key: HashMap<(String, bool), SecXbrlQuarterRecord> = HashMap::new();
-    for raw in rows {
-        let mut r = raw.clone();
-        r.diluted_shares = normalized_diluted_shares(&r);
-        r.basic_shares = normalized_basic_shares(&r);
-        let is_fy = r.fiscal_period == "FY";
-        if !is_fy && let Some(fp) = derive_quarter_from_fy_anchors(&r.period_end, &fy_anchors) {
-            r.fiscal_period = fp.to_string();
-        }
+    for (is_fy, r) in normalized {
         let key = (r.period_end.clone(), is_fy);
         match by_key.get_mut(&key) {
             Some(existing) => {
-                macro_rules! fill_opt {
-                    ($field:ident) => {
-                        if existing.$field.is_none() {
-                            existing.$field = r.$field;
-                        }
-                    };
-                }
-                let newer = r.filed_date.as_deref().unwrap_or("")
-                    > existing.filed_date.as_deref().unwrap_or("");
-                if newer {
-                    existing.form = r.form;
-                    existing.filed_date = r.filed_date;
-                    existing.accession_no = r.accession_no;
-                }
                 match (&existing.first_filed_date, &r.first_filed_date) {
                     (Some(e), Some(n)) if !n.is_empty() && n < e => {
                         existing.first_filed_date = Some(n.clone());
@@ -586,46 +629,59 @@ pub fn canonicalize_xbrl_rows(rows: &[SecXbrlQuarterRecord]) -> Vec<SecXbrlQuart
                     }
                     _ => {}
                 }
-                fill_opt!(revenue_usd);
-                fill_opt!(eps_diluted);
-                fill_opt!(operating_income_usd);
-                fill_opt!(da_usd);
-                fill_opt!(net_income_usd);
-                fill_opt!(ocf_usd);
-                fill_opt!(capex_usd);
-                fill_opt!(buybacks_usd);
-                fill_opt!(cash_st_inv_usd);
-                fill_opt!(total_debt_usd);
-                fill_opt!(short_term_debt_usd);
-                fill_opt!(equity_usd);
-                fill_opt!(basic_shares);
-                fill_opt!(diluted_shares);
-                fill_opt!(repurchased_shares);
-                fill_opt!(commercial_paper_usd);
-                fill_opt!(tax_expense_usd);
-                fill_opt!(pretax_income_usd);
-                fill_opt!(total_assets_usd);
-                fill_opt!(current_assets_usd);
-                fill_opt!(current_liabilities_usd);
-                fill_opt!(accounts_receivable_usd);
-                fill_opt!(inventory_usd);
-                fill_opt!(ppe_net_usd);
-                fill_opt!(goodwill_intangibles_usd);
-                fill_opt!(operating_lease_liability_usd);
-                fill_opt!(sbc_usd);
-                fill_opt!(interest_expense_usd);
-                fill_opt!(cogs_usd);
-                fill_opt!(sga_usd);
-                fill_opt!(total_liabilities_usd);
-                fill_opt!(dividends_paid_usd);
-                fill_opt!(acquisitions_usd);
-                fill_opt!(debt_repayment_usd);
-                fill_opt!(debt_issuance_usd);
-                fill_opt!(cash_change_usd);
-                fill_opt!(preferred_stock_usd);
-                fill_opt!(minority_interest_usd);
-                fill_opt!(fact_provenance_json);
-                fill_opt!(currency);
+                let same_non_restated_vintage = row_effective_filed_date(existing)
+                    == row_effective_filed_date(&r)
+                    && !existing.form.trim().ends_with("/A");
+                if same_non_restated_vintage {
+                    macro_rules! fill_opt {
+                        ($field:ident) => {
+                            if existing.$field.is_none() {
+                                existing.$field = r.$field;
+                            }
+                        };
+                    }
+                    fill_opt!(revenue_usd);
+                    fill_opt!(eps_diluted);
+                    fill_opt!(operating_income_usd);
+                    fill_opt!(da_usd);
+                    fill_opt!(net_income_usd);
+                    fill_opt!(ocf_usd);
+                    fill_opt!(capex_usd);
+                    fill_opt!(buybacks_usd);
+                    fill_opt!(cash_st_inv_usd);
+                    fill_opt!(total_debt_usd);
+                    fill_opt!(short_term_debt_usd);
+                    fill_opt!(equity_usd);
+                    fill_opt!(basic_shares);
+                    fill_opt!(diluted_shares);
+                    fill_opt!(repurchased_shares);
+                    fill_opt!(commercial_paper_usd);
+                    fill_opt!(tax_expense_usd);
+                    fill_opt!(pretax_income_usd);
+                    fill_opt!(total_assets_usd);
+                    fill_opt!(current_assets_usd);
+                    fill_opt!(current_liabilities_usd);
+                    fill_opt!(accounts_receivable_usd);
+                    fill_opt!(inventory_usd);
+                    fill_opt!(ppe_net_usd);
+                    fill_opt!(goodwill_intangibles_usd);
+                    fill_opt!(operating_lease_liability_usd);
+                    fill_opt!(sbc_usd);
+                    fill_opt!(interest_expense_usd);
+                    fill_opt!(cogs_usd);
+                    fill_opt!(sga_usd);
+                    fill_opt!(total_liabilities_usd);
+                    fill_opt!(dividends_paid_usd);
+                    fill_opt!(acquisitions_usd);
+                    fill_opt!(debt_repayment_usd);
+                    fill_opt!(debt_issuance_usd);
+                    fill_opt!(cash_change_usd);
+                    fill_opt!(preferred_stock_usd);
+                    fill_opt!(minority_interest_usd);
+                    fill_opt!(real_estate_gain_on_sale_usd);
+                    fill_opt!(fact_provenance_json);
+                    fill_opt!(currency);
+                }
             }
             None => {
                 by_key.insert(key, r);

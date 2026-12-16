@@ -392,6 +392,10 @@ pub struct SecXbrlQuarterRecord {
     pub filed_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_filed_date: Option<String>,
+    #[serde(default)]
+    pub effective_filed_date: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_estate_gain_on_sale_usd: Option<f64>,
     pub updated_at: i64,
 }
 

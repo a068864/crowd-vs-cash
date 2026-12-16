@@ -1186,7 +1186,10 @@ pub(super) fn project_mcp_dossier(
     };
     let mut falsification_anchors = vec![
         "forensic_gate_active=true".to_string(),
-        format!("ins_regime={}", enum_snake(&InsiderRegime::ClusteredSelling)),
+        format!(
+            "ins_regime={}",
+            enum_snake(&InsiderRegime::ClusteredSelling)
+        ),
     ];
     if forensics
         .as_ref()
@@ -1360,13 +1363,12 @@ fn compute_quant_prior_verdict(
         && forensic_triggers.is_empty()
         && allowed("Contrarian Undervalued Divergence")
     {
-        let bank_or_reit_support = matches!(
-            issuer_class,
-            IssuerClass::BankOrInsurer | IssuerClass::Reit
-        ) && pb_mrq_x.is_some_and(|p| p.is_finite() && p < 1.0)
-            && uncovered_payout != Some(true)
-            && (ins_regime == InsiderRegime::NetBuying
-                || eps_rev_30d_pct.is_some_and(|r| r.is_finite() && r > 0.0));
+        let bank_or_reit_support =
+            matches!(issuer_class, IssuerClass::BankOrInsurer | IssuerClass::Reit)
+                && pb_mrq_x.is_some_and(|p| p.is_finite() && p < 1.0)
+                && uncovered_payout != Some(true)
+                && (ins_regime == InsiderRegime::NetBuying
+                    || eps_rev_30d_pct.is_some_and(|r| r.is_finite() && r > 0.0));
         let supportive = regime == Some(ContrarianRegime::ContrarianNeglect)
             || expectations_gap_pp.is_some_and(|g| g.is_finite() && g < 0.0)
             || has_flag(EmpiricalFlag::CompoundingMoat)
@@ -1386,8 +1388,7 @@ fn compute_quant_prior_verdict(
         && (matches!(
             regime,
             Some(
-                ContrarianRegime::CrowdedRichDivergence
-                    | ContrarianRegime::RichMultipleDivergence
+                ContrarianRegime::CrowdedRichDivergence | ContrarianRegime::RichMultipleDivergence
             )
         ) || crowd_state == CrowdState::Elevated
             || has_flag(EmpiricalFlag::AnalystCrowdedBuy)
