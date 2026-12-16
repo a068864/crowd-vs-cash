@@ -19,8 +19,8 @@ use super::helpers::{
 use super::types::ForensicsInput;
 
 pub(super) const FALLBACK_TREASURY_5Y_PCT: f64 = 4.25;
-pub(super) const FALLBACK_IG_SPREAD_PCT: f64 = 1.75;
-pub(super) const FALLBACK_HY_SPREAD_PCT: f64 = 4.25;
+pub(super) const FALLBACK_IG_SPREAD_PCT: f64 = 1.15;
+pub(super) const FALLBACK_HY_SPREAD_PCT: f64 = 3.75;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

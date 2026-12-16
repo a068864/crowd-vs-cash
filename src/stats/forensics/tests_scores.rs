@@ -1,8 +1,11 @@
 use crate::db::repo::SecXbrlQuarterRecord;
 
-use super::super::issuers::{IssuerClass, MetricValue};
+use super::super::issuers::{IssuerClass, MetricNullReason, MetricValue};
+use super::super::round4;
 use super::accruals::{compute_beneish, compute_sloan};
 use super::balance_sheet::compute_piotroski;
+use super::compute_forensics;
+use super::types::ForensicsInput;
 
 fn rec(period_end: &str, fp: &str) -> SecXbrlQuarterRecord {
     SecXbrlQuarterRecord {
@@ -180,16 +183,16 @@ fn sloan_rejects_negative_average_total_assets() {
         r.ocf_usd = Some(0.0);
         r.total_assets_usd = Some(-300.0);
     });
-    let rows = [t, p];
+    let rows = [p, t];
     let stats = compute_sloan(
         &rows.iter().collect::<Vec<_>>(),
         IssuerClass::GeneralCorporate,
         None,
     );
-    assert!(
-        matches!(stats, MetricValue::Unavailable { .. }),
-        "negative avg TA must not yield a computed ratio: {stats:?}"
-    );
+    assert!(matches!(
+        stats.null_reason(IssuerClass::GeneralCorporate),
+        Some(MetricNullReason::NotApplicableNegativeBase { .. })
+    ));
 }
 
 #[test]
@@ -438,4 +441,194 @@ fn provenance_uses_fact_provenance_json() {
         }
         other => panic!("expected provenance, got {other:?}"),
     }
+}
+
+#[test]
+fn sloan_cash_flow_accruals_ignores_ma_balance_sheet_jump_and_handles_nonpos_assets() {
+    // Prior-year Q4/FY anchor plus 4 quarters where M&A swells AR/Inventory/Current Assets
+    // while TTM_NI == TTM_OCF -> cash-flow Sloan accruals must be 0.0.
+    let mut prev_q4 = rec("2024-12-31", "Q4");
+    set(&mut prev_q4, |r| {
+        r.form = "10-Q".into();
+        r.total_assets_usd = Some(1000.0);
+        r.accounts_receivable_usd = Some(100.0);
+        r.inventory_usd = Some(80.0);
+        r.current_assets_usd = Some(300.0);
+        r.current_liabilities_usd = Some(200.0);
+    });
+    let quarters: Vec<SecXbrlQuarterRecord> = [
+        ("2025-03-31", "Q1", 1000.0, 100.0, 80.0, 300.0, 200.0),
+        ("2025-06-30", "Q2", 1000.0, 100.0, 80.0, 300.0, 200.0),
+        ("2025-09-30", "Q3", 1000.0, 100.0, 80.0, 300.0, 200.0),
+        ("2025-12-31", "Q4", 2000.0, 600.0, 500.0, 1400.0, 400.0),
+    ]
+    .into_iter()
+    .map(|(pe, fp, ta, ar, inv, ca, cl)| {
+        let mut q = rec(pe, fp);
+        q.form = "10-Q".into();
+        q.net_income_usd = Some(25.0);
+        q.ocf_usd = Some(25.0);
+        q.total_assets_usd = Some(ta);
+        q.accounts_receivable_usd = Some(ar);
+        q.inventory_usd = Some(inv);
+        q.current_assets_usd = Some(ca);
+        q.current_liabilities_usd = Some(cl);
+        q
+    })
+    .collect();
+    let mut rows = vec![prev_q4];
+    rows.extend(quarters);
+    let stats = compute_forensics(ForensicsInput {
+        rows: &rows,
+        issuer: IssuerClass::GeneralCorporate,
+        cik: None,
+        ..Default::default()
+    });
+    let sloan = stats
+        .sloan_accruals
+        .as_value()
+        .expect("cash-flow Sloan accruals must compute from TTM NI/OCF and avg assets");
+    assert!((sloan.ratio - 0.0).abs() < 1e-9);
+    assert!((sloan.avg_total_assets_usd - 1500.0).abs() < 1e-6);
+
+    // Missing OCF returns MissingXbrl
+    let mut missing_ocf = rows.clone();
+    missing_ocf.last_mut().unwrap().ocf_usd = None;
+    let missing_stats = compute_forensics(ForensicsInput {
+        rows: &missing_ocf,
+        issuer: IssuerClass::GeneralCorporate,
+        cik: None,
+        ..Default::default()
+    });
+    assert!(matches!(
+        missing_stats
+            .sloan_accruals
+            .null_reason(IssuerClass::GeneralCorporate),
+        Some(MetricNullReason::MissingXbrl { .. })
+    ));
+
+    // avg_assets <= 0 on TTM 4Q path returns NotApplicableNegativeBase
+    let mut nonpos_ttm = rows;
+    nonpos_ttm[0].total_assets_usd = Some(-2500.0);
+    let nonpos_stats = compute_forensics(ForensicsInput {
+        rows: &nonpos_ttm,
+        issuer: IssuerClass::GeneralCorporate,
+        cik: None,
+        ..Default::default()
+    });
+    assert!(matches!(
+        nonpos_stats
+            .sloan_accruals
+            .null_reason(IssuerClass::GeneralCorporate),
+        Some(MetricNullReason::NotApplicableNegativeBase { .. })
+    ));
+}
+
+#[test]
+fn beneish_uses_m5_when_sgai_missing_and_returns_missing_xbrl_when_depi_missing() {
+    let mut p = rec("2023-12-31", "FY");
+    set(&mut p, |r| {
+        r.revenue_usd = Some(1000.0);
+        r.cogs_usd = Some(600.0);
+        r.sga_usd = Some(150.0);
+        r.net_income_usd = Some(80.0);
+        r.ocf_usd = Some(100.0);
+        r.accounts_receivable_usd = Some(120.0);
+        r.current_assets_usd = Some(400.0);
+        r.ppe_net_usd = Some(300.0);
+        r.da_usd = Some(50.0);
+        r.total_assets_usd = Some(1000.0);
+        r.total_liabilities_usd = Some(400.0);
+    });
+    let mut t = rec("2024-12-31", "FY");
+    set(&mut t, |r| {
+        r.revenue_usd = Some(1200.0);
+        r.cogs_usd = Some(750.0);
+        r.sga_usd = Some(210.0);
+        r.net_income_usd = Some(110.0);
+        r.ocf_usd = Some(90.0);
+        r.accounts_receivable_usd = Some(180.0);
+        r.current_assets_usd = Some(500.0);
+        r.ppe_net_usd = Some(320.0);
+        r.da_usd = Some(55.0);
+        r.total_assets_usd = Some(1200.0);
+        r.total_liabilities_usd = Some(540.0);
+    });
+
+    // Full 8-variable M8
+    let full = compute_beneish(&[&p, &t], IssuerClass::GeneralCorporate, None)
+        .as_value()
+        .unwrap()
+        .clone();
+    let c = &full.components;
+    let expected_m8 = round4(
+        -4.84
+            + 0.920 * c.dsri.unwrap()
+            + 0.528 * c.gmi.unwrap()
+            + 0.404 * c.aqi.unwrap()
+            + 0.892 * c.sgi.unwrap()
+            + 0.115 * c.depi.unwrap()
+            - 0.172 * c.sgai.unwrap()
+            + 4.679 * c.tata.unwrap()
+            - 0.327 * c.lvgi.unwrap(),
+    );
+    assert_eq!(full.m_score, Some(expected_m8));
+
+    // Missing SGAI -> uses published 5-variable M5 (not zero-filled M8)
+    let mut no_sga_t = t.clone();
+    no_sga_t.sga_usd = None;
+    let m5_res = compute_beneish(&[&p, &no_sga_t], IssuerClass::GeneralCorporate, None)
+        .as_value()
+        .unwrap()
+        .clone();
+    let expected_m5 = round4(
+        -6.065
+            + 0.823 * c.dsri.unwrap()
+            + 0.906 * c.gmi.unwrap()
+            + 0.593 * c.aqi.unwrap()
+            + 0.717 * c.sgi.unwrap()
+            + 0.107 * c.depi.unwrap(),
+    );
+    let zero_filled_m8 = round4(
+        -4.84
+            + 0.920 * c.dsri.unwrap()
+            + 0.528 * c.gmi.unwrap()
+            + 0.404 * c.aqi.unwrap()
+            + 0.892 * c.sgi.unwrap()
+            + 0.115 * c.depi.unwrap()
+            + 4.679 * c.tata.unwrap()
+            - 0.327 * c.lvgi.unwrap(),
+    );
+    assert_ne!(expected_m5, zero_filled_m8);
+    assert_eq!(m5_res.m_score, Some(expected_m5));
+    assert_eq!(m5_res.null_reason, None);
+    assert_eq!(m5_res.missing_components, vec!["SGAI".to_string()]);
+
+    // Missing DEPI (core ratio) -> m_score is None with MissingXbrl
+    let mut no_da_t = t.clone();
+    no_da_t.da_usd = None;
+    let missing_depi = compute_beneish(&[&p, &no_da_t], IssuerClass::GeneralCorporate, None)
+        .as_value()
+        .unwrap()
+        .clone();
+    assert_eq!(missing_depi.m_score, None);
+    assert!(matches!(
+        missing_depi.null_reason,
+        Some(MetricNullReason::MissingXbrl { ref missing_inputs })
+            if missing_inputs.contains(&"DEPI".to_string())
+    ));
+
+    // Non-positive denominator on a core ratio (zero prior revenue) -> None / MissingXbrl
+    let mut zero_rev_p = p;
+    zero_rev_p.revenue_usd = Some(0.0);
+    let nonpos_core = compute_beneish(&[&zero_rev_p, &t], IssuerClass::GeneralCorporate, None)
+        .as_value()
+        .unwrap()
+        .clone();
+    assert_eq!(nonpos_core.m_score, None);
+    assert!(matches!(
+        nonpos_core.null_reason,
+        Some(MetricNullReason::MissingXbrl { ref missing_inputs })
+            if missing_inputs.contains(&"SGI".to_string())
+    ));
 }

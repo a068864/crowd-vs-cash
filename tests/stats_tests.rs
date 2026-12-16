@@ -4121,28 +4121,34 @@ fn valuation_mcap_fallback_eps_neg_zero_word_boundaries_and_insider_meta() {
             .contains("quote*XBRL_diluted_shares")
     );
 
-    // 2. EPS revision treats -0.0 identically to +0.0 without false sign-crossing.
+    // 2. EPS revision treats -0.0 identically to +0.0 (both trigger current * prior <= 0.0 guard).
     let base = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
-    let neg_zero = compute_eps_revision_stats(
-        &[
-            EpsEstimateSnapshotRecord {
-                symbol: "Z".into(),
-                target_period: "2027Q1".into(),
-                captured_date: base.format("%Y-%m-%d").to_string(),
-                eps_estimate: 0.50,
-                revenue_est: None,
-            },
-            EpsEstimateSnapshotRecord {
-                symbol: "Z".into(),
-                target_period: "2027Q1".into(),
-                captured_date: (base + Duration::days(30)).format("%Y-%m-%d").to_string(),
-                eps_estimate: -0.0,
-                revenue_est: None,
-            },
-        ],
-        Some("2027Q1"),
-    );
-    assert_eq!(neg_zero.rev_30d_pct, Some(-100.0));
+    for curr_eps in [-0.0, 0.0] {
+        let zero_rev = compute_eps_revision_stats(
+            &[
+                EpsEstimateSnapshotRecord {
+                    symbol: "Z".into(),
+                    target_period: "2027Q1".into(),
+                    captured_date: base.format("%Y-%m-%d").to_string(),
+                    eps_estimate: 0.50,
+                    revenue_est: None,
+                },
+                EpsEstimateSnapshotRecord {
+                    symbol: "Z".into(),
+                    target_period: "2027Q1".into(),
+                    captured_date: (base + Duration::days(30)).format("%Y-%m-%d").to_string(),
+                    eps_estimate: curr_eps,
+                    revenue_est: None,
+                },
+            ],
+            Some("2027Q1"),
+        );
+        assert_eq!(zero_rev.rev_30d_pct, None);
+        assert_eq!(
+            zero_rev.confidence_flag.as_deref(),
+            Some("near_zero_eps_denominator")
+        );
+    }
 
     // 3. Headline classifier enforces word boundaries (no "eps" in "PepsiCo" or "cto"/"dies" in "sector studies").
     assert_eq!(

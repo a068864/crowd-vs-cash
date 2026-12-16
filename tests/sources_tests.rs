@@ -3294,8 +3294,8 @@ fn form4_aff10b5_one_and_economic_intent_purification() {
     );
     // Raw 30d net = $150K buys + $5K planned buy - $10K 10b5-1 sell = $145,000
     assert!((stats.net_30d_usd.unwrap() - 145_000.0).abs() < 0.01);
-    // Conviction-weighted 30d net = $150K + 0.5*$5K - 0.25*$10K = $150,000 (Code F = 0)
-    assert!((stats.discretionary_net_30d_usd.unwrap() - 150_000.0).abs() < 0.01);
+    // Conviction-weighted 30d net = $150K + 0.5*$5K + 0*$10K = $152,500 (10b5-1 sells & Code F = 0)
+    assert!((stats.discretionary_net_30d_usd.unwrap() - 152_500.0).abs() < 0.01);
 }
 
 #[tokio::test]

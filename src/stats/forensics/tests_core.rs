@@ -848,3 +848,45 @@ fn test_52_53_week_and_non_calendar_fiscal_quarter_labels() {
         "52/53-week late-Sep FYE Q1 ending 2026-12-26 after FY26 must label Q1'27"
     );
 }
+
+#[test]
+fn refinancing_cliff_offline_fallback_oas_uses_historical_medians() {
+    use super::refinancing::RefinancingRateBasis;
+
+    let mut ig_fy = rec("2025-12-31", "FY");
+    ig_fy.operating_income_usd = Some(100_000_000.0); // 10x coverage -> IG branch
+    ig_fy.interest_expense_usd = Some(10_000_000.0);
+    ig_fy.total_debt_usd = Some(250_000_000.0);
+    ig_fy.short_term_debt_usd = Some(50_000_000.0);
+    ig_fy.cash_st_inv_usd = Some(20_000_000.0);
+
+    let ig_res = compute_refinancing_cliff(ForensicsInput {
+        rows: &[ig_fy.clone()],
+        issuer: IssuerClass::GeneralCorporate,
+        benchmark_5y_treasury_pct: None,
+        ig_oas_pct: None,
+        hy_oas_pct: None,
+        ..Default::default()
+    });
+    let ig = ig_res.as_value().expect("IG fallback should compute");
+    assert_eq!(
+        ig.benchmark_rate_basis,
+        RefinancingRateBasis::ConservativeFallbackConstants
+    );
+    assert_eq!(ig.benchmark_credit_spread_pct, 1.15);
+    assert_eq!(ig.benchmark_refi_rate_pct, 5.40);
+
+    let mut hy_fy = ig_fy;
+    hy_fy.operating_income_usd = Some(30_000_000.0); // 3.0x coverage (< 4.0x) -> HY branch
+    let hy_res = compute_refinancing_cliff(ForensicsInput {
+        rows: &[hy_fy],
+        issuer: IssuerClass::GeneralCorporate,
+        benchmark_5y_treasury_pct: None,
+        ig_oas_pct: None,
+        hy_oas_pct: None,
+        ..Default::default()
+    });
+    let hy = hy_res.as_value().expect("HY fallback should compute");
+    assert_eq!(hy.benchmark_credit_spread_pct, 3.75);
+    assert_eq!(hy.benchmark_refi_rate_pct, 8.00);
+}

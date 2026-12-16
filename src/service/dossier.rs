@@ -2483,6 +2483,7 @@ fn assemble_ticker_state(
         &inputs.eps_snaps,
         inputs.target_period.as_deref(),
         per_share_alignment,
+        inputs.quote_rec.as_ref().map(|q| q.price),
     );
     let sec_fundamentals = compute_sec_fundamentals_stats(&inputs.q_rows);
     let valuation = compute_valuation_stats_with_history(
@@ -2715,7 +2716,10 @@ fn build_snapshot_metrics(state: &ComputedTickerState) -> SnapshotMetrics {
         operating_margin_ttm_pct: state.valuation.operating_margin_ttm_pct,
         net_cash_pct_mcap: state.valuation.net_cash_pct_mcap,
         yoy_revenue_growth_pct: state.sec_fundamentals.yoy_revenue_growth_pct,
-        insider_net_30d_usd: state.insiders.net_30d_usd,
+        insider_net_30d_usd: state
+            .insiders
+            .discretionary_net_30d_usd
+            .or(state.insiders.net_30d_usd),
         latest_form4_accession: state.insiders.latest_accession_no.clone(),
         latest_10q_accession: state.recent_filings.latest_10q_accession.clone(),
         latest_10k_accession: state.recent_filings.latest_10k_accession.clone(),

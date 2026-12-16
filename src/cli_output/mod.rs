@@ -517,10 +517,13 @@ fn tone_from_attention_band(band: Option<PercentileBand>) -> Tone {
 fn tone_from_short_band(band: Option<PercentileBand>) -> Tone {
     match band {
         None => Tone::Muted,
-        Some(PercentileBand::TopDecile) => Tone::Danger,
-        Some(PercentileBand::BottomDecile) => Tone::Positive,
         Some(PercentileBand::Neutral) => Tone::Muted,
-        Some(PercentileBand::BottomQuintile | PercentileBand::TopQuintile) => Tone::Plain,
+        Some(
+            PercentileBand::BottomDecile
+            | PercentileBand::BottomQuintile
+            | PercentileBand::TopQuintile
+            | PercentileBand::TopDecile,
+        ) => Tone::Plain,
     }
 }
 

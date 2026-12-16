@@ -459,8 +459,8 @@ pub fn compute_news_velocity_stats(
         && ((zero_blocks * 4 >= baseline_3d.len() && nonzero_mean >= 8.0)
             || (median_90d == 0.0 && nonzero_mean >= 5.0));
 
-    let meets_guard =
-        sample_days >= NEWS_VELOCITY_MIN_SAMPLE_DAYS && baseline_3d.len() >= super::NEWS_MIN_BASELINE_WINDOWS;
+    let meets_guard = sample_days >= NEWS_VELOCITY_MIN_SAMPLE_DAYS
+        && baseline_3d.len() >= super::NEWS_MIN_BASELINE_WINDOWS;
     let (
         status,
         reason,

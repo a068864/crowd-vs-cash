@@ -57,6 +57,7 @@ pub fn compute_eps_revision_stats(
         snapshots,
         target_period,
         ShareClassAlignment::Aligned,
+        None,
     )
 }
 
@@ -67,6 +68,7 @@ pub fn compute_eps_revision_stats_with_alignment(
     snapshots: &[EpsEstimateSnapshotRecord],
     target_period: Option<&str>,
     alignment: ShareClassAlignment,
+    quote_price_usd: Option<f64>,
 ) -> EpsRevisionStats {
     let resolved_period: Option<String> = target_period
         .map(str::trim)
@@ -148,14 +150,28 @@ pub fn compute_eps_revision_stats_with_alignment(
             .map(|(_, s)| s)
     };
 
+    let is_fy = latest
+        .target_period
+        .trim()
+        .to_ascii_uppercase()
+        .contains("FY");
+    let floor = if is_fy { 0.0050 } else { 0.00125 };
+    let fallback_abs_floor = if is_fy { 0.40 } else { 0.10 };
+    let price = quote_price_usd.filter(|p| p.is_finite() && *p > 0.0);
+
     let mut near_zero_guard = false;
     let calc_rev = |prior: Option<&EpsEstimateSnapshotRecord>, guard: &mut bool| -> Option<f64> {
         let p = prior?.eps_estimate;
-        if !p.is_finite() || p.abs() < 0.10 || p * latest.eps_estimate < 0.0 {
+        let curr = latest.eps_estimate;
+        let below_floor = match price {
+            Some(px) => p.abs() / px < floor,
+            None => p.abs() < fallback_abs_floor,
+        };
+        if !p.is_finite() || curr * p <= 0.0 || p.abs() < 0.02 || below_floor {
             *guard = true;
             return None;
         }
-        Some(round2(((latest.eps_estimate - p) / p.abs()) * 100.0))
+        Some(round2(((curr - p) / p.abs()) * 100.0))
     };
 
     let rev_30d_pct = calc_rev(find_prior(30), &mut near_zero_guard);
@@ -173,7 +189,7 @@ pub fn compute_eps_revision_stats_with_alignment(
         (
             MetricStatus::Ok,
             Some(
-                "prior EPS estimate near zero (<$0.10) or crossed zero; revision % nulled"
+                "prior EPS estimate near zero/below price-scaled floor or crossed zero; revision % nulled"
                     .to_string(),
             ),
             "near_zero_eps_denominator",
@@ -198,5 +214,130 @@ pub fn compute_eps_revision_stats_with_alignment(
         rev_90d_pct,
         confidence_flag: Some(conf.to_string()),
         snapshot_days: deduped.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(
+        target_period: &str,
+        captured_date: &str,
+        eps_estimate: f64,
+    ) -> EpsEstimateSnapshotRecord {
+        EpsEstimateSnapshotRecord {
+            symbol: "TEST".into(),
+            target_period: target_period.into(),
+            captured_date: captured_date.into(),
+            eps_estimate,
+            revenue_est: None,
+        }
+    }
+
+    #[test]
+    fn eps_revisions_price_scaled_floor_quarterly_fy_and_missing_price_fallback() {
+        // 1. Quarterly $0.05 -> $0.06 on $4.00 stock (0.05 / 4 = 0.0125 >= 0.00125) emits revision.
+        let low_px = compute_eps_revision_stats_with_alignment(
+            &[
+                snap("2027Q1", "2026-11-04", 0.05),
+                snap("2027Q1", "2026-12-04", 0.06),
+            ],
+            Some("2027Q1"),
+            ShareClassAlignment::Aligned,
+            Some(4.0),
+        );
+        assert_eq!(low_px.rev_30d_pct, Some(20.0));
+        assert_eq!(low_px.confidence_flag.as_deref(), Some("high"));
+
+        // 2. Quarterly $0.08 -> $0.10 on $500.00 stock (0.08 / 500 = 0.00016 < 0.00125) suppresses.
+        let high_px = compute_eps_revision_stats_with_alignment(
+            &[
+                snap("2027Q1", "2026-11-04", 0.08),
+                snap("2027Q1", "2026-12-04", 0.10),
+            ],
+            Some("2027Q1"),
+            ShareClassAlignment::Aligned,
+            Some(500.0),
+        );
+        assert_eq!(high_px.rev_30d_pct, None);
+        assert_eq!(
+            high_px.confidence_flag.as_deref(),
+            Some("near_zero_eps_denominator")
+        );
+
+        // 3. FY target uses 0.0050 floor on $100 stock ($0.30 suppresses, $0.60 emits).
+        let fy_suppress = compute_eps_revision_stats_with_alignment(
+            &[
+                snap("FY2027", "2026-11-04", 0.30),
+                snap("FY2027", "2026-12-04", 0.36),
+            ],
+            Some("FY2027"),
+            ShareClassAlignment::Aligned,
+            Some(100.0),
+        );
+        assert_eq!(fy_suppress.rev_30d_pct, None);
+        assert_eq!(
+            fy_suppress.confidence_flag.as_deref(),
+            Some("near_zero_eps_denominator")
+        );
+
+        let fy_emit = compute_eps_revision_stats_with_alignment(
+            &[
+                snap("FY2027", "2026-11-04", 0.60),
+                snap("FY2027", "2026-12-04", 0.72),
+            ],
+            Some("FY2027"),
+            ShareClassAlignment::Aligned,
+            Some(100.0),
+        );
+        assert_eq!(fy_emit.rev_30d_pct, Some(20.0));
+        assert_eq!(fy_emit.confidence_flag.as_deref(), Some("high"));
+
+        // 4. Missing quote price falls back to $0.10 (quarterly) / $0.40 (FY).
+        let no_px_q = compute_eps_revision_stats_with_alignment(
+            &[
+                snap("2027Q1", "2026-11-04", 0.09),
+                snap("2027Q1", "2026-12-04", 0.11),
+            ],
+            Some("2027Q1"),
+            ShareClassAlignment::Aligned,
+            None,
+        );
+        assert_eq!(no_px_q.rev_30d_pct, None);
+
+        let no_px_fy = compute_eps_revision_stats_with_alignment(
+            &[
+                snap("FY2027", "2026-11-04", 0.35),
+                snap("FY2027", "2026-12-04", 0.42),
+            ],
+            Some("FY2027"),
+            ShareClassAlignment::Aligned,
+            None,
+        );
+        assert_eq!(no_px_fy.rev_30d_pct, None);
+
+        // 5. Absolute floor ($0.02) and zero-crossing/zero-current (current * prior <= 0.0) always suppress.
+        let sub_two_cents = compute_eps_revision_stats_with_alignment(
+            &[
+                snap("2027Q1", "2026-11-04", 0.015),
+                snap("2027Q1", "2026-12-04", 0.03),
+            ],
+            Some("2027Q1"),
+            ShareClassAlignment::Aligned,
+            Some(1.0),
+        );
+        assert_eq!(sub_two_cents.rev_30d_pct, None);
+
+        let zero_curr = compute_eps_revision_stats_with_alignment(
+            &[
+                snap("2027Q1", "2026-11-04", 0.50),
+                snap("2027Q1", "2026-12-04", 0.0),
+            ],
+            Some("2027Q1"),
+            ShareClassAlignment::Aligned,
+            Some(10.0),
+        );
+        assert_eq!(zero_curr.rev_30d_pct, None);
     }
 }

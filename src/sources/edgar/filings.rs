@@ -1097,7 +1097,9 @@ The Company entered into a routine equipment lease.
 Item 8.01 Other Events.
 The Company discussed market acceleration in Europe.
 "#;
-        assert!(!has_item_203_distress_or_replacement_indicator(item801_only));
+        assert!(!has_item_203_distress_or_replacement_indicator(
+            item801_only
+        ));
 
         let multiline_excerpt = "The lender issued an event of\ndefault notice.";
         assert!(has_item_203_distress_or_replacement_indicator(

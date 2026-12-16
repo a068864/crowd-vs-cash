@@ -245,9 +245,7 @@ pub(crate) fn compute_sloan_with_quarters(
         && let (Some(ni_ttm), Some(ocf_ttm), Some(ta_curr)) = (
             sum_4q_field(fq, |r| r.net_income_usd),
             sum_4q_field(fq, |r| r.ocf_usd),
-            curr_q
-                .total_assets_usd
-                .filter(|v| v.is_finite() && *v > 1.0),
+            curr_q.total_assets_usd.filter(|v| v.is_finite()),
         )
     {
         let curr_date = NaiveDate::parse_from_str(&curr_q.period_end, "%Y-%m-%d").ok();
@@ -255,7 +253,7 @@ pub(crate) fn compute_sloan_with_quarters(
             all_rows
                 .iter()
                 .filter(|r| {
-                    r.total_assets_usd.is_some_and(|v| v.is_finite() && v > 1.0)
+                    r.total_assets_usd.is_some_and(f64::is_finite)
                         && NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d")
                             .is_ok_and(|pd| (330..=400).contains(&(cd - pd).num_days()))
                 })
@@ -269,7 +267,12 @@ pub(crate) fn compute_sloan_with_quarters(
                 .and_then(|r| r.total_assets_usd)
         });
         if let Some(prev_ta) = ta_prev {
-            let avg_ta = (ta_curr + prev_ta) / 2.0;
+            let avg_ta = 0.5 * (ta_curr + prev_ta);
+            if ta_curr <= 0.0 || prev_ta <= 0.0 || avg_ta <= 0.0 {
+                return MetricValue::NotApplicable {
+                    reason: "average total assets is not positive".to_string(),
+                };
+            }
             let ratio = round4((ni_ttm - ocf_ttm) / avg_ta);
             let band = if ratio >= 0.10 {
                 AccrualBand::High
@@ -347,10 +350,12 @@ pub(crate) fn compute_sloan(
         .collect();
         return unavailable_fields(&missing);
     };
-    if ta_val <= 1.0 || ta_prev_val <= 1.0 {
-        return unavailable_fields(&["total_assets"]);
+    let avg_ta = 0.5 * (ta_val + ta_prev_val);
+    if ta_val <= 0.0 || ta_prev_val <= 0.0 || avg_ta <= 0.0 {
+        return MetricValue::NotApplicable {
+            reason: "average total assets is not positive".to_string(),
+        };
     }
-    let avg_ta = (ta_val + ta_prev_val) / 2.0;
     let ratio = round4((ni - ocf) / avg_ta);
     let band = if ratio >= 0.10 {
         AccrualBand::High
@@ -532,7 +537,7 @@ pub(crate) fn compute_beneish(
         }
         return unavailable_fields(&raw_missing);
     }
-    let m_score = match (
+    let (m_score, sgi_coeff) = match (
         components.dsri,
         components.gmi,
         components.aqi,
@@ -551,16 +556,25 @@ pub(crate) fn compute_beneish(
             Some(sgai),
             Some(tata),
             Some(lvgi),
-        ) => Some(round4(
-            -4.84 + 0.920 * dsri + 0.528 * gmi + 0.404 * aqi + 0.892 * sgi + 0.115 * depi
-                - 0.172 * sgai
-                + 4.679 * tata
-                - 0.327 * lvgi,
-        )),
-        _ => None,
+        ) => (
+            Some(round4(
+                -4.84 + 0.920 * dsri + 0.528 * gmi + 0.404 * aqi + 0.892 * sgi + 0.115 * depi
+                    - 0.172 * sgai
+                    + 4.679 * tata
+                    - 0.327 * lvgi,
+            )),
+            0.892,
+        ),
+        (Some(dsri), Some(gmi), Some(aqi), Some(sgi), Some(depi), _, _, _) => (
+            Some(round4(
+                -6.065 + 0.823 * dsri + 0.906 * gmi + 0.593 * aqi + 0.717 * sgi + 0.107 * depi,
+            )),
+            0.717,
+        ),
+        _ => (None, 0.892),
     };
     let m_score_ex_hypergrowth = match (m_score, components.sgi) {
-        (Some(m), Some(sgi)) if sgi >= 1.50 => Some(round4(m - 0.892 * (sgi - 1.25).max(0.0))),
+        (Some(m), Some(sgi)) if sgi >= 1.50 => Some(round4(m - sgi_coeff * (sgi - 1.25).max(0.0))),
         _ => None,
     };
     let zone = match m_score {

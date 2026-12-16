@@ -1635,22 +1635,25 @@ pub fn compute_valuation_stats_with_history(
             _ => None,
         }
     };
-    let (pit_history, pit_diag_reason) =
-        if !daily_prices.is_empty() && !xbrl_rows.is_empty() && !share_class_mismatch && !is_currency_mismatch {
-            match compute_pit_5y_valuation_percentiles_diagnosed(
-                daily_prices,
-                xbrl_rows,
-                issuer_class,
-                xbrl_earnings_yield_for_pit,
-                xbrl_book_yield_for_pit,
-                xbrl_ebitda_ev_yield_for_pit,
-            ) {
-                Ok(h) => (Some(h), None),
-                Err(r) => (None, r),
-            }
-        } else {
-            (None, None)
-        };
+    let (pit_history, pit_diag_reason) = if !daily_prices.is_empty()
+        && !xbrl_rows.is_empty()
+        && !share_class_mismatch
+        && !is_currency_mismatch
+    {
+        match compute_pit_5y_valuation_percentiles_diagnosed(
+            daily_prices,
+            xbrl_rows,
+            issuer_class,
+            xbrl_earnings_yield_for_pit,
+            xbrl_book_yield_for_pit,
+            xbrl_ebitda_ev_yield_for_pit,
+        ) {
+            Ok(h) => (Some(h), None),
+            Err(r) => (None, r),
+        }
+    } else {
+        (None, None)
+    };
 
     let pe_for_series = pe_ttm;
     let (pe_ttm_5y_median, pe_ttm_5y_pctl, pe_from_pit) = if let Some((pm, pp)) =

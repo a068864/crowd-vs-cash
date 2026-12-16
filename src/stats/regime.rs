@@ -681,7 +681,13 @@ pub fn beneish_hypergrowth_suppression(
     {
         return None;
     }
-    let m_ex = super::round4(m - 0.892 * (sgi - 1.25).max(0.0));
+    let sgi_coeff =
+        if finite(c.sgai).is_some() && finite(c.lvgi).is_some() && finite(c.tata).is_some() {
+            0.892
+        } else {
+            0.717
+        };
+    let m_ex = super::round4(m - sgi_coeff * (sgi - 1.25).max(0.0));
     if m_ex > t.beneish_grey_gt {
         return None;
     }
@@ -1008,12 +1014,13 @@ pub fn evaluate_forensic_gate(
     }
 
     if has_recent_debt_203 {
-        let principal_mat =
-            max_debt_203_principal_usd.map(|p| assess_debt_obligation_materiality(inputs, Some(p), t));
+        let principal_mat = max_debt_203_principal_usd
+            .map(|p| assess_debt_obligation_materiality(inputs, Some(p), t));
         let distress_mat = has_unparsed_distress_debt_203
             .then(|| assess_debt_obligation_materiality(inputs, None, t));
         let is_material = |m: &Option<DebtObligationMateriality>| {
-            m.as_ref().is_some_and(DebtObligationMateriality::is_material)
+            m.as_ref()
+                .is_some_and(DebtObligationMateriality::is_material)
         };
         if is_material(&principal_mat) || is_material(&distress_mat) {
             push(ForensicTrigger::MaterialDebtShock);
@@ -1188,11 +1195,28 @@ fn is_cash_generative_compounder(forensics: Option<&ForensicsStats>) -> bool {
     let Some(f) = forensics else {
         return false;
     };
-    let has_compounding_moat = f
-        .roic
-        .as_value()
-        .and_then(|r| finite(r.roic_5y_median_pct))
-        .is_some_and(|roic| roic >= 15.0);
+    let has_compounding_moat = f.roic.as_value().is_some_and(|r| {
+        let Some(median_5y) = finite(r.roic_5y_median_pct) else {
+            return false;
+        };
+        if median_5y < 15.0 {
+            return false;
+        }
+        let window_start = r.annual.len().saturating_sub(5);
+        let last5: Vec<f64> = r.annual[window_start..]
+            .iter()
+            .filter_map(|(_, v)| finite(Some(*v)))
+            .collect();
+        if last5.len() < 4 {
+            return false;
+        }
+        let Some(&latest_roic) = last5.last() else {
+            return false;
+        };
+        let min_roic_5y = last5.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_roic_5y = last5.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        min_roic_5y >= 8.0 && latest_roic >= 0.70 * max_roic_5y
+    });
     let has_positive_adj_fcf = f
         .sbc_fcf
         .as_value()
@@ -2587,7 +2611,12 @@ mod tests {
             f.roic = match roic_med {
                 Some(r) => MetricValue::computed(
                     RoicProfile {
-                        annual: vec![("2025-12-31".into(), r)],
+                        annual: vec![
+                            ("2022-12-31".into(), r),
+                            ("2023-12-31".into(), r),
+                            ("2024-12-31".into(), r),
+                            ("2025-12-31".into(), r),
+                        ],
                         roic_5y_median_pct: Some(r),
                         roiic_3y_pct: Some(r),
                         roiic_5y_pct: Some(r),
@@ -3066,5 +3095,235 @@ mod tests {
                 .contains(&ForensicTrigger::UnprofitableCashBurn),
             "negative FCF must trigger UnprofitableCashBurn"
         );
+    }
+
+    #[test]
+    fn finra_short_top_decile_is_neutral_and_non_bearish_while_corroborating_wiki_spikes() {
+        use crate::db::repo::DailyMetricRow;
+        use crate::stats::attention::{apply_wiki_spike_filter, detect_financial_co_movement};
+        use crate::stats::classifications::{PercentileBand, SignalTone};
+        use crate::stats::eps_revisions::EpsRevisionStats;
+        use crate::stats::flags::{describe_flag, evaluate_empirical_flags};
+        use crate::stats::news_velocity::compute_news_velocity_stats;
+        use crate::stats::positioning::FinraShortStats;
+
+        assert_eq!(
+            describe_flag("finra_short_top_decile").tone,
+            SignalTone::Plain
+        );
+        assert_eq!(
+            describe_flag("finra_short_bottom_decile").tone,
+            SignalTone::Plain
+        );
+
+        let finra = FinraShortStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-10".into()),
+            avg_10d_short_pct: Some(52.0),
+            median_90d_short_pct: Some(41.0),
+            latest_short_pct: Some(54.0),
+            latest_vs_10d_avg_pp: Some(2.0),
+            latest_short_vol_shares: Some(5_400_000.0),
+            latest_total_vol_shares: Some(10_000_000.0),
+            percentile_90d: Some(95.0),
+            sample_days: 90,
+            percentile_band: Some(PercentileBand::TopDecile),
+        };
+        let clean_for = clean_forensics(-0.02, 500.0, 450.0);
+        let wiki_neutral = wiki_sample(Some(50.0), Some(1.0));
+        let chatter_neutral =
+            chatter_sample(MetricStatus::Ok, Some(40), Some(15), Some(50.0), Some(1.0));
+
+        // 1. Neutral valuation + finra_short_top_decile alone: no bearish regime/disconfirmation.
+        let mut val_neutral = empty_valuation();
+        val_neutral.pb = Some(2.0);
+        val_neutral.pb_5y_pctl = Some(50.0);
+        val_neutral.ev_ebitda = Some(12.0);
+        val_neutral.ev_ebitda_5y_pctl = Some(50.0);
+        val_neutral.fcf_yield_pct = Some(4.0);
+        let neutral_inputs = EmpiricalFlagInputs {
+            wiki: Some(&wiki_neutral),
+            retail_chatter: Some(&chatter_neutral),
+            finra: Some(&finra),
+            valuation: Some(&val_neutral),
+            forensics: Some(&clean_for),
+            as_of: Some("2026-12-12"),
+            ..Default::default()
+        };
+        let neutral_res = classify_regime(&neutral_inputs, &RegimeThresholds::DEFAULT);
+        assert_eq!(neutral_res.regime, None);
+        assert!(neutral_res.forensic_triggers.is_empty());
+        let neutral_flags = evaluate_empirical_flags(&neutral_inputs);
+        assert!(neutral_flags.contains(&"finra_short_top_decile".to_string()));
+
+        // 2. Cheap valuation + clean forensics + finra_short_top_decile alone -> ContrarianNeglect (not ValueTrap).
+        let mut val_cheap = empty_valuation();
+        val_cheap.pe_ttm = Some(10.0);
+        val_cheap.pe_ttm_5y_pctl = Some(10.0);
+        val_cheap.ev_ebitda = Some(7.0);
+        val_cheap.ev_ebitda_5y_pctl = Some(10.0);
+        let cheap_inputs = EmpiricalFlagInputs {
+            wiki: Some(&wiki_neutral),
+            retail_chatter: Some(&chatter_neutral),
+            finra: Some(&finra),
+            valuation: Some(&val_cheap),
+            forensics: Some(&clean_for),
+            as_of: Some("2026-12-12"),
+            confidence_cap: Some(ConfidenceCap::High),
+            ..Default::default()
+        };
+        let cheap_res = classify_regime(&cheap_inputs, &RegimeThresholds::DEFAULT);
+        assert_eq!(cheap_res.regime, Some(ContrarianRegime::ContrarianNeglect));
+
+        // 3. With negative EPS revisions also active, disconfirmation still fires.
+        let neg_eps = EpsRevisionStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-12-10".into()),
+            target_period: Some("2027Q1".into()),
+            eps_current_usd: Some(1.80),
+            rev_30d_pct: Some(-10.0),
+            rev_90d_pct: Some(-12.0),
+            confidence_flag: Some("high".into()),
+            snapshot_days: 35,
+        };
+        let disconfirmed = classify_regime(
+            &EmpiricalFlagInputs {
+                eps_revisions: Some(&neg_eps),
+                ..cheap_inputs
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            disconfirmed
+                .forensic_triggers
+                .contains(&ForensicTrigger::NegativeEpsRevisions)
+        );
+        assert_ne!(
+            disconfirmed.regime,
+            Some(ContrarianRegime::ContrarianNeglect)
+        );
+
+        // 4. FINRA total-volume surge still corroborates Wikipedia attention spikes.
+        let mut daily = Vec::new();
+        for i in 0..25 {
+            let d = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap() + chrono::Duration::days(i);
+            daily.push(DailyMetricRow {
+                symbol: "TEST".into(),
+                trade_date: d.format("%Y-%m-%d").to_string(),
+                wiki_views: Some(1_000),
+                finra_short_vol: Some(if i == 24 { 1_200_000.0 } else { 400_000.0 }),
+                finra_total_vol: Some(if i == 24 { 2_000_000.0 } else { 1_000_000.0 }),
+                finra_short_ratio: Some(if i == 24 { 0.60 } else { 0.40 }),
+                updated_at: 1,
+            });
+        }
+        let mut spiking_wiki = wiki_sample(Some(95.0), Some(2.5));
+        spiking_wiki.as_of = Some("2026-12-10".into());
+        let empty_news = compute_news_velocity_stats(&[], "finnhub", "TEST", "Test", &[], 0, None);
+        let has_co_movement = detect_financial_co_movement(
+            &daily,
+            None,
+            &empty_news,
+            &[],
+            None,
+            spiking_wiki.as_of.as_deref(),
+        );
+        assert!(
+            has_co_movement,
+            "FINRA volume surge >= 1.5x median must corroborate wiki spike"
+        );
+        apply_wiki_spike_filter(&mut spiking_wiki, None, has_co_movement);
+        assert_eq!(
+            spiking_wiki.spike_context,
+            Some(WikiSpikeContext::ConfirmedFinancial)
+        );
+    }
+
+    #[test]
+    fn cyclical_peak_roic_filter_blocks_rolling_over_cyclicals_from_contested_compounder() {
+        let mut val_cheap = empty_valuation();
+        val_cheap.pe_ttm = Some(10.0);
+        val_cheap.pe_ttm_5y_pctl = Some(10.0);
+        val_cheap.ev_ebitda = Some(7.0);
+        val_cheap.ev_ebitda_5y_pctl = Some(10.0);
+
+        let wiki_neutral = wiki_sample(Some(50.0), Some(1.0));
+        let chatter_neutral =
+            chatter_sample(MetricStatus::Ok, Some(40), Some(15), Some(50.0), Some(1.0));
+
+        let mk_series_forensics = |series: &[f64]| {
+            let mut f = clean_forensics(0.12, 200.0, 100.0);
+            let annual: Vec<(String, f64)> = series
+                .iter()
+                .enumerate()
+                .map(|(idx, &v)| (format!("{}-12-31", 2021 + idx), v))
+                .collect();
+            let mut sorted = series.to_vec();
+            sorted.sort_by(f64::total_cmp);
+            let med = if sorted.is_empty() {
+                None
+            } else if sorted.len() % 2 == 1 {
+                Some(sorted[sorted.len() / 2])
+            } else {
+                Some((sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) / 2.0)
+            };
+            f.roic = MetricValue::computed(
+                RoicProfile {
+                    annual,
+                    roic_5y_median_pct: med,
+                    roiic_3y_pct: Some(15.0),
+                    roiic_5y_pct: Some(15.0),
+                    note: String::new(),
+                    is_compounding_moat: med.is_some_and(|m| m >= 15.0),
+                },
+                None,
+            );
+            f
+        };
+
+        // 1. Peak-earnings cyclical rolling over: [9%, 14%, 22%, 35%, 21%] -> fails latest >= 0.70 * 35% (24.5%)
+        let cyclical = mk_series_forensics(&[9.0, 14.0, 22.0, 35.0, 21.0]);
+        assert!(!is_cash_generative_compounder(Some(&cyclical)));
+        let cyclical_res = classify_regime(
+            &EmpiricalFlagInputs {
+                wiki: Some(&wiki_neutral),
+                retail_chatter: Some(&chatter_neutral),
+                valuation: Some(&val_cheap),
+                forensics: Some(&cyclical),
+                as_of: Some("2026-12-12"),
+                confidence_cap: Some(ConfidenceCap::Moderate),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert_eq!(cyclical_res.regime, Some(ContrarianRegime::ValueTrap));
+
+        // 2. Durable compounder: [15%, 19%, 25%, 33%, 41%] -> passes
+        let compounder = mk_series_forensics(&[15.0, 19.0, 25.0, 33.0, 41.0]);
+        assert!(is_cash_generative_compounder(Some(&compounder)));
+        let compounder_res = classify_regime(
+            &EmpiricalFlagInputs {
+                wiki: Some(&wiki_neutral),
+                retail_chatter: Some(&chatter_neutral),
+                valuation: Some(&val_cheap),
+                forensics: Some(&compounder),
+                as_of: Some("2026-12-12"),
+                confidence_cap: Some(ConfidenceCap::Moderate),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert_eq!(
+            compounder_res.regime,
+            Some(ContrarianRegime::ContestedCompounder)
+        );
+
+        // 3. Too few annual points (< 4) or trough ROIC < 8% must fail.
+        let short_hist = mk_series_forensics(&[20.0, 22.0, 25.0]);
+        assert!(!is_cash_generative_compounder(Some(&short_hist)));
+        let trough_low = mk_series_forensics(&[7.5, 20.0, 22.0, 24.0, 25.0]);
+        assert!(!is_cash_generative_compounder(Some(&trough_low)));
     }
 }

@@ -925,7 +925,7 @@ pub fn compute_insider_stats(
                             Form4TxClass::DiscretionaryOpenMarketSell => {
                                 (-tx.usd_value, -tx.usd_value)
                             }
-                            Form4TxClass::Planned10b51Sell => (-tx.usd_value, -0.25 * tx.usd_value),
+                            Form4TxClass::Planned10b51Sell => (-tx.usd_value, 0.0),
                             Form4TxClass::TaxWithholding
                             | Form4TxClass::DerivativeOrGrantMechanic => (0.0, 0.0),
                         };
@@ -1640,5 +1640,54 @@ pub fn compute_cftc_cot_stats(
         fast_vs_slow_divergence_pp,
         percentile_band: classify_percentile_band(percentile_52w),
         fast_slow_divergence_elevated,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn form4_10b5_1_sale_has_zero_weight_in_discretionary_net_30d() {
+        let base_tx =
+            |accession_no: &str, tx_code: &str, is_10b5_1: bool, usd_value: f64| InsiderTxRecord {
+                accession_no: accession_no.into(),
+                line_idx: 0,
+                symbol: "TEST".into(),
+                filing_date: "2026-12-10".into(),
+                trade_date: "2026-12-09".into(),
+                insider_name: "Exec".into(),
+                insider_title: "CEO".into(),
+                tx_code: tx_code.into(),
+                shares: usd_value / 100.0,
+                price: 100.0,
+                usd_value,
+                is_10b5_1,
+                is_corporate_insider: true,
+                is_ten_pct_owner: false,
+                ownership_type: "D".into(),
+                nature_of_ownership: None,
+                post_tx_shares: Some(10_000.0),
+                rpt_owner_cik: Some("0000000001".into()),
+                is_amendment: false,
+                pre_tx_shares: None,
+                is_plan_flagged: is_10b5_1,
+                is_footnote_10b5_1: false,
+                is_tax_withholding: false,
+                ..Default::default()
+            };
+
+        let sale_only = vec![base_tx("0001-26-000001", "S", true, 20_000_000.0)];
+        let stats_sale_only = compute_insider_stats(&sale_only, true, 30);
+        assert_eq!(stats_sale_only.net_30d_usd, Some(-20_000_000.0));
+        assert_eq!(stats_sale_only.discretionary_net_30d_usd, Some(0.0));
+
+        let mixed = vec![
+            base_tx("0001-26-000001", "S", true, 20_000_000.0),
+            base_tx("0001-26-000002", "P", false, 250_000.0),
+        ];
+        let stats_mixed = compute_insider_stats(&mixed, true, 30);
+        assert_eq!(stats_mixed.net_30d_usd, Some(-19_750_000.0));
+        assert_eq!(stats_mixed.discretionary_net_30d_usd, Some(250_000.0));
     }
 }

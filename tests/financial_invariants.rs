@@ -17,9 +17,9 @@ use crowd_vs_cash::stats::{
     MetricNullReason, MetricStatus, PeSuppressionReason, ShareClassAlignment, as_of_filed_xbrl,
     classify_contrarian_regime, compute_earnings_stats_with_alignment,
     compute_eps_revision_stats_with_alignment, compute_forensics, compute_valuation_stats,
-    compute_valuation_stats_with_earnings, compute_valuation_stats_with_history, compute_wiki_stats,
-    detect_share_class_alignment, detect_vendor_per_share_alignment, empirical_percentile,
-    evaluate_empirical_flags, fcf_cagr_5y_detailed, log_mad_z, round2,
+    compute_valuation_stats_with_earnings, compute_valuation_stats_with_history,
+    compute_wiki_stats, detect_share_class_alignment, detect_vendor_per_share_alignment,
+    empirical_percentile, evaluate_empirical_flags, fcf_cagr_5y_detailed, log_mad_z, round2,
     sbc_adjusted_fcf_cagr_5y_detailed, standard_log_z, standard_z_score,
     valuation_yield_percentile,
 };
@@ -1746,7 +1746,12 @@ fn dual_class_1500_to_1_brk_b_geometry_invariants() {
 
     let alignment = detect_vendor_per_share_alignment(Some(quote.price), Some(&val_cache));
     assert!(alignment.is_mismatched());
-    let eps_rev = compute_eps_revision_stats_with_alignment(&eps_snaps, Some("2026Q4"), alignment);
+    let eps_rev = compute_eps_revision_stats_with_alignment(
+        &eps_snaps,
+        Some("2026Q4"),
+        alignment,
+        Some(quote.price),
+    );
     assert_eq!(eps_rev.eps_current_usd, None);
     assert_eq!(eps_rev.status, MetricStatus::Thin);
     assert_eq!(
@@ -2657,7 +2662,12 @@ fn test_share_class_dual_class_vs_adr_vs_price_skew() {
             revenue_est: None,
         },
     ];
-    let adr_rev = compute_eps_revision_stats_with_alignment(&eps_snaps, Some("2026Q4"), adr_align);
+    let adr_rev = compute_eps_revision_stats_with_alignment(
+        &eps_snaps,
+        Some("2026Q4"),
+        adr_align,
+        Some(quote_adr.price),
+    );
     assert_eq!(adr_rev.status, MetricStatus::Ok);
     assert_eq!(adr_rev.eps_current_usd, Some(2.2));
     let earn_rows = vec![EarningsRecord {
@@ -2687,15 +2697,16 @@ fn test_share_class_dual_class_vs_adr_vs_price_skew() {
         vendor_52w_low_usd: Some(400_000.0),
         vendor_52w_high_usd: Some(700_000.0),
     };
-    let quarantined_rev =
-        compute_eps_revision_stats_with_alignment(&eps_snaps, Some("2026Q4"), per_share_mismatch);
+    let quarantined_rev = compute_eps_revision_stats_with_alignment(
+        &eps_snaps,
+        Some("2026Q4"),
+        per_share_mismatch,
+        Some(450.0),
+    );
     assert_eq!(quarantined_rev.status, MetricStatus::Thin);
     assert_eq!(quarantined_rev.eps_current_usd, None);
-    let quarantined_earn = compute_earnings_stats_with_alignment(
-        &earn_rows,
-        Some("2026-10-15"),
-        per_share_mismatch,
-    );
+    let quarantined_earn =
+        compute_earnings_stats_with_alignment(&earn_rows, Some("2026-10-15"), per_share_mismatch);
     assert_eq!(quarantined_earn.status, MetricStatus::Thin);
     assert_eq!(
         quarantined_earn

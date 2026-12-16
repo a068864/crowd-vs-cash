@@ -799,14 +799,14 @@ pub fn describe_flag(code: &str) -> FlagDescriptor {
         "finra_short_top_decile" => FlagDescriptor {
             code: "finra_short_top_decile",
             label: "Short-volume share in top 10% of 90-day history",
-            plain_english: "Daily off-exchange short volume sits in the top decile of the trailing 90-day distribution, indicating heavy short flow.",
-            tone: SignalTone::Danger,
+            plain_english: "Daily off-exchange TRF short-volume share sits in the top decile of the trailing 90-day distribution; off-exchange short volume reflects market-maker fills on buy flow as well as shorting, not standalone bearish positioning.",
+            tone: SignalTone::Plain,
         },
         "finra_short_bottom_decile" => FlagDescriptor {
             code: "finra_short_bottom_decile",
             label: "Short-volume share in bottom 10% of 90-day history",
-            plain_english: "Short-volume share is compressed into the bottom decile of 90-day history, indicating low marginal short pressure.",
-            tone: SignalTone::Positive,
+            plain_english: "Daily off-exchange TRF short-volume share sits in the bottom decile of the trailing 90-day distribution; off-exchange short volume reflects market-maker liquidity flow rather than standalone directional positioning.",
+            tone: SignalTone::Plain,
         },
         "insider_cluster_buying" => FlagDescriptor {
             code: "insider_cluster_buying",
