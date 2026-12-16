@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -13,7 +14,65 @@ use crate::stats::{
 
 use super::{MCP_UNTRUSTED_TEXT_BOUNDARY, MacroSectionArg, enum_snake, is_false};
 
-#[derive(Debug, Serialize)]
+pub(super) const FRED_SERIES_COLUMNS: &[&str] =
+    &["id", "obs_date", "val", "unit", "chg_4w", "pctl_52w", "band"];
+pub(super) const HIST_FRED_DIFF_COLUMNS: &[&str] = &[
+    "id",
+    "unit",
+    "prior_date",
+    "prior_val",
+    "latest_date",
+    "latest_val",
+    "delta",
+];
+pub(super) const HIST_COT_DIFF_COLUMNS: &[&str] = &[
+    "code",
+    "market",
+    "prior_date",
+    "latest_date",
+    "net_chg",
+    "net_pct_oi_chg_pp",
+];
+pub(super) const CONFLICTING_MACRO_TRANSMISSION_SIGNALS: &str =
+    "conflicting_macro_transmission_signals";
+pub(super) const MACRO_WIRE_LITERALS: &[&str] = &[
+    CONFLICTING_MACRO_TRANSMISSION_SIGNALS,
+    "daily",
+    "weekly_fallback",
+    "missing",
+    "draining",
+    "expanding",
+    "flat",
+    "sahm_active_unconfirmed_by_layoffs",
+    "sahm_active_layoff_confirmed",
+    "low_hire_low_fire_freeze",
+    "cooling_watch",
+    "benign_expansion",
+    "unavailable",
+    "inverted_and_restrictive",
+    "inverted",
+    "restrictive",
+    "neutral",
+    "stressed",
+    "tightening",
+    "benign",
+    "cooling",
+    "divergent",
+    "aligned",
+    "growth_favored",
+    "fear_favored",
+    "balanced",
+    "funding_pressure",
+    "recession_trigger_active",
+    "watch_cooling",
+    "tighter_than_avg",
+    "very_restrictive",
+    "unanchored_upside",
+    "normal_contango",
+    "steep_contango",
+];
+
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpMacroSynthesis {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) extreme_flags: Vec<String>,
@@ -21,7 +80,7 @@ pub(super) struct McpMacroSynthesis {
     pub(super) divergence_flags: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpMacroHistoricalDiff {
     pub(super) window: String,
     pub(super) target_date: String,
@@ -31,7 +90,7 @@ pub(super) struct McpMacroHistoricalDiff {
     pub(super) cot_changes: Option<CompactTable>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "flat MCP wire payload preserving existing schema fields"
@@ -54,6 +113,7 @@ pub(super) struct McpMacroRegime {
     pub(super) view_filtered: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) allowed_verdicts: Vec<String>,
+    pub(super) quant_prior_regime: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) active_warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -93,7 +153,7 @@ pub(super) struct McpMacroRegime {
     pub(super) macro_headlines: Vec<crate::service::EvidenceItem>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpCopperGoldSummary {
     pub(super) stance: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,7 +164,7 @@ pub(super) struct McpCopperGoldSummary {
     pub(super) gold_net_pct_oi: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpPlumbingSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) rrp_buffer_depleted: Option<bool>,
@@ -113,7 +173,7 @@ pub(super) struct McpPlumbingSummary {
     pub(super) tga_cadence: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpTransmissionStates {
     pub(super) policy_and_rates: String,
     pub(super) credit_and_plumbing: String,
@@ -121,7 +181,7 @@ pub(super) struct McpTransmissionStates {
     pub(super) market_pricing_vs_data: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpCotRow {
     pub(super) contract_code: String,
     pub(super) market_name: String,
@@ -135,7 +195,7 @@ pub(super) struct McpCotRow {
     pub(super) fast_vs_slow_pp: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpMacroOdds {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) implied_fed_path: Vec<McpFedPathRow>,
@@ -145,7 +205,7 @@ pub(super) struct McpMacroOdds {
     pub(super) contracts: Vec<McpMacroContractId>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpFedPathRow {
     pub(super) meeting: String,
     pub(super) cut_pct: f64,
@@ -153,7 +213,7 @@ pub(super) struct McpFedPathRow {
     pub(super) hike_pct: f64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpCrossVenueRow {
     pub(super) category: String,
     pub(super) title: String,
@@ -167,7 +227,7 @@ pub(super) struct McpCrossVenueRow {
     pub(super) urls: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpMacroContractId {
     pub(super) venue: String,
     pub(super) contract_id: String,
@@ -218,27 +278,43 @@ pub(super) fn project_mcp_macro(
     let want_odds = is_all || is_summary || section == MacroSectionArg::Odds;
     let want_news = is_all || is_summary || section == MacroSectionArg::News;
 
+    let rrp_buffer_depleted = report
+        .fred_macro
+        .iter()
+        .find(|s| s.series_id == "RRPONTSYD")
+        .map(|s| s.latest_value < 100.0);
+    let net_liquidity_4w_band = report
+        .fred_macro
+        .iter()
+        .find(|s| s.series_id == "DERIVED_NET_LIQUIDITY")
+        .and_then(|s| s.change_4w)
+        .map(|d| {
+            if d <= -150.0 {
+                "draining"
+            } else if d >= 150.0 {
+                "expanding"
+            } else {
+                "flat"
+            }
+            .to_string()
+        });
+    let sofr_iorb_funding_pressure = report.fred_macro.iter().any(|s| {
+        s.series_id == "DERIVED_SOFR_IORB_BPS"
+            && (s.level_band.as_deref() == Some("funding_pressure")
+                || (s.latest_value.is_finite() && s.latest_value >= 10.0))
+    });
+    let vix_backwardation = report.fred_macro.iter().any(|s| {
+        s.series_id == "DERIVED_VIX_VIX3M_RATIO"
+            && (s.level_band.as_deref() == Some("backwardation")
+                || (s.latest_value.is_finite() && s.latest_value >= 1.00))
+    });
+    let vix_elevated = report.fred_macro.iter().any(|s| {
+        s.series_id == "VIXCLS"
+            && (matches!(s.level_band.as_deref(), Some("elevated" | "panic"))
+                || (s.latest_value.is_finite() && s.latest_value > 20.0))
+    });
+
     let plumbing_summary = want_fred.then(|| {
-        let rrp_buffer_depleted = report
-            .fred_macro
-            .iter()
-            .find(|s| s.series_id == "RRPONTSYD")
-            .map(|s| s.latest_value < 100.0);
-        let net_liquidity_4w_band = report
-            .fred_macro
-            .iter()
-            .find(|s| s.series_id == "DERIVED_NET_LIQUIDITY")
-            .and_then(|s| s.change_4w)
-            .map(|d| {
-                if d <= -150.0 {
-                    "draining"
-                } else if d >= 150.0 {
-                    "expanding"
-                } else {
-                    "flat"
-                }
-                .to_string()
-            });
         let tga_cadence = if report
             .treasury_daily
             .iter()
@@ -253,7 +329,7 @@ pub(super) fn project_mcp_macro(
         .to_string();
         McpPlumbingSummary {
             rrp_buffer_depleted,
-            net_liquidity_4w_band,
+            net_liquidity_4w_band: net_liquidity_4w_band.clone(),
             tga_cadence,
         }
     });
@@ -277,12 +353,7 @@ pub(super) fn project_mcp_macro(
                 ]
             })
             .collect();
-        (!rows.is_empty()).then(|| {
-            CompactTable::new(
-                &["id", "obs_date", "val", "unit", "chg_4w", "pctl_52w", "band"],
-                rows,
-            )
-        })
+        (!rows.is_empty()).then(|| CompactTable::new(FRED_SERIES_COLUMNS, rows))
     } else {
         None
     };
@@ -506,26 +577,57 @@ pub(super) fn project_mcp_macro(
         extreme_flags: report.synthesis.extreme_flags,
         divergence_flags: report.synthesis.divergence_flags,
     };
+    let quant_prior_regime = compute_quant_prior_regime(&MacroPriorInputs {
+        labor_status,
+        real_economy_data_available: report.data_completeness.real_economy_data_available,
+        transmission_states: transmission_states.as_ref(),
+        rrp_buffer_depleted,
+        net_liquidity_4w_band: net_liquidity_4w_band.as_deref(),
+        sofr_iorb_funding_pressure,
+        vix_fear: vix_backwardation || vix_elevated,
+        copper_gold: copper_gold.as_ref(),
+    });
+    let conflicting_signals = has_conflicting_macro_transmission_signals(
+        labor_status,
+        transmission_states.as_ref(),
+        &synthesis,
+    );
+    let mut confidence_cap = report.data_completeness.confidence_cap;
+    let mut cap_reasons = report.data_completeness.cap_reasons;
+    if conflicting_signals {
+        if confidence_cap == "high" {
+            confidence_cap = "moderate".to_string();
+        }
+        if !cap_reasons
+            .iter()
+            .any(|r| r == CONFLICTING_MACRO_TRANSMISSION_SIGNALS)
+        {
+            cap_reasons.push(CONFLICTING_MACRO_TRANSMISSION_SIGNALS.to_string());
+        }
+    }
+
     let historical_diff = report.historical_diff.map(project_historical_diff);
     let active_warnings = build_macro_active_warnings(
-        &report.data_completeness.confidence_cap,
+        &confidence_cap,
         is_stale,
         cache_age_hours,
         &report.data_completeness.degraded_feeds,
+        conflicting_signals,
     );
 
     McpMacroRegime {
         as_of_utc: report.as_of_utc,
         cache_age_hours,
         is_stale,
-        confidence_cap: report.data_completeness.confidence_cap,
+        confidence_cap,
         real_economy_data_available: report.data_completeness.real_economy_data_available,
-        cap_reasons: report.data_completeness.cap_reasons,
+        cap_reasons,
         missing_core_series: report.data_completeness.missing_core_series,
         stale_series: report.data_completeness.stale_series,
         degraded_feeds: report.data_completeness.degraded_feeds,
         view_filtered: report.data_completeness.view_filtered || is_summary,
         allowed_verdicts,
+        quant_prior_regime,
         active_warnings,
         falsification_anchors,
         synthesis,
@@ -548,6 +650,106 @@ pub(super) fn project_mcp_macro(
     }
 }
 
+struct MacroPriorInputs<'a> {
+    labor_status: &'a str,
+    real_economy_data_available: bool,
+    transmission_states: Option<&'a McpTransmissionStates>,
+    rrp_buffer_depleted: Option<bool>,
+    net_liquidity_4w_band: Option<&'a str>,
+    sofr_iorb_funding_pressure: bool,
+    vix_fear: bool,
+    copper_gold: Option<&'a McpCopperGoldSummary>,
+}
+
+fn compute_quant_prior_regime(input: &MacroPriorInputs<'_>) -> String {
+    if input.labor_status == "sahm_active_layoff_confirmed" {
+        return "Layoff-Confirmed Cooling".to_string();
+    }
+    if !input.real_economy_data_available {
+        return "Mixed Mid-Range".to_string();
+    }
+    if input.labor_status == "sahm_active_unconfirmed_by_layoffs" {
+        return "Mechanical Rule Confounder (Supply vs. Demand)".to_string();
+    }
+
+    let policy_state = input
+        .transmission_states
+        .map_or("", |t| t.policy_and_rates.as_str());
+    let credit_state = input
+        .transmission_states
+        .map_or("", |t| t.credit_and_plumbing.as_str());
+    let market_state = input
+        .transmission_states
+        .map_or("", |t| t.market_pricing_vs_data.as_str());
+
+    if credit_state == "stressed"
+        || (credit_state == "tightening"
+            && (input.rrp_buffer_depleted == Some(true)
+                || input.net_liquidity_4w_band == Some("draining")
+                || input.sofr_iorb_funding_pressure))
+    {
+        return "Late-Cycle Plumbing Strain".to_string();
+    }
+
+    if matches!(
+        policy_state,
+        "restrictive" | "inverted" | "inverted_and_restrictive"
+    ) && (market_state == "divergent"
+        || matches!(
+            input.labor_status,
+            "low_hire_low_fire_freeze" | "cooling_watch"
+        ))
+    {
+        return "Policy-Error Repricing".to_string();
+    }
+
+    if input.labor_status == "benign_expansion"
+        && credit_state == "benign"
+        && (market_state == "divergent"
+            || input.vix_fear
+            || input
+                .copper_gold
+                .is_some_and(|cg| cg.stance == "fear_favored"))
+    {
+        return "Benign Expansion vs. Market Scare".to_string();
+    }
+
+    "Mixed Mid-Range".to_string()
+}
+
+fn has_conflicting_macro_transmission_signals(
+    labor_status: &str,
+    transmission_states: Option<&McpTransmissionStates>,
+    synthesis: &McpMacroSynthesis,
+) -> bool {
+    let ts_conflict = transmission_states.is_some_and(|ts| {
+        let benign_labor =
+            labor_status == "benign_expansion" || ts.labor_demand == "benign";
+        let any_tightening = [
+            ts.policy_and_rates.as_str(),
+            ts.credit_and_plumbing.as_str(),
+            ts.labor_demand.as_str(),
+            ts.market_pricing_vs_data.as_str(),
+        ]
+        .into_iter()
+        .any(|s| {
+            matches!(
+                s,
+                "stressed"
+                    | "tightening"
+                    | "inverted"
+                    | "inverted_and_restrictive"
+                    | "divergent"
+            )
+        });
+        benign_labor && any_tightening
+    });
+    let synthesis_conflict = synthesis.divergence_flags.iter().any(|f| {
+        f.starts_with("Narrative vs. labor:") || f.starts_with("Credit vs. funding:")
+    });
+    ts_conflict || synthesis_conflict
+}
+
 fn project_historical_diff(diff: MacroHistoricalDiff) -> McpMacroHistoricalDiff {
     let fred_rows: Vec<Vec<Value>> = diff
         .fred_changes
@@ -564,20 +766,8 @@ fn project_historical_diff(diff: MacroHistoricalDiff) -> McpMacroHistoricalDiff 
             ]
         })
         .collect();
-    let fred_changes = (!fred_rows.is_empty()).then(|| {
-        CompactTable::new(
-            &[
-                "id",
-                "unit",
-                "prior_date",
-                "prior_val",
-                "latest_date",
-                "latest_val",
-                "delta",
-            ],
-            fred_rows,
-        )
-    });
+    let fred_changes = (!fred_rows.is_empty())
+        .then(|| CompactTable::new(HIST_FRED_DIFF_COLUMNS, fred_rows));
 
     let cot_rows: Vec<Vec<Value>> = diff
         .cot_changes
@@ -593,19 +783,8 @@ fn project_historical_diff(diff: MacroHistoricalDiff) -> McpMacroHistoricalDiff 
             ]
         })
         .collect();
-    let cot_changes = (!cot_rows.is_empty()).then(|| {
-        CompactTable::new(
-            &[
-                "code",
-                "market",
-                "prior_date",
-                "latest_date",
-                "net_chg",
-                "net_pct_oi_chg_pp",
-            ],
-            cot_rows,
-        )
-    });
+    let cot_changes = (!cot_rows.is_empty())
+        .then(|| CompactTable::new(HIST_COT_DIFF_COLUMNS, cot_rows));
 
     McpMacroHistoricalDiff {
         window: diff.window,
@@ -620,6 +799,7 @@ fn build_macro_active_warnings(
     is_stale: bool,
     cache_age_hours: Option<f64>,
     degraded_feeds: &[String],
+    conflicting_signals: bool,
 ) -> Vec<String> {
     let mut items = Vec::new();
     if is_stale {
@@ -630,6 +810,9 @@ fn build_macro_active_warnings(
     }
     if confidence_cap != "high" {
         items.push(format!("confidence_cap={confidence_cap}"));
+    }
+    if conflicting_signals {
+        items.push(CONFLICTING_MACRO_TRANSMISSION_SIGNALS.to_string());
     }
     if !degraded_feeds.is_empty() {
         items.push(format!("degraded_feeds={}", degraded_feeds.join(",")));

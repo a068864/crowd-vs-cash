@@ -224,7 +224,24 @@ fn default_diff_limit() -> usize {
     5
 }
 
-#[derive(Debug, Serialize)]
+const WATCHLIST_SCAN_COLUMNS: &[&str] = &[
+    "sym",
+    "flags",
+    "regime",
+    "triage",
+    "wiki_p90",
+    "finra_p90",
+    "short10_pct",
+    "ins_buy90_usd",
+    "ins_sell90_usd",
+    "buy_pct",
+    "pe_ttm_x",
+    "fcf_yld_pct",
+];
+const WATCHLIST_SCAN_FORENSICS_UNVERIFIED: &str = "watchlist_scan_forensics_unverified";
+const HEADLINES_COLUMNS: &[&str] = &["id", "date", "source", "text", "url"];
+
+#[derive(Debug, Serialize, JsonSchema)]
 struct McpWatchlistScan {
     as_of_utc: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -242,7 +259,7 @@ struct McpWatchlistScan {
     rows: CompactTable,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 struct McpFilingDiffResponse {
     symbol: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -263,7 +280,7 @@ struct McpFilingDiffResponse {
     acute_events_90d: Vec<McpAcuteEvent>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 struct McpFilingDiffRow {
     form: String,
     period_key: String,
@@ -285,7 +302,7 @@ struct McpFilingDiffRow {
     thesis_drift_excerpt: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 struct McpSyncResult {
     as_of_utc: String,
     synced_symbols: Vec<String>,
@@ -309,7 +326,7 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 struct McpErrorPayload {
     code: &'static str,
     message: String,
@@ -439,6 +456,41 @@ impl CvcMcpServer {
 #[doc(hidden)]
 pub fn list_tools_for_test() -> Vec<Tool> {
     CvcMcpServer::tool_router().list_all()
+}
+
+#[doc(hidden)]
+pub fn wire_output_schemas_for_test() -> serde_json::Result<Vec<Value>> {
+    Ok(vec![
+        serde_json::to_value(schemars::schema_for!(dossier::McpTickerDossier))?,
+        serde_json::to_value(schemars::schema_for!(macro_regime::McpMacroRegime))?,
+        serde_json::to_value(schemars::schema_for!(McpWatchlistScan))?,
+        serde_json::to_value(schemars::schema_for!(McpFilingDiffResponse))?,
+        serde_json::to_value(schemars::schema_for!(McpSyncResult))?,
+        serde_json::to_value(schemars::schema_for!(McpErrorPayload))?,
+    ])
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn wire_compact_table_columns_for_test() -> Vec<&'static str> {
+    let mut cols = Vec::new();
+    cols.extend_from_slice(WATCHLIST_SCAN_COLUMNS);
+    cols.extend_from_slice(HEADLINES_COLUMNS);
+    cols.extend_from_slice(macro_regime::FRED_SERIES_COLUMNS);
+    cols.extend_from_slice(macro_regime::HIST_FRED_DIFF_COLUMNS);
+    cols.extend_from_slice(macro_regime::HIST_COT_DIFF_COLUMNS);
+    cols
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn wire_vocabulary_for_test() -> Vec<&'static str> {
+    let mut vocab = Vec::new();
+    vocab.extend_from_slice(dossier::ALL_DOWNGRADE_TRIGGERS);
+    vocab.extend_from_slice(dossier::DOSSIER_WIRE_LITERALS);
+    vocab.extend_from_slice(macro_regime::MACRO_WIRE_LITERALS);
+    vocab.push(WATCHLIST_SCAN_FORENSICS_UNVERIFIED);
+    vocab
 }
 
 #[doc(hidden)]
@@ -676,28 +728,12 @@ impl CvcMcpServer {
             cache_age_hours: age_display,
             is_stale: freshness.is_stale,
             confidence_cap: "moderate".to_string(),
-            cap_reasons: vec!["watchlist_scan_forensics_unverified".to_string()],
+            cap_reasons: vec![WATCHLIST_SCAN_FORENSICS_UNVERIFIED.to_string()],
             tracked_count: freshness.tracked_count,
             returned_count: table_rows.len(),
             degraded_tickers,
             truncated: false,
-            rows: CompactTable::new(
-                &[
-                    "sym",
-                    "flags",
-                    "regime",
-                    "triage",
-                    "wiki_p90",
-                    "finra_p90",
-                    "short10_pct",
-                    "ins_buy90_usd",
-                    "ins_sell90_usd",
-                    "buy_pct",
-                    "pe_ttm_x",
-                    "fcf_yld_pct",
-                ],
-                table_rows,
-            ),
+            rows: CompactTable::new(WATCHLIST_SCAN_COLUMNS, table_rows),
         };
 
         ok_json(&payload)
@@ -2842,6 +2878,499 @@ mod tests {
         assert!(
             verdicts.contains(&"Crowded Popularity Risk"),
             "Rich stock with active forensic gate must allow Crowded Popularity Risk: {verdicts:?}"
+        );
+    }
+
+    #[test]
+    fn macro_conflict_cap_and_quant_prior_regime_are_deterministic() {
+        use crate::service::{FredSeriesSummary, MacroDataCompleteness, MacroRegimeReport};
+        use crate::stats::{
+            CopperGoldMetric, MacroDiagnostics, MacroRegimeSynthesis, MacroTransmissionChain,
+            SahmLaborDecomposition, TransmissionLink,
+        };
+
+        let make_fred = |id: &str, val: f64, chg_4w: Option<f64>, band: Option<&str>| FredSeriesSummary {
+            series_id: id.into(),
+            label: id.into(),
+            category: "Test".into(),
+            unit: "%".into(),
+            observation_date: "2026-12-08".into(),
+            latest_value: val,
+            change_4w: chg_4w,
+            change_13w: None,
+            percentile_52w: Some(50.0),
+            level_band: band.map(String::from),
+            percentile_band: None,
+            change_4w_tone: None,
+            change_13w_tone: None,
+            show_13w_change: false,
+        };
+
+        let base_report = |cap: &str,
+                           real_econ: bool,
+                           labor_status: &str,
+                           policy_state: &str,
+                           credit_state: &str,
+                           market_state: &str,
+                           fred_macro: Vec<FredSeriesSummary>,
+                           copper_stance: Option<&str>,
+                           div_flags: Vec<String>| MacroRegimeReport {
+            as_of_utc: "2026-12-10T00:00:00Z".into(),
+            data_completeness: MacroDataCompleteness {
+                confidence_cap: cap.into(),
+                real_economy_data_available: real_econ,
+                ..Default::default()
+            },
+            macro_diagnostics: Some(MacroDiagnostics {
+                labor_decomposition: SahmLaborDecomposition {
+                    status: labor_status.into(),
+                    ..Default::default()
+                },
+                transmission_chain: MacroTransmissionChain {
+                    policy_and_rates: TransmissionLink {
+                        state: policy_state.into(),
+                        ..Default::default()
+                    },
+                    credit_and_plumbing: TransmissionLink {
+                        state: credit_state.into(),
+                        ..Default::default()
+                    },
+                    labor_demand: TransmissionLink {
+                        state: if labor_status == "benign_expansion" {
+                            "benign"
+                        } else {
+                            "cooling"
+                        }
+                        .into(),
+                        ..Default::default()
+                    },
+                    market_pricing_vs_data: TransmissionLink {
+                        state: market_state.into(),
+                        ..Default::default()
+                    },
+                },
+                cot_structural_caveats: vec![],
+                expired_or_stale_contracts: vec![],
+            }),
+            synthesis: MacroRegimeSynthesis {
+                extreme_flags: vec![],
+                divergence_flags: div_flags,
+                banner_lines: vec![],
+            },
+            implied_fed_path: vec![],
+            cross_venue_markets: vec![],
+            polymarket_macro: vec![],
+            kalshi_macro: vec![],
+            cftc_macro_cot: vec![],
+            fred_macro,
+            treasury_daily: vec![],
+            yield_curve_states: vec![],
+            copper_gold: copper_stance.map(|stance| CopperGoldMetric {
+                copper_net_pct_oi: None,
+                gold_net_pct_oi: None,
+                positioning_spread_pp: None,
+                copper_percentile_52w: None,
+                gold_percentile_52w: None,
+                price_ratio: None,
+                stance: stance.into(),
+                summary: String::new(),
+            }),
+            macro_news_velocity: None,
+            historical_diff: None,
+            upcoming_catalysts: vec![],
+            trust_boundary: UNTRUSTED_TEXT_BOUNDARY.into(),
+            macro_headlines: vec![],
+            source_errors: vec![],
+            optional_enhancers_inactive: vec![],
+        };
+
+        // 1. Benign labor + tightening credit clamps high -> moderate and pushes warning
+        let conflict = project_mcp_macro(
+            base_report(
+                "high",
+                true,
+                "benign_expansion",
+                "neutral",
+                "tightening",
+                "aligned",
+                vec![
+                    make_fred("RRPONTSYD", 40.0, None, None),
+                    make_fred("DERIVED_NET_LIQUIDITY", 5800.0, Some(-200.0), None),
+                ],
+                None,
+                vec![],
+            ),
+            Some(1.0),
+            false,
+            MacroSectionArg::Summary,
+        );
+        assert_eq!(
+            conflict.confidence_cap, "moderate",
+            "conflicting benign/tightening signals must clamp high -> moderate"
+        );
+        assert!(
+            conflict
+                .cap_reasons
+                .contains(&"conflicting_macro_transmission_signals".to_string()),
+            "cap_reasons must record conflicting_macro_transmission_signals: {:?}",
+            conflict.cap_reasons
+        );
+        assert!(
+            conflict
+                .active_warnings
+                .contains(&"conflicting_macro_transmission_signals".to_string()),
+            "active_warnings must record conflicting_macro_transmission_signals: {:?}",
+            conflict.active_warnings
+        );
+        assert_eq!(
+            conflict.quant_prior_regime, "Late-Cycle Plumbing Strain",
+            "tightening credit with depleted RRP + draining liquidity must select Late-Cycle Plumbing Strain"
+        );
+        assert!(
+            conflict
+                .allowed_verdicts
+                .contains(&conflict.quant_prior_regime),
+            "quant_prior_regime must be in allowed_verdicts"
+        );
+
+        // 2. Low cap must NOT be upgraded to moderate on conflict
+        let low_conflict = project_mcp_macro(
+            base_report(
+                "low",
+                false,
+                "benign_expansion",
+                "restrictive",
+                "benign",
+                "divergent",
+                vec![],
+                None,
+                vec![],
+            ),
+            Some(1.0),
+            false,
+            MacroSectionArg::Summary,
+        );
+        assert_eq!(
+            low_conflict.confidence_cap, "low",
+            "low confidence_cap must never be upgraded to moderate"
+        );
+        assert_eq!(
+            low_conflict.quant_prior_regime, "Mixed Mid-Range",
+            "missing real economy data must select Mixed Mid-Range"
+        );
+
+        // 3. Clean all-benign expansion stays high without conflict warning
+        let clean = project_mcp_macro(
+            base_report(
+                "high",
+                true,
+                "benign_expansion",
+                "neutral",
+                "benign",
+                "aligned",
+                vec![make_fred("VIXCLS", 14.0, None, Some("complacent"))],
+                Some("balanced"),
+                vec![],
+            ),
+            Some(1.0),
+            false,
+            MacroSectionArg::Summary,
+        );
+        assert_eq!(
+            clean.confidence_cap, "high",
+            "clean benign expansion must keep high confidence_cap"
+        );
+        assert!(
+            !clean
+                .active_warnings
+                .contains(&"conflicting_macro_transmission_signals".to_string()),
+            "clean benign expansion must not emit conflict warning"
+        );
+
+        // 4. All 5 precedence levels + single-entry lock
+        let layoff = project_mcp_macro(
+            base_report(
+                "high",
+                true,
+                "sahm_active_layoff_confirmed",
+                "neutral",
+                "benign",
+                "aligned",
+                vec![],
+                None,
+                vec![],
+            ),
+            Some(1.0),
+            false,
+            MacroSectionArg::Summary,
+        );
+        assert_eq!(
+            layoff.quant_prior_regime, "Layoff-Confirmed Cooling",
+            "sahm_active_layoff_confirmed must lock Layoff-Confirmed Cooling"
+        );
+        assert!(
+            layoff
+                .allowed_verdicts
+                .contains(&layoff.quant_prior_regime),
+            "layoff quant_prior_regime must be in allowed_verdicts"
+        );
+
+        let confounder = project_mcp_macro(
+            base_report(
+                "high",
+                true,
+                "sahm_active_unconfirmed_by_layoffs",
+                "neutral",
+                "benign",
+                "aligned",
+                vec![],
+                None,
+                vec![],
+            ),
+            Some(1.0),
+            false,
+            MacroSectionArg::Summary,
+        );
+        assert_eq!(
+            confounder.quant_prior_regime,
+            "Mechanical Rule Confounder (Supply vs. Demand)",
+            "sahm_active_unconfirmed_by_layoffs must select Mechanical Rule Confounder"
+        );
+
+        let policy_err = project_mcp_macro(
+            base_report(
+                "high",
+                true,
+                "low_hire_low_fire_freeze",
+                "restrictive",
+                "benign",
+                "aligned",
+                vec![],
+                None,
+                vec![],
+            ),
+            Some(1.0),
+            false,
+            MacroSectionArg::Summary,
+        );
+        assert_eq!(
+            policy_err.quant_prior_regime, "Policy-Error Repricing",
+            "restrictive policy + cooling labor must select Policy-Error Repricing"
+        );
+
+        let scare = project_mcp_macro(
+            base_report(
+                "high",
+                true,
+                "benign_expansion",
+                "neutral",
+                "benign",
+                "aligned",
+                vec![make_fred("VIXCLS", 25.0, None, Some("elevated"))],
+                None,
+                vec![],
+            ),
+            Some(1.0),
+            false,
+            MacroSectionArg::Summary,
+        );
+        assert_eq!(
+            scare.quant_prior_regime, "Benign Expansion vs. Market Scare",
+            "benign labor/credit + elevated VIX must select Benign Expansion vs. Market Scare"
+        );
+    }
+
+    #[tokio::test]
+    async fn dossier_quant_prior_verdict_and_downgrade_triggers_behavior() {
+        use crate::db::repo::{
+            CompanyValuationRecord, FilingTextDiffRecord, MarketQuoteRecord,
+            SecAcuteEventKind, SecAcuteEventRecord, SecXbrlQuarterRecord, TickerMetadata,
+        };
+
+        let db = Db::open_in_memory().await.unwrap();
+        let config = AppConfig {
+            finnhub_api_key: Some("test-fh".into()),
+            ..AppConfig::default()
+        };
+        let svc = CvcService::from_parts(
+            config,
+            db.clone(),
+            SourceClients::new(&AppConfig::default()).unwrap(),
+        );
+        let now = Utc::now();
+        let now_ts = now.timestamp();
+        let today_str = now.date_naive().format("%Y-%m-%d").to_string();
+
+        // Clean cheap ticker -> Contrarian Undervalued Divergence, no downgrade_triggers omitted in JSON
+        db.upsert_cached_ticker(&TickerMetadata {
+            symbol: "CLEAN".into(),
+            name: "Clean Value Inc".into(),
+            cik: Some("0000111222".into()),
+            wiki_slug: None,
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_sec_xbrl_quarters(&[
+            SecXbrlQuarterRecord {
+                symbol: "CLEAN".into(),
+                period_end: "2025-09-30".into(),
+                fiscal_period: "FY".into(),
+                form: "10-K".into(),
+                revenue_usd: Some(450_000_000.0),
+                net_income_usd: Some(65_000_000.0),
+                ocf_usd: Some(80_000_000.0),
+                capex_usd: Some(10_000_000.0),
+                sbc_usd: Some(2_000_000.0),
+                total_debt_usd: Some(25_000_000.0),
+                cash_st_inv_usd: Some(40_000_000.0),
+                equity_usd: Some(350_000_000.0),
+                updated_at: now_ts,
+                ..Default::default()
+            },
+            SecXbrlQuarterRecord {
+                symbol: "CLEAN".into(),
+                period_end: "2026-09-30".into(),
+                fiscal_period: "FY".into(),
+                form: "10-K".into(),
+                revenue_usd: Some(500_000_000.0),
+                net_income_usd: Some(80_000_000.0),
+                ocf_usd: Some(100_000_000.0),
+                capex_usd: Some(10_000_000.0),
+                sbc_usd: Some(2_000_000.0),
+                total_debt_usd: Some(20_000_000.0),
+                cash_st_inv_usd: Some(50_000_000.0),
+                equity_usd: Some(400_000_000.0),
+                updated_at: now_ts,
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+        db.upsert_insider_sync_meta(&crate::db::repo::InsiderSyncMetaRecord {
+            symbol: "CLEAN".into(),
+            skipped_non_issuer_filings: 0,
+            truncated_by_fetch_cap: false,
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_analyst_recommendations(&[crate::db::repo::AnalystRecommendationRecord {
+            symbol: "CLEAN".into(),
+            period: today_str.clone(),
+            strong_buy: 1,
+            buy: 2,
+            hold: 5,
+            sell: 2,
+            strong_sell: 0,
+            updated_at: now_ts,
+        }])
+        .await
+        .unwrap();
+        db.upsert_market_quote(&MarketQuoteRecord {
+            symbol: "CLEAN".into(),
+            source: "finnhub".into(),
+            price: 10.0,
+            change: None,
+            change_pct: None,
+            high: None,
+            low: None,
+            open: None,
+            prev_close: None,
+            quote_ts: Some(now_ts),
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_company_valuation(&CompanyValuationRecord {
+            symbol: "CLEAN".into(),
+            source: "finnhub".into(),
+            currency: Some("USD".into()),
+            finnhub_industry: Some("Industrials".into()),
+            market_cap_usd: Some(300_000_000.0),
+            shares_outstanding: Some(30_000_000.0),
+            pe_ttm: Some(5.0),
+            forward_pe: Some(5.0),
+            pb_annual: Some(0.75),
+            equity_p_fcf_ttm: Some(4.0),
+            ev_to_ebitda_ttm: Some(4.0),
+            operating_margin_ttm_pct: Some(18.0),
+            week_52_high: Some(18.0),
+            week_52_low: Some(9.0),
+            series_json: None,
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+
+        let clean_res = invoke_get_dossier_for_test(svc.clone(), "CLEAN", Some("all"), Some(true)).await;
+        assert_eq!(clean_res.is_error, Some(false), "CLEAN dossier must succeed");
+        let clean_val: Value =
+            serde_json::from_str(&clean_res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(
+            clean_val["quant_prior_verdict"], "Contrarian Undervalued Divergence",
+            "cheap clean ticker must produce Contrarian Undervalued Divergence: {clean_val}"
+        );
+        assert!(
+            clean_val.get("downgrade_triggers").is_none(),
+            "empty downgrade_triggers must be omitted from JSON"
+        );
+        assert!(
+            clean_val.get("recommended_verdict").is_none(),
+            "recommended_verdict must never be emitted"
+        );
+
+        // Add material filing diff + acute event -> downgrade_triggers populated
+        db.upsert_filing_text_diffs(&[FilingTextDiffRecord {
+            symbol: "CLEAN".into(),
+            form: "10-K".into(),
+            period_key: "2026-09-30".into(),
+            item_code: "risk_factors".into(),
+            filing_date: today_str.clone(),
+            accession_no: "0000111222-26-000001".into(),
+            prev_accession: Some("0000111222-25-000001".into()),
+            added_paragraphs: 4,
+            removed_paragraphs: 1,
+            jaccard_churn: Some(0.18),
+            modal_hardening_count: 3,
+            risk_keywords: Some("covenant".into()),
+            excerpt: Some("Added covenant risk.".into()),
+            thesis_drift_excerpt: None,
+            updated_at: now_ts,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+        db.upsert_sec_acute_events(&[SecAcuteEventRecord {
+            symbol: "CLEAN".into(),
+            accession_no: "0000111222-26-000002".into(),
+            filing_date: today_str,
+            form: "8-K".into(),
+            item_code: Some("5.02".into()),
+            event_kind: SecAcuteEventKind::Item502OfficerDirectorChange,
+            updated_at: now_ts,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+
+        let flagged_res = invoke_get_dossier_for_test(svc, "CLEAN", Some("summary"), Some(true)).await;
+        assert_eq!(flagged_res.is_error, Some(false), "flagged CLEAN must succeed");
+        let flagged_val: Value =
+            serde_json::from_str(&flagged_res.content[0].as_text().unwrap().text).unwrap();
+        let triggers: Vec<&str> = flagged_val["downgrade_triggers"]
+            .as_array()
+            .expect("downgrade_triggers must be present")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            triggers.contains(&"filing_diff_adverse_redline"),
+            "material filing diff must trigger filing_diff_adverse_redline: {triggers:?}"
+        );
+        assert!(
+            triggers.contains(&"acute_sec_event_review"),
+            "90d acute SEC event must trigger acute_sec_event_review: {triggers:?}"
         );
     }
 }
