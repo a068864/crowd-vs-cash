@@ -386,7 +386,7 @@ fn rules_and_skills_preserve_provenance_without_legacy_prose_clamps() {
     ];
     let required_invariants = [
         "Why the Crowd Could Be Right",
-        "mandatory_disclosures",
+        "active_warnings",
         "falsification_anchors",
         "allowed_verdicts",
         "confidence_cap",
