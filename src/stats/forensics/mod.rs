@@ -216,6 +216,14 @@ pub(crate) fn summarize_acute_sec_events_90d(
                 label: e.event_kind.human_label().to_string(),
                 nt_filing_state,
                 cure_annotation,
+                obligation_principal_usd: e.obligation_principal_usd,
+                obligation_distress_indicator: e.obligation_distress_indicator,
+                seller_name: e.seller_name.clone(),
+                seller_relationship: e.seller_relationship.clone(),
+                planned_shares: e.planned_shares,
+                planned_value_usd: e.planned_value_usd,
+                is_10b5_1: e.is_10b5_1,
+                approx_sale_date: e.approx_sale_date.clone(),
             }
         })
         .collect();

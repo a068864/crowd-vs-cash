@@ -2,18 +2,34 @@ use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
 use serde::Serialize;
+use serde_json::{Value, json};
 
-use crate::db::repo::{fred_series_url, prediction_market_url};
-use crate::service::{MacroRegimeReport, MacroSection, UNTRUSTED_TEXT_BOUNDARY};
+use crate::db::repo::prediction_market_url;
+use crate::service::MacroRegimeReport;
 use crate::stats::{
-    MacroCatalystDate, MacroHistoricalDiff, MacroRegimeSynthesis, SahmLaborDecomposition,
+    CompactTable, MacroCatalystDate, MacroHistoricalDiff, SahmLaborDecomposition,
     fred_level_band_anchors, is_fomc_meeting_past, round1,
 };
 
-use super::{
-    MAX_SUMMARY_PAYLOAD_BYTES, common_disclosures_prefix, enum_snake, fits_budget, is_false,
-    mark_truncated, push_truncated_disclosure,
-};
+use super::{MCP_UNTRUSTED_TEXT_BOUNDARY, MacroSectionArg, enum_snake, is_false};
+
+#[derive(Debug, Serialize)]
+pub(super) struct McpMacroSynthesis {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) extreme_flags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) divergence_flags: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct McpMacroHistoricalDiff {
+    pub(super) window: String,
+    pub(super) target_date: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) fred_changes: Option<CompactTable>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) cot_changes: Option<CompactTable>,
+}
 
 #[derive(Debug, Serialize)]
 #[expect(
@@ -39,10 +55,10 @@ pub(super) struct McpMacroRegime {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) allowed_verdicts: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) mandatory_disclosures: Vec<String>,
+    pub(super) active_warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) falsification_anchors: Vec<String>,
-    pub(super) synthesis: MacroRegimeSynthesis,
+    pub(super) synthesis: McpMacroSynthesis,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) labor_decomposition: Option<SahmLaborDecomposition>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -57,8 +73,8 @@ pub(super) struct McpMacroRegime {
     pub(super) cot_structural_caveats: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) expired_or_stale_contracts: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) fred_series: Vec<McpFredRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) fred_series: Option<CompactTable>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) cot_positioning: Vec<McpCotRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,7 +82,7 @@ pub(super) struct McpMacroRegime {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) upcoming_catalysts: Vec<MacroCatalystDate>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) historical_diff: Option<MacroHistoricalDiff>,
+    pub(super) historical_diff: Option<McpMacroHistoricalDiff>,
     #[serde(skip_serializing_if = "is_false")]
     pub(super) truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -103,22 +119,6 @@ pub(super) struct McpTransmissionStates {
     pub(super) credit_and_plumbing: String,
     pub(super) labor_demand: String,
     pub(super) market_pricing_vs_data: String,
-}
-
-#[derive(Debug, Serialize)]
-pub(super) struct McpFredRow {
-    pub(super) series_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) fred_url: Option<String>,
-    pub(super) obs_date: String,
-    pub(super) value: f64,
-    pub(super) unit: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) chg_4w: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) pctl_52w: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) level_band: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -195,9 +195,7 @@ pub(super) fn project_mcp_macro(
     report: MacroRegimeReport,
     cache_age_hours: Option<f64>,
     is_stale: bool,
-    section: Option<MacroSection>,
-    is_summary: bool,
-    is_all: bool,
+    section: MacroSectionArg,
 ) -> McpMacroRegime {
     const KEY_SUMMARY_SERIES: &[&str] = &[
         "BAMLH0A0HYM2",
@@ -213,10 +211,12 @@ pub(super) fn project_mcp_macro(
         "DERIVED_NET_LIQUIDITY",
     ];
 
-    let want_fred = is_all || is_summary || section == Some(MacroSection::Fred);
-    let want_cot = is_all || is_summary || section == Some(MacroSection::Cot);
-    let want_odds = is_all || is_summary || section == Some(MacroSection::Odds);
-    let want_news = is_all || is_summary || section == Some(MacroSection::News);
+    let is_summary = section == MacroSectionArg::Summary;
+    let is_all = section == MacroSectionArg::All;
+    let want_fred = is_all || is_summary || section == MacroSectionArg::Fred;
+    let want_cot = is_all || is_summary || section == MacroSectionArg::Cot;
+    let want_odds = is_all || is_summary || section == MacroSectionArg::Odds;
+    let want_news = is_all || is_summary || section == MacroSectionArg::News;
 
     let plumbing_summary = want_fred.then(|| {
         let rrp_buffer_depleted = report
@@ -258,27 +258,33 @@ pub(super) fn project_mcp_macro(
         }
     });
 
-    let fred_series: Vec<McpFredRow> = if want_fred {
-        report
+    let mut fred_series_ids: Vec<String> = Vec::new();
+    let fred_series: Option<CompactTable> = if want_fred {
+        let rows: Vec<Vec<Value>> = report
             .fred_macro
             .into_iter()
             .filter(|s| !is_summary || KEY_SUMMARY_SERIES.contains(&s.series_id.as_str()))
             .map(|s| {
-                let fred_url = fred_series_url(&s.series_id);
-                McpFredRow {
-                    series_id: s.series_id,
-                    fred_url,
-                    obs_date: s.observation_date,
-                    value: s.latest_value,
-                    unit: s.unit,
-                    chg_4w: s.change_4w,
-                    pctl_52w: s.percentile_52w,
-                    level_band: s.level_band,
-                }
+                fred_series_ids.push(s.series_id.clone());
+                vec![
+                    json!(s.series_id),
+                    json!(s.observation_date),
+                    json!(s.latest_value),
+                    json!(s.unit),
+                    json!(s.change_4w),
+                    json!(s.percentile_52w),
+                    json!(s.level_band),
+                ]
             })
-            .collect()
+            .collect();
+        (!rows.is_empty()).then(|| {
+            CompactTable::new(
+                &["id", "obs_date", "val", "unit", "chg_4w", "pctl_52w", "band"],
+                rows,
+            )
+        })
     } else {
-        Vec::new()
+        None
     };
 
     let cot_positioning: Vec<McpCotRow> = if want_cot {
@@ -458,9 +464,8 @@ pub(super) fn project_mcp_macro(
     } else {
         Vec::new()
     };
-    if is_summary {
-        macro_headlines.truncate(5);
-    }
+    let headline_cap = if is_summary { 5 } else { 12 };
+    macro_headlines.truncate(headline_cap);
 
     let copper_gold = report.copper_gold.map(|cg| McpCopperGoldSummary {
         stance: cg.stance,
@@ -486,8 +491,8 @@ pub(super) fn project_mcp_macro(
     };
     let mut anchor_seen = BTreeSet::new();
     let mut falsification_anchors = Vec::new();
-    for row in &fred_series {
-        if let Some(a) = fred_level_band_anchors(&row.series_id)
+    for id in &fred_series_ids {
+        if let Some(a) = fred_level_band_anchors(id)
             && anchor_seen.insert(a)
         {
             falsification_anchors.push(a.to_string());
@@ -497,7 +502,19 @@ pub(super) fn project_mcp_macro(
         }
     }
 
-    let mut payload = McpMacroRegime {
+    let synthesis = McpMacroSynthesis {
+        extreme_flags: report.synthesis.extreme_flags,
+        divergence_flags: report.synthesis.divergence_flags,
+    };
+    let historical_diff = report.historical_diff.map(project_historical_diff);
+    let active_warnings = build_macro_active_warnings(
+        &report.data_completeness.confidence_cap,
+        is_stale,
+        cache_age_hours,
+        &report.data_completeness.degraded_feeds,
+    );
+
+    McpMacroRegime {
         as_of_utc: report.as_of_utc,
         cache_age_hours,
         is_stale,
@@ -509,9 +526,9 @@ pub(super) fn project_mcp_macro(
         degraded_feeds: report.data_completeness.degraded_feeds,
         view_filtered: report.data_completeness.view_filtered || is_summary,
         allowed_verdicts,
-        mandatory_disclosures: Vec::new(),
+        active_warnings,
         falsification_anchors,
-        synthesis: report.synthesis,
+        synthesis,
         labor_decomposition,
         transmission_states,
         plumbing_summary,
@@ -523,178 +540,99 @@ pub(super) fn project_mcp_macro(
         cot_positioning,
         odds,
         upcoming_catalysts: report.upcoming_catalysts.into_iter().take(4).collect(),
-        historical_diff: report.historical_diff,
+        historical_diff,
         truncated: false,
         truncated_fields: Vec::new(),
-        trust_boundary: (!macro_headlines.is_empty()).then(|| UNTRUSTED_TEXT_BOUNDARY.to_string()),
+        trust_boundary: (!macro_headlines.is_empty()).then(|| MCP_UNTRUSTED_TEXT_BOUNDARY.to_string()),
         macro_headlines,
-    };
-    sync_macro_disclosures(&mut payload);
-    payload
+    }
 }
 
-fn sync_macro_disclosures(payload: &mut McpMacroRegime) {
-    let mut items = common_disclosures_prefix(
-        &payload.confidence_cap,
-        payload.is_stale,
-        payload.cache_age_hours,
-        &payload.cap_reasons,
-    );
-    if !payload.missing_core_series.is_empty() {
-        items.push(format!(
-            "missing_core_series={}",
-            payload.missing_core_series.join(",")
-        ));
-    }
-    if !payload.stale_series.is_empty() {
-        items.push(format!("stale_series={}", payload.stale_series.join("; ")));
-    }
-    if !payload.degraded_feeds.is_empty() {
-        items.push(format!(
-            "degraded_feeds={}",
-            payload.degraded_feeds.join(",")
-        ));
-    }
-    if !payload.cot_structural_caveats.is_empty() {
-        items.push("cot_structural_caveats(UST basis trade)".to_string());
-    }
-    if !payload.expired_or_stale_contracts.is_empty() {
-        items.push(format!(
-            "expired_or_stale_contracts={}",
-            payload.expired_or_stale_contracts.len()
-        ));
-    }
-    if payload.view_filtered {
-        items.push("view_filtered=true".to_string());
-    }
-    push_truncated_disclosure(&mut items, payload.truncated, &payload.truncated_fields);
-    payload.mandatory_disclosures = items;
-}
-
-fn is_extreme_fred_row(row: &McpFredRow) -> bool {
-    let pctl_extreme = row.pctl_52w.is_some_and(|p| !(10.0 < p && p < 90.0));
-    let band_extreme = row.level_band.as_deref().is_some_and(|b| {
-        matches!(
-            b,
-            "recession_trigger_active"
-                | "stressed"
-                | "distress"
-                | "very_restrictive"
-                | "restrictive"
-                | "inverted"
-                | "unanchored_upside"
-                | "funding_pressure"
-                | "panic"
-                | "elevated"
-                | "backwardation"
+fn project_historical_diff(diff: MacroHistoricalDiff) -> McpMacroHistoricalDiff {
+    let fred_rows: Vec<Vec<Value>> = diff
+        .fred_changes
+        .into_iter()
+        .map(|f| {
+            vec![
+                json!(f.series_id),
+                json!(f.unit),
+                json!(f.prior_date),
+                json!(f.prior_value),
+                json!(f.latest_date),
+                json!(f.latest_value),
+                json!(f.delta),
+            ]
+        })
+        .collect();
+    let fred_changes = (!fred_rows.is_empty()).then(|| {
+        CompactTable::new(
+            &[
+                "id",
+                "unit",
+                "prior_date",
+                "prior_val",
+                "latest_date",
+                "latest_val",
+                "delta",
+            ],
+            fred_rows,
         )
     });
-    pctl_extreme || band_extreme
-}
 
-fn pop_fred_row_prefer_non_extreme(rows: &mut Vec<McpFredRow>) -> bool {
-    if rows.is_empty() {
-        return false;
-    }
-    if let Some(idx) = rows.iter().rposition(|r| !is_extreme_fred_row(r)) {
-        rows.remove(idx);
-    } else {
-        rows.pop();
-    }
-    true
-}
-
-impl McpMacroRegime {
-    fn trim_field(&mut self, field: &str, pop: impl Fn(&mut Self) -> bool) -> bool {
-        while !fits_budget(self, MAX_SUMMARY_PAYLOAD_BYTES) && pop(self) {
-            mark_truncated(&mut self.truncated, &mut self.truncated_fields, field);
-        }
-        fits_budget(self, MAX_SUMMARY_PAYLOAD_BYTES)
-    }
-}
-
-fn trim_macro_once(payload: &mut McpMacroRegime) {
-    if fits_budget(payload, MAX_SUMMARY_PAYLOAD_BYTES) {
-        return;
-    }
-    let _ = payload.trim_field("macro_headlines", |p| p.macro_headlines.pop().is_some());
-    if payload.macro_headlines.is_empty() {
-        payload.trust_boundary = None;
-    }
-    if fits_budget(payload, MAX_SUMMARY_PAYLOAD_BYTES) {
-        return;
-    }
-    if payload.trim_field("cot_positioning", |p| p.cot_positioning.pop().is_some()) {
-        return;
-    }
-    if payload.trim_field("odds.contracts", |p| {
-        p.odds.as_mut().and_then(|o| o.contracts.pop()).is_some()
-    }) {
-        return;
-    }
-    if payload.trim_field("odds.cross_venue_markets", |p| {
-        p.odds
-            .as_mut()
-            .and_then(|o| o.cross_venue_markets.pop())
-            .is_some()
-    }) {
-        return;
-    }
-    if payload.trim_field("odds.implied_fed_path", |p| {
-        p.odds
-            .as_mut()
-            .filter(|o| o.implied_fed_path.len() > 2)
-            .and_then(|o| o.implied_fed_path.pop())
-            .is_some()
-    }) {
-        return;
-    }
-    if payload.trim_field("upcoming_catalysts", |p| {
-        p.upcoming_catalysts.pop().is_some()
-    }) {
-        return;
-    }
-    if payload.historical_diff.is_some() && !fits_budget(payload, MAX_SUMMARY_PAYLOAD_BYTES) {
-        payload.historical_diff = None;
-        mark_truncated(
-            &mut payload.truncated,
-            &mut payload.truncated_fields,
-            "historical_diff",
-        );
-    }
-    if fits_budget(payload, MAX_SUMMARY_PAYLOAD_BYTES) {
-        return;
-    }
-    let _ = payload.trim_field("odds.implied_fed_path", |p| {
-        p.odds
-            .as_mut()
-            .and_then(|o| o.implied_fed_path.pop())
-            .is_some()
+    let cot_rows: Vec<Vec<Value>> = diff
+        .cot_changes
+        .into_iter()
+        .map(|c| {
+            vec![
+                json!(c.contract_code),
+                json!(c.market_name),
+                json!(c.prior_date),
+                json!(c.latest_date),
+                json!(c.net_contracts_delta),
+                json!(c.net_pct_oi_delta_pp),
+            ]
+        })
+        .collect();
+    let cot_changes = (!cot_rows.is_empty()).then(|| {
+        CompactTable::new(
+            &[
+                "code",
+                "market",
+                "prior_date",
+                "latest_date",
+                "net_chg",
+                "net_pct_oi_chg_pp",
+            ],
+            cot_rows,
+        )
     });
-    if payload.odds.as_ref().is_some_and(|o| {
-        o.implied_fed_path.is_empty() && o.cross_venue_markets.is_empty() && o.contracts.is_empty()
-    }) {
-        payload.odds = None;
+
+    McpMacroHistoricalDiff {
+        window: diff.window,
+        target_date: diff.target_date,
+        fred_changes,
+        cot_changes,
     }
-    if fits_budget(payload, MAX_SUMMARY_PAYLOAD_BYTES) {
-        return;
-    }
-    if payload.trim_field("fred_series", |p| {
-        pop_fred_row_prefer_non_extreme(&mut p.fred_series)
-    }) {
-        return;
-    }
-    let _ = payload.trim_field("synthesis.banner_lines", |p| {
-        p.synthesis.banner_lines.pop().is_some()
-    });
 }
 
-pub(super) fn enforce_macro_budget(payload: &mut McpMacroRegime) {
-    for _ in 0..3 {
-        trim_macro_once(payload);
-        sync_macro_disclosures(payload);
-        if fits_budget(payload, MAX_SUMMARY_PAYLOAD_BYTES) {
-            break;
+fn build_macro_active_warnings(
+    confidence_cap: &str,
+    is_stale: bool,
+    cache_age_hours: Option<f64>,
+    degraded_feeds: &[String],
+) -> Vec<String> {
+    let mut items = Vec::new();
+    if is_stale {
+        match cache_age_hours {
+            Some(hours) => items.push(format!("stale_cache={}h", round1(hours))),
+            None => items.push("stale_cache=missing".to_string()),
         }
     }
+    if confidence_cap != "high" {
+        items.push(format!("confidence_cap={confidence_cap}"));
+    }
+    if !degraded_feeds.is_empty() {
+        items.push(format!("degraded_feeds={}", degraded_feeds.join(",")));
+    }
+    items
 }

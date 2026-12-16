@@ -10,7 +10,7 @@ use super::super::issuers::{IssuerClass, MetricNullReason, MetricValue, PeriodBa
 use super::super::regime::NtFilingState;
 use super::refinancing::RefinancingCliffProfile;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(
     description = "Summary of an intra-quarter SEC acute event within the 90-day lookback window."
 )]
@@ -47,6 +47,30 @@ pub struct AcuteSecEventSummary {
         description = "SEC Rule 12b-25 subsequent-filing cure note when applicable (e.g. NT 10-Q cured 2026-12-09)."
     )]
     pub cure_annotation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Item 2.03 direct financial obligation principal amount (USD).")]
+    pub obligation_principal_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Item 2.03 distress/covenant-breach indicator.")]
+    pub obligation_distress_indicator: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Form 144 seller name.")]
+    pub seller_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Form 144 seller relationship to issuer.")]
+    pub seller_relationship: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Form 144 planned shares to sell.")]
+    pub planned_shares: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Form 144 planned aggregate sale value (USD).")]
+    pub planned_value_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Form 144 Rule 10b5-1 plan flag.")]
+    pub is_10b5_1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Form 144 approximate sale date (YYYY-MM-DD).")]
+    pub approx_sale_date: Option<String>,
 }
 
 /// Minimal periodic filing date reference used for SEC Rule 12b-25 `NT` cure checks.

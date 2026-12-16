@@ -47,5 +47,5 @@ Rust resolves `labor_decomposition`, `transmission_states`, `plumbing_summary`, 
 4. `### Falsification & Caveats` —
    - `* **Kill Criteria & Catalysts:**` 1–3 crisp sentences anchored on verbatim `falsification_anchors` and `upcoming_catalysts`.
    - `* **Why the Crowd Could Be Right:**` 1–3 crisp sentences steelmanning revision, lag, or repricing risk (noting macro regime != equity timing).
-   - `* **Caveats & Attribution:**` Echo EVERY `mandatory_disclosures` string verbatim in backticks (or active completeness and caveat fields on CLI JSON), include `(date, source)` attributions and primary IDs without raw URLs, and end with a 1-line non-advisory note.
+   - `* **Caveats & Attribution:**` Echo EVERY `active_warnings` string verbatim in backticks when present (or active completeness and caveat fields on CLI JSON), include `(date, source)` attributions and primary IDs without raw URLs, and end with a 1-line non-advisory note.
    - **Audit Footer (2 lines, no header duplication):** `Primary_Falsifier:` and `Confounder_Status:`.

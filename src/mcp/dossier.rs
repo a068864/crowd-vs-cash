@@ -1,9 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::db::repo::{InsiderTxRecord, edgar_filing_index_url, prediction_market_url};
+use crate::db::repo::{InsiderTxRecord, prediction_market_url};
 use crate::service::{DegradedSource, TickerDossier, UntrustedTextBlock};
 use crate::stats::{
     AcuteSecEventSummary, CrowdState, EmpiricalFlagInputs, ForensicTrigger, InsiderRegime,
@@ -11,10 +11,13 @@ use crate::stats::{
     classify_crowd, classify_valuation_with_forensics, has_cheap_valuation_anchor, round2,
 };
 
-use super::{
-    MAX_SUMMARY_PAYLOAD_BYTES, common_disclosures_prefix, enum_snake, fits_budget, is_false,
-    mark_truncated, push_truncated_disclosure,
-};
+use super::{DossierSection, MCP_UNTRUSTED_TEXT_BOUNDARY, edgar_url_base, enum_snake, is_false};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct McpNotApplicableGroup {
+    pub(super) reason: String,
+    pub(super) metrics: Vec<String>,
+}
 
 #[derive(Debug, Serialize)]
 pub(super) struct McpTickerDossier {
@@ -32,7 +35,7 @@ pub(super) struct McpTickerDossier {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) last_synced_accession: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) last_synced_edgar_url: Option<String>,
+    pub(super) edgar_url_base: Option<String>,
     pub(super) triage_bucket: String,
     pub(super) confidence_cap: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -47,11 +50,11 @@ pub(super) struct McpTickerDossier {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) crowd_state: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) not_applicable: Vec<String>,
+    pub(super) not_applicable: Vec<McpNotApplicableGroup>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) allowed_verdicts: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) mandatory_disclosures: Vec<String>,
+    pub(super) active_warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) falsification_anchors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -82,6 +85,8 @@ pub(super) struct McpTickerDossier {
 pub(super) struct McpValuation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) price_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) quote_as_of_utc: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) market_cap_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -170,7 +175,9 @@ pub(super) struct McpForensics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) sbc_pct_fcf: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) share_cagr_5y_pct: Option<f64>,
+    pub(super) share_cagr_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) share_cagr_horizon_yrs: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) net_share_chg_5y_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,9 +193,13 @@ pub(super) struct McpForensics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) m_score_ex_hypergrowth: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) ar_vs_rev_pp: Option<f64>,
+    pub(super) ar_stretch_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) inv_vs_rev_pp: Option<f64>,
+    pub(super) inv_stretch_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) delta_dso_days: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) delta_dio_days: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) roic_5y_median_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -202,6 +213,8 @@ pub(super) struct McpForensics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) net_shareholder_yield_ttm_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reit_ffo_proxy_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) buyback_mirage: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) uncovered_payout: Option<bool>,
@@ -210,13 +223,21 @@ pub(super) struct McpForensics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) interest_cov_ttm_x: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) refi_pro_forma_cov_x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) refi_cliff_active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) hy_oas_bps: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) st_debt_pct_total_debt: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) operating_lease_pct_debt: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) xbrl_edgar_url: Option<String>,
+    pub(super) xbrl_period_end: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) xbrl_filed_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) period_basis: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) acute_events_90d: Vec<McpAcuteEvent>,
 }
@@ -228,14 +249,29 @@ pub(super) struct McpAcuteEvent {
     pub(super) item_code: Option<String>,
     pub(super) filing_date: String,
     pub(super) accession_no: String,
+    #[serde(skip_serializing_if = "is_false")]
     pub(super) is_distress_shock: bool,
-    pub(super) label: String,
+    pub(super) kind: &'static str,
     #[serde(skip_serializing_if = "NtFilingState::is_none")]
     pub(super) nt_filing_state: NtFilingState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cure_annotation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) edgar_url: Option<String>,
+    pub(super) obligation_principal_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) obligation_distress_indicator: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) seller_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) seller_relationship: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) planned_shares: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) planned_value_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) is_10b5_1: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) approx_sale_date: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -252,6 +288,10 @@ pub(super) struct McpPositioning {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) ins_disc_buys_30d_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ins_disc_buyers_30d: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ins_c_suite_buyers_30d: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) ins_disc_sells_90d_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) ins_10b5_1_sells_90d_usd: Option<f64>,
@@ -263,7 +303,7 @@ pub(super) struct McpPositioning {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) ins_latest_accession: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) ins_latest_edgar_url: Option<String>,
+    pub(super) ins_truncated_by_fetch_cap: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) ins_notable: Vec<McpNotableInsider>,
     pub(super) pm_status: String,
@@ -282,8 +322,6 @@ pub(super) struct McpNotableInsider {
     pub(super) usd: f64,
     pub(super) is_10b5_1: bool,
     pub(super) accession_no: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) edgar_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -309,11 +347,15 @@ pub(super) struct McpAttention {
     pub(super) wiki_90d_pctl: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) wiki_7d_vs_90d_x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) wiki_as_of: Option<String>,
     pub(super) news_status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) news_vel_90d_pctl: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) news_3d_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) news_as_of: Option<String>,
     pub(super) apewisdom_status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) apewisdom_rank: Option<i64>,
@@ -333,8 +375,6 @@ pub(super) struct McpFilingDiffPreview {
     pub(super) jaccard_churn: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) risk_keywords: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) edgar_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -369,7 +409,7 @@ pub(super) fn empty_uncached_dossier(symbol: String, as_of_utc: String) -> McpTi
         cache_age_hours: None,
         is_stale: true,
         last_synced_accession: None,
-        last_synced_edgar_url: None,
+        edgar_url_base: None,
         triage_bucket: "uncached_sync_required".to_string(),
         confidence_cap: "low".to_string(),
         cap_reasons: vec!["ticker_not_cached".to_string()],
@@ -383,9 +423,9 @@ pub(super) fn empty_uncached_dossier(symbol: String, as_of_utc: String) -> McpTi
             "Consensus Aligned — No Edge".to_string(),
             "Avoid / Wait".to_string(),
         ],
-        mandatory_disclosures: vec![
+        active_warnings: vec![
+            "stale_cache=missing".to_string(),
             "confidence_cap=low".to_string(),
-            "cap_reasons=ticker_not_cached".to_string(),
         ],
         falsification_anchors: Vec::new(),
         valuation: None,
@@ -402,13 +442,21 @@ pub(super) fn empty_uncached_dossier(symbol: String, as_of_utc: String) -> McpTi
     }
 }
 
-fn metric_provenance_url<T>(mv: &MetricValue<T>) -> Option<String> {
-    match mv {
-        MetricValue::Computed {
-            provenance: Some(p),
-            ..
-        } if !p.edgar_url.is_empty() => Some(p.edgar_url.clone()),
-        _ => None,
+const fn short_acute_event_kind(kind: crate::db::repo::SecAcuteEventKind) -> &'static str {
+    use crate::db::repo::SecAcuteEventKind;
+    match kind {
+        SecAcuteEventKind::Item101MaterialAgreement => "material_agreement",
+        SecAcuteEventKind::Item102TerminationAgreement => "agreement_termination",
+        SecAcuteEventKind::Item203DirectFinancialObligation => "debt_obligation",
+        SecAcuteEventKind::Item204TriggeringEventAcceleration => "debt_acceleration",
+        SecAcuteEventKind::Item401AuditorChange => "auditor_change",
+        SecAcuteEventKind::Item402NonRelianceRestatement => "restatement",
+        SecAcuteEventKind::Item502OfficerDirectorChange => "exec_change",
+        SecAcuteEventKind::LateFilingNt10k => "late_10k",
+        SecAcuteEventKind::LateFilingNt10q => "late_10q",
+        SecAcuteEventKind::Form144PlannedSale => "form_144",
+        SecAcuteEventKind::OwnershipSc13d => "sc_13d",
+        SecAcuteEventKind::OwnershipSc13g => "sc_13g",
     }
 }
 
@@ -419,18 +467,21 @@ pub(super) fn project_acute_event(e: AcuteSecEventSummary) -> McpAcuteEvent {
         filing_date: e.filing_date,
         accession_no: e.accession_no,
         is_distress_shock: e.is_distress_shock,
-        label: e.label,
+        kind: short_acute_event_kind(e.event_kind),
         nt_filing_state: e.nt_filing_state,
         cure_annotation: e.cure_annotation,
-        edgar_url: e.edgar_url,
+        obligation_principal_usd: e.obligation_principal_usd,
+        obligation_distress_indicator: e.obligation_distress_indicator,
+        seller_name: e.seller_name,
+        seller_relationship: e.seller_relationship,
+        planned_shares: e.planned_shares,
+        planned_value_usd: e.planned_value_usd,
+        is_10b5_1: e.is_10b5_1,
+        approx_sale_date: e.approx_sale_date,
     }
 }
 
-fn pick_notable_insiders(
-    txs: &[InsiderTxRecord],
-    cik: Option<&str>,
-    limit: usize,
-) -> Vec<McpNotableInsider> {
+fn pick_notable_insiders(txs: &[InsiderTxRecord], limit: usize) -> Vec<McpNotableInsider> {
     let mut ranked: Vec<(u8, &InsiderTxRecord)> = txs
         .iter()
         .filter(|t| t.is_corporate_insider && (t.tx_code == "P" || t.tx_code == "S"))
@@ -460,9 +511,86 @@ fn pick_notable_insiders(
             usd: round2(t.usd_value),
             is_10b5_1: t.is_10b5_1,
             accession_no: t.accession_no.clone(),
-            edgar_url: edgar_filing_index_url(cik, &t.accession_no),
         })
         .collect()
+}
+
+fn is_projected_metric(raw_metric: &str, want_val: bool, want_for: bool) -> bool {
+    match raw_metric {
+        "capital.waterfall_ttm" | "capital.buyback_efficiency" | "week_52_range" => false,
+        "pe_ttm"
+        | "forward_pe"
+        | "pb"
+        | "ev_ebitda"
+        | "fcf_yield_pct"
+        | "valuation.net_debt_mrq_usd"
+        | "valuation.ev_ebit_ttm_x" => want_val,
+        _ => want_for,
+    }
+}
+
+fn canonical_metric_key(raw_metric: &str) -> String {
+    match raw_metric {
+        "valuation.net_debt_mrq_usd" => "net_debt_mrq_usd".to_string(),
+        "valuation.ev_ebit_ttm_x" => "ev_ebit_ttm_x".to_string(),
+        "ev_ebitda" => "ev_ebitda".to_string(),
+        "fcf_yield_pct" => "fcf_yield".to_string(),
+        "forensics.sbc_fcf" => "sbc_fcf".to_string(),
+        "forensics.dilution" => "dilution".to_string(),
+        "forensics.sloan_accruals" => "sloan".to_string(),
+        "forensics.piotroski" => "piotroski".to_string(),
+        "forensics.beneish" => "beneish".to_string(),
+        "forensics.working_capital_divergence" => "working_capital".to_string(),
+        "forensics.roic" => "roic".to_string(),
+        "forensics.refinancing_cliff" => "refi_cliff".to_string(),
+        "expectations" => "expectations".to_string(),
+        "capital.shareholder_yield" => "shareholder_yield".to_string(),
+        "capital.refinancing" => "refinancing".to_string(),
+        other => other
+            .strip_prefix("forensics.")
+            .or_else(|| other.strip_prefix("valuation."))
+            .or_else(|| other.strip_prefix("capital."))
+            .unwrap_or(other)
+            .to_string(),
+    }
+}
+
+fn canonical_na_reason(raw_reason: &str, issuer_class: IssuerClass) -> String {
+    if raw_reason.contains("bank_or_insurer")
+        || (issuer_class == IssuerClass::BankOrInsurer && raw_reason.contains("financial/REIT"))
+    {
+        "bank_or_insurer".to_string()
+    } else if raw_reason.contains("for reit issuers")
+        || (issuer_class == IssuerClass::Reit && raw_reason.contains("financial/REIT"))
+    {
+        "reit".to_string()
+    } else if raw_reason.contains("financial/REIT") {
+        "financial_or_reit".to_string()
+    } else if raw_reason.contains("non-positive TTM net income") {
+        "non_positive_earnings".to_string()
+    } else if raw_reason.contains("negative common book equity") {
+        "negative_book_equity".to_string()
+    } else if raw_reason.contains("non-positive EV or EBITDA") {
+        "non_positive_ev_or_ebitda".to_string()
+    } else if raw_reason.contains("total debt missing") {
+        "missing_total_debt".to_string()
+    } else if raw_reason.contains("interim-only") {
+        "interim_only".to_string()
+    } else {
+        raw_reason.to_string()
+    }
+}
+
+fn metric_provenance_dates<T>(mv: &MetricValue<T>) -> Option<(&str, &str)> {
+    match mv {
+        MetricValue::Computed {
+            provenance: Some(p),
+            ..
+        } if !p.period_end.is_empty() || !p.filed_date.is_empty() => {
+            Some((p.period_end.as_str(), p.filed_date.as_str()))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn project_mcp_dossier(
@@ -472,37 +600,35 @@ pub(super) fn project_mcp_dossier(
     cache_age_hours: Option<f64>,
     is_stale: bool,
     last_synced_accession: Option<String>,
-    section: &str,
+    section: DossierSection,
 ) -> McpTickerDossier {
+    let want_all = section == DossierSection::All;
+    let want_summary = section == DossierSection::Summary;
+    let want_val = want_all || want_summary || section == DossierSection::Valuation;
+    let want_for = want_all || want_summary || section == DossierSection::Forensics;
+    let want_pos = want_all || want_summary || section == DossierSection::Positioning;
+    let want_att = want_all || want_summary || section == DossierSection::Attention;
+    let want_diff = want_all || want_summary || section == DossierSection::Diff;
+
     let cik = dossier.cik.clone();
     let issuer_class = dossier.fundamental_context.issuer_class;
-    let last_synced_edgar_url = last_synced_accession
-        .as_deref()
-        .and_then(|acc| edgar_filing_index_url(cik.as_deref(), acc));
+    let base_url = edgar_url_base(cik.as_deref());
 
-    let mut not_applicable_set = BTreeSet::new();
-    let mut not_applicable = Vec::new();
-    for sm in &dossier
+    let mut raw_suppressed: Vec<(String, String)> = dossier
         .fundamental_context
         .forensic_summary
         .suppressed_metrics
-    {
-        let entry = format!("{}: {}", sm.metric, sm.reason);
-        if not_applicable_set.insert(entry.clone()) {
-            not_applicable.push(entry);
-        }
-    }
+        .iter()
+        .map(|sm| (sm.metric.clone(), sm.reason.clone()))
+        .collect();
 
     let val = &dossier.market_context.valuation;
     let net_debt_mrq_usd = if val.enterprise_value_usd.is_none() {
         if issuer_class == IssuerClass::BankOrInsurer {
-            let entry = format!(
-                "valuation.net_debt_mrq_usd: not meaningful for {} issuers",
-                issuer_class.as_str()
-            );
-            if not_applicable_set.insert(entry.clone()) {
-                not_applicable.push(entry);
-            }
+            raw_suppressed.push((
+                "valuation.net_debt_mrq_usd".to_string(),
+                format!("not meaningful for {} issuers", issuer_class.as_str()),
+            ));
         }
         None
     } else {
@@ -531,21 +657,17 @@ pub(super) fn project_mcp_dossier(
         .iter()
         .find(|m| m.metric == "ev_ebitda");
     let ev_ebit_ttm_x = if issuer_class != IssuerClass::GeneralCorporate {
-        let entry = format!(
-            "valuation.ev_ebit_ttm_x: not meaningful for {} issuers",
-            issuer_class.as_str()
-        );
-        if not_applicable_set.insert(entry.clone()) {
-            not_applicable.push(entry);
-        }
+        raw_suppressed.push((
+            "valuation.ev_ebit_ttm_x".to_string(),
+            format!("not meaningful for {} issuers", issuer_class.as_str()),
+        ));
         None
     } else if let Some(sm) = ev_ebitda_suppressed {
         if sm.reason.contains("financial/REIT") {
-            let entry = "valuation.ev_ebit_ttm_x: financial/REIT sector excluded from EV multiples"
-                .to_string();
-            if not_applicable_set.insert(entry.clone()) {
-                not_applicable.push(entry);
-            }
+            raw_suppressed.push((
+                "valuation.ev_ebit_ttm_x".to_string(),
+                "financial/REIT sector excluded from EV multiples".to_string(),
+            ));
         }
         None
     } else {
@@ -559,16 +681,34 @@ pub(super) fn project_mcp_dossier(
         }
     };
 
-    let want_all = section == "all";
-    let want_summary = section == "summary";
-    let want_val = want_all || want_summary || section == "valuation";
-    let want_for = want_all || want_summary || section == "forensics";
-    let want_pos = want_all || want_summary || section == "positioning";
-    let want_att = want_all || want_summary || section == "attention";
-    let want_diff = want_all || want_summary || section == "diff";
+    let mut grouped_na: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut reason_order: Vec<String> = Vec::new();
+    for (metric, reason) in raw_suppressed {
+        if !is_projected_metric(&metric, want_val, want_for) {
+            continue;
+        }
+        let reason_key = canonical_na_reason(&reason, issuer_class);
+        let metric_key = canonical_metric_key(&metric);
+        let entry = grouped_na.entry(reason_key.clone()).or_insert_with(|| {
+            reason_order.push(reason_key);
+            Vec::new()
+        });
+        if !entry.contains(&metric_key) {
+            entry.push(metric_key);
+        }
+    }
+    let not_applicable: Vec<McpNotApplicableGroup> = reason_order
+        .into_iter()
+        .filter_map(|reason| {
+            grouped_na
+                .remove(&reason)
+                .map(|metrics| McpNotApplicableGroup { reason, metrics })
+        })
+        .collect();
 
     let valuation = want_val.then(|| McpValuation {
         price_usd: dossier.market_context.quote.price_usd,
+        quote_as_of_utc: dossier.market_context.quote.as_of.clone(),
         market_cap_usd: val.market_cap_usd,
         enterprise_value_usd: val.enterprise_value_usd,
         net_debt_mrq_usd,
@@ -636,8 +776,32 @@ pub(super) fn project_mcp_dossier(
         let sy = f_ctx.capital.shareholder_yield.as_value();
         let refi = f_ctx.capital.refinancing.as_value();
         let cliff = f_ctx.forensics.refinancing_cliff.as_value();
-        let xbrl_edgar_url = metric_provenance_url(&f_ctx.forensics.sbc_fcf)
-            .or_else(|| metric_provenance_url(&f_ctx.forensics.dilution));
+
+        let prov_dates = metric_provenance_dates(&f_ctx.forensics.sbc_fcf)
+            .or_else(|| metric_provenance_dates(&f_ctx.forensics.dilution))
+            .or_else(|| metric_provenance_dates(&f_ctx.forensics.sloan_accruals))
+            .or_else(|| metric_provenance_dates(&f_ctx.forensics.refinancing_cliff));
+        let xbrl_period_end = prov_dates
+            .map(|(pe, _)| pe)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| dossier.market_context.sec_fundamentals.as_of.clone());
+        let xbrl_filed_date = prov_dates
+            .map(|(_, fd)| fd)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                dossier
+                    .market_context
+                    .sec_fundamentals
+                    .latest_filed_date
+                    .clone()
+            });
+        let period_basis = sbc
+            .map(|s| enum_snake(&s.period_basis))
+            .or_else(|| sy.map(|s| enum_snake(&s.period_basis)))
+            .or_else(|| cliff.map(|c| enum_snake(&c.period_basis)));
+        let cliff_with_debt = cliff.filter(|c| c.total_debt_usd.is_finite() && c.total_debt_usd > 0.0);
 
         McpForensics {
             forensic_gate_active: f_ctx.forensic_summary.forensic_gate_active,
@@ -655,7 +819,8 @@ pub(super) fn project_mcp_dossier(
                 (s.fcf_ttm_usd.is_finite() && s.fcf_ttm_usd > 0.0 && s.sbc_ttm_usd.is_finite())
                     .then(|| round2((s.sbc_ttm_usd / s.fcf_ttm_usd) * 100.0))
             }),
-            share_cagr_5y_pct: dil.and_then(|d| d.diluted_share_cagr_5y_pct),
+            share_cagr_pct: dil.and_then(|d| d.headline_cagr_pct),
+            share_cagr_horizon_yrs: dil.and_then(|d| d.headline_horizon_years),
             net_share_chg_5y_pct: dil.and_then(|d| d.net_share_change_5y_pct),
             buybacks_5y_usd: dil.and_then(|d| d.gross_buybacks_5y_usd),
             sloan_accruals_pct: sloan.map(|s| s.ratio_pct),
@@ -663,24 +828,35 @@ pub(super) fn project_mcp_dossier(
             piotroski_available_components: pio.map(|p| p.available_components),
             beneish_m_score: ben.and_then(|b| b.m_score),
             m_score_ex_hypergrowth: ben.and_then(|b| b.m_score_ex_hypergrowth),
-            ar_vs_rev_pp: wc.map(|w| w.ar_stretch_pct),
-            inv_vs_rev_pp: wc.and_then(|w| w.inventory_stretch_vs_revenue_pct),
+            ar_stretch_pct: wc.map(|w| w.ar_stretch_pct),
+            inv_stretch_pct: wc.and_then(|w| w.inventory_stretch_vs_revenue_pct),
+            delta_dso_days: wc.and_then(|w| w.delta_dso_days),
+            delta_dio_days: wc.and_then(|w| w.delta_dio_days),
             roic_5y_median_pct: roic.and_then(|r| r.roic_5y_median_pct),
             roiic_3y_pct: roic.and_then(|r| r.roiic_3y_pct),
             implied_fcf_cagr_pct: exp.and_then(|e| e.base_implied_fcf_cagr_pct),
             realized_fcf_cagr_5y_pct: exp.and_then(|e| e.historical_fcf_cagr_5y_pct),
             expectations_gap_pp: exp.and_then(|e| e.expectations_gap_pp),
             net_shareholder_yield_ttm_pct: sy.and_then(|s| s.net_shareholder_yield_pct),
+            reit_ffo_proxy_usd: (issuer_class == IssuerClass::Reit)
+                .then(|| sy.and_then(|s| s.reit_ffo_proxy_usd))
+                .flatten(),
             buyback_mirage: sy.map(|s| s.buyback_mirage),
             uncovered_payout: sy.map(|s| s.uncovered_payout),
             refinancing_tier: refi.map(|r| enum_snake(&r.tier)),
             interest_cov_ttm_x: refi.and_then(|r| r.interest_coverage),
+            refi_pro_forma_cov_x: cliff_with_debt
+                .map(|c| c.pro_forma_interest_coverage_x)
+                .filter(|v| v.is_finite()),
+            refi_cliff_active: cliff_with_debt.map(|c| c.refinancing_cliff),
             hy_oas_bps: refi
                 .and_then(|r| r.hy_oas_pct)
                 .map(|pct| round1(pct * 100.0)),
             st_debt_pct_total_debt: cliff.map(|c| c.near_term_debt_share_pct),
             operating_lease_pct_debt: f_ctx.forensic_summary.operating_lease_pct_debt,
-            xbrl_edgar_url,
+            xbrl_period_end,
+            xbrl_filed_date,
+            period_basis,
             acute_events_90d: {
                 let material_debt_shock = f_ctx
                     .forensic_summary
@@ -765,6 +941,7 @@ pub(super) fn project_mcp_dossier(
             .unwrap_or_default();
 
         let ins_available = dossier.insiders.status != crate::stats::MetricStatus::Missing;
+        let cluster_30d = dossier.insiders.discretionary_cluster_buy_30d.as_ref();
         McpPositioning {
             short_10d_avg_pct: dossier.short_volume.avg_10d_short_pct,
             short_90d_pctl: dossier.short_volume.percentile_90d,
@@ -772,11 +949,9 @@ pub(super) fn project_mcp_dossier(
             ins_status: enum_snake(&dossier.insiders.status),
             ins_disc_buys_90d_usd: ins_available
                 .then_some(dossier.insiders.discretionary_buys.total_usd),
-            ins_disc_buys_30d_usd: dossier
-                .insiders
-                .discretionary_cluster_buy_30d
-                .as_ref()
-                .map(|c| c.total_usd),
+            ins_disc_buys_30d_usd: cluster_30d.map(|c| c.total_usd),
+            ins_disc_buyers_30d: cluster_30d.map(|c| c.distinct_insiders),
+            ins_c_suite_buyers_30d: cluster_30d.map(|c| c.c_suite_insiders),
             ins_disc_sells_90d_usd: ins_available.then_some(dossier.insiders.other_sells.total_usd),
             ins_10b5_1_sells_90d_usd: ins_available
                 .then_some(dossier.insiders.plan_10b5_1_sells.total_usd),
@@ -789,8 +964,9 @@ pub(super) fn project_mcp_dossier(
             }),
             ins_regime: enum_snake(&dossier.insiders.signal_regime),
             ins_latest_accession: dossier.insiders.latest_accession_no.clone(),
-            ins_latest_edgar_url: dossier.insiders.latest_edgar_url.clone(),
-            ins_notable: pick_notable_insiders(txs, cik.as_deref(), 3),
+            ins_truncated_by_fetch_cap: (dossier.insiders.truncated_by_fetch_cap == Some(true))
+                .then_some(true),
+            ins_notable: pick_notable_insiders(txs, 3),
             pm_status: enum_snake(&dossier.prediction_markets.status),
             pm_max_delta_7d_pp: dossier.prediction_markets.max_abs_delta_7d_pp,
             pm_contracts,
@@ -807,9 +983,11 @@ pub(super) fn project_mcp_dossier(
         wiki_status: enum_snake(&dossier.attention.wikipedia.status),
         wiki_90d_pctl: dossier.attention.wikipedia.percentile_90d,
         wiki_7d_vs_90d_x: dossier.attention.wikipedia.ratio_7d_to_90d_median,
+        wiki_as_of: dossier.attention.wikipedia.as_of.clone(),
         news_status: enum_snake(&dossier.attention.news_velocity.status),
         news_vel_90d_pctl: dossier.attention.news_velocity.percentile_90d,
         news_3d_count: dossier.attention.news_velocity.unique_clusters_3d,
+        news_as_of: dossier.attention.news_velocity.as_of.clone(),
         apewisdom_status,
         apewisdom_rank: dossier.attention.retail_chatter.rank,
         apewisdom_mentions_24h: dossier.attention.retail_chatter.mentions_24h,
@@ -831,7 +1009,6 @@ pub(super) fn project_mcp_dossier(
                 accession_no: d.accession_no.clone(),
                 jaccard_churn: d.jaccard_churn,
                 risk_keywords: d.risk_keywords.clone(),
-                edgar_url: d.edgar_url.clone(),
             })
             .collect()
     } else {
@@ -890,6 +1067,7 @@ pub(super) fn project_mcp_dossier(
                             "prev": m.previous_value,
                             "curr": m.current_value,
                             "delta": m.delta,
+                            "unit": m.unit,
                         })
                     })
                     .collect(),
@@ -900,7 +1078,15 @@ pub(super) fn project_mcp_dossier(
 
     let untrusted_text = if want_att {
         let mut ut = dossier.untrusted_text;
-        ut.headlines.rows.truncate(5);
+        ut.trust_boundary = MCP_UNTRUSTED_TEXT_BOUNDARY.to_string();
+        let max_rows = if want_summary { 5 } else { 12 };
+        ut.headlines.rows.truncate(max_rows);
+        if want_summary && ut.headlines.columns.last().is_some_and(|c| c == "url") {
+            ut.headlines.columns.pop();
+            for row in &mut ut.headlines.rows {
+                row.pop();
+            }
+        }
         (!ut.headlines.rows.is_empty()).then_some(ut)
     } else {
         None
@@ -1017,7 +1203,16 @@ pub(super) fn project_mcp_dossier(
         ));
     }
 
-    let mut payload = McpTickerDossier {
+    let ins_truncated = dossier.insiders.truncated_by_fetch_cap == Some(true);
+    let active_warnings = build_dossier_active_warnings(
+        &dossier.data_completeness.confidence_cap,
+        is_stale,
+        cache_age_hours,
+        &dossier.degraded_sources,
+        ins_truncated,
+    );
+
+    McpTickerDossier {
         symbol: dossier.symbol,
         name: dossier.name,
         cik,
@@ -1027,7 +1222,7 @@ pub(super) fn project_mcp_dossier(
         cache_age_hours,
         is_stale,
         last_synced_accession,
-        last_synced_edgar_url,
+        edgar_url_base: base_url,
         triage_bucket: enum_snake(&dossier.triage_bucket),
         confidence_cap: dossier.data_completeness.confidence_cap,
         cap_reasons: dossier.data_completeness.cap_reasons,
@@ -1041,7 +1236,7 @@ pub(super) fn project_mcp_dossier(
         crowd_state: Some(crowd_state.as_str().to_string()),
         not_applicable,
         allowed_verdicts,
-        mandatory_disclosures: Vec::new(),
+        active_warnings,
         falsification_anchors,
         valuation,
         forensics,
@@ -1054,144 +1249,37 @@ pub(super) fn project_mcp_dossier(
         truncated: false,
         truncated_fields: Vec::new(),
         untrusted_text,
-    };
-    sync_dossier_disclosures(&mut payload);
-    payload
+    }
 }
 
-pub(super) fn sync_dossier_disclosures(payload: &mut McpTickerDossier) {
-    let mut items = common_disclosures_prefix(
-        &payload.confidence_cap,
-        payload.is_stale,
-        payload.cache_age_hours,
-        &payload.cap_reasons,
-    );
-    if !payload.degraded_sources.is_empty() {
-        let names: Vec<&str> = payload
-            .degraded_sources
+fn build_dossier_active_warnings(
+    confidence_cap: &str,
+    is_stale: bool,
+    cache_age_hours: Option<f64>,
+    degraded_sources: &[DegradedSource],
+    ins_truncated_by_fetch_cap: bool,
+) -> Vec<String> {
+    let mut items = Vec::new();
+    if is_stale {
+        match cache_age_hours {
+            Some(hours) => items.push(format!("stale_cache={}h", round1(hours))),
+            None => items.push("stale_cache=missing".to_string()),
+        }
+    }
+    if confidence_cap != "high" {
+        items.push(format!("confidence_cap={confidence_cap}"));
+    }
+    if !degraded_sources.is_empty() {
+        let names: Vec<&str> = degraded_sources
             .iter()
             .map(|d| d.source_name.as_str())
             .collect();
         items.push(format!("degraded_sources={}", names.join(",")));
     }
-    if !payload.enhancers_inactive.is_empty() {
-        items.push(format!(
-            "enhancers_inactive={}",
-            payload.enhancers_inactive.join(",")
-        ));
+    if ins_truncated_by_fetch_cap {
+        items.push("ins_truncated_by_fetch_cap=true".to_string());
     }
-    if !payload.not_applicable.is_empty() {
-        let keys: Vec<&str> = payload
-            .not_applicable
-            .iter()
-            .filter_map(|s| s.split(':').next().map(str::trim))
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !keys.is_empty() {
-            items.push(format!("not_applicable={}", keys.join(",")));
-        }
-    }
-    push_truncated_disclosure(&mut items, payload.truncated, &payload.truncated_fields);
-    if let Some(url) = payload.last_synced_edgar_url.as_deref().or_else(|| {
-        payload
-            .forensics
-            .as_ref()
-            .and_then(|f| f.xbrl_edgar_url.as_deref())
-    }) {
-        items.push(format!("edgar={url}"));
-    }
-    payload.mandatory_disclosures = items;
-}
-
-impl McpTickerDossier {
-    fn trim_field(&mut self, field: &str, pop: impl Fn(&mut Self) -> bool) -> bool {
-        while !fits_budget(self, MAX_SUMMARY_PAYLOAD_BYTES) && pop(self) {
-            mark_truncated(&mut self.truncated, &mut self.truncated_fields, field);
-        }
-        fits_budget(self, MAX_SUMMARY_PAYLOAD_BYTES)
-    }
-}
-
-fn trim_dossier_once(payload: &mut McpTickerDossier) {
-    if fits_budget(payload, MAX_SUMMARY_PAYLOAD_BYTES) {
-        return;
-    }
-    if payload.trim_field("recent_filings", |p| p.recent_filings.pop().is_some()) {
-        return;
-    }
-    let _ = payload.trim_field("untrusted_text.headlines", |p| {
-        p.untrusted_text
-            .as_mut()
-            .and_then(|ut| ut.headlines.rows.pop())
-            .is_some()
-    });
-    if payload
-        .untrusted_text
-        .as_ref()
-        .is_some_and(|ut| ut.headlines.rows.is_empty())
-    {
-        payload.untrusted_text = None;
-    }
-    if fits_budget(payload, MAX_SUMMARY_PAYLOAD_BYTES) {
-        return;
-    }
-    if payload.trim_field("filing_diffs_preview", |p| {
-        p.filing_diffs_preview.pop().is_some()
-    }) {
-        return;
-    }
-    if payload.trim_field("changes_since_last_scan.top_moves", |p| {
-        p.changes_since_last_scan
-            .as_mut()
-            .and_then(|c| c.top_moves.pop())
-            .is_some()
-    }) {
-        return;
-    }
-    if payload.changes_since_last_scan.is_some() && !fits_budget(payload, MAX_SUMMARY_PAYLOAD_BYTES)
-    {
-        payload.changes_since_last_scan = None;
-        mark_truncated(
-            &mut payload.truncated,
-            &mut payload.truncated_fields,
-            "changes_since_last_scan",
-        );
-    }
-    if fits_budget(payload, MAX_SUMMARY_PAYLOAD_BYTES) {
-        return;
-    }
-    if payload.trim_field("positioning.ins_notable", |p| {
-        p.positioning
-            .as_mut()
-            .and_then(|pos| pos.ins_notable.pop())
-            .is_some()
-    }) {
-        return;
-    }
-    if payload.trim_field("positioning.pm_contracts", |p| {
-        p.positioning
-            .as_mut()
-            .and_then(|pos| pos.pm_contracts.pop())
-            .is_some()
-    }) {
-        return;
-    }
-    let _ = payload.trim_field("forensics.acute_events_90d", |p| {
-        p.forensics
-            .as_mut()
-            .and_then(|f| f.acute_events_90d.pop())
-            .is_some()
-    });
-}
-
-pub(super) fn enforce_dossier_budget(payload: &mut McpTickerDossier) {
-    for _ in 0..3 {
-        trim_dossier_once(payload);
-        sync_dossier_disclosures(payload);
-        if fits_budget(payload, MAX_SUMMARY_PAYLOAD_BYTES) {
-            break;
-        }
-    }
+    items
 }
 
 fn round1(v: f64) -> f64 {
