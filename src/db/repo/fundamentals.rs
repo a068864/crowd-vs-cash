@@ -47,10 +47,12 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
              dividends_paid_usd, acquisitions_usd,
              debt_repayment_usd, debt_issuance_usd, cash_change_usd,
              accession_no, fact_provenance_json, currency,
-             filed_date, first_filed_date, updated_at, preferred_stock_usd, minority_interest_usd)
+             filed_date, first_filed_date, updated_at, preferred_stock_usd, minority_interest_usd,
+             repurchased_shares, commercial_paper_usd)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                 ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30,
-                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)
+                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46,
+                ?47, ?48)
         ON CONFLICT(symbol, period_end, fiscal_period) DO UPDATE SET
             form = excluded.form,
             revenue_usd = excluded.revenue_usd,
@@ -89,6 +91,8 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
             cash_change_usd = excluded.cash_change_usd,
             preferred_stock_usd = excluded.preferred_stock_usd,
             minority_interest_usd = excluded.minority_interest_usd,
+            repurchased_shares = excluded.repurchased_shares,
+            commercial_paper_usd = excluded.commercial_paper_usd,
             accession_no = excluded.accession_no,
             fact_provenance_json = excluded.fact_provenance_json,
             currency = excluded.currency,
@@ -148,6 +152,8 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
             row.updated_at,
             row.preferred_stock_usd,
             row.minority_interest_usd,
+            row.repurchased_shares,
+            row.commercial_paper_usd,
         ])?;
     }
     Ok(())
@@ -171,7 +177,8 @@ pub(crate) fn get_sec_xbrl_quarters_conn(
                dividends_paid_usd, acquisitions_usd,
                debt_repayment_usd, debt_issuance_usd, cash_change_usd,
                accession_no, fact_provenance_json, currency,
-               filed_date, first_filed_date, updated_at, preferred_stock_usd, minority_interest_usd
+               filed_date, first_filed_date, updated_at, preferred_stock_usd, minority_interest_usd,
+               repurchased_shares, commercial_paper_usd
         FROM sec_xbrl_quarters
         WHERE symbol = ?1
         ORDER BY period_end DESC, fiscal_period DESC
@@ -227,6 +234,8 @@ pub(crate) fn get_sec_xbrl_quarters_conn(
                 updated_at: r.get(43)?,
                 preferred_stock_usd: r.get(44)?,
                 minority_interest_usd: r.get(45)?,
+                repurchased_shares: r.get(46)?,
+                commercial_paper_usd: r.get(47)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

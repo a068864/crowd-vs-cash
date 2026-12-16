@@ -114,7 +114,7 @@ pub fn compute_eps_revision_stats_with_alignment(
         };
     };
 
-    if alignment.is_mismatched() {
+    if alignment.is_vendor_per_share_mismatched() {
         return EpsRevisionStats {
             status: MetricStatus::Thin,
             reason: alignment.reason(),

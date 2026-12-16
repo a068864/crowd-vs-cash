@@ -128,6 +128,11 @@ pub struct NewsVelocityStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "90-day empirical percentile band of trailing 3-day news clusters.")]
     pub percentile_band: Option<PercentileBand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Count of non-overlapping baseline 72h windows evaluated for percentile rank."
+    )]
+    pub baseline_windows: Option<usize>,
 }
 
 pub(crate) const STORY_CLUSTER_WINDOW_SECS: i64 = 48 * 3_600;
@@ -180,6 +185,7 @@ pub fn compute_news_velocity_stats(
             catalyst_share_pct: None,
             event_breakdown_3d: None,
             percentile_band: None,
+            baseline_windows: None,
         };
     }
 
@@ -209,6 +215,7 @@ pub fn compute_news_velocity_stats(
             catalyst_share_pct: None,
             event_breakdown_3d: None,
             percentile_band: None,
+            baseline_windows: None,
         };
     }
     filtered.sort_by(|a, b| {
@@ -331,6 +338,7 @@ pub fn compute_news_velocity_stats(
             catalyst_share_pct: None,
             event_breakdown_3d: None,
             percentile_band: None,
+            baseline_windows: None,
         };
     }
 
@@ -451,7 +459,8 @@ pub fn compute_news_velocity_stats(
         && ((zero_blocks * 4 >= baseline_3d.len() && nonzero_mean >= 8.0)
             || (median_90d == 0.0 && nonzero_mean >= 5.0));
 
-    let meets_guard = sample_days >= NEWS_VELOCITY_MIN_SAMPLE_DAYS && baseline_3d.len() >= 8;
+    let meets_guard =
+        sample_days >= NEWS_VELOCITY_MIN_SAMPLE_DAYS && baseline_3d.len() >= super::NEWS_MIN_BASELINE_WINDOWS;
     let (
         status,
         reason,
@@ -543,6 +552,7 @@ pub fn compute_news_velocity_stats(
         catalyst_share_pct,
         event_breakdown_3d: Some(breakdown),
         percentile_band: classify_percentile_band(percentile_90d),
+        baseline_windows: Some(baseline_3d.len()),
     }
 }
 

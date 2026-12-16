@@ -1772,6 +1772,7 @@ mod tests {
             forward_earnings_yield_pct: None,
             forward_pe_display: None,
             valuation_history_basis: None,
+            pit_history_null_reason: None,
         };
         assert!(
             valuation_signal(&valuation, &Theme::plain())
@@ -1843,6 +1844,7 @@ mod tests {
             latest_fiscal_period: Some("Q3".to_string()),
             latest_form_type: Some("10-Q".to_string()),
             latest_filed_date: Some("2026-11-04".to_string()),
+            eps_diluted_null_reason: None,
         };
         let fc = FundamentalContext {
             issuer_class: IssuerClass::GeneralCorporate,
@@ -1921,6 +1923,7 @@ mod tests {
             latest_fiscal_period: None,
             latest_form_type: None,
             latest_filed_date: None,
+            eps_diluted_null_reason: None,
         };
         let fc = FundamentalContext {
             issuer_class: IssuerClass::GeneralCorporate,
@@ -2139,6 +2142,7 @@ mod tests {
             latest_fiscal_period: None,
             latest_form_type: None,
             latest_filed_date: None,
+            eps_diluted_null_reason: None,
         };
         let fc = FundamentalContext {
             issuer_class: IssuerClass::GeneralCorporate,
@@ -2303,6 +2307,7 @@ mod tests {
             latest_quarterly_eps_diluted_usd: None,
             recent_periods: None,
             latest_period_basis_label: None,
+            eps_diluted_null_reason: None,
         };
         let fc = FundamentalContext {
             issuer_class: IssuerClass::GeneralCorporate,
@@ -2427,6 +2432,7 @@ mod tests {
             forward_earnings_yield_pct: Some(0.4),
             forward_pe_display: Some(">200x".to_string()),
             valuation_history_basis: None,
+            pit_history_null_reason: None,
         };
         let sig = valuation_signal(&val, &Theme::plain());
         assert!(
@@ -2451,6 +2457,7 @@ mod tests {
             latest_fiscal_period: Some("Q3".to_string()),
             latest_form_type: Some("10-Q".to_string()),
             latest_filed_date: Some("2026-12-09".to_string()),
+            eps_diluted_null_reason: None,
         };
         let fc = FundamentalContext {
             issuer_class: IssuerClass::GeneralCorporate,

@@ -685,6 +685,8 @@ async fn enrich_item203_acute_events(
             continue;
         };
         ev.obligation_principal_usd = super::parse_item_203_obligation_principal_usd(&html);
+        ev.obligation_distress_indicator =
+            Some(super::has_item_203_distress_or_replacement_indicator(&html));
     }
 }
 

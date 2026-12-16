@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, NaiveDate};
 use serde::Deserialize;
 
-use crate::db::repo::SecXbrlQuarterRecord;
+use crate::db::repo::{EquityDailyPriceRecord, SecXbrlQuarterRecord};
 
 use super::super::issuers::{MetricValue, Provenance};
 use super::super::round4;
@@ -32,6 +32,10 @@ const FIELD_TAGS: &[(&str, &str)] = &[
     (
         "diluted_shares",
         "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding",
+    ),
+    (
+        "repurchased_shares",
+        "us-gaap:StockRepurchasedDuringPeriodShares",
     ),
     ("total_assets", "us-gaap:Assets"),
     ("current_assets", "us-gaap:AssetsCurrent"),
@@ -438,6 +442,65 @@ pub(crate) fn normalized_basic_shares(r: &SecXbrlQuarterRecord) -> Option<f64> {
         })
 }
 
+/// Builds a date-indexed map of cumulative future split factors from `equity_daily_prices`.
+#[must_use]
+pub(crate) fn build_split_factor_map(
+    prices: &[EquityDailyPriceRecord],
+) -> BTreeMap<NaiveDate, f64> {
+    let mut map = BTreeMap::new();
+    for p in prices {
+        if let Ok(dt) = NaiveDate::parse_from_str(p.trade_date.trim(), "%Y-%m-%d")
+            && p.split_factor.is_finite()
+            && p.split_factor > 0.0
+        {
+            map.insert(dt, p.split_factor);
+        }
+    }
+    map
+}
+
+#[must_use]
+pub(crate) fn split_factor_for_date(split_map: &BTreeMap<NaiveDate, f64>, dt: NaiveDate) -> f64 {
+    split_map
+        .range(..=dt)
+        .next_back()
+        .or_else(|| split_map.iter().next())
+        .map_or(1.0, |(_, sf)| *sf)
+}
+
+#[must_use]
+pub(crate) fn share_fact_filed_date(r: &SecXbrlQuarterRecord, field: &str) -> Option<NaiveDate> {
+    if let Some(raw) = r.fact_provenance_json.as_deref()
+        && let Ok(map) = serde_json::from_str::<BTreeMap<String, FactMetaLite>>(raw)
+        && let Some(meta) = map.get(field)
+        && let Ok(dt) = NaiveDate::parse_from_str(meta.filed.trim(), "%Y-%m-%d")
+    {
+        return Some(dt);
+    }
+    r.filed_date
+        .as_deref()
+        .or(r.first_filed_date.as_deref())
+        .or(Some(r.period_end.as_str()))
+        .and_then(|d| NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok())
+}
+
+/// Aligns an as-filed share count to current post-split basis using cumulative future `split_factor`.
+#[must_use]
+pub(crate) fn split_adjusted_shares(
+    r: &SecXbrlQuarterRecord,
+    field: &str,
+    raw_shares: f64,
+    split_map: &BTreeMap<NaiveDate, f64>,
+) -> f64 {
+    if !raw_shares.is_finite() || raw_shares <= 0.0 || split_map.is_empty() {
+        return raw_shares;
+    }
+    let Some(dt) = share_fact_filed_date(r, field) else {
+        return raw_shares;
+    };
+    raw_shares * split_factor_for_date(split_map, dt)
+}
+
 fn derive_quarter_from_fy_anchors(
     period_end: &str,
     fy_anchors: &[NaiveDate],
@@ -537,6 +600,8 @@ pub fn canonicalize_xbrl_rows(rows: &[SecXbrlQuarterRecord]) -> Vec<SecXbrlQuart
                 fill_opt!(equity_usd);
                 fill_opt!(basic_shares);
                 fill_opt!(diluted_shares);
+                fill_opt!(repurchased_shares);
+                fill_opt!(commercial_paper_usd);
                 fill_opt!(tax_expense_usd);
                 fill_opt!(pretax_income_usd);
                 fill_opt!(total_assets_usd);

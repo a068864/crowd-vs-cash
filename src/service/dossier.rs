@@ -73,6 +73,7 @@ struct FundamentalContextInputs<'a> {
     as_of_date: Option<&'a str>,
     periodic_filings: &'a [PeriodicFilingRef],
     has_restatement_disclosure: bool,
+    daily_prices: &'a [EquityDailyPriceRecord],
 }
 
 fn collect_periodic_filing_refs(
@@ -178,6 +179,7 @@ fn compute_fundamental_stats(
         as_of_date: extra.as_of_date,
         periodic_filings: extra.periodic_filings,
         has_restatement_disclosure: extra.has_restatement_disclosure,
+        daily_prices: extra.daily_prices,
     });
     // Match equity valuation (market cap) to SBC-adjusted levered equity FCF (OCF - |CapEx| - SBC)
     // and equity hurdle rates (10%/12%).
@@ -196,6 +198,7 @@ fn compute_fundamental_stats(
         hy_oas_pct,
         ig_oas_pct,
         market_cap_usd,
+        daily_prices: extra.daily_prices,
     });
     (forensics, expectations, capital)
 }
@@ -948,6 +951,7 @@ impl CvcService {
                 as_of_date: Some(&today_str),
                 periodic_filings: &periodic_filings,
                 has_restatement_disclosure,
+                daily_prices: &daily_prices,
             },
         );
         let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
@@ -2514,6 +2518,7 @@ fn assemble_ticker_state(
             as_of_date: Some(today_str),
             periodic_filings: &periodic_filings,
             has_restatement_disclosure,
+            daily_prices: &inputs.daily_prices,
         },
     );
 

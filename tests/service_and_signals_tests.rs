@@ -653,6 +653,7 @@ fn append_empirical_flags_covers_news_chatter_valuation_and_eps_matrix() {
         catalyst_share_pct: Some(60.0),
         event_breakdown_3d: None,
         percentile_band: None,
+        baseline_windows: None,
     };
 
     let chatter_rank_surge = RetailChatterStats {
@@ -711,6 +712,7 @@ fn append_empirical_flags_covers_news_chatter_valuation_and_eps_matrix() {
         forward_earnings_yield_pct: None,
         forward_pe_display: None,
         valuation_history_basis: None,
+        pit_history_null_reason: None,
     };
 
     let falling_eps = EpsRevisionStats {
@@ -1032,6 +1034,7 @@ fn fred_52w_percentile_enforces_calendar_span_and_flags_prevent_contradictions()
         forward_earnings_yield_pct: None,
         forward_pe_display: None,
         valuation_history_basis: None,
+        pit_history_null_reason: None,
     };
     let rebounding_eps = EpsRevisionStats {
         status: MetricStatus::Ok,
@@ -1156,6 +1159,8 @@ async fn fundamental_forensics_reader_computes_from_cached_rows_and_errors_on_un
         currency: Some("USD".into()),
         filed_date: Some("2025-02-15".into()),
         first_filed_date: None,
+        repurchased_shares: None,
+        commercial_paper_usd: None,
         updated_at: now_ts,
     };
     db.upsert_sec_xbrl_quarters(&[
@@ -1327,6 +1332,8 @@ async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
         first_filed_date: None,
+        repurchased_shares: None,
+        commercial_paper_usd: None,
         updated_at: now_ts,
     }])
     .await
@@ -1427,6 +1434,8 @@ async fn audit_reverse_dcf_matches_market_cap_to_levered_fcf_and_bank_valuation_
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
         first_filed_date: None,
+        repurchased_shares: None,
+        commercial_paper_usd: None,
         updated_at: now_ts,
     }])
     .await

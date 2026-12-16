@@ -35,8 +35,9 @@ pub use helpers::{
     sbc_adjusted_fcf_provenance, ttm_fcf_usd, ttm_sbc_adjusted_fcf_usd,
 };
 pub(crate) use helpers::{
-    consecutive_fy_pair, fy, is_unadjusted_split_jump, normalized_basic_shares,
-    normalized_diluted_shares, opt, provenance, quarterly_rows, unavailable_fields,
+    build_split_factor_map, consecutive_fy_pair, fy, is_unadjusted_split_jump,
+    normalized_basic_shares, normalized_diluted_shares, opt, provenance, quarterly_rows,
+    split_adjusted_shares, unavailable_fields,
 };
 pub use refinancing::{RefinancingCliffProfile, RefinancingRateBasis, compute_refinancing_cliff};
 pub use types::{
@@ -119,7 +120,7 @@ pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
     ForensicsStats {
         issuer_class: canonical_input.issuer,
         sbc_fcf: compute_sbc_fcf(&fy_rows, &fq, canonical_input.issuer, canonical_input.cik),
-        dilution: compute_dilution(&fy_rows, canonical_input.cik),
+        dilution: compute_dilution(&fy_rows, canonical_input.daily_prices, canonical_input.cik),
         sloan_accruals: compute_sloan_with_quarters(
             &canonical,
             &fy_rows,
@@ -127,7 +128,12 @@ pub fn compute_forensics(input: ForensicsInput<'_>) -> ForensicsStats {
             canonical_input.issuer,
             canonical_input.cik,
         ),
-        piotroski: compute_piotroski(&fy_rows, canonical_input.issuer, canonical_input.cik),
+        piotroski: compute_piotroski(
+            &fy_rows,
+            canonical_input.issuer,
+            canonical_input.daily_prices,
+            canonical_input.cik,
+        ),
         beneish,
         working_capital_divergence: compute_wc_divergence(
             &canonical,

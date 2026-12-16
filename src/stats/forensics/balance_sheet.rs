@@ -1,12 +1,12 @@
 use chrono::NaiveDate;
 
-use crate::db::repo::SecXbrlQuarterRecord;
+use crate::db::repo::{EquityDailyPriceRecord, SecXbrlQuarterRecord};
 
 use super::super::issuers::{IssuerClass, MetricValue};
 use super::super::{median, round2};
 use super::helpers::{
-    consecutive_fy_pair, fiscal_period_label, fy, is_unadjusted_split_jump,
-    normalized_diluted_shares, provenance, unavailable_fields,
+    build_split_factor_map, consecutive_fy_pair, fiscal_period_label, fy, is_unadjusted_split_jump,
+    normalized_diluted_shares, provenance, split_adjusted_shares, unavailable_fields,
 };
 use super::types::{
     BalanceSheetDeltaProfile, PiotroskiComponents, PiotroskiProfile, RoicProfile,
@@ -46,6 +46,7 @@ fn piotroski_leverage_pair(
 pub(crate) fn compute_piotroski(
     fy_rows: &[&SecXbrlQuarterRecord],
     issuer: IssuerClass,
+    daily_prices: &[EquityDailyPriceRecord],
     cik: Option<&str>,
 ) -> MetricValue<PiotroskiProfile> {
     if issuer != IssuerClass::GeneralCorporate {
@@ -54,9 +55,36 @@ pub(crate) fn compute_piotroski(
     let Some((t, p)) = consecutive_fy_pair(fy_rows) else {
         return unavailable_fields(&["net_income", "ocf", "total_assets"]);
     };
-    let roa = |r: &SecXbrlQuarterRecord| match (r.net_income_usd, r.total_assets_usd) {
-        (Some(ni), Some(ta)) if ni.is_finite() && ta.is_finite() && ta > 1.0 => Some(ni / ta),
-        _ => None,
+    let split_map = build_split_factor_map(daily_prices);
+    let p2 = NaiveDate::parse_from_str(&p.period_end, "%Y-%m-%d")
+        .ok()
+        .and_then(|pd| {
+            fy_rows.iter().rev().copied().find(|r| {
+                NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d")
+                    .ok()
+                    .is_some_and(|d| (330..=400).contains(&(pd - d).num_days()))
+            })
+        });
+    let roa = |curr: &SecXbrlQuarterRecord, prev: Option<&SecXbrlQuarterRecord>| -> Option<f64> {
+        let ni = curr.net_income_usd.filter(|v| v.is_finite())?;
+        let ta = curr
+            .total_assets_usd
+            .filter(|v| v.is_finite() && *v > 1.0)?;
+        let denom =
+            match prev.and_then(|pr| pr.total_assets_usd.filter(|v| v.is_finite() && *v > 1.0)) {
+                Some(pa) => (ta + pa) / 2.0,
+                None => ta,
+            };
+        Some(ni / denom)
+    };
+    let p2_has_assets = p2
+        .and_then(|r| r.total_assets_usd.filter(|v| v.is_finite() && *v > 1.0))
+        .is_some();
+    let roa_t_avg = roa(t, Some(p));
+    let (roa_cmp_t, roa_cmp_p) = if p2_has_assets {
+        (roa_t_avg, roa(p, p2))
+    } else {
+        (roa(t, None), roa(p, None))
     };
     let current_ratio =
         |r: &SecXbrlQuarterRecord| match (r.current_assets_usd, r.current_liabilities_usd) {
@@ -79,7 +107,9 @@ pub(crate) fn compute_piotroski(
             .map(|(a, b)| a > b)
     };
     let no_dilution = match (normalized_diluted_shares(t), normalized_diluted_shares(p)) {
-        (Some(a), Some(b)) => {
+        (Some(raw_a), Some(raw_b)) => {
+            let a = split_adjusted_shares(t, "diluted_shares", raw_a, &split_map);
+            let b = split_adjusted_shares(p, "diluted_shares", raw_b, &split_map);
             // Unadjusted split-like ratio jump makes YoY share comparison invalid.
             if is_unadjusted_split_jump(a, b) {
                 None
@@ -90,9 +120,9 @@ pub(crate) fn compute_piotroski(
         _ => None,
     };
     let components = PiotroskiComponents {
-        roa_positive: roa(t).map(|v| v > 0.0),
+        roa_positive: roa_t_avg.map(|v| v > 0.0),
         cfo_positive: t.ocf_usd.filter(|v| v.is_finite()).map(|v| v > 0.0),
-        roa_improving: cmp_up(roa(t), roa(p)),
+        roa_improving: cmp_up(roa_cmp_t, roa_cmp_p),
         accruals_quality: match (t.ocf_usd, t.net_income_usd) {
             (Some(o), Some(n)) if o.is_finite() && n.is_finite() => Some(o > n),
             _ => None,

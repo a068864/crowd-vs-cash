@@ -773,6 +773,75 @@ pub fn parse_item_203_obligation_principal_usd(text_or_html: &str) -> Option<f64
     extract_max_principal_usd(&lines)
 }
 
+/// Detects Item 2.03 distress, default, acceleration, or full credit-agreement replacement
+/// indicators (excluding routine equipment leases or minor revolvers) for balance-sheet fallback.
+#[must_use]
+pub fn has_item_203_distress_or_replacement_indicator(text_or_html: &str) -> bool {
+    let lines: Vec<String> = if text_or_html.contains('<') {
+        html_to_clean_lines(text_or_html)
+    } else {
+        text_or_html
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    if lines.is_empty() {
+        return false;
+    }
+
+    let item_203 = extract_item_section_lines(&lines, "2.03");
+    let scoped_lines: Vec<String> = if !item_203.is_empty() {
+        let incorporates_101 = item_203.iter().any(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("1.01") || low.contains("incorporated herein by reference")
+        });
+        let mut combined = item_203;
+        if incorporates_101 {
+            combined.extend(extract_item_section_lines(&lines, "1.01"));
+        }
+        combined
+    } else {
+        let has_any_item_header = lines.iter().any(|l| {
+            let low = l.trim().to_ascii_lowercase();
+            low.strip_prefix("item ")
+                .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        });
+        if has_any_item_header {
+            return false;
+        }
+        lines
+    };
+
+    let normalized = scoped_lines
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    const DISTRESS_OR_REPLACEMENT_MARKERS: &[&str] = &[
+        "event of default",
+        "notice of default",
+        "acceleration",
+        "forbearance",
+        "covenant breach",
+        "covenant default",
+        "covenant violation",
+        "covenant waiver",
+        "amended and restated credit agreement",
+        "credit agreement replacement",
+        "replaces its existing credit facility",
+        "replaced its existing credit facility",
+        "refinancing credit facility",
+        "debt restructuring",
+        "going concern",
+    ];
+    DISTRESS_OR_REPLACEMENT_MARKERS
+        .iter()
+        .any(|m| normalized.contains(m))
+}
+
 /// Finds a relative `.htm` / `.html` Exhibit 99.1 href inside an 8-K HTML document.
 #[must_use]
 pub fn find_exhibit_99_1_href(html: &str) -> Option<String> {
@@ -1001,5 +1070,38 @@ Approved a $20 million executive equity retention grant.
             None,
             "8-K without Item 2.03 must return None"
         );
+    }
+
+    #[test]
+    fn has_item_203_distress_or_replacement_indicator_scopes_to_item_203() {
+        let item203_distress = r#"
+Item 2.03 Creation of a Direct Financial Obligation.
+On December 1, 2026, the Company received a notice of default and acceleration.
+Item 9.01 Financial Statements and Exhibits.
+"#;
+        assert!(has_item_203_distress_or_replacement_indicator(
+            item203_distress
+        ));
+
+        let incorp_101 = r#"
+Item 1.01 Entry into a Material Definitive Agreement.
+The Company entered into an amended and restated credit agreement.
+Item 2.03 Creation of a Direct Financial Obligation.
+The information set forth in Item 1.01 above is incorporated herein by reference.
+"#;
+        assert!(has_item_203_distress_or_replacement_indicator(incorp_101));
+
+        let item801_only = r#"
+Item 2.03 Creation of a Direct Financial Obligation.
+The Company entered into a routine equipment lease.
+Item 8.01 Other Events.
+The Company discussed market acceleration in Europe.
+"#;
+        assert!(!has_item_203_distress_or_replacement_indicator(item801_only));
+
+        let multiline_excerpt = "The lender issued an event of\ndefault notice.";
+        assert!(has_item_203_distress_or_replacement_indicator(
+            multiline_excerpt
+        ));
     }
 }

@@ -122,6 +122,12 @@ const BUYBACK_CONCEPTS: &[&str] = &[
     "PaymentsToAcquireOrRedeemEntitysShares",
     "PurchaseOfTreasuryShares",
 ];
+const REPURCHASED_SHARES_CONCEPTS: &[&str] = &[
+    "StockRepurchasedDuringPeriodShares",
+    "StockRepurchasedAndRetiredDuringPeriodShares",
+    "TreasuryStockSharesAcquired",
+];
+const COMMERCIAL_PAPER_CONCEPTS: &[&str] = &["CommercialPaper"];
 const CASH_COMBINED_CONCEPTS: &[&str] = &["CashCashEquivalentsAndShortTermInvestments"];
 const CASH_ONLY_CONCEPTS: &[&str] = &[
     "CashAndCashEquivalentsAtCarryingValue",
@@ -466,12 +472,15 @@ const KNOWN_CONCEPTS: &[&str] = &[
     "ShortTermInvestments",
     "ShorttermBorrowings",
     "ShorttermDepositsNotClassifiedAsCashEquivalents",
+    "StockRepurchasedAndRetiredDuringPeriodShares",
+    "StockRepurchasedDuringPeriodShares",
     "StockholdersEquity",
     "StockholdersEquityAttributableToNoncontrollingStockholders",
     "SubordinatedDebt",
     "TemporaryEquityCarryingAmountAttributableToParent",
     "TradeAndOtherCurrentReceivables",
     "TradeAndOtherReceivablesWithCompanies",
+    "TreasuryStockSharesAcquired",
     "UnsecuredLongTermDebt",
     "WeightedAverageNumberOfDilutedSharesOutstanding",
     "WeightedAverageNumberOfShareOutstandingBasicAndDiluted",
@@ -633,6 +642,8 @@ struct XbrlPeriodBucket {
     equity: Option<f64>,
     basic_shares: Option<f64>,
     diluted_shares: Option<f64>,
+    repurchased_shares: Option<f64>,
+    commercial_paper: Option<f64>,
     tax_expense: Option<f64>,
     pretax_income: Option<f64>,
     total_assets: Option<f64>,
@@ -717,6 +728,12 @@ pub fn parse_xbrl_company_facts_json(
     let capex_flows = collect_flow_points(facts, CAPEX_CONCEPTS, &ccy_slice, &mut earliest_filed);
     let buyback_flows =
         collect_flow_points(facts, BUYBACK_CONCEPTS, &ccy_slice, &mut earliest_filed);
+    let repurchased_shares_flows = collect_flow_points(
+        facts,
+        REPURCHASED_SHARES_CONCEPTS,
+        &["shares"],
+        &mut earliest_filed,
+    );
     let sbc_flows = collect_flow_points(facts, SBC_CONCEPTS, &ccy_slice, &mut earliest_filed);
     let interest_flows = collect_flow_points(
         facts,
@@ -781,6 +798,7 @@ pub fn parse_xbrl_company_facts_json(
     let ocf_resolved = resolve_flow_series(&ocf_flows, true, false);
     let capex_resolved = resolve_flow_series(&capex_flows, true, true);
     let buyback_resolved = resolve_flow_series(&buyback_flows, true, true);
+    let repurchased_shares_resolved = resolve_flow_series(&repurchased_shares_flows, true, true);
     let sbc_resolved = resolve_flow_series(&sbc_flows, true, true);
     let interest_resolved = resolve_flow_series(&interest_flows, true, true);
     let dividends_resolved = resolve_flow_series(&dividends_flows, true, true);
@@ -806,6 +824,8 @@ pub fn parse_xbrl_company_facts_json(
     let st_debt_combined = collect_instant_points(facts, ST_DEBT_COMBINED_CONCEPTS, &ccy_slice);
     let st_debt_curr_lt = collect_instant_points(facts, ST_DEBT_CURR_LT_CONCEPTS, &ccy_slice);
     let st_debt_borrow = collect_instant_points(facts, ST_DEBT_BORROWINGS_CONCEPTS, &ccy_slice);
+    let commercial_paper_inst =
+        collect_instant_points(facts, COMMERCIAL_PAPER_CONCEPTS, &ccy_slice);
     let debt_maturity_1y = collect_instant_points(facts, DEBT_MATURITY_1Y_CONCEPTS, &ccy_slice);
     let debt_fallback = collect_instant_points(facts, TOTAL_DEBT_FALLBACK_CONCEPTS, &ccy_slice);
     let equity_inst = collect_instant_points(facts, EQUITY_CONCEPTS, &ccy_slice);
@@ -895,6 +915,7 @@ pub fn parse_xbrl_company_facts_json(
     merge_series!(ocf_resolved, ocf);
     merge_series!(capex_resolved, capex);
     merge_series!(buyback_resolved, buybacks);
+    merge_series!(repurchased_shares_resolved, repurchased_shares);
     merge_series!(sbc_resolved, sbc);
     merge_series!(interest_resolved, interest_expense);
     merge_series!(dividends_resolved, dividends_paid);
@@ -906,7 +927,7 @@ pub fn parse_xbrl_company_facts_json(
     merge_series!(sga_resolved, sga);
 
     // Attach balance-sheet instant snapshots to every bucket matching `period_end`
-    for ((end_str, _), b) in &mut buckets {
+    for ((end_str, is_annual), b) in &mut buckets {
         b.cash_st_inv = if let Some(c) = cash_combined.get(end_str) {
             attach_instant_meta(b, "cash_st_inv", c);
             Some(c.val)
@@ -1044,6 +1065,34 @@ pub fn parse_xbrl_company_facts_json(
             .diluted_shares
             .map(|sh| normalize_xbrl_share_scale(sh, b.net_income, b.eps_diluted));
 
+        // Non-additive diluted EPS (Bug 2): never subtract 9M YTD per-share EPS from FY EPS.
+        // Instead, when a standalone ~90d quarter (e.g. Q4) lacks an explicit GAAP EPS fact,
+        // derive it strictly from standalone net income / standalone ~90d diluted shares.
+        if !*is_annual
+            && b.eps_diluted.is_none()
+            && !b.fact_meta.contains_key("diluted_shares_multi_class")
+            && let (Some(ni), Some(sh)) = (b.net_income, b.diluted_shares)
+            && ni.is_finite()
+            && sh.is_finite()
+            && sh > 0.0
+        {
+            let derived_eps = ni / sh;
+            if derived_eps.is_finite() {
+                b.eps_diluted = Some(derived_eps);
+                if let Some(mut meta) = b
+                    .fact_meta
+                    .get("net_income")
+                    .or_else(|| b.fact_meta.get("diluted_shares"))
+                    .cloned()
+                {
+                    meta.concept =
+                        "derived:NetIncomeLoss/WeightedAverageNumberOfDilutedSharesOutstanding"
+                            .to_string();
+                    b.fact_meta.insert("eps_diluted".to_string(), meta);
+                }
+            }
+        }
+
         let set = |b: &mut XbrlPeriodBucket,
                    field: &str,
                    series: &HashMap<String, InstantPoint>|
@@ -1054,6 +1103,7 @@ pub fn parse_xbrl_company_facts_json(
             })
         };
         b.total_assets = set(b, "total_assets", &total_assets_inst);
+        b.commercial_paper = set(b, "commercial_paper", &commercial_paper_inst);
         b.current_assets = set(b, "current_assets", &current_assets_inst);
         b.current_liabilities = set(b, "current_liabilities", &current_liabilities_inst);
         b.accounts_receivable = set(b, "accounts_receivable", &ar_inst);
@@ -1193,6 +1243,8 @@ pub fn parse_xbrl_company_facts_json(
             equity_usd: b.equity,
             basic_shares: b.basic_shares,
             diluted_shares: b.diluted_shares,
+            repurchased_shares: b.repurchased_shares,
+            commercial_paper_usd: b.commercial_paper,
             tax_expense_usd: b.tax_expense,
             pretax_income_usd: b.pretax_income,
             total_assets_usd: b.total_assets,
@@ -2055,7 +2107,7 @@ mod tests {
     #[test]
     fn known_concepts_is_sorted_and_complete() {
         assert!(KNOWN_CONCEPTS.windows(2).all(|w| w[0] < w[1]));
-        let all_slices: [&[&str]; 52] = [
+        let all_slices: [&[&str]; 54] = [
             REVENUE_CONCEPTS,
             OPINC_CONCEPTS,
             NET_INCOME_CONCEPTS,
@@ -2070,6 +2122,7 @@ mod tests {
             OCF_CONCEPTS,
             CAPEX_CONCEPTS,
             BUYBACK_CONCEPTS,
+            REPURCHASED_SHARES_CONCEPTS,
             CASH_COMBINED_CONCEPTS,
             CASH_ONLY_CONCEPTS,
             ST_INV_CONCEPTS,
@@ -2079,6 +2132,7 @@ mod tests {
             ST_DEBT_COMBINED_CONCEPTS,
             ST_DEBT_CURR_LT_CONCEPTS,
             ST_DEBT_BORROWINGS_CONCEPTS,
+            COMMERCIAL_PAPER_CONCEPTS,
             DEBT_MATURITY_1Y_CONCEPTS,
             TOTAL_DEBT_FALLBACK_CONCEPTS,
             EQUITY_CONCEPTS,

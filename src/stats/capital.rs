@@ -13,11 +13,11 @@ use chrono::NaiveDate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::db::repo::{MarketQuoteRecord, SecXbrlQuarterRecord};
+use crate::db::repo::{EquityDailyPriceRecord, MarketQuoteRecord, SecXbrlQuarterRecord};
 
 use super::forensics::{
-    consecutive_fy_pair, fy, is_unadjusted_split_jump, opt, provenance, quarterly_rows,
-    unavailable_fields,
+    build_split_factor_map, consecutive_fy_pair, fy, is_unadjusted_split_jump, opt, provenance,
+    quarterly_rows, split_adjusted_shares, unavailable_fields,
 };
 use super::issuers::{IssuerClass, MetricValue, PeriodBasis};
 use super::round2;
@@ -175,6 +175,7 @@ pub struct CapitalInput<'a> {
     pub hy_oas_pct: Option<f64>,
     pub ig_oas_pct: Option<f64>,
     pub market_cap_usd: Option<f64>,
+    pub daily_prices: &'a [EquityDailyPriceRecord],
 }
 
 #[must_use]
@@ -196,11 +197,11 @@ pub fn compute_capital(input: CapitalInput<'_>) -> CapitalStats {
         waterfall_period_basis,
         buyback_efficiency: compute_buyback_efficiency(
             input.quote,
-            &canon_rows,
             &fq,
             &fy_rows,
             input.issuer,
             input.cik,
+            input.daily_prices,
         ),
         shareholder_yield: compute_shareholder_yield(
             &canon_rows,
@@ -209,6 +210,7 @@ pub fn compute_capital(input: CapitalInput<'_>) -> CapitalStats {
             input.issuer,
             input.cik,
             input.market_cap_usd,
+            input.daily_prices,
         ),
         refinancing: compute_refinancing(&fy_rows, &fq, input.issuer, input),
     }
@@ -321,11 +323,11 @@ fn compute_waterfall(
 
 fn compute_buyback_efficiency(
     quote: Option<&MarketQuoteRecord>,
-    all_rows: &[SecXbrlQuarterRecord],
     fq: &[&SecXbrlQuarterRecord],
     fy_rows: &[&SecXbrlQuarterRecord],
     issuer: IssuerClass,
     cik: Option<&str>,
+    daily_prices: &[EquityDailyPriceRecord],
 ) -> MetricValue<BuybackEfficiency> {
     if matches!(issuer, IssuerClass::BankOrInsurer | IssuerClass::Reit) {
         return MetricValue::not_applicable(issuer, "buyback efficiency");
@@ -337,69 +339,57 @@ fn compute_buyback_efficiency(
         return MetricValue::unavailable(&["market_quote"]);
     }
 
-    // Match 4Q TTM buyback spend to the exact 4Q (5-quarter-point) share-count delta window,
-    // and reject splits. Fall back to consecutive 1-year FY pair when 5th prior quarter is absent.
-    let has_split = |shares: &[f64]| -> bool {
-        shares
-            .windows(2)
-            .any(|w| is_unadjusted_split_jump(w[1], w[0]))
+    let split_map = build_split_factor_map(daily_prices);
+    let sum_repurchased = |recs: &[&SecXbrlQuarterRecord]| -> Option<f64> {
+        recs.iter()
+            .map(|r| {
+                r.repurchased_shares
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|sh| split_adjusted_shares(r, "repurchased_shares", sh, &split_map))
+            })
+            .sum::<Option<f64>>()
+            .filter(|v| v.is_finite())
     };
-    let q_attempt = if fq.len() == 4
-        && let Ok(latest_dt) = NaiveDate::parse_from_str(&fq[3].period_end, "%Y-%m-%d")
-    {
-        let prior_q = all_rows
-            .iter()
-            .filter(|r| r.fiscal_period != "FY")
-            .find(|r| {
-                NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d")
-                    .ok()
-                    .is_some_and(|dt| (330..=400).contains(&(latest_dt - dt).num_days()))
-            });
-        let b: Option<f64> = fq
-            .iter()
+    let sum_buybacks = |recs: &[&SecXbrlQuarterRecord]| -> Option<f64> {
+        recs.iter()
             .map(|r| r.buybacks_usd.filter(|v| v.is_finite()).map(f64::abs))
             .sum::<Option<f64>>()
-            .filter(|v| v.is_finite());
-        let sh: Option<Vec<f64>> = prior_q.and_then(|pq| {
-            std::iter::once(pq)
-                .chain(fq.iter().copied())
-                .map(|r| r.diluted_shares.filter(|v| v.is_finite() && *v > 0.0))
-                .collect()
-        });
-        if let Some(ref s) = sh
-            && has_split(s)
-        {
-            return MetricValue::unavailable(&["split_consistent_shares"]);
-        }
-        let retired = sh.map(|s| s[0] - s[s.len() - 1]);
-        match (b, retired) {
-            (Some(b), Some(r)) => Some((b, r, fq.to_vec())),
-            _ => None,
-        }
-    } else {
-        None
+            .filter(|v| v.is_finite())
     };
 
+    // Prefer 4Q TTM explicit gross repurchased shares; fall back to latest FY when all 4Q facts aren't tagged
+    // (preserving partial 4Q buybacks spend if FY also lacks repurchased_shares so missing_inputs stays exact).
+    // Never infer retired shares from net diluted-share delta (confounded by SBC issuance).
     let (buybacks, shares_retired, recs): (Option<f64>, Option<f64>, Vec<&SecXbrlQuarterRecord>) =
-        if let Some((b, r, recs)) = q_attempt {
-            (Some(b), Some(r), recs)
-        } else if let Some((curr, prev)) = consecutive_fy_pair(fy_rows) {
-            // Latest consecutive 1-year FY pair: 1 year of buyback spend over 1 year of share delta.
-            let sh = match (prev.diluted_shares, curr.diluted_shares) {
-                (Some(s0), Some(s1))
-                    if s0.is_finite() && s1.is_finite() && s0 > 0.0 && s1 > 0.0 =>
-                {
-                    if has_split(&[s0, s1]) {
-                        return MetricValue::unavailable(&["split_consistent_shares"]);
+        if fq.len() == 4 {
+            match (sum_buybacks(fq), sum_repurchased(fq)) {
+                (Some(b), Some(rep)) => (Some(b), Some(rep), fq.to_vec()),
+                (b_q, rep_q) => {
+                    if let Some(curr) = fy(fy_rows, 0)
+                        && let Some(rep_fy) = curr
+                            .repurchased_shares
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .map(|sh| {
+                                split_adjusted_shares(curr, "repurchased_shares", sh, &split_map)
+                            })
+                    {
+                        (
+                            curr.buybacks_usd.filter(|v| v.is_finite()).map(f64::abs),
+                            Some(rep_fy),
+                            vec![curr],
+                        )
+                    } else {
+                        (b_q, rep_q, fq.to_vec())
                     }
-                    Some(s0 - s1)
                 }
-                _ => None,
-            };
+            }
+        } else if let Some(curr) = fy(fy_rows, 0) {
             (
                 curr.buybacks_usd.filter(|v| v.is_finite()).map(f64::abs),
-                sh,
-                vec![prev, curr],
+                curr.repurchased_shares
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|sh| split_adjusted_shares(curr, "repurchased_shares", sh, &split_map)),
+                vec![curr],
             )
         } else {
             (None, None, Vec::new())
@@ -411,20 +401,22 @@ fn compute_buyback_efficiency(
             missing.push("us-gaap:PaymentsForRepurchaseOfCommonStock".to_string());
         }
         if shares_retired.is_none() {
-            missing.push("us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding".to_string());
+            missing.push("us-gaap:StockRepurchasedDuringPeriodShares".to_string());
         }
         return MetricValue::Unavailable {
             missing_inputs: missing,
         };
     };
-    if buybacks <= 0.0 || retired <= 0.0 {
-        // Net dilution or no net repurchase: efficiency is not meaningful.
-        return MetricValue::unavailable(&["net_share_reduction"]);
+    if buybacks <= 0.0 {
+        return unavailable_fields(&["buybacks"]);
+    }
+    if retired <= 0.0 {
+        return unavailable_fields(&["repurchased_shares"]);
     }
     let avg_price = buybacks / retired;
     let prov = recs
         .last()
-        .and_then(|r| provenance(r, &["buybacks", "diluted_shares"], cik));
+        .and_then(|r| provenance(r, &["buybacks", "repurchased_shares"], cik));
     MetricValue::Computed {
         value: BuybackEfficiency {
             buybacks_ttm_usd: round2(buybacks),
@@ -441,8 +433,16 @@ fn split_free_yoy_share_delta_pct(
     all_rows: &[SecXbrlQuarterRecord],
     fq: &[&SecXbrlQuarterRecord],
     fy_rows: &[&SecXbrlQuarterRecord],
+    daily_prices: &[EquityDailyPriceRecord],
 ) -> Option<f64> {
-    let pct_delta = |curr: f64, prev: f64| -> Option<f64> {
+    let split_map = build_split_factor_map(daily_prices);
+    let pct_delta = |curr_row: &SecXbrlQuarterRecord,
+                     curr_raw: f64,
+                     prev_row: &SecXbrlQuarterRecord,
+                     prev_raw: f64|
+     -> Option<f64> {
+        let curr = split_adjusted_shares(curr_row, "diluted_shares", curr_raw, &split_map);
+        let prev = split_adjusted_shares(prev_row, "diluted_shares", prev_raw, &split_map);
         if !(curr.is_finite() && prev.is_finite() && curr > 0.0 && prev > 0.0) {
             return None;
         }
@@ -466,7 +466,7 @@ fn split_free_yoy_share_delta_pct(
                 .ok()
                 .is_some_and(|dt| (330..=400).contains(&(latest_dt - dt).num_days()))
         }) && let Some(prev_sh) = prior_q.diluted_shares
-            && let Some(delta) = pct_delta(curr_sh, prev_sh)
+            && let Some(delta) = pct_delta(latest_q, curr_sh, prior_q, prev_sh)
         {
             return Some(delta);
         }
@@ -474,7 +474,7 @@ fn split_free_yoy_share_delta_pct(
 
     if let Some((curr_fy, prev_fy)) = consecutive_fy_pair(fy_rows)
         && let (Some(c), Some(p)) = (curr_fy.diluted_shares, prev_fy.diluted_shares)
-        && let Some(delta) = pct_delta(c, p)
+        && let Some(delta) = pct_delta(curr_fy, c, prev_fy, p)
     {
         return Some(delta);
     }
@@ -489,6 +489,7 @@ fn compute_shareholder_yield(
     issuer: IssuerClass,
     cik: Option<&str>,
     market_cap_usd: Option<f64>,
+    daily_prices: &[EquityDailyPriceRecord],
 ) -> MetricValue<NetShareholderYield> {
     if issuer == IssuerClass::BankOrInsurer {
         return MetricValue::not_applicable(issuer, "shareholder_yield");
@@ -546,7 +547,8 @@ fn compute_shareholder_yield(
     // zero-fill: see above (dividend sum defaults to 0 when only buyback tag is present)
     let cash_dividends = dividends_opt.unwrap_or(0.0);
     let sbc_ttm = sum_opt(|r| r.sbc_usd).map(|v| round2(v.abs()));
-    let diluted_shares_yoy_delta_pct = split_free_yoy_share_delta_pct(all_rows, fq, fy_rows);
+    let diluted_shares_yoy_delta_pct =
+        split_free_yoy_share_delta_pct(all_rows, fq, fy_rows, daily_prices);
 
     let (sbc_adjusted_fcf_ttm_usd, reit_ffo_proxy_usd, payout_coverage_basis, uncovered_payout) =
         if issuer == IssuerClass::Reit {
@@ -837,6 +839,7 @@ mod tests {
             set(&mut r, 100.0, -10.0);
             r.buybacks_usd = Some(11_000.0);
             r.diluted_shares = Some(*s);
+            r.repurchased_shares = Some(62.5);
             rows.push(r);
         }
         let stats = compute_capital(CapitalInput {
@@ -855,18 +858,21 @@ mod tests {
         assert_eq!(eff.current_price_usd, 110.0);
         assert_eq!(eff.efficiency_pct, 62.5);
 
-        let mut diluting = rows.clone();
-        // +30% (13/10) is organic dilution, not a canonical split ratio.
-        diluting[4].diluted_shares = Some(1625.0);
+        let mut missing_repurchased = rows.clone();
+        missing_repurchased[4].repurchased_shares = None;
+        missing_repurchased[4].diluted_shares = Some(1625.0);
         let d = compute_capital(CapitalInput {
             quote: Some(&quote),
-            rows: &diluting,
+            rows: &missing_repurchased,
             issuer: IssuerClass::GeneralCorporate,
             ..Default::default()
         });
         match d.buyback_efficiency {
             MetricValue::Unavailable { ref missing_inputs } => {
-                assert_eq!(missing_inputs, &["net_share_reduction".to_string()]);
+                assert_eq!(
+                    missing_inputs,
+                    &["us-gaap:StockRepurchasedDuringPeriodShares".to_string()]
+                );
             }
             other => panic!("expected unavailable, got {other:?}"),
         }
@@ -1057,7 +1063,7 @@ mod tests {
         });
         assert_eq!(
             cap_2x.buyback_efficiency,
-            MetricValue::unavailable(&["split_consistent_shares"])
+            MetricValue::unavailable(&["us-gaap:StockRepurchasedDuringPeriodShares"])
         );
         let sy_2x = cap_2x.shareholder_yield.as_value().unwrap();
         assert_eq!(sy_2x.diluted_shares_yoy_delta_pct, None);
@@ -1075,7 +1081,7 @@ mod tests {
         });
         assert_eq!(
             cap_half.buyback_efficiency,
-            MetricValue::unavailable(&["split_consistent_shares"])
+            MetricValue::unavailable(&["us-gaap:StockRepurchasedDuringPeriodShares"])
         );
         let sy_half = cap_half.shareholder_yield.as_value().unwrap();
         assert_eq!(sy_half.diluted_shares_yoy_delta_pct, None);

@@ -20,10 +20,10 @@ pub(crate) fn upsert_sec_acute_events_tx(
             seller_cik, seller_name, seller_relationship,
             planned_shares, planned_value_usd, approx_sale_date,
             plan_10b5_1_adoption_date, is_10b5_1, xml_parsed,
-            obligation_principal_usd,
+            obligation_principal_usd, obligation_distress_indicator,
             updated_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
         ON CONFLICT(symbol, accession_no, event_kind) DO UPDATE SET
             form = excluded.form,
             item_code = excluded.item_code,
@@ -39,6 +39,7 @@ pub(crate) fn upsert_sec_acute_events_tx(
             is_10b5_1 = CASE WHEN excluded.xml_parsed = 1 THEN excluded.is_10b5_1 ELSE sec_acute_events.is_10b5_1 END,
             xml_parsed = MAX(sec_acute_events.xml_parsed, excluded.xml_parsed),
             obligation_principal_usd = COALESCE(excluded.obligation_principal_usd, sec_acute_events.obligation_principal_usd),
+            obligation_distress_indicator = COALESCE(excluded.obligation_distress_indicator, sec_acute_events.obligation_distress_indicator),
             updated_at = excluded.updated_at
         ",
     )?;
@@ -61,6 +62,7 @@ pub(crate) fn upsert_sec_acute_events_tx(
             row.is_10b5_1.map(i64::from),
             i64::from(row.xml_parsed),
             row.obligation_principal_usd,
+            row.obligation_distress_indicator.map(i64::from),
             row.updated_at,
         ])?;
     }
@@ -81,7 +83,7 @@ pub(crate) fn list_sec_acute_events_conn(
                seller_cik, seller_name, seller_relationship,
                planned_shares, planned_value_usd, approx_sale_date,
                plan_10b5_1_adoption_date, is_10b5_1, xml_parsed,
-               obligation_principal_usd,
+               obligation_principal_usd, obligation_distress_indicator,
                updated_at
         FROM sec_acute_events
         WHERE symbol = ?1 AND filing_date >= ?2
@@ -100,6 +102,7 @@ pub(crate) fn list_sec_acute_events_conn(
                 )
             })?;
             let is_10b5_1_raw: Option<i64> = row.get(14)?;
+            let distress_raw: Option<i64> = row.get(17)?;
             Ok(SecAcuteEventRecord {
                 symbol: row.get(0)?,
                 accession_no: row.get(1)?,
@@ -118,7 +121,8 @@ pub(crate) fn list_sec_acute_events_conn(
                 is_10b5_1: is_10b5_1_raw.map(|v| v != 0),
                 xml_parsed: row.get::<_, i64>(15)? != 0,
                 obligation_principal_usd: row.get(16)?,
-                updated_at: row.get(17)?,
+                obligation_distress_indicator: distress_raw.map(|v| v != 0),
+                updated_at: row.get(18)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

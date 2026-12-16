@@ -207,7 +207,26 @@ pub fn compute_refinancing_cliff(
                 .and_then(|r| r.total_debt_usd)
         });
     let avg_debt = prior_year_debt.map_or(total_debt, |pd| (total_debt + pd) / 2.0);
-    let near_term_debt = raw_st_debt.clamp(0.0, total_debt);
+    let cp_usd = latest_bs
+        .commercial_paper_usd
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            latest_bs
+                .fact_provenance_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .and_then(|val| {
+                    val.get("short_term_debt")
+                        .and_then(|m| m.get("concept"))
+                        .and_then(|c| c.as_str())
+                        .filter(|c| c.eq_ignore_ascii_case("us-gaap:CommercialPaper"))
+                        .map(|_| raw_st_debt)
+                })
+        })
+        .unwrap_or(0.0);
+    // Exclude already-floating Commercial Paper from fixed-maturity near-term rollover risk.
+    let fixed_st_debt = (raw_st_debt - cp_usd).max(0.0);
+    let near_term_debt = fixed_st_debt.clamp(0.0, total_debt);
     let near_term_share_pct = round2((near_term_debt / total_debt) * 100.0);
     let effective_rate_pct = (interest_ttm / avg_debt) * 100.0;
     let trailing_cov_raw = ebit_ttm / interest_ttm;

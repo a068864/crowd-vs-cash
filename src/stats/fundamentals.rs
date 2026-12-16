@@ -9,7 +9,7 @@ use crate::db::repo::{
 
 use super::{
     ANALYST_CROWDED_BUY_PCT, ANALYST_CROWDED_SELL_HOLD_PCT, ANALYST_MIN_COUNT, AnalystCrowding,
-    CompactTable, MetricStatus, ShareClassAlignment, round2, round4,
+    CompactTable, MetricNullReason, MetricStatus, ShareClassAlignment, round2, round4,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -197,6 +197,11 @@ pub struct SecFundamentalsStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "ISO filing date (YYYY-MM-DD) of the latest fundamentals row.")]
     pub latest_filed_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Explicit reason why latest quarterly diluted EPS is absent (e.g. missing standalone Q4 diluted shares)."
+    )]
+    pub eps_diluted_null_reason: Option<MetricNullReason>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -539,7 +544,7 @@ pub fn compute_earnings_stats_with_alignment(
         misses_count: (scored_surprises > 0).then_some(misses_count),
         recent_surprises,
     };
-    if alignment.is_mismatched() {
+    if alignment.is_vendor_per_share_mismatched() {
         if let Some(ref mut u) = stats.upcoming {
             u.eps_estimate_usd = None;
         }
@@ -578,6 +583,7 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
             latest_fiscal_period: None,
             latest_form_type: None,
             latest_filed_date: None,
+            eps_diluted_null_reason: None,
         };
     }
 
@@ -609,6 +615,25 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
     let latest_quarterly_eps_diluted_usd = latest_q
         .and_then(|q| q.eps_diluted.filter(|v| v.is_finite()))
         .map(round4);
+    let eps_diluted_null_reason = latest_q.and_then(|q| {
+        if latest_quarterly_eps_diluted_usd.is_some() {
+            return None;
+        }
+        let mut missing = Vec::new();
+        if q.net_income_usd.is_none_or(|v| !v.is_finite()) {
+            missing.push("us-gaap:EarningsPerShareDiluted".to_string());
+            missing.push("us-gaap:NetIncomeLoss".to_string());
+        }
+        if q.diluted_shares.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+            missing.push("us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding".to_string());
+        }
+        if missing.is_empty() {
+            missing.push("us-gaap:EarningsPerShareDiluted".to_string());
+        }
+        Some(MetricNullReason::MissingXbrl {
+            missing_inputs: missing,
+        })
+    });
 
     let yoy_revenue_growth_pct = latest_q.and_then(|cur| {
         let cur_rev = cur.revenue_usd.filter(|v| v.is_finite() && *v >= 0.0)?;
@@ -689,5 +714,6 @@ pub fn compute_sec_fundamentals_stats(rows: &[SecXbrlQuarterRecord]) -> SecFunda
         latest_fiscal_period,
         latest_form_type,
         latest_filed_date,
+        eps_diluted_null_reason,
     }
 }

@@ -186,6 +186,37 @@ pub fn round4(v: f64) -> f64 {
     if r == 0.0 { 0.0 } else { r }
 }
 
+/// Returns the maximum mid-rank percentile achievable when tying with the largest observation
+/// in a finite sample of size `n`: `(n - 0.5) / n * 100`.
+#[must_use]
+pub fn max_achievable_mid_rank_percentile(n: usize) -> Option<f64> {
+    if n == 0 {
+        return None;
+    }
+    let nf = n as f64;
+    Some(((nf - 0.5) / nf) * 100.0)
+}
+
+/// Returns the minimum mid-rank percentile achievable when tying with the smallest observation
+/// in a finite sample of size `n`: `0.5 / n * 100`.
+#[must_use]
+pub fn min_achievable_mid_rank_percentile(n: usize) -> Option<f64> {
+    if n == 0 {
+        return None;
+    }
+    let nf = n as f64;
+    Some((0.5 / nf) * 100.0)
+}
+
+/// Verifies that an upper-tail `percentile_threshold` is strictly mathematically reachable
+/// by mid-rank empirical percentiles at sample guard `min_sample_guard`.
+#[must_use]
+pub fn is_percentile_guard_feasible(min_sample_guard: usize, percentile_threshold: f64) -> bool {
+    percentile_threshold.is_finite()
+        && max_achievable_mid_rank_percentile(min_sample_guard)
+            .is_some_and(|max_p| max_p > percentile_threshold)
+}
+
 #[must_use]
 pub fn std_dev_sample(values: &[f64]) -> Option<f64> {
     if values.len() < 2 || values.iter().any(|v| !v.is_finite()) {

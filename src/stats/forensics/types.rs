@@ -1,7 +1,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::db::repo::{SecAcuteEventKind, SecAcuteEventRecord, SecXbrlQuarterRecord};
+use crate::db::repo::{
+    EquityDailyPriceRecord, SecAcuteEventKind, SecAcuteEventRecord, SecXbrlQuarterRecord,
+};
 
 use super::super::classifications::{AccrualBand, BeneishZone, DilutionBand};
 use super::super::issuers::{IssuerClass, MetricNullReason, MetricValue, PeriodBasis};
@@ -418,4 +420,5 @@ pub struct ForensicsInput<'a> {
     pub as_of_date: Option<&'a str>,
     pub periodic_filings: &'a [PeriodicFilingRef],
     pub has_restatement_disclosure: bool,
+    pub daily_prices: &'a [EquityDailyPriceRecord],
 }

@@ -144,7 +144,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         ),
         (
             "industrial",
-            "fbfb9546eb84bcda46c4460f52e91ba496406e84831833a0e97495247fe38f09",
+            "e7d203bff2f71c42c4ed8aa3241870e864efd3fc95328620567527bc9073e73b",
             "9a089eee500d84885752144bd61235ef42e01dc4955ffd6bda03504bc487f4bb",
         ),
         (
@@ -159,7 +159,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         ),
         (
             "saas_high_sbc",
-            "aca6ec6133c1f811ce2cc468e63c39c5b1678aeeb1e86a251bcf3f070126d666",
+            "d79e6b26e4943631238de3c6a753e0c826c013e1be0c12f9051d721f0f4c9de2",
             "38ef0733e27c845c6cfd29ef1afcd5e0305aab6a995fb4cade984f28af99155b",
         ),
     ];
@@ -174,12 +174,12 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_TickerDossier",
             hash_json(&serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap()),
-            "bc057386fcc676d0bdbdf5611eb50deb4733983609e7ef94555c232fc55289ba",
+            "44bd8fbf8874da3e311e3925e5ee643cff5b51a3534431a8cde3be7edce05a84",
         ),
         (
             "schema_FundamentalContext",
             hash_json(&serde_json::to_value(schemars::schema_for!(FundamentalContext)).unwrap()),
-            "b51c7f33bf0b217877ef1836bc50f22de8591595ddc1f800b7b4e12276993f23",
+            "970f56a4509798a280f0b0cc89cbb9c4512a836fc9ca430e4d96cf5beced8d89",
         ),
         (
             "schema_WatchlistScanRow",
@@ -412,6 +412,8 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
         currency: Some("USD".into()),
         filed_date: Some("2025-02-15".into()),
         first_filed_date: None,
+        repurchased_shares: None,
+        commercial_paper_usd: None,
         updated_at: now_ts,
     };
     db.upsert_sec_xbrl_quarters(&[
@@ -559,7 +561,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_build_ticker_dossier",
         &hash_json(&d1_val),
-        "73652099c0bdd157c1a88d949631817ee1bd6a7a28ff827b42f4c8887cff54e2",
+        "fa50f8db62ba440dd7deafe54c7aa2bae4ba672d5e7f134decb4b751c64ba08d",
     );
 
     let forensics_ctx = svc.get_fundamental_forensics("ACME").await.unwrap();
@@ -568,7 +570,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
     check_or_print(
         "service_get_fundamental_forensics",
         &hash_json(&f_val),
-        "4262148b156071d365258f122fe8c9ee951d7868066bf39728e3a38164da6e33",
+        "ad7db5643e62a59110f643c09d284667f3239d838f8c46a22d2ee462a1e82b33",
     );
 
     let scan = svc.scan_watchlist("flag_count", 25).await.unwrap();
@@ -707,6 +709,8 @@ async fn presentation_parity_cli_publisher_and_mcp_emit_identical_flags() {
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
         first_filed_date: None,
+        repurchased_shares: None,
+        commercial_paper_usd: None,
         updated_at: now_ts,
     })
     .collect();
@@ -1138,6 +1142,8 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
             fact_provenance_json: None,
             currency: Some("USD".into()),
             filed_date: Some("2026-02-15".into()),
+            repurchased_shares: None,
+            commercial_paper_usd: None,
             first_filed_date: None,
             updated_at: now_ts,
         };

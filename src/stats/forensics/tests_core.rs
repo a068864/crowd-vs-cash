@@ -180,7 +180,7 @@ fn split_jump_restricts_cagr_window() {
         r.diluted_shares = Some(sh);
         rows.push(r);
     }
-    let stats = compute_dilution(&rows.iter().collect::<Vec<_>>(), None);
+    let stats = compute_dilution(&rows.iter().collect::<Vec<_>>(), &[], None);
     let v = stats.as_value().unwrap();
     assert!(v.split_adjusted);
     assert!(v.net_share_change_5y_pct.is_none());
@@ -250,7 +250,7 @@ fn three_for_two_split_restricts_cagr_window() {
         r.diluted_shares = Some(sh);
         rows.push(r);
     }
-    let stats = compute_dilution(&rows.iter().collect::<Vec<_>>(), None);
+    let stats = compute_dilution(&rows.iter().collect::<Vec<_>>(), &[], None);
     let v = stats.as_value().unwrap();
     assert!(v.split_adjusted);
     assert!(v.net_share_change_5y_pct.is_none());
@@ -266,15 +266,21 @@ fn sbc_fcf_annual_fallback_rejects_zero_ocf_and_quarterly_keeps_edgar_url() {
     zero_ocf.capex_usd = Some(10.0);
     zero_ocf.sbc_usd = Some(5.0);
     zero_ocf.revenue_usd = Some(100.0);
-    assert!(matches!(
-        compute_sbc_fcf(
-            &[&zero_ocf],
-            &[],
-            IssuerClass::GeneralCorporate,
-            Some("0000320193")
-        ),
-        MetricValue::Unavailable { .. }
-    ));
+    let zero_res = compute_sbc_fcf(
+        &[&zero_ocf],
+        &[],
+        IssuerClass::GeneralCorporate,
+        Some("0000320193"),
+    );
+    let zero_val = zero_res
+        .as_value()
+        .expect("zero OCF must remain continuous rather than discontinuously unavailable");
+    assert_eq!(zero_val.sbc_pct_ocf, None);
+    assert!(
+        zero_val
+            .confidence_flags
+            .contains(&"negative_ocf".to_string())
+    );
 
     let prov_json = r#"{"ocf":{"accession_no":"0000320193-25-000001","form":"10-Q","filed":"2025-11-01","concept":"us-gaap:NetCashProvidedByUsedInOperatingActivities"}}"#;
     let q_rows: Vec<SecXbrlQuarterRecord> =
@@ -649,14 +655,14 @@ fn exact_2x_and_halfx_splits_yield_none_in_piotroski_and_unavailable_in_short_ta
     fy25.period_end = "2025-12-31".into();
     fy25.diluted_shares = Some(200.0); // exact 2:1 split
 
-    let pio_2x = compute_piotroski(&[&fy24, &fy25], IssuerClass::GeneralCorporate, None)
+    let pio_2x = compute_piotroski(&[&fy24, &fy25], IssuerClass::GeneralCorporate, &[], None)
         .as_value()
         .cloned()
         .unwrap();
     assert_eq!(pio_2x.components.no_dilution, None);
 
     fy25.diluted_shares = Some(50.0); // exact 1:2 reverse split
-    let pio_half = compute_piotroski(&[&fy24, &fy25], IssuerClass::GeneralCorporate, None)
+    let pio_half = compute_piotroski(&[&fy24, &fy25], IssuerClass::GeneralCorporate, &[], None)
         .as_value()
         .cloned()
         .unwrap();
@@ -671,7 +677,7 @@ fn exact_2x_and_halfx_splits_yield_none_in_piotroski_and_unavailable_in_short_ta
     fy24_d.diluted_shares = Some(202.0);
     let mut fy25_d = rec("2025-12-31", "FY");
     fy25_d.diluted_shares = Some(204.0);
-    let dil = compute_dilution(&[&fy22, &fy23, &fy24_d, &fy25_d], None);
+    let dil = compute_dilution(&[&fy22, &fy23, &fy24_d, &fy25_d], &[], None);
     assert_eq!(
         dil,
         MetricValue::Unavailable {

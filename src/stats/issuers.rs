@@ -28,10 +28,11 @@ impl IssuerClass {
             return Self::GeneralCorporate;
         };
         match code {
-            // Banks/insurers (6000-6499) plus financial holding/investment shells
+            // Banks/insurers (6000-6499) plus financial holding/investment/royalty trusts
             // (6712 bank holding companies, 6722 management investment offices/BDCs/CEFs,
-            // 6726 unit investment trusts, 6770 blank checks/SPACs).
-            6000..=6499 | 6712 | 6722 | 6726 | 6770 => Self::BankOrInsurer,
+            // 6726 unit investment trusts, 6770 blank checks/SPACs, 6792 oil royalty traders,
+            // 6795 mineral royalty traders, 6799 non-operating investors n.e.c.).
+            6000..=6499 | 6712 | 6722 | 6726 | 6770 | 6792 | 6795 | 6799 => Self::BankOrInsurer,
             // SIC 6798 is the canonical SEC REIT code. The historic 6500-6798
             // range over-captured non-REIT developers and dealers (e.g. 6552
             // land subdividers, 6510-6512 operators) and wrongly suppressed
@@ -326,7 +327,7 @@ mod tests {
             IssuerClass::from_sic(Some("6022")),
             IssuerClass::BankOrInsurer
         );
-        for code in ["6712", "6722", "6726", "6770"] {
+        for code in ["6712", "6722", "6726", "6770", "6792", "6795", "6799"] {
             assert_eq!(
                 IssuerClass::from_sic(Some(code)),
                 IssuerClass::BankOrInsurer,

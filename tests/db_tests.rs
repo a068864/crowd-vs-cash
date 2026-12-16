@@ -1190,6 +1190,8 @@ async fn audit_xbrl_upsert_updates_ev_components_and_clears_stale_fields_on_conf
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
         first_filed_date: Some("2026-02-15".into()),
+        repurchased_shares: None,
+        commercial_paper_usd: None,
         updated_at: now,
     };
     db.upsert_sec_xbrl_quarters(&[row.clone()]).await.unwrap();
@@ -1359,7 +1361,7 @@ async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() 
         .await
         .unwrap();
 
-    assert_eq!(ver, 8, "Db::open must migrate to latest schema v8");
+    assert_eq!(ver, 9, "Db::open must migrate to latest schema v9");
     assert_eq!(
         txs,
         vec![
@@ -1510,7 +1512,7 @@ async fn v2_database_migrates_to_v3_and_upgrades_filing_diff_index() {
         .await
         .unwrap();
 
-    assert_eq!(ver, 8, "Db::open must migrate to latest schema v8");
+    assert_eq!(ver, 9, "Db::open must migrate to latest schema v9");
     assert!(
         diff_plan.contains("idx_filing_diffs_symbol_date"),
         "{diff_plan}"
@@ -1571,7 +1573,7 @@ async fn migration_0003_to_0004_preserves_valid_watchlist_and_excludes_ghosts_an
         .await
         .unwrap();
 
-    assert_eq!(ver, 8, "Db::open must migrate to latest schema v8");
+    assert_eq!(ver, 9, "Db::open must migrate to latest schema v9");
     assert!(
         has_idx,
         "idx_tickers_watched_at must exist after v4 migration"
@@ -1737,4 +1739,116 @@ async fn pit_valuation_columns_and_delete_ticker_cleanup() {
         db.get_equity_daily_prices("KEEP", 10).await.unwrap().len(),
         1
     );
+}
+
+#[tokio::test]
+async fn v8_to_v9_migration_adds_repurchased_cp_and_distress_columns() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!("cvc_v8_to_v9_{nanos}.sqlite"));
+    let _ = std::fs::remove_file(&db_path);
+
+    // Seed an isolated SQLite DB at schema v8 with an existing row in each migrated table.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE tracked_tickers (
+                symbol TEXT PRIMARY KEY, cik TEXT, name TEXT, sic TEXT,
+                sector TEXT, industry TEXT, is_active INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE sec_xbrl_quarters (
+                symbol TEXT NOT NULL, period_end TEXT NOT NULL, fiscal_period TEXT NOT NULL,
+                form TEXT, filed_date TEXT, accession_no TEXT,
+                revenue_usd REAL, ocf_usd REAL, capex_usd REAL, sbc_usd REAL,
+                net_income_usd REAL, eps_diluted REAL, da_usd REAL, operating_income_usd REAL,
+                cash_st_inv_usd REAL, total_debt_usd REAL, equity_usd REAL, diluted_shares REAL,
+                buybacks_usd REAL, dividends_paid_usd REAL, acquisitions_usd REAL,
+                debt_repayment_usd REAL, debt_issuance_usd REAL, cash_change_usd REAL,
+                total_assets_usd REAL, current_assets_usd REAL, current_liabilities_usd REAL,
+                accounts_receivable_usd REAL, inventory_usd REAL, cogs_usd REAL, sga_usd REAL,
+                ppe_net_usd REAL, goodwill_intangibles_usd REAL,
+                total_liabilities_usd REAL, interest_expense_usd REAL, short_term_debt_usd REAL,
+                tax_expense_usd REAL, pretax_income_usd REAL, retained_earnings_usd REAL,
+                ebit_usd REAL, fact_provenance_json TEXT, updated_at INTEGER NOT NULL,
+                first_filed_date TEXT, operating_lease_liability_usd REAL,
+                preferred_stock_usd REAL, minority_interest_usd REAL, basic_shares REAL,
+                currency TEXT,
+                PRIMARY KEY (symbol, period_end, fiscal_period)
+            );
+            CREATE TABLE sec_acute_events (
+                symbol TEXT NOT NULL, accession_no TEXT NOT NULL, event_kind TEXT NOT NULL,
+                form TEXT NOT NULL, item_code TEXT, filing_date TEXT NOT NULL,
+                acceptance_datetime TEXT, summary_text TEXT, exhibit_99_1_headline TEXT,
+                source_url TEXT,
+                seller_cik TEXT, seller_name TEXT, seller_relationship TEXT,
+                planned_shares REAL, planned_value_usd REAL, approx_sale_date TEXT,
+                plan_10b5_1_adoption_date TEXT, is_10b5_1 INTEGER, xml_parsed INTEGER NOT NULL DEFAULT 0,
+                obligation_principal_usd REAL, updated_at INTEGER NOT NULL,
+                PRIMARY KEY (symbol, accession_no, event_kind)
+            );
+            INSERT INTO tracked_tickers (symbol, created_at, updated_at) VALUES ('MIG9', 1, 1);
+            INSERT INTO sec_xbrl_quarters (symbol, period_end, fiscal_period, form, revenue_usd, updated_at)
+                VALUES ('MIG9', '2025-12-31', 'FY', '10-K', 1000.0, 1);
+            INSERT INTO sec_acute_events (symbol, accession_no, event_kind, form, filing_date, updated_at)
+                VALUES ('MIG9', '0001-25-000001', 'item_2_03_direct_financial_obligation', '8-K', '2025-12-01', 1);
+            PRAGMA user_version = 8;
+            ",
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&db_path).await.unwrap();
+    let v: i64 = db
+        .with_conn(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0)))
+        .await
+        .unwrap();
+    assert_eq!(v, 9);
+
+    let qs = db.get_sec_xbrl_quarters("MIG9", 10).await.unwrap();
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].revenue_usd, Some(1000.0));
+    assert_eq!(qs[0].repurchased_shares, None);
+    assert_eq!(qs[0].commercial_paper_usd, None);
+
+    let evs = db
+        .list_sec_acute_events("MIG9", "2020-01-01", 10)
+        .await
+        .unwrap();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].obligation_distress_indicator, None);
+
+    // Roundtrip non-None values for all three v9 columns.
+    let mut q_row = qs[0].clone();
+    q_row.repurchased_shares = Some(125_000.0);
+    q_row.commercial_paper_usd = Some(45_000_000.0);
+    q_row.updated_at = 2;
+    db.upsert_sec_xbrl_quarters(&[q_row]).await.unwrap();
+    let qs_rt = db.get_sec_xbrl_quarters("MIG9", 10).await.unwrap();
+    assert_eq!(qs_rt[0].repurchased_shares, Some(125_000.0));
+    assert_eq!(qs_rt[0].commercial_paper_usd, Some(45_000_000.0));
+
+    let mut ev_true = evs[0].clone();
+    ev_true.obligation_distress_indicator = Some(true);
+    ev_true.updated_at = 2;
+    let mut ev_false = evs[0].clone();
+    ev_false.accession_no = "0001-25-000002".to_string();
+    ev_false.obligation_distress_indicator = Some(false);
+    ev_false.updated_at = 2;
+    db.upsert_sec_acute_events(&[ev_true, ev_false])
+        .await
+        .unwrap();
+    let evs_rt = db
+        .list_sec_acute_events("MIG9", "2020-01-01", 10)
+        .await
+        .unwrap();
+    assert_eq!(evs_rt.len(), 2);
+    assert_eq!(evs_rt[0].obligation_distress_indicator, Some(true));
+    assert_eq!(evs_rt[1].obligation_distress_indicator, Some(false));
+
+    drop(db);
+    let _ = std::fs::remove_file(&db_path);
 }

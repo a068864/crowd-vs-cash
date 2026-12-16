@@ -558,6 +558,7 @@ mod tests {
             catalyst_share_pct: None,
             event_breakdown_3d: None,
             percentile_band: None,
+            baseline_windows: None,
         }
     }
 

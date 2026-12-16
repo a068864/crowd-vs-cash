@@ -2966,7 +2966,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 8, "Db::open must migrate to latest schema v8");
+    assert_eq!(user_ver, 9, "Db::open must migrate to latest schema v9");
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[
@@ -6333,6 +6333,8 @@ fn audit_xbrl_row(
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
         first_filed_date: None,
+        repurchased_shares: None,
+        commercial_paper_usd: None,
         updated_at: 1,
     }
 }
@@ -7109,6 +7111,7 @@ fn capital_preservation_buyback_mirage_and_refinancing_cliff_archetype_invariant
         hy_oas_pct: None,
         ig_oas_pct: None,
         market_cap_usd: Some(50_000_000_000.0),
+        daily_prices: &[],
     });
     let saas_sy = match &saas_capital.shareholder_yield {
         MetricValue::Computed { value, .. } => value,
@@ -7148,6 +7151,7 @@ fn capital_preservation_buyback_mirage_and_refinancing_cliff_archetype_invariant
         hy_oas_pct: None,
         ig_oas_pct: None,
         market_cap_usd: Some(20_000_000_000.0),
+        daily_prices: &[],
     });
     let reit_sy = match &reit_capital.shareholder_yield {
         MetricValue::Computed { value, .. } => value,
@@ -7181,6 +7185,7 @@ fn capital_preservation_buyback_mirage_and_refinancing_cliff_archetype_invariant
         hy_oas_pct: Some(4.5),
         ig_oas_pct: Some(1.5),
         market_cap_usd: Some(100_000_000_000.0),
+        daily_prices: &[],
     });
     assert!(matches!(
         bank_forensics.refinancing_cliff,
@@ -7533,6 +7538,7 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
         forward_earnings_yield_pct: None,
         forward_pe_display: None,
         valuation_history_basis: None,
+        pit_history_null_reason: None,
     };
     let base_forensics = |deteriorating: bool| ForensicsStats {
         issuer_class: IssuerClass::GeneralCorporate,

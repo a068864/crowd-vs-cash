@@ -76,6 +76,7 @@ fn piotroski_leverage_compares_one_basis_across_years() {
     let stats = compute_piotroski(
         &rows.iter().collect::<Vec<_>>(),
         IssuerClass::GeneralCorporate,
+        &[],
         None,
     );
     let v = stats.as_value().unwrap();
@@ -113,6 +114,7 @@ fn piotroski_roa_and_turnover_are_none_on_negative_total_assets() {
     let stats = compute_piotroski(
         &rows.iter().collect::<Vec<_>>(),
         IssuerClass::GeneralCorporate,
+        &[],
         None,
     );
     assert!(
@@ -208,6 +210,7 @@ fn piotroski_unavailable_reports_the_actually_missing_inputs() {
     let stats = compute_piotroski(
         &rows.iter().collect::<Vec<_>>(),
         IssuerClass::GeneralCorporate,
+        &[],
         None,
     );
     match stats {
@@ -268,11 +271,92 @@ fn piotroski_profile_reports_available_components() {
     let stats = compute_piotroski(
         &rows.iter().collect::<Vec<_>>(),
         IssuerClass::GeneralCorporate,
+        &[],
         None,
     );
     let v = stats.as_value().unwrap();
     assert_eq!(v.available_components, 7);
     assert_eq!(v.score, 6);
+}
+
+#[test]
+fn piotroski_uses_average_total_assets_for_roa() {
+    let mut p2 = rec("2022-12-31", "FY");
+    set(&mut p2, |r| {
+        r.total_assets_usd = Some(1000.0);
+    });
+    let mut p = rec("2023-12-31", "FY");
+    set(&mut p, |r| {
+        r.net_income_usd = Some(100.0);
+        r.total_assets_usd = Some(1000.0); // avg = 1000 -> ROA_p = 10.0%
+    });
+    let mut t = rec("2024-12-31", "FY");
+    set(&mut t, |r| {
+        r.net_income_usd = Some(220.0);
+        r.total_assets_usd = Some(3000.0); // ending ROA_t = 7.33% (< 10%), avg TA = 2000 -> avg ROA_t = 11.0% (> 10%)
+    });
+    for r in [&mut p, &mut t] {
+        set(r, |r| {
+            r.ocf_usd = Some(250.0);
+            r.revenue_usd = Some(1000.0);
+            r.cogs_usd = Some(500.0);
+            r.total_liabilities_usd = Some(400.0);
+            r.current_assets_usd = Some(400.0);
+            r.current_liabilities_usd = Some(200.0);
+            r.diluted_shares = Some(1000.0);
+        });
+    }
+    let rows = [p2, p, t];
+    let stats = compute_piotroski(
+        &rows.iter().collect::<Vec<_>>(),
+        IssuerClass::GeneralCorporate,
+        &[],
+        None,
+    );
+    let v = stats.as_value().expect("piotroski computed");
+    assert_eq!(
+        v.components.roa_improving,
+        Some(true),
+        "avg-asset ROA (220/2000 = 11% > 100/1000 = 10%) must report roa_improving = true"
+    );
+}
+
+#[test]
+fn piotroski_uses_consistent_ending_assets_when_t_minus_2_is_absent() {
+    let mut p = rec("2023-12-31", "FY");
+    set(&mut p, |r| {
+        r.net_income_usd = Some(100.0);
+        r.total_assets_usd = Some(1000.0); // ending ROA_p = 10.0%
+    });
+    let mut t = rec("2024-12-31", "FY");
+    set(&mut t, |r| {
+        r.net_income_usd = Some(106.0);
+        r.total_assets_usd = Some(1100.0); // ending ROA_t = 9.64% < 10.0% (avg would be 10.1% -> false positive!)
+    });
+    for r in [&mut p, &mut t] {
+        set(r, |r| {
+            r.ocf_usd = Some(250.0);
+            r.revenue_usd = Some(1000.0);
+            r.cogs_usd = Some(500.0);
+            r.total_liabilities_usd = Some(400.0);
+            r.current_assets_usd = Some(400.0);
+            r.current_liabilities_usd = Some(200.0);
+            r.diluted_shares = Some(1000.0);
+        });
+    }
+    let rows = [p, t];
+    let stats = compute_piotroski(
+        &rows.iter().collect::<Vec<_>>(),
+        IssuerClass::GeneralCorporate,
+        &[],
+        None,
+    );
+    let v = stats.as_value().expect("piotroski computed");
+    assert_eq!(
+        v.components.roa_improving,
+        Some(false),
+        "when t-2 is absent, ROA must compare ending-asset ROA on both years (9.64% < 10.0%)"
+    );
 }
 
 #[test]

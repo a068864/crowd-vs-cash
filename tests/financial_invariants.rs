@@ -14,11 +14,12 @@ use crowd_vs_cash::sources::edgar::{
 use crowd_vs_cash::sources::finnhub;
 use crowd_vs_cash::stats::{
     ContrarianRegime, EmpiricalFlagInputs, FcfCagrOutcome, ForensicsInput, IssuerClass,
-    MetricStatus, PeSuppressionReason, as_of_filed_xbrl, classify_contrarian_regime,
-    compute_earnings_stats_with_alignment, compute_eps_revision_stats_with_alignment,
-    compute_forensics, compute_valuation_stats, compute_valuation_stats_with_earnings,
-    compute_valuation_stats_with_history, compute_wiki_stats, detect_vendor_per_share_alignment,
-    empirical_percentile, evaluate_empirical_flags, fcf_cagr_5y_detailed, log_mad_z, round2,
+    MetricNullReason, MetricStatus, PeSuppressionReason, ShareClassAlignment, as_of_filed_xbrl,
+    classify_contrarian_regime, compute_earnings_stats_with_alignment,
+    compute_eps_revision_stats_with_alignment, compute_forensics, compute_valuation_stats,
+    compute_valuation_stats_with_earnings, compute_valuation_stats_with_history, compute_wiki_stats,
+    detect_share_class_alignment, detect_vendor_per_share_alignment, empirical_percentile,
+    evaluate_empirical_flags, fcf_cagr_5y_detailed, log_mad_z, round2,
     sbc_adjusted_fcf_cagr_5y_detailed, standard_log_z, standard_z_score,
     valuation_yield_percentile,
 };
@@ -2098,4 +2099,979 @@ fn pit_5y_percentiles_suppressed_when_historical_xbrl_row_is_multi_class_ambiguo
     );
     assert_eq!(val.valuation_history_basis, None);
     assert_eq!(val.pe_ttm_5y_pctl, None);
+    assert_eq!(
+        val.pit_history_null_reason, None,
+        "multi-class suppression must not be mislabeled as InsufficientHistory"
+    );
+    assert_eq!(val.status, MetricStatus::Ok);
+
+    // By contrast, genuinely short daily history (< 1260 calendar days) must emit InsufficientHistory.
+    let short_val = compute_valuation_stats_with_history(
+        Some(&quote),
+        None,
+        &xbrl_rows[..4],
+        IssuerClass::GeneralCorporate,
+        &[],
+        &daily_prices[..15],
+    );
+    assert!(
+        matches!(
+            short_val.pit_history_null_reason,
+            Some(MetricNullReason::InsufficientHistory { .. })
+        ),
+        "short PIT history (<1260d) must emit InsufficientHistory: {:?}",
+        short_val.pit_history_null_reason
+    );
+}
+
+#[test]
+fn prop_cash_burn_monotonicity() {
+    use crowd_vs_cash::stats::{RegimeThresholds, evaluate_forensic_gate};
+
+    for &(rev, sbc, capex, mcap) in &[
+        (
+            1_000_000_000.0_f64,
+            100_000_000.0_f64,
+            20_000_000.0_f64,
+            5_000_000_000.0_f64,
+        ),
+        (500_000_000.0, 40_000_000.0, 50_000_000.0, 2_000_000_000.0),
+    ] {
+        let mut prev_high_sbc_burn = false;
+        let mut prev_gate_active = false;
+        let mut val = compute_valuation_stats(None, None, &[]);
+        val.market_cap_usd = Some(mcap);
+
+        // Sweep OCF monotonically downward from +5*sbc through 0 to -5*sbc.
+        for step in (-50..=50).rev() {
+            let ocf = (step as f64) * 0.1 * sbc;
+            let mut q = blank_xbrl_row("2026-09-30", "FY", "2026-11-01");
+            q.revenue_usd = Some(rev);
+            q.sbc_usd = Some(sbc);
+            q.capex_usd = Some(capex);
+            q.ocf_usd = Some(ocf);
+            let forensics = compute_forensics(ForensicsInput {
+                rows: &[q],
+                issuer: IssuerClass::GeneralCorporate,
+                ..Default::default()
+            });
+            let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+                valuation: Some(&val),
+                forensics: Some(&forensics),
+                ..Default::default()
+            });
+            let gate = evaluate_forensic_gate(
+                &EmpiricalFlagInputs {
+                    valuation: Some(&val),
+                    forensics: Some(&forensics),
+                    ..Default::default()
+                },
+                &RegimeThresholds::DEFAULT,
+            );
+            let high_sbc = flags.iter().any(|f| f == "high_sbc_burn");
+            if prev_high_sbc_burn {
+                assert!(
+                    high_sbc,
+                    "high_sbc_burn flipped true->false as ocf decreased to {ocf} (sbc={sbc}, rev={rev})"
+                );
+            }
+            if prev_gate_active {
+                assert!(
+                    gate.active,
+                    "value_trap_gate_active flipped true->false as ocf decreased to {ocf} (sbc={sbc}, fcf={})",
+                    ocf - capex
+                );
+            }
+            prev_high_sbc_burn = high_sbc;
+            prev_gate_active = gate.active;
+        }
+        // Sanity: deep negative OCF must remain active.
+        assert!(
+            prev_high_sbc_burn,
+            "deep negative OCF must keep high_sbc_burn active"
+        );
+        assert!(
+            prev_gate_active,
+            "deep negative OCF must keep forensic gate active"
+        );
+    }
+}
+
+#[test]
+fn test_8k_item_203_small_principal_never_escalates() {
+    use crowd_vs_cash::stats::{
+        EvComponents, RegimeThresholds, assess_debt_obligation_materiality,
+    };
+
+    let mut val = compute_valuation_stats(None, None, &[]);
+    val.market_cap_usd = Some(6_500_000_000.0);
+    val.enterprise_value_usd = Some(10_000_000_000.0);
+    val.ev_components = Some(EvComponents {
+        market_cap_usd: Some(6_500_000_000.0),
+        total_debt_usd: Some(3_500_000_000.0), // gross_debt / EV = 0.35 >= 0.15
+        cash_st_inv_usd: Some(0.0),
+        preferred_stock_usd: None,
+        minority_interest_usd: None,
+        operating_lease_liability_usd: None,
+    });
+    let small_principal = 0.005 * 6_500_000_000.0; // 0.5% of market cap
+    let mat = assess_debt_obligation_materiality(
+        &EmpiricalFlagInputs {
+            valuation: Some(&val),
+            total_assets_usd: Some(8_000_000_000.0),
+            ..Default::default()
+        },
+        Some(small_principal),
+        &RegimeThresholds::DEFAULT,
+    );
+    assert!(
+        !mat.is_material(),
+        "small parsed Item 2.03 principal (0.5% of mcap) must never escalate despite gross_debt/EV=0.35: {mat:?}"
+    );
+}
+
+#[test]
+fn test_q4_diluted_eps_antidilution_flip() {
+    use crowd_vs_cash::stats::compute_sec_fundamentals_stats;
+
+    let body_with_q4_shares = serde_json::json!({
+        "facts": {
+            "us-gaap": {
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {"start": "2025-01-01", "end": "2025-09-30", "val": -30_000_000.0, "accn": "0001", "fp": "Q3", "form": "10-Q", "filed": "2025-11-01"},
+                            {"start": "2025-01-01", "end": "2025-12-31", "val": 60_000_000.0, "accn": "0002", "fp": "FY", "form": "10-K", "filed": "2026-02-15"}
+                        ]
+                    }
+                },
+                "EarningsPerShareDiluted": {
+                    "units": {
+                        "USD/shares": [
+                            {"start": "2025-01-01", "end": "2025-09-30", "val": -0.30, "accn": "0001", "fp": "Q3", "form": "10-Q", "filed": "2025-11-01"},
+                            {"start": "2025-01-01", "end": "2025-12-31", "val": 0.50, "accn": "0002", "fp": "FY", "form": "10-K", "filed": "2026-02-15"}
+                        ]
+                    }
+                },
+                "WeightedAverageNumberOfDilutedSharesOutstanding": {
+                    "units": {
+                        "shares": [
+                            {"start": "2025-01-01", "end": "2025-09-30", "val": 100_000_000.0, "accn": "0001", "fp": "Q3", "form": "10-Q", "filed": "2025-11-01"},
+                            {"start": "2025-10-01", "end": "2025-12-31", "val": 120_000_000.0, "accn": "0002", "fp": "FY", "form": "10-K", "filed": "2026-02-15"},
+                            {"start": "2025-01-01", "end": "2025-12-31", "val": 120_000_000.0, "accn": "0002", "fp": "FY", "form": "10-K", "filed": "2026-02-15"}
+                        ]
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let rows = parse_xbrl_company_facts_json(&body_with_q4_shares, "EPSQ").expect("parse xbrl");
+    let q4 = rows
+        .iter()
+        .find(|r| r.period_end == "2025-12-31" && r.fiscal_period == "Q4")
+        .expect("standalone Q4 row derived from NI");
+    assert_eq!(
+        q4.net_income_usd,
+        Some(90_000_000.0),
+        "standalone Q4 net income must be 60M - (-30M) = 90M"
+    );
+    let q4_eps = q4
+        .eps_diluted
+        .expect("Q4 diluted EPS must be derived from Q4 NI / standalone Q4 diluted shares");
+    assert!(
+        (q4_eps - 0.75).abs() < 1e-6,
+        "Q4 diluted EPS must be +$0.75 (90M / 120M), never +$0.80: got {q4_eps}"
+    );
+
+    // Without standalone Q4 diluted shares, Q4 EPS must remain None (never FY - 9M YTD = +$0.80).
+    let body_without_q4_shares = serde_json::json!({
+        "facts": {
+            "us-gaap": {
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {"start": "2025-01-01", "end": "2025-09-30", "val": -30_000_000.0, "accn": "0001", "fp": "Q3", "form": "10-Q", "filed": "2025-11-01"},
+                            {"start": "2025-01-01", "end": "2025-12-31", "val": 60_000_000.0, "accn": "0002", "fp": "FY", "form": "10-K", "filed": "2026-02-15"}
+                        ]
+                    }
+                },
+                "EarningsPerShareDiluted": {
+                    "units": {
+                        "USD/shares": [
+                            {"start": "2025-01-01", "end": "2025-09-30", "val": -0.30, "accn": "0001", "fp": "Q3", "form": "10-Q", "filed": "2025-11-01"},
+                            {"start": "2025-01-01", "end": "2025-12-31", "val": 0.50, "accn": "0002", "fp": "FY", "form": "10-K", "filed": "2026-02-15"}
+                        ]
+                    }
+                },
+                "WeightedAverageNumberOfDilutedSharesOutstanding": {
+                    "units": {
+                        "shares": [
+                            {"start": "2025-01-01", "end": "2025-09-30", "val": 100_000_000.0, "accn": "0001", "fp": "Q3", "form": "10-Q", "filed": "2025-11-01"},
+                            {"start": "2025-01-01", "end": "2025-12-31", "val": 120_000_000.0, "accn": "0002", "fp": "FY", "form": "10-K", "filed": "2026-02-15"}
+                        ]
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let rows_no_sh =
+        parse_xbrl_company_facts_json(&body_without_q4_shares, "EPSQ").expect("parse xbrl");
+    let q4_no_sh = rows_no_sh
+        .iter()
+        .find(|r| r.period_end == "2025-12-31" && r.fiscal_period == "Q4")
+        .expect("standalone Q4 row");
+    assert_eq!(
+        q4_no_sh.eps_diluted, None,
+        "Q4 EPS must be None without standalone Q4 diluted shares"
+    );
+    let sec_stats = compute_sec_fundamentals_stats(&rows_no_sh);
+    assert_eq!(
+        sec_stats.latest_quarterly_eps_diluted_usd, None,
+        "SEC fundamentals must not synthesize Q4 EPS without standalone Q4 shares"
+    );
+    assert!(
+        matches!(
+            sec_stats.eps_diluted_null_reason,
+            Some(crowd_vs_cash::stats::MetricNullReason::MissingXbrl { .. })
+        ),
+        "SEC fundamentals must emit MissingXbrl when standalone Q4 diluted shares are absent: {:?}",
+        sec_stats.eps_diluted_null_reason
+    );
+}
+
+#[test]
+fn prop_yield_space_continuity() {
+    // 1. Direct yield percentile continuity across zero-crossings and >200x P/E.
+    let mcap = 1_000_000_000.0_f64;
+    let hist_ni = [
+        -80_000_000.0,
+        -20_000_000.0,
+        0.0,
+        1_000_000.0, // 1000x P/E
+        4_000_000.0, // 250x P/E
+        25_000_000.0,
+        50_000_000.0,
+        100_000_000.0,
+        150_000_000.0,
+    ];
+    let hist_yields: Vec<f64> = hist_ni.iter().map(|ni| ni / mcap).collect();
+    let mut prev_pctl: Option<f64> = None;
+    for step in -10..=20 {
+        let cur_ni = (step as f64) * 0.01 * mcap;
+        let cur_y = cur_ni / mcap;
+        let pctl = valuation_yield_percentile(&hist_yields, cur_y)
+            .expect("yield percentile must never drop across zero or >200x P/E");
+        if let Some(pp) = prev_pctl {
+            assert!(
+                pctl <= pp + 1e-9,
+                "richness percentile must be monotonically non-increasing as earnings increase: {cur_y} -> {pctl} > {pp}"
+            );
+        }
+        prev_pctl = Some(pctl);
+    }
+
+    // 2. Finnhub fallback series must not blackout when >25% of historical P/E values are negative or >200x.
+    let mut series_pe = Vec::new();
+    for i in 0..20 {
+        let mult = match i % 5 {
+            0 => -12.0,
+            1 => 350.0, // >200x P/E
+            2 => -0.3,  // small negative P/E (-0.5 <= v < 0)
+            3 => 25.0,
+            _ => 40.0,
+        };
+        series_pe.push(
+            serde_json::json!({ "period": format!("202{}-0{}-01", i / 4 + 1, (i % 4) + 1), "v": mult }),
+        );
+    }
+    let metric_body = serde_json::json!({
+        "metric": {
+            "marketCapitalization": 1_000.0,
+            "peTTM": 30.0
+        },
+        "series": {
+            "quarterly": {
+                "pe": series_pe
+            }
+        }
+    })
+    .to_string();
+    let val_cache = finnhub::parse_basic_financials_json(&metric_body, "YLD")
+        .expect("parse")
+        .expect("cache");
+    let val = compute_valuation_stats(None, Some(&val_cache), &[]);
+    assert!(
+        val.pe_ttm_5y_pctl.is_some(),
+        "Finnhub series with >200x and negative multiples must not trigger 25% discard blackout: {val:?}"
+    );
+}
+
+#[test]
+fn test_news_velocity_spike_reachable_on_short_baseline_n_8_to_18() {
+    use crowd_vs_cash::db::repo::TextEvidenceRecord;
+    use crowd_vs_cash::stats::compute_news_velocity_stats;
+
+    let now_ts = 1_796_600_000_i64;
+    // 29.5 days (30 calendar days observed) -> N = 8 baseline 72h windows (30d <= sample_days < 57d).
+    // Include one historical 6-cluster window among 7 quiet windows so a tie with the max
+    // produces mid-rank = (7 + 0.5) / 8 * 100 = 93.75% (< 95% ceiling, >= 90%).
+    let mut rows = Vec::new();
+    // Anchor at -29d 12h so sample_days == 30 and full_72h_blocks == 9 -> baseline_windows == 8.
+    rows.push(TextEvidenceRecord {
+        id: "anchor".into(),
+        symbol: "NVSP".into(),
+        source: "finnhub".into(),
+        title_or_text: "[Reuters] NVSP annual meeting notice".into(),
+        url: Some("https://example.com/anchor".into()),
+        published_at: now_ts - 29 * 86_400 - 43_200,
+    });
+    let hist_topics = [
+        "NVSP expands manufacturing facility in Austin Texas",
+        "NVSP appoints chief financial officer from healthcare sector",
+        "NVSP launches cloud telemetry software suite for utilities",
+        "NVSP signs multi year power purchase agreement in Nevada",
+        "NVSP closes senior unsecured credit facility amendment",
+        "NVSP hosts annual investor technology day in New York",
+    ];
+    for b in 1..=8_i64 {
+        let ts = now_ts - b * 3 * 86_400 - 3600;
+        let count = if b == 4 { 6 } else { 1 };
+        for (j, topic) in hist_topics.iter().enumerate().take(count) {
+            let title = if b == 4 {
+                format!("[Reuters] {topic}")
+            } else {
+                format!("[Reuters] NVSP routine quarterly update item {b}")
+            };
+            rows.push(TextEvidenceRecord {
+                id: format!("{b}_{j}"),
+                symbol: "NVSP".into(),
+                source: "finnhub".into(),
+                title_or_text: title,
+                url: Some(format!("https://example.com/{b}/{j}")),
+                published_at: ts - (j as i64) * 600,
+            });
+        }
+    }
+    // Current 3d window: 6 distinct clusters across 3 distinct publishers (all hard catalysts).
+    let distinct_topics = [
+        "NVSP raises full year revenue guidance after Q4 beat",
+        "NVSP announces $500M accelerated share repurchase program",
+        "NVSP wins FDA clearance for next generation diagnostic",
+        "NVSP settles patent litigation with major competitor",
+        "NVSP upgraded to outperform by Morgan Stanley analysts",
+        "NVSP acquires European industrial automation supplier",
+    ];
+    for (k, topic) in distinct_topics.iter().enumerate() {
+        let pub_name = ["Reuters", "Bloomberg", "WSJ"][k % 3];
+        rows.push(TextEvidenceRecord {
+            id: (100 + k).to_string(),
+            symbol: "NVSP".into(),
+            source: "finnhub".into(),
+            title_or_text: format!("[{pub_name}] {topic}"),
+            url: Some(format!("https://example.com/recent/{k}")),
+            published_at: now_ts - ((k as i64) + 1) * 3600,
+        });
+    }
+    let stats =
+        compute_news_velocity_stats(&rows, "finnhub", "NVSP", "NVSP Corp", &[], now_ts, None);
+    assert_eq!(
+        stats.status,
+        MetricStatus::Ok,
+        "short baseline >=30d must be Ok: {stats:?}"
+    );
+    let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
+        news_velocity: Some(&stats),
+        ..Default::default()
+    });
+    assert!(
+        flags.contains(&"news_volume_spike".to_string()),
+        "N=9 baseline with clear Poisson spike must fire news_volume_spike (pctl={:?}): {flags:?}",
+        stats.percentile_90d
+    );
+}
+
+#[test]
+fn test_share_class_dual_class_vs_adr_vs_price_skew() {
+    // (a) +20% intraday move vs stale vendor mcap -> Aligned, live market cap used.
+    let quote_move = MarketQuoteRecord {
+        symbol: "MOVE".into(),
+        source: "finnhub".into(),
+        price: 120.0,
+        change: Some(20.0),
+        change_pct: Some(20.0),
+        high: None,
+        low: None,
+        open: None,
+        prev_close: Some(100.0),
+        quote_ts: Some(1_796_600_000),
+        updated_at: 1_796_600_000,
+    };
+    let metric_move = serde_json::json!({
+        "metric": {
+            "marketCapitalization": 100_000.0, // $100B at yesterday's $100 close
+            "peTTM": 20.0,
+            "52WeekLow": 80.0,
+            "52WeekHigh": 125.0
+        }
+    })
+    .to_string();
+    let val_cache_move = finnhub::parse_basic_financials_json(&metric_move, "MOVE")
+        .expect("parse")
+        .expect("cache");
+    let mut xbrl_move = blank_xbrl_row("2026-09-30", "FY", "2026-11-01");
+    xbrl_move.basic_shares = Some(1_000_000_000.0);
+    xbrl_move.diluted_shares = Some(1_000_000_000.0);
+    xbrl_move.net_income_usd = Some(5_000_000_000.0);
+    let val_move = compute_valuation_stats_with_history(
+        Some(&quote_move),
+        Some(&val_cache_move),
+        &[xbrl_move],
+        IssuerClass::GeneralCorporate,
+        &[],
+        &[],
+    );
+    assert_ne!(
+        val_move.confidence_flag.as_deref(),
+        Some("share_class_or_adr_mismatch"),
+        "+20% intraday move must not trigger share_class_or_adr_mismatch: {val_move:?}"
+    );
+    let mcap_move = val_move.market_cap_usd.expect("live market cap");
+    assert!(
+        (mcap_move - 120_000_000_000.0).abs() < 1_000_000.0,
+        "live market cap must reflect $120 * 1B = $120B, got {mcap_move}"
+    );
+
+    // (b) Two-class US common (cover-page basic_shares = 5.8B, consolidated diluted_shares = 12.22B, vendor mcap = $2.2T at $180).
+    let quote_dual = MarketQuoteRecord {
+        symbol: "GOOGL".into(),
+        source: "finnhub".into(),
+        price: 180.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: Some(180.0),
+        quote_ts: Some(1_796_600_000),
+        updated_at: 1_796_600_000,
+    };
+    let metric_dual = serde_json::json!({
+        "metric": {
+            "marketCapitalization": 2_200_000.0,
+            "peTTM": 22.0,
+            "52WeekLow": 140.0,
+            "52WeekHigh": 210.0
+        }
+    })
+    .to_string();
+    let val_cache_dual = finnhub::parse_basic_financials_json(&metric_dual, "GOOGL")
+        .expect("parse")
+        .expect("cache");
+    let mut xbrl_dual = blank_xbrl_row("2026-09-30", "FY", "2026-11-01");
+    xbrl_dual.basic_shares = Some(5_800_000_000.0); // single-class Class A cover shares
+    xbrl_dual.diluted_shares = Some(12_220_000_000.0); // consolidated GAAP diluted shares
+    xbrl_dual.net_income_usd = Some(100_000_000_000.0);
+    let val_dual = compute_valuation_stats_with_history(
+        Some(&quote_dual),
+        Some(&val_cache_dual),
+        &[xbrl_dual],
+        IssuerClass::GeneralCorporate,
+        &[],
+        &[],
+    );
+    assert_ne!(
+        val_dual.confidence_flag.as_deref(),
+        Some("share_class_or_adr_mismatch"),
+        "two-class US common with aligned consolidated diluted_shares must stay Aligned: {val_dual:?}"
+    );
+
+    // (c) 1:5 ADR mismatch (quote=$180, 52w=$130..$210, vendor mcap=$930B -> 5.17B ADRs vs 25.9B ordinary shares).
+    let quote_adr = MarketQuoteRecord {
+        symbol: "TSM".into(),
+        source: "finnhub".into(),
+        price: 180.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: Some(180.0),
+        quote_ts: Some(1_796_600_000),
+        updated_at: 1_796_600_000,
+    };
+    let metric_adr = serde_json::json!({
+        "metric": {
+            "marketCapitalization": 930_000.0,
+            "peTTM": 23.25,
+            "52WeekLow": 130.0,
+            "52WeekHigh": 210.0
+        }
+    })
+    .to_string();
+    let val_cache_adr = finnhub::parse_basic_financials_json(&metric_adr, "TSM")
+        .expect("parse")
+        .expect("cache");
+    let mut xbrl_adr = blank_xbrl_row("2026-09-30", "FY", "2026-11-01");
+    xbrl_adr.basic_shares = Some(25_930_000_000.0);
+    xbrl_adr.diluted_shares = Some(25_930_000_000.0);
+    xbrl_adr.net_income_usd = Some(40_000_000_000.0);
+    let adr_rows = [xbrl_adr];
+    let val_adr = compute_valuation_stats_with_history(
+        Some(&quote_adr),
+        Some(&val_cache_adr),
+        &adr_rows,
+        IssuerClass::GeneralCorporate,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        val_adr.confidence_flag.as_deref(),
+        Some("share_class_or_adr_mismatch"),
+        "1:5 ADR mismatch must flag share_class_or_adr_mismatch even when 52w range is in ADR units"
+    );
+
+    // Verify ADR EconomicShareRatioMismatch does NOT quarantine vendor per-ADR EPS revisions/earnings,
+    // while ShareClassAlignment::Mismatched (>3x 52w range divergence) still quarantines both.
+    let adr_align =
+        detect_share_class_alignment(Some(&quote_adr), Some(&val_cache_adr), &adr_rows, &[]);
+    assert!(matches!(
+        adr_align,
+        ShareClassAlignment::EconomicShareRatioMismatch { .. }
+    ));
+    let eps_snaps = vec![
+        EpsEstimateSnapshotRecord {
+            symbol: "TSM".into(),
+            target_period: "2026Q4".into(),
+            captured_date: "2026-09-15".into(),
+            eps_estimate: 2.0,
+            revenue_est: None,
+        },
+        EpsEstimateSnapshotRecord {
+            symbol: "TSM".into(),
+            target_period: "2026Q4".into(),
+            captured_date: "2026-10-15".into(),
+            eps_estimate: 2.2,
+            revenue_est: None,
+        },
+    ];
+    let adr_rev = compute_eps_revision_stats_with_alignment(&eps_snaps, Some("2026Q4"), adr_align);
+    assert_eq!(adr_rev.status, MetricStatus::Ok);
+    assert_eq!(adr_rev.eps_current_usd, Some(2.2));
+    let earn_rows = vec![EarningsRecord {
+        symbol: "TSM".into(),
+        record_type: "upcoming".into(),
+        period: "2026-12-31".into(),
+        quarter: Some(4),
+        year: Some(2026),
+        actual_eps: None,
+        estimate_eps: Some(2.2),
+        surprise: None,
+        surprise_pct: None,
+        revenue_estimate: None,
+        revenue_actual: None,
+        hour: None,
+        updated_at: 1,
+    }];
+    let adr_earn = compute_earnings_stats_with_alignment(&earn_rows, Some("2026-10-15"), adr_align);
+    assert_eq!(adr_earn.status, MetricStatus::Ok);
+    assert_eq!(
+        adr_earn.upcoming.as_ref().and_then(|u| u.eps_estimate_usd),
+        Some(2.2)
+    );
+
+    let per_share_mismatch = ShareClassAlignment::Mismatched {
+        quote_price_usd: 450.0,
+        vendor_52w_low_usd: Some(400_000.0),
+        vendor_52w_high_usd: Some(700_000.0),
+    };
+    let quarantined_rev =
+        compute_eps_revision_stats_with_alignment(&eps_snaps, Some("2026Q4"), per_share_mismatch);
+    assert_eq!(quarantined_rev.status, MetricStatus::Thin);
+    assert_eq!(quarantined_rev.eps_current_usd, None);
+    let quarantined_earn = compute_earnings_stats_with_alignment(
+        &earn_rows,
+        Some("2026-10-15"),
+        per_share_mismatch,
+    );
+    assert_eq!(quarantined_earn.status, MetricStatus::Thin);
+    assert_eq!(
+        quarantined_earn
+            .upcoming
+            .as_ref()
+            .and_then(|u| u.eps_estimate_usd),
+        None
+    );
+}
+
+#[test]
+fn prop_stock_split_invariance() {
+    let start = NaiveDate::from_ymd_opt(2020, 1, 15).expect("date");
+    let split_dt = NaiveDate::from_ymd_opt(2024, 6, 10).expect("split date");
+
+    // Build 6 annual FY rows + 24 quarterly rows (2020-2025) with 1% annual organic dilution.
+    let mut base_xbrl = Vec::new();
+    let mut prev_sh = 100_000_000.0_f64;
+    for yr in 2020..=2025_i32 {
+        let fy_sh = prev_sh * 1.01;
+        prev_sh = fy_sh;
+        let fy_end = format!("{yr}-12-31");
+        let fy_filed = format!("{}-02-15", yr + 1);
+        let mut fy = blank_xbrl_row(&fy_end, "FY", &fy_filed);
+        fy.first_filed_date = Some(fy_filed);
+        fy.net_income_usd = Some(4_000_000_000.0);
+        fy.equity_usd = Some(20_000_000_000.0);
+        fy.basic_shares = Some(fy_sh);
+        fy.diluted_shares = Some(fy_sh);
+        base_xbrl.push(fy);
+
+        for (q_idx, (mmdd, fp, f_mmdd, f_next_yr)) in [
+            ("03-31", "Q1", "05-01", false),
+            ("06-30", "Q2", "08-01", false),
+            ("09-30", "Q3", "11-01", false),
+            ("12-31", "Q4", "02-15", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let q_end = format!("{yr}-{mmdd}");
+            let q_filed = format!("{}-{f_mmdd}", if f_next_yr { yr + 1 } else { yr });
+            let q_sh = fy_sh * (0.997 + 0.001 * (q_idx as f64));
+            let mut q = blank_xbrl_row(&q_end, fp, &q_filed);
+            q.first_filed_date = Some(q_filed);
+            q.net_income_usd = Some(1_000_000_000.0);
+            q.equity_usd = Some(20_000_000_000.0);
+            q.basic_shares = Some(q_sh);
+            q.diluted_shares = Some(q_sh);
+            base_xbrl.push(q);
+        }
+    }
+
+    let mut base_prices = Vec::new();
+    let mut dt = start;
+    let end_dt = NaiveDate::from_ymd_opt(2026, 3, 1).expect("end date");
+    while dt <= end_dt {
+        let days = (dt - start).num_days() as f64;
+        base_prices.push(EquityDailyPriceRecord {
+            symbol: "SPLT".into(),
+            trade_date: dt.format("%Y-%m-%d").to_string(),
+            close_usd: 500.0 + 0.2 * days,
+            adj_close_usd: None,
+            split_factor: 1.0,
+            source: "yahoo".into(),
+            updated_at: 1_796_600_000,
+        });
+        dt += Duration::days(3);
+    }
+
+    let base_quote = MarketQuoteRecord {
+        symbol: "SPLT".into(),
+        source: "finnhub".into(),
+        price: 950.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(1_796_600_000),
+        updated_at: 1_796_600_000,
+    };
+
+    let base_val = compute_valuation_stats_with_history(
+        Some(&base_quote),
+        None,
+        &base_xbrl,
+        IssuerClass::GeneralCorporate,
+        &[],
+        &base_prices,
+    );
+    let base_for = compute_forensics(ForensicsInput {
+        rows: &base_xbrl,
+        issuer: IssuerClass::GeneralCorporate,
+        daily_prices: &base_prices,
+        ..Default::default()
+    });
+    let base_yoy = base_val
+        .net_diluted_share_chg_yoy_pct
+        .expect("base YoY share chg");
+    let base_cagr = base_for
+        .dilution
+        .as_value()
+        .and_then(|d| d.diluted_share_cagr_5y_pct)
+        .expect("base 5y dilution CAGR");
+
+    for &k in &[2.0_f64, 4.0, 10.0, 20.0, 50.0] {
+        let mut split_prices = base_prices.clone();
+        for p in &mut split_prices {
+            let pd = NaiveDate::parse_from_str(&p.trade_date, "%Y-%m-%d").expect("date");
+            p.close_usd /= k;
+            if pd < split_dt {
+                p.split_factor = k;
+            }
+        }
+        let mut split_xbrl = base_xbrl.clone();
+        for r in &mut split_xbrl {
+            let fd = NaiveDate::parse_from_str(
+                r.first_filed_date.as_deref().expect("filed"),
+                "%Y-%m-%d",
+            )
+            .expect("date");
+            if fd >= split_dt {
+                r.basic_shares = r.basic_shares.map(|s| s * k);
+                r.diluted_shares = r.diluted_shares.map(|s| s * k);
+            }
+        }
+        let mut split_quote = base_quote.clone();
+        split_quote.price /= k;
+
+        let split_val = compute_valuation_stats_with_history(
+            Some(&split_quote),
+            None,
+            &split_xbrl,
+            IssuerClass::GeneralCorporate,
+            &[],
+            &split_prices,
+        );
+        let split_for = compute_forensics(ForensicsInput {
+            rows: &split_xbrl,
+            issuer: IssuerClass::GeneralCorporate,
+            daily_prices: &split_prices,
+            ..Default::default()
+        });
+        assert!(
+            (split_val.pe_ttm_5y_pctl.expect("split pe pctl")
+                - base_val.pe_ttm_5y_pctl.expect("base pe pctl"))
+            .abs()
+                < 1e-4,
+            "pe_ttm_5y_pctl must be invariant under {k}:1 split"
+        );
+        assert!(
+            (split_val.pb_5y_pctl.expect("split pb pctl")
+                - base_val.pb_5y_pctl.expect("base pb pctl"))
+            .abs()
+                < 1e-4,
+            "pb_5y_pctl must be invariant under {k}:1 split"
+        );
+        let split_yoy = split_val
+            .net_diluted_share_chg_yoy_pct
+            .expect("split YoY share chg must be computed across split");
+        assert!(
+            (split_yoy - base_yoy).abs() < 1e-4,
+            "net_diluted_share_chg_yoy_pct must be invariant under {k}:1 split: {split_yoy} vs {base_yoy}"
+        );
+        let split_cagr = split_for
+            .dilution
+            .as_value()
+            .and_then(|d| d.diluted_share_cagr_5y_pct)
+            .expect("split 5y dilution CAGR must be computed across split");
+        assert!(
+            (split_cagr - base_cagr).abs() < 1e-4,
+            "5y dilution CAGR must be invariant under {k}:1 split: {split_cagr} vs {base_cagr}"
+        );
+    }
+
+    // Post-filing 10:1 split with post-split Finnhub val_cache + quote vs pre-split latest XBRL filing:
+    // split-adjusting XBRL shares before checking alignment must keep alignment Aligned.
+    let k = 10.0_f64;
+    let mut post_split_prices = base_prices.clone();
+    for p in &mut post_split_prices {
+        p.close_usd /= k;
+        p.split_factor = k;
+    }
+    let post_split_quote = MarketQuoteRecord {
+        symbol: "SPLT".into(),
+        source: "finnhub".into(),
+        price: 95.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: Some(95.0),
+        quote_ts: Some(1_796_600_000),
+        updated_at: 1_796_600_000,
+    };
+    // Latest FY2025 diluted shares = 100M * 1.01^6 ~ 106.15M pre-split -> 1.0615B post-split * $95 = ~$100.84B
+    let latest_pre_sh = base_xbrl
+        .iter()
+        .find(|r| r.period_end == "2025-12-31" && r.fiscal_period == "FY")
+        .and_then(|r| r.diluted_shares)
+        .expect("latest fy shares");
+    let post_split_mcap_m = (latest_pre_sh * k * 95.0) / 1e6;
+    let val_cache_body = serde_json::json!({
+        "metric": {
+            "marketCapitalization": post_split_mcap_m,
+            "peTTM": 25.0,
+            "52WeekLow": 50.0,
+            "52WeekHigh": 110.0
+        }
+    })
+    .to_string();
+    let post_split_val_cache = finnhub::parse_basic_financials_json(&val_cache_body, "SPLT")
+        .expect("parse")
+        .expect("cache");
+    let post_split_align = detect_share_class_alignment(
+        Some(&post_split_quote),
+        Some(&post_split_val_cache),
+        &base_xbrl,
+        &post_split_prices,
+    );
+    assert_eq!(
+        post_split_align,
+        ShareClassAlignment::Aligned,
+        "post-filing 10:1 split with split_factor=10 must stay Aligned: {post_split_align:?}"
+    );
+    let post_split_val = compute_valuation_stats_with_history(
+        Some(&post_split_quote),
+        Some(&post_split_val_cache),
+        &base_xbrl,
+        IssuerClass::GeneralCorporate,
+        &[],
+        &post_split_prices,
+    );
+    assert_ne!(
+        post_split_val.confidence_flag.as_deref(),
+        Some("share_class_or_adr_mismatch"),
+        "post-filing 10:1 split must not set share_class_or_adr_mismatch: {post_split_val:?}"
+    );
+
+    // 3-FY-row split invariance for compute_dilution: both unsplit and 4:1 split must remain Computed.
+    let fy_3_unsplit: Vec<SecXbrlQuarterRecord> = base_xbrl
+        .iter()
+        .filter(|r| r.fiscal_period == "FY")
+        .take(3)
+        .cloned()
+        .collect();
+    let mut fy_3_split = fy_3_unsplit.clone();
+    fy_3_split[2].basic_shares = fy_3_split[2].basic_shares.map(|s| s * 4.0);
+    fy_3_split[2].diluted_shares = fy_3_split[2].diluted_shares.map(|s| s * 4.0);
+    let mut prices_4x = base_prices.clone();
+    let split_3_dt = NaiveDate::from_ymd_opt(2022, 6, 1).expect("date");
+    for p in &mut prices_4x {
+        let pd = NaiveDate::parse_from_str(&p.trade_date, "%Y-%m-%d").expect("date");
+        p.close_usd /= 4.0;
+        if pd < split_3_dt {
+            p.split_factor = 4.0;
+        }
+    }
+    let dil_3_unsplit = compute_forensics(ForensicsInput {
+        rows: &fy_3_unsplit,
+        issuer: IssuerClass::GeneralCorporate,
+        daily_prices: &base_prices,
+        ..Default::default()
+    });
+    let dil_3_split = compute_forensics(ForensicsInput {
+        rows: &fy_3_split,
+        issuer: IssuerClass::GeneralCorporate,
+        daily_prices: &prices_4x,
+        ..Default::default()
+    });
+    assert!(
+        dil_3_unsplit.dilution.as_value().is_some(),
+        "3-FY-row unsplit dilution must be Computed: {:?}",
+        dil_3_unsplit.dilution
+    );
+    assert!(
+        dil_3_split.dilution.as_value().is_some(),
+        "3-FY-row 4:1 split-adjusted dilution must be Computed (not split_consistent_shares Unavailable): {:?}",
+        dil_3_split.dilution
+    );
+}
+
+#[test]
+fn buyback_efficiency_requires_explicit_repurchased_shares_and_excludes_cp_from_refi_cliff() {
+    use crowd_vs_cash::stats::{CapitalInput, compute_capital, compute_refinancing_cliff};
+
+    // 1. BuybackEfficiency: when repurchased_shares is absent, must emit MissingXbrl instead of
+    //    inferring retired shares from diluted share delta.
+    let quote = MarketQuoteRecord {
+        symbol: "BUYB".into(),
+        source: "finnhub".into(),
+        price: 100.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: None,
+        updated_at: 1,
+    };
+    let mut prev_fy = blank_xbrl_row("2024-12-31", "FY", "2025-02-15");
+    prev_fy.diluted_shares = Some(1_200_000.0);
+    let mut curr_fy = blank_xbrl_row("2025-12-31", "FY", "2026-02-15");
+    curr_fy.diluted_shares = Some(1_000_000.0);
+    curr_fy.buybacks_usd = Some(20_000_000.0);
+    let cap = compute_capital(CapitalInput {
+        quote: Some(&quote),
+        rows: &[prev_fy, curr_fy],
+        issuer: IssuerClass::GeneralCorporate,
+        ..Default::default()
+    });
+    assert!(
+        matches!(
+            cap.buyback_efficiency,
+            crowd_vs_cash::stats::MetricValue::Unavailable { .. }
+        ),
+        "BuybackEfficiency must return MissingXbrl when explicit repurchased_shares fact is absent: {:?}",
+        cap.buyback_efficiency
+    );
+
+    // 2. RefinancingCliff: short_term_debt backed solely by us-gaap:CommercialPaper must not be
+    //    treated as a fixed-rate maturity cliff.
+    let mut cp_fy = blank_xbrl_row("2025-12-31", "FY", "2026-02-15");
+    cp_fy.operating_income_usd = Some(100_000_000.0);
+    cp_fy.interest_expense_usd = Some(50_000_000.0); // 2.0x coverage (would drop <1.75x if repriced)
+    cp_fy.total_debt_usd = Some(2_000_000_000.0);
+    cp_fy.short_term_debt_usd = Some(1_500_000_000.0);
+    cp_fy.cash_st_inv_usd = Some(100_000_000.0);
+    cp_fy.ocf_usd = Some(120_000_000.0);
+    cp_fy.capex_usd = Some(20_000_000.0);
+    cp_fy.fact_provenance_json = Some(
+        r#"{"short_term_debt":{"concept":"us-gaap:CommercialPaper","accession_no":"0001","form":"10-K","filed":"2026-02-15"}}"#
+            .to_string(),
+    );
+    let cliff = compute_refinancing_cliff(ForensicsInput {
+        rows: &[cp_fy],
+        issuer: IssuerClass::GeneralCorporate,
+        benchmark_5y_treasury_pct: Some(4.5),
+        hy_oas_pct: Some(5.0),
+        ig_oas_pct: Some(1.5),
+        ..Default::default()
+    });
+    let v = cliff.as_value().expect("computed refinancing cliff");
+    assert!(
+        !v.refinancing_cliff,
+        "floating-rate CommercialPaper must be excluded from near-term fixed rollover cliff: {v:?}"
+    );
+}
+
+#[test]
+fn prop_guard_percentile_feasibility() {
+    use crowd_vs_cash::stats::{
+        PERCENTILE_GUARD_PAIRS, is_percentile_guard_feasible, min_achievable_mid_rank_percentile,
+    };
+
+    for &(name, min_guard, threshold, is_upper_tail) in PERCENTILE_GUARD_PAIRS {
+        if is_upper_tail {
+            assert!(
+                is_percentile_guard_feasible(min_guard, threshold),
+                "upper-tail guard '{name}' (N={min_guard}, pctl>={threshold}) must be strictly reachable under mid-rank"
+            );
+        } else {
+            let min_p = min_achievable_mid_rank_percentile(min_guard)
+                .expect("min sample guard must be > 0");
+            assert!(
+                min_p < threshold,
+                "lower-tail guard '{name}' (N={min_guard}, pctl<={threshold}) must be strictly reachable (min={min_p})"
+            );
+        }
+    }
+    assert!(
+        !is_percentile_guard_feasible(8, 95.0),
+        "N=8 mid-rank ceiling (93.75%) must not be marked feasible for 95th-percentile threshold"
+    );
 }

@@ -209,6 +209,8 @@ pub struct SecAcuteEventRecord {
     pub xml_parsed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obligation_principal_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obligation_distress_indicator: Option<bool>,
     pub updated_at: i64,
 }
 
@@ -356,6 +358,10 @@ pub struct SecXbrlQuarterRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basic_shares: Option<f64>,
     pub diluted_shares: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repurchased_shares: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commercial_paper_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tax_expense_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

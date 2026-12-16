@@ -429,6 +429,8 @@ pub fn is_severe_filing_distress_keyword(kw: &str) -> bool {
             | "substantial doubt"
             | "restatement"
             | "non-reliance"
+            | "auditor resignation"
+            | "auditor dismissal"
             | "subpoena"
             | "wells notice"
             | "sec investigation"
@@ -438,6 +440,8 @@ pub fn is_severe_filing_distress_keyword(kw: &str) -> bool {
             | "covenant default"
             | "covenant waiver"
             | "credit facility default"
+            | "credit facility restriction"
+            | "liquidity restriction"
             | "liquidity crisis"
             | "liquidity shortfall"
             | "bankruptcy"
@@ -745,11 +749,15 @@ pub fn evaluate_forensic_gate(
             if v.fcf_ttm_usd.is_finite() && v.fcf_ttm_usd < 0.0 {
                 base_fcf_negative = true;
             }
-            if is_high_sbc_burn(v) {
+            if is_high_sbc_burn(v, inputs.valuation.and_then(|val| val.market_cap_usd)) {
                 push(ForensicTrigger::HighSbcBurn);
             }
             if v.fcf_ttm_usd > 0.0 && v.sbc_adjusted_fcf_ttm_usd <= 0.0 {
                 push(ForensicTrigger::SbcTurnsPositiveFcfNegative);
+            } else if v.fcf_ttm_usd < 0.0
+                || (v.fcf_ttm_usd <= 0.0 && v.sbc_adjusted_fcf_ttm_usd < 0.0)
+            {
+                push(ForensicTrigger::UnprofitableCashBurn);
             }
         }
         if let MetricValue::Computed { value: ref v, .. } = f.dilution
@@ -870,6 +878,7 @@ pub fn evaluate_forensic_gate(
     });
     let mut has_recent_debt_203 = false;
     let mut max_debt_203_principal_usd: Option<f64> = None;
+    let mut has_unparsed_distress_debt_203 = false;
     if let Some(events) = inputs.acute_events {
         for ev in events {
             if ev.event_kind.is_distress_shock()
@@ -892,6 +901,8 @@ pub fn evaluate_forensic_gate(
                 if let Some(p) = finite_pos(ev.obligation_principal_usd) {
                     max_debt_203_principal_usd =
                         Some(max_debt_203_principal_usd.map_or(p, |cur| cur.max(p)));
+                } else if ev.obligation_distress_indicator == Some(true) {
+                    has_unparsed_distress_debt_203 = true;
                 }
             }
         }
@@ -997,18 +1008,22 @@ pub fn evaluate_forensic_gate(
     }
 
     if has_recent_debt_203 {
-        match assess_debt_obligation_materiality(inputs, max_debt_203_principal_usd, t) {
-            DebtObligationMateriality::MaterialByBalanceSheetDebtToEv { .. }
-            | DebtObligationMateriality::MaterialByParsedPrincipal { .. } => {
-                push(ForensicTrigger::MaterialDebtShock);
-            }
-            DebtObligationMateriality::Immaterial => {}
-            DebtObligationMateriality::DataUnavailable { reason } => {
-                suppressed_metrics.push(super::valuation::SuppressedMetric {
-                    metric: "material_sec_debt_shock".to_string(),
-                    reason,
-                });
-            }
+        let principal_mat =
+            max_debt_203_principal_usd.map(|p| assess_debt_obligation_materiality(inputs, Some(p), t));
+        let distress_mat = has_unparsed_distress_debt_203
+            .then(|| assess_debt_obligation_materiality(inputs, None, t));
+        let is_material = |m: &Option<DebtObligationMateriality>| {
+            m.as_ref().is_some_and(DebtObligationMateriality::is_material)
+        };
+        if is_material(&principal_mat) || is_material(&distress_mat) {
+            push(ForensicTrigger::MaterialDebtShock);
+        } else if let Some(DebtObligationMateriality::DataUnavailable { reason }) =
+            principal_mat.or(distress_mat)
+        {
+            suppressed_metrics.push(super::valuation::SuppressedMetric {
+                metric: "material_sec_debt_shock".to_string(),
+                reason,
+            });
         }
     }
 
@@ -1069,15 +1084,83 @@ impl DebtObligationMateriality {
     }
 }
 
-/// Evaluates Item 2.03 materiality using XBRL `gross_debt / enterprise_value` or parsed Item 2.03
-/// dollar principal divided by `live_market_cap` (or `total_assets`). Never guesses from stale
-/// vendor `-net_cash_pct_mcap` ratios.
+/// Evaluates Item 2.03 materiality with strict principal precedence:
+/// 1. When `parsed_principal_usd` is `Some(p)`, materiality is decided strictly by principal ratio
+///    against `min(live_market_cap, total_assets)` or `enterprise_value` — baseline `gross_debt / EV`
+///    never escalates a small parsed obligation.
+/// 2. When `parsed_principal_usd` is `None`, `MaterialByBalanceSheetDebtToEv` applies solely when
+///    the 8-K text carries an explicit distress/default/acceleration or credit-replacement indicator.
 #[must_use]
 pub fn assess_debt_obligation_materiality(
     inputs: &EmpiricalFlagInputs<'_>,
     parsed_principal_usd: Option<f64>,
     t: &RegimeThresholds,
 ) -> DebtObligationMateriality {
+    if let Some(principal) = finite_pos(parsed_principal_usd) {
+        let mc = inputs.valuation.and_then(|v| finite_pos(v.market_cap_usd));
+        let ta_explicit = finite_pos(inputs.total_assets_usd);
+        let sloan_ta = inputs
+            .forensics
+            .and_then(|f| f.sloan_accruals.as_value())
+            .and_then(|s| finite_pos(Some(s.avg_total_assets_usd)));
+        let min_mc_ta = match (mc, ta_explicit) {
+            (Some(m), Some(a)) => Some((m.min(a), "min(live_market_cap,total_assets)")),
+            (Some(m), None) => Some((m, "live_market_cap")),
+            (None, Some(a)) => Some((a, "total_assets")),
+            (None, None) => sloan_ta.map(|a| (a, "avg_total_assets")),
+        };
+        let ev_denom = inputs
+            .valuation
+            .and_then(|v| finite_pos(v.enterprise_value_usd))
+            .map(|e| (e, "enterprise_value"));
+
+        let best = [min_mc_ta, ev_denom]
+            .into_iter()
+            .flatten()
+            .max_by(|(d1, _), (d2, _)| {
+                let r1 = principal / *d1;
+                let r2 = principal / *d2;
+                r1.total_cmp(&r2)
+            });
+
+        return match best {
+            Some((denominator_usd, denominator_basis)) => {
+                let ratio = principal / denominator_usd;
+                if ratio >= t.material_debt_principal_ratio_min {
+                    DebtObligationMateriality::MaterialByParsedPrincipal {
+                        principal_usd: principal,
+                        denominator_usd,
+                        denominator_basis,
+                        ratio,
+                    }
+                } else {
+                    DebtObligationMateriality::Immaterial
+                }
+            }
+            None => DebtObligationMateriality::DataUnavailable {
+                reason: "8-K Item 2.03 principal extracted but market_cap, total_assets, and enterprise_value are unavailable".to_string(),
+            },
+        };
+    }
+
+    let as_of_date = inputs
+        .as_of
+        .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
+    let has_distress_indicator = inputs.acute_events.is_some_and(|events| {
+        events.iter().any(|ev| {
+            ev.event_kind == SecAcuteEventKind::Item203DirectFinancialObligation
+                && is_date_within_age(
+                    &ev.filing_date,
+                    as_of_date,
+                    t.debt_obligation_acute_window_days,
+                )
+                && ev.obligation_distress_indicator == Some(true)
+        })
+    });
+    if !has_distress_indicator {
+        return DebtObligationMateriality::Immaterial;
+    }
+
     let xbrl_debt = inputs
         .valuation
         .and_then(|v| v.ev_components.as_ref())
@@ -1086,52 +1169,18 @@ pub fn assess_debt_obligation_materiality(
     let ev_usd = inputs
         .valuation
         .and_then(|v| finite_pos(v.enterprise_value_usd));
-    let xbrl_evaluated = match (xbrl_debt, ev_usd) {
+    match (xbrl_debt, ev_usd) {
         (Some(debt), Some(ev)) => {
             let debt_to_ev = debt / ev;
             if debt_to_ev >= t.material_debt_to_ev_min {
-                return DebtObligationMateriality::MaterialByBalanceSheetDebtToEv { debt_to_ev };
+                DebtObligationMateriality::MaterialByBalanceSheetDebtToEv { debt_to_ev }
+            } else {
+                DebtObligationMateriality::Immaterial
             }
-            true
         }
-        _ => false,
-    };
-
-    let denom = inputs
-        .valuation
-        .and_then(|v| finite_pos(v.market_cap_usd))
-        .map(|d| (d, "live_market_cap"))
-        .or_else(|| finite_pos(inputs.total_assets_usd).map(|d| (d, "total_assets")))
-        .or_else(|| {
-            inputs
-                .forensics
-                .and_then(|f| f.sloan_accruals.as_value())
-                .and_then(|s| finite_pos(Some(s.avg_total_assets_usd)))
-                .map(|d| (d, "avg_total_assets"))
-        });
-
-    let principal_evaluated = match (finite_pos(parsed_principal_usd), denom) {
-        (Some(principal), Some((denominator_usd, denominator_basis))) => {
-            let ratio = principal / denominator_usd;
-            if ratio >= t.material_debt_principal_ratio_min {
-                return DebtObligationMateriality::MaterialByParsedPrincipal {
-                    principal_usd: principal,
-                    denominator_usd,
-                    denominator_basis,
-                    ratio,
-                };
-            }
-            true
-        }
-        _ => false,
-    };
-
-    if xbrl_evaluated || principal_evaluated {
-        DebtObligationMateriality::Immaterial
-    } else {
-        DebtObligationMateriality::DataUnavailable {
-            reason: "8-K Item 2.03 materiality unverified: XBRL gross_debt/EV unavailable and no extractable Item 2.03 obligation principal with market_cap/total_assets".to_string(),
-        }
+        _ => DebtObligationMateriality::DataUnavailable {
+            reason: "8-K Item 2.03 unparsed distress obligation materiality unverified: XBRL gross_debt/EV unavailable".to_string(),
+        },
     }
 }
 
@@ -1388,18 +1437,22 @@ mod tests {
             forward_earnings_yield_pct: None,
             forward_pe_display: None,
             valuation_history_basis: None,
+            pit_history_null_reason: None,
         }
     }
 
     fn clean_forensics(sloan_ratio: f64, fcf: f64, sbc_adj_fcf: f64) -> ForensicsStats {
+        let sbc = (fcf - sbc_adj_fcf).max(0.0);
+        let rev = (sbc * 50.0).max(fcf.abs() * 5.0).max(10_000.0);
+        let ocf = (fcf + 100.0).max(sbc * 10.0);
         ForensicsStats {
             issuer_class: IssuerClass::GeneralCorporate,
             sbc_fcf: MetricValue::computed(
                 SbcFcfProfile {
-                    ocf_ttm_usd: fcf + 100.0,
+                    ocf_ttm_usd: ocf,
                     capex_ttm_usd: 100.0,
-                    sbc_ttm_usd: fcf - sbc_adj_fcf,
-                    revenue_ttm_usd: 10_000.0,
+                    sbc_ttm_usd: sbc,
+                    revenue_ttm_usd: rev,
                     fcf_ttm_usd: fcf,
                     sbc_adjusted_fcf_ttm_usd: sbc_adj_fcf,
                     sbc_pct_ocf: Some(10.0),
@@ -1684,6 +1737,7 @@ mod tests {
                             catalyst_share_pct: None,
                             event_breakdown_3d: None,
                             percentile_band: None,
+                            baseline_windows: None,
                         };
                         let inputs = EmpiricalFlagInputs {
                             wiki: Some(&wiki),
@@ -1965,6 +2019,7 @@ mod tests {
             item_code: Some("2.03".into()),
             filing_date: "2026-12-01".into(),
             acceptance_datetime: None,
+            obligation_distress_indicator: Some(true),
             updated_at: 0,
             ..Default::default()
         }];
@@ -2828,6 +2883,7 @@ mod tests {
                 acceptance_datetime: None,
                 updated_at: 0,
                 obligation_principal_usd: principal_usd,
+                obligation_distress_indicator: principal_usd.is_none().then_some(true),
                 ..Default::default()
             }]
         };
@@ -2919,6 +2975,96 @@ mod tests {
                 .triggers
                 .contains(&ForensicTrigger::MaterialDebtShock),
             "Parsed principal $1.0B on $10.0B total_assets (10% >= 10%) must emit MaterialDebtShock"
+        );
+    }
+
+    #[test]
+    fn item_203_multi_event_unparsed_distress_not_masked_and_cash_burn_boundaries() {
+        // 1. A small routine parsed Item 2.03 event must NOT mask a separate unparsed distress Item 2.03 event.
+        let mut high_debt_val = empty_valuation();
+        high_debt_val.market_cap_usd = Some(6_500_000_000.0);
+        high_debt_val.enterprise_value_usd = Some(10_000_000_000.0);
+        high_debt_val.ev_components = Some(EvComponents {
+            market_cap_usd: Some(6_500_000_000.0),
+            total_debt_usd: Some(3_500_000_000.0),
+            cash_st_inv_usd: Some(0.0),
+            preferred_stock_usd: None,
+            minority_interest_usd: None,
+            operating_lease_liability_usd: None,
+        });
+        let events = vec![
+            SecAcuteEventRecord {
+                symbol: "MULTI".into(),
+                accession_no: "0001-26-000001".into(),
+                event_kind: SecAcuteEventKind::Item203DirectFinancialObligation,
+                form: "8-K".into(),
+                item_code: Some("2.03".into()),
+                filing_date: "2026-12-01".into(),
+                obligation_principal_usd: Some(25_000_000.0), // immaterial (0.38%)
+                obligation_distress_indicator: Some(false),
+                updated_at: 0,
+                ..Default::default()
+            },
+            SecAcuteEventRecord {
+                symbol: "MULTI".into(),
+                accession_no: "0001-26-000002".into(),
+                event_kind: SecAcuteEventKind::Item203DirectFinancialObligation,
+                form: "8-K".into(),
+                item_code: Some("2.03".into()),
+                filing_date: "2026-12-05".into(),
+                obligation_principal_usd: None,
+                obligation_distress_indicator: Some(true),
+                updated_at: 0,
+                ..Default::default()
+            },
+        ];
+        let clean_for = clean_forensics(-0.02, 100.0, 80.0);
+        let multi_gate = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                valuation: Some(&high_debt_val),
+                forensics: Some(&clean_for),
+                acute_events: Some(&events),
+                as_of: Some("2026-12-12"),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            multi_gate
+                .triggers
+                .contains(&ForensicTrigger::MaterialDebtShock),
+            "unparsed distress Item 2.03 event must not be masked by a separate small parsed Item 2.03 event"
+        );
+
+        // 2. UnprofitableCashBurn boundary: (fcf=0, sbc=0) must not trigger; (fcf=-50, sbc_adj=-60) must trigger.
+        let breakeven_for = clean_forensics(-0.02, 0.0, 0.0);
+        let breakeven_gate = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                forensics: Some(&breakeven_for),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            !breakeven_gate
+                .triggers
+                .contains(&ForensicTrigger::UnprofitableCashBurn),
+            "exact zero-FCF zero-SBC breakeven must not trigger UnprofitableCashBurn"
+        );
+
+        let neg_for = clean_forensics(-0.02, -50.0, -60.0);
+        let neg_gate = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                forensics: Some(&neg_for),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            neg_gate
+                .triggers
+                .contains(&ForensicTrigger::UnprofitableCashBurn),
+            "negative FCF must trigger UnprofitableCashBurn"
         );
     }
 }

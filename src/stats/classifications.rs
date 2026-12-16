@@ -382,8 +382,9 @@ pub enum ForensicTrigger {
     BeneishMGreyZone,
     PiotroskiWeak,
     HighSbcBurn,
-    #[serde(alias = "sbc_flips_fcf_negative")]
+    #[serde(alias = "sbc_flips_fcf_negative", alias = "sbc_masked_cash_burn")]
     SbcTurnsPositiveFcfNegative,
+    UnprofitableCashBurn,
     ChronicDilution,
     ArOutpacingRevenue,
     InventoryOutpacingRevenue,
@@ -417,6 +418,7 @@ impl ForensicTrigger {
         Self::PiotroskiWeak,
         Self::HighSbcBurn,
         Self::SbcTurnsPositiveFcfNegative,
+        Self::UnprofitableCashBurn,
         Self::ChronicDilution,
         Self::ArOutpacingRevenue,
         Self::InventoryOutpacingRevenue,
@@ -442,6 +444,7 @@ impl ForensicTrigger {
             Self::PiotroskiWeak => "piotroski_weak",
             Self::HighSbcBurn => "high_sbc_burn",
             Self::SbcTurnsPositiveFcfNegative => "sbc_turns_positive_fcf_negative",
+            Self::UnprofitableCashBurn => "unprofitable_cash_burn",
             Self::ChronicDilution => "chronic_dilution",
             Self::ArOutpacingRevenue => "ar_outpacing_revenue",
             Self::InventoryOutpacingRevenue => "inventory_outpacing_revenue",
@@ -468,6 +471,7 @@ impl ForensicTrigger {
             Self::PiotroskiWeak => "weak Piotroski F-score",
             Self::HighSbcBurn => "high SBC burn",
             Self::SbcTurnsPositiveFcfNegative => "SBC flips FCF negative",
+            Self::UnprofitableCashBurn => "unprofitable cash burn",
             Self::ChronicDilution => "chronic share dilution",
             Self::ArOutpacingRevenue => "receivables outpacing revenue",
             Self::InventoryOutpacingRevenue => "inventory outpacing revenue",
@@ -525,9 +529,10 @@ impl std::str::FromStr for ForensicTrigger {
             "beneish_m_grey_zone" => Ok(Self::BeneishMGreyZone),
             "piotroski_weak" => Ok(Self::PiotroskiWeak),
             "high_sbc_burn" => Ok(Self::HighSbcBurn),
-            "sbc_turns_positive_fcf_negative" | "sbc_flips_fcf_negative" => {
-                Ok(Self::SbcTurnsPositiveFcfNegative)
-            }
+            "sbc_turns_positive_fcf_negative"
+            | "sbc_flips_fcf_negative"
+            | "sbc_masked_cash_burn" => Ok(Self::SbcTurnsPositiveFcfNegative),
+            "unprofitable_cash_burn" => Ok(Self::UnprofitableCashBurn),
             "chronic_dilution" => Ok(Self::ChronicDilution),
             "ar_outpacing_revenue" => Ok(Self::ArOutpacingRevenue),
             "inventory_outpacing_revenue" => Ok(Self::InventoryOutpacingRevenue),

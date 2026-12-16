@@ -374,13 +374,22 @@ fn summarize_acute_events_90d(
     (has_distress, has_debt_203, form_144_distinct)
 }
 
-pub(super) fn is_high_sbc_burn(v: &super::SbcFcfProfile) -> bool {
-    v.sbc_pct_ocf.is_some_and(|pct| pct >= 50.0)
-        || v.sbc_pct_revenue >= 15.0
-        || (v.ocf_ttm_usd <= 0.0
-            && v.sbc_ttm_usd > 0.0
-            // Cash-burning issuer: SBC >= 50% of the burn magnitude.
-            && v.sbc_ttm_usd >= 0.5 * v.ocf_ttm_usd.abs())
+pub(super) fn is_high_sbc_burn(v: &super::SbcFcfProfile, market_cap_usd: Option<f64>) -> bool {
+    if !(v.sbc_ttm_usd.is_finite() && v.sbc_ttm_usd > 0.0) {
+        return false;
+    }
+    let rev_pos = v.revenue_ttm_usd.is_finite() && v.revenue_ttm_usd > 0.0;
+    let rev_trigger = rev_pos && (v.sbc_ttm_usd / v.revenue_ttm_usd) >= 0.15;
+    let mcap_trigger = market_cap_usd
+        .filter(|mc| mc.is_finite() && *mc > 0.0)
+        .is_some_and(|mc| (v.sbc_ttm_usd / mc) >= 0.04);
+    // Equivalent to `sbc / ocf >= 0.50` when `ocf > 0`, remaining monotonically `true`
+    // as `ocf` falls through zero whenever SBC >= 5% of revenue (no zero-crossing singularity).
+    let ocf_trigger = rev_pos
+        && (v.sbc_ttm_usd / v.revenue_ttm_usd) >= 0.05
+        && v.ocf_ttm_usd.is_finite()
+        && v.sbc_ttm_usd >= 0.50 * v.ocf_ttm_usd;
+    rev_trigger || mcap_trigger || ocf_trigger
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,11 +546,15 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
         let pctl = news_vel.percentile_90d.unwrap_or(0.0); // zero-fill: 0 pctl never fires
         let z = news_vel.log_mad_z.unwrap_or(0.0); // zero-fill: 0 z never fires
         let pois = news_vel.poisson_tail_p.unwrap_or(1.0); // zero-fill: tail 1.0 = no surprise
-        if clusters >= 4
-            && pubs >= 2
-            && pctl >= NEWS_SPIKE_STANDALONE_PCTL
-            && (z >= 2.5 || pois <= 0.005)
+        let pctl_threshold = if news_vel
+            .baseline_windows
+            .is_some_and(|n| n < super::NEWS_SPIKE_FULL_BASELINE_WINDOWS)
         {
+            super::NEWS_SPIKE_SHORT_BASELINE_PCTL
+        } else {
+            NEWS_SPIKE_STANDALONE_PCTL
+        };
+        if clusters >= 4 && pubs >= 2 && pctl >= pctl_threshold && (z >= 2.5 || pois <= 0.005) {
             push(EmpiricalFlag::NewsVolumeSpike);
             match classify_catalyst_share(news_vel.catalyst_share_pct) {
                 CatalystShareAssessment::ConfirmedCatalyst => {}
@@ -653,7 +666,7 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
             push(EmpiricalFlag::PiotroskiWeak);
         }
         if let MetricValue::Computed { value: ref v, .. } = f.sbc_fcf
-            && is_high_sbc_burn(v)
+            && is_high_sbc_burn(v, inputs.valuation.and_then(|val| val.market_cap_usd))
         {
             push(EmpiricalFlag::HighSbcBurn);
         }
@@ -942,7 +955,7 @@ pub fn describe_flag(code: &str) -> FlagDescriptor {
         "high_sbc_burn" => FlagDescriptor {
             code: "high_sbc_burn",
             label: "High stock-based compensation burn",
-            plain_english: "Stock-based compensation consumes >=50% of operating cash flow or >=15% of revenue, masking true cash earnings.",
+            plain_english: "Stock-based compensation is >=15% of revenue, >=4% of market cap, or >=50% of operating cash flow (with SBC >=5% of revenue), monotonically flagging heavy dilution relative to cash generation.",
             tone: SignalTone::Danger,
         },
         "chronic_dilution" => FlagDescriptor {
@@ -1614,6 +1627,7 @@ mod tests {
             forward_earnings_yield_pct: None,
             forward_pe_display: None,
             valuation_history_basis: None,
+            pit_history_null_reason: None,
         };
         let fresh_chatter = RetailChatterStats {
             status: MetricStatus::Ok,
@@ -1712,6 +1726,7 @@ mod tests {
             forward_earnings_yield_pct: None,
             forward_pe_display: None,
             valuation_history_basis: None,
+            pit_history_null_reason: None,
         };
         let muted_chatter = RetailChatterStats {
             status: MetricStatus::Ok,
@@ -1923,6 +1938,7 @@ mod tests {
             forward_earnings_yield_pct: None,
             forward_pe_display: None,
             valuation_history_basis: None,
+            pit_history_null_reason: None,
         };
         let muted_chatter = RetailChatterStats {
             status: MetricStatus::Ok,
@@ -2296,6 +2312,7 @@ mod tests {
             catalyst_share_pct: None,
             event_breakdown_3d: None,
             percentile_band: None,
+            baseline_windows: None,
         };
         let flags = evaluate_empirical_flags(&EmpiricalFlagInputs {
             news_velocity: Some(&news),
@@ -2393,6 +2410,7 @@ mod tests {
             forward_earnings_yield_pct: None,
             forward_pe_display: None,
             valuation_history_basis: None,
+            pit_history_null_reason: None,
         };
         let muted_chatter_no_as_of = RetailChatterStats {
             status: MetricStatus::Ok,

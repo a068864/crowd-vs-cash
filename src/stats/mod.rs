@@ -104,8 +104,9 @@ pub use markets::{
     is_primary_signal_eligible, merge_cross_venue_macro_markets,
 };
 pub use math::{
-    bisect_monotone, empirical_percentile, log_mad_z, mean, median, rolling_dated_means, round1,
-    round2, round4, standard_log_z, standard_z_score, std_dev_sample,
+    bisect_monotone, empirical_percentile, is_percentile_guard_feasible, log_mad_z,
+    max_achievable_mid_rank_percentile, mean, median, min_achievable_mid_rank_percentile,
+    rolling_dated_means, round1, round2, round4, standard_log_z, standard_z_score, std_dev_sample,
 };
 pub use news_velocity::{
     EventBreakdown3d, MacroNarrativeSurge, MacroNewsVelocityStats, NewsVelocityStats,
@@ -136,8 +137,8 @@ pub use valuation::{
     ShareClassAlignment, SuppressedMetric, ValuationStats, as_of_filed_xbrl,
     compute_pit_5y_valuation_percentiles, compute_valuation_stats,
     compute_valuation_stats_for_issuer, compute_valuation_stats_with_earnings,
-    compute_valuation_stats_with_history, detect_vendor_per_share_alignment,
-    valuation_yield_percentile,
+    compute_valuation_stats_with_history, detect_share_class_alignment,
+    detect_vendor_per_share_alignment, valuation_yield_percentile,
 };
 
 pub(crate) const WIKI_MIN_SAMPLE_DAYS: usize = 30;
@@ -147,8 +148,11 @@ pub(crate) const ANALYST_MIN_COUNT: i64 = 5;
 pub(crate) const PREDICTION_MIN_LIQUIDITY_USD: f64 = 10_000.0;
 pub(crate) const PREDICTION_MAX_SPREAD_PP: f64 = 10.0;
 pub(crate) const NEWS_VELOCITY_MIN_SAMPLE_DAYS: usize = 30;
-/// Standalone `news_volume_spike` 90-day empirical percentile gate; requires stronger
-/// anomaly evidence than `NEWS_CORROBORATION_PCTL` because it fires unassisted.
+pub(crate) const NEWS_MIN_BASELINE_WINDOWS: usize = 8;
+pub(crate) const NEWS_SPIKE_FULL_BASELINE_WINDOWS: usize = 19;
+pub(crate) const NEWS_SPIKE_SHORT_BASELINE_PCTL: f64 = 90.0;
+/// Standalone `news_volume_spike` 90-day empirical percentile gate when full baseline depth
+/// (`N >= 19` 72h windows) is present; short baselines (`N = 8..18`) use `NEWS_SPIKE_SHORT_BASELINE_PCTL`.
 pub(crate) const NEWS_SPIKE_STANDALONE_PCTL: f64 = 95.0;
 /// Softer 90-day empirical percentile gate used only by `detect_financial_co_movement`
 /// when already paired with a concurrent Wikipedia pageview spike (`NEWS_SPIKE_STANDALONE_PCTL` = 95.0).
@@ -159,6 +163,51 @@ pub(crate) const NEWS_HARD_CATALYST_MIN_SHARE_PCT: f64 = 40.0;
 pub(crate) const RETAIL_CHATTER_MIN_SAMPLE_DAYS: usize = 30;
 pub(crate) const EPS_REVISION_MIN_SPAN_DAYS: usize = 23;
 pub(crate) const VALUATION_MIN_HISTORY_POINTS: usize = 4;
+
+/// Every `(guard_name, min_sample_guard, percentile_threshold, is_upper_tail)` invariant pair.
+pub const PERCENTILE_GUARD_PAIRS: &[(&str, usize, f64, bool)] = &[
+    ("wiki_attention_high", WIKI_MIN_SAMPLE_DAYS, 85.0, true),
+    ("wiki_attention_low", WIKI_MIN_SAMPLE_DAYS, 20.0, false),
+    ("finra_short_high", FINRA_MIN_SAMPLE_DAYS, 90.0, true),
+    ("cftc_cot_high", CFTC_MIN_SAMPLE_WEEKS, 90.0, true),
+    ("cftc_cot_low", CFTC_MIN_SAMPLE_WEEKS, 10.0, false),
+    (
+        "news_spike_short_baseline",
+        NEWS_MIN_BASELINE_WINDOWS,
+        NEWS_SPIKE_SHORT_BASELINE_PCTL,
+        true,
+    ),
+    (
+        "news_spike_full_baseline",
+        NEWS_SPIKE_FULL_BASELINE_WINDOWS,
+        NEWS_SPIKE_STANDALONE_PCTL,
+        true,
+    ),
+    (
+        "news_corroboration",
+        NEWS_MIN_BASELINE_WINDOWS,
+        NEWS_CORROBORATION_PCTL,
+        true,
+    ),
+    (
+        "retail_chatter_spike",
+        RETAIL_CHATTER_MIN_SAMPLE_DAYS,
+        90.0,
+        true,
+    ),
+    (
+        "valuation_series_top_quintile",
+        VALUATION_MIN_HISTORY_POINTS,
+        80.0,
+        true,
+    ),
+    (
+        "valuation_series_bottom_quintile",
+        VALUATION_MIN_HISTORY_POINTS,
+        20.0,
+        false,
+    ),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

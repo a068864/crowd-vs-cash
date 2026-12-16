@@ -1,13 +1,14 @@
 use chrono::NaiveDate;
 
-use crate::db::repo::SecXbrlQuarterRecord;
+use crate::db::repo::{EquityDailyPriceRecord, SecXbrlQuarterRecord};
 
 use super::super::classifications::{AccrualBand, BeneishZone, DilutionBand};
 use super::super::issuers::{IssuerClass, MetricNullReason, MetricValue, PeriodBasis, Provenance};
 use super::super::{round2, round4};
 use super::helpers::{
-    consecutive_fy_pair, fiscal_period_label, fy, is_unadjusted_split_jump,
-    normalized_diluted_shares, provenance, short_period_label, sum_4q_field, unavailable_fields,
+    build_split_factor_map, consecutive_fy_pair, fiscal_period_label, fy, is_unadjusted_split_jump,
+    normalized_diluted_shares, provenance, short_period_label, split_adjusted_shares, sum_4q_field,
+    unavailable_fields,
 };
 use super::types::{
     BeneishComponents, BeneishProfile, DilutionProfile, SbcFcfProfile, SloanProfile,
@@ -64,7 +65,6 @@ fn finish_sbc_fcf(
     provenance: Option<Provenance>,
 ) -> MetricValue<SbcFcfProfile> {
     if !(ocf.is_finite()
-        && ocf.abs() > f64::EPSILON
         && capex.is_finite()
         && sbc.is_finite()
         && revenue.is_finite()
@@ -104,8 +104,10 @@ fn finish_sbc_fcf(
 
 pub(crate) fn compute_dilution(
     fy_rows: &[&SecXbrlQuarterRecord],
+    daily_prices: &[EquityDailyPriceRecord],
     cik: Option<&str>,
 ) -> MetricValue<DilutionProfile> {
+    let split_map = build_split_factor_map(daily_prices);
     // Take the trailing contiguous suffix of annual rows with finite positive diluted shares
     // so one missing oldest FY does not discard a valid recent 3y/5y profile.
     let mut suffix_start = fy_rows.len();
@@ -117,21 +119,30 @@ pub(crate) fn compute_dilution(
         }
     }
     let valid_fy = &fy_rows[suffix_start..];
+    let mut split_adjusted = false;
+    let mut truncated_by_unadjusted_split = false;
     let counts: Vec<f64> = valid_fy
         .iter()
-        .filter_map(|r| normalized_diluted_shares(r))
+        .filter_map(|r| {
+            let raw = normalized_diluted_shares(r)?;
+            let adj = split_adjusted_shares(r, "diluted_shares", raw, &split_map);
+            if (adj - raw).abs() > 1e-6 {
+                split_adjusted = true;
+            }
+            Some(adj)
+        })
         .collect();
     if counts.len() < 3 {
         return unavailable_fields(&["diluted_shares"]);
     }
     // Split handling: a split-like ratio jump between consecutive annual counts means an
     // unadjusted split boundary; restrict CAGR windows to the consistent post-jump tail.
-    let mut split_adjusted = false;
     let mut base = 0usize;
     for i in 1..counts.len() {
         if is_unadjusted_split_jump(counts[i], counts[i - 1]) {
             base = i;
             split_adjusted = true;
+            truncated_by_unadjusted_split = true;
         }
     }
     let tail_rows = &valid_fy[base..];
@@ -184,7 +195,7 @@ pub(crate) fn compute_dilution(
     let cagr_3y = cagr(3).map(round2);
     let cagr_5y = cagr(5).map(round2);
     let headline_cagr_pct = cagr_5y.or(cagr_3y);
-    if split_adjusted && headline_cagr_pct.is_none() {
+    if truncated_by_unadjusted_split && headline_cagr_pct.is_none() {
         return MetricValue::unavailable(&["split_consistent_shares"]);
     }
     let headline_horizon_years = if cagr_5y.is_some() {
