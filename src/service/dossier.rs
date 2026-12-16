@@ -31,21 +31,22 @@ use crate::stats::{
     AcuteSecEventSummary, AnalystRatingStats, CapitalInput, CapitalStats, CompactTable,
     ConfidenceCap, ContrarianRegimeAssessment, DataReadiness, EarningsStats, EmpiricalFlag,
     EmpiricalFlagInputs, EpsRevisionStats, ExpectationsStats, FilingDiffGateInput, FinraShortStats,
-    ForensicsInput, ForensicsStats, InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats,
-    MetricStatus, MetricValue, NewsVelocityStats, PeriodicFilingRef, PredictionMarketsStats,
-    RecentFilingsStats, RegimeThresholds, RetailChatterStats, SecFundamentalsStats, SnapshotDiff,
-    SnapshotDiffReport, SnapshotDiffStatus, SuppressedMetric, TriageBucket, ValuationStats,
-    WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter, classify_contrarian_regime,
-    compute_analyst_rating_stats, compute_capital, compute_earnings_stats_with_alignment,
-    compute_eps_revision_stats_with_alignment, compute_expectations_with_cagr_outcome,
-    compute_finra_short_stats, compute_forensics, compute_insider_stats,
-    compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
-    compute_retail_chatter_stats, compute_sec_fundamentals_stats,
-    compute_valuation_stats_with_history, compute_wiki_stats, detect_financial_co_movement,
-    diff_snapshots, evaluate_empirical_flags_with_regime, evaluate_forensic_gate,
-    fiscal_period_label, format_diff_baseline, is_restatement_disclosure_keyword,
-    is_retailer_leases, round1, round2, sbc_adjusted_fcf_cagr_5y_detailed,
-    sbc_adjusted_fcf_provenance, ttm_sbc_adjusted_fcf_usd, ttm_xbrl_sum,
+    ForensicsInput, ForensicsStats, InsiderEvalContext, InsiderStats, IssuerClass,
+    LinkedMarketStats, MarketQuoteStats, MetricStatus, MetricValue, NewsVelocityStats,
+    PeriodicFilingRef, PredictionMarketsStats, RecentFilingsStats, RegimeThresholds,
+    RetailChatterStats, SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus,
+    SuppressedMetric, TriageBucket, ValuationStats, WikiStats, apply_wiki_spike_filter,
+    classify_contrarian_regime, compute_analyst_rating_stats, compute_capital,
+    compute_earnings_stats_with_alignment, compute_eps_revision_stats_with_alignment,
+    compute_expectations_with_cagr_outcome, compute_finra_short_stats, compute_forensics,
+    compute_insider_stats_with_context, compute_news_velocity_stats,
+    compute_prediction_markets_stats, compute_quote_stats, compute_retail_chatter_stats,
+    compute_sec_fundamentals_stats, compute_valuation_stats_with_history, compute_wiki_stats,
+    detect_financial_co_movement, diff_snapshots, evaluate_empirical_flags_with_regime,
+    evaluate_forensic_gate, fiscal_period_label, format_diff_baseline,
+    is_restatement_disclosure_keyword, is_retailer_leases, round1, round2,
+    sbc_adjusted_fcf_cagr_5y_detailed, sbc_adjusted_fcf_provenance, ttm_sbc_adjusted_fcf_usd,
+    ttm_xbrl_sum,
 };
 
 use super::headlines::build_untrusted_text_table_with_company;
@@ -939,7 +940,7 @@ impl CvcService {
             build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &q_rows);
         let periodic_filings = collect_periodic_filing_refs(&q_rows, &filing_text_diffs, None);
         let has_restatement_disclosure = diffs_have_restatement_disclosure(&filing_text_diffs);
-        let (forensics, expectations, capital) = compute_fundamental_stats(
+        let (mut forensics, expectations, capital) = compute_fundamental_stats(
             valuation.market_cap_usd,
             quote_rec.as_ref(),
             &q_rows,
@@ -966,6 +967,12 @@ impl CvcService {
             filing_text_diffs: &filing_text_diffs,
             as_of: Some(&today_str),
         });
+        crate::stats::apply_material_debt_shock_to_acute_events(
+            &mut forensics,
+            forensic_summary
+                .forensic_triggers
+                .contains(&crate::stats::ForensicTrigger::MaterialDebtShock),
+        );
         Ok(FundamentalContext {
             issuer_class,
             forensics,
@@ -1137,6 +1144,7 @@ impl CvcService {
                 &degraded_sources,
                 &[],
                 self.config.finnhub_api_key.is_some(),
+                self.config.max_sec_cache_age_hours,
             );
             let insider_data_available = st.insiders.status != MetricStatus::Missing;
 
@@ -1306,6 +1314,7 @@ impl CvcService {
             &degraded_sources,
             errors,
             self.config.finnhub_api_key.is_some(),
+            self.config.max_sec_cache_age_hours,
         );
         if !include_dossier_extras {
             txs.clear();
@@ -2455,6 +2464,7 @@ fn assemble_ticker_state(
     degraded_sources: &[DegradedSource],
     errors: &[SourceErrorRecord],
     finnhub_configured: bool,
+    max_sec_cache_age_hours: f64,
 ) -> (ComputedTickerState, Vec<InsiderTxRecord>) {
     let mut wiki = compute_wiki_stats(
         &inputs.daily,
@@ -2464,9 +2474,15 @@ fn assemble_ticker_state(
     );
     let short_volume = compute_finra_short_stats(&inputs.daily);
 
-    let mut insiders =
-        compute_insider_stats(&inputs.txs, ticker.cik.is_some(), short_volume.sample_days);
-    apply_insider_sync_meta(&mut insiders, inputs.meta.as_ref());
+    let mut insiders = compute_insider_stats_with_context(
+        &inputs.txs,
+        InsiderEvalContext {
+            has_cik: ticker.cik.is_some(),
+            finra_sample_days: short_volume.sample_days,
+            sync_meta: inputs.meta.as_ref(),
+            cache_freshness: Some((now_ts, max_sec_cache_age_hours)),
+        },
+    );
     insiders.latest_edgar_url = insiders
         .latest_accession_no
         .as_deref()
@@ -2503,7 +2519,7 @@ fn assemble_ticker_state(
         Some(&inputs.raw_filings),
     );
     let has_restatement_disclosure = diffs_have_restatement_disclosure(&filing_text_diffs);
-    let (forensics, expectations, capital) = compute_fundamental_stats(
+    let (mut forensics, expectations, capital) = compute_fundamental_stats(
         valuation.market_cap_usd,
         inputs.quote_rec.as_ref(),
         &inputs.q_rows,
@@ -2627,6 +2643,12 @@ fn assemble_ticker_state(
     };
     let contrarian_regime = classify_contrarian_regime(&flag_inputs);
     let empirical_flags = evaluate_empirical_flags_with_regime(&flag_inputs, &contrarian_regime);
+    crate::stats::apply_material_debt_shock_to_acute_events(
+        &mut forensics,
+        forensic_summary
+            .forensic_triggers
+            .contains(&crate::stats::ForensicTrigger::MaterialDebtShock),
+    );
 
     (
         ComputedTickerState {

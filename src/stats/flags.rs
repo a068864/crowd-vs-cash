@@ -1413,7 +1413,8 @@ pub fn evaluate_macro_regime_synthesis_as_of(
     let sofr_iorb = find_fred("DERIVED_SOFR_IORB_BPS");
     if let (Some(hy), Some(fund)) = (hy_oas, sofr_iorb)
         && hy.percentile_52w.is_some_and(|p| p <= 20.0)
-        && (fund.latest_value >= 10.0 || fund.percentile_52w.is_some_and(|p| p >= 85.0))
+        && (fund.latest_value >= 10.0
+            || (fund.latest_value >= 5.0 && fund.percentile_52w.is_some_and(|p| p >= 85.0)))
     {
         divergence_flags.push(format!(
             "Credit vs. funding: tight HY OAS ({:.2}%, {} pctl) despite elevated SOFR-IORB spread ({:+.1} bps)",

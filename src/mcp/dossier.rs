@@ -6,9 +6,9 @@ use serde_json::{Value, json};
 use crate::db::repo::{InsiderTxRecord, edgar_filing_index_url, prediction_market_url};
 use crate::service::{DegradedSource, TickerDossier, UntrustedTextBlock};
 use crate::stats::{
-    AcuteSecEventSummary, CrowdState, EmpiricalFlagInputs, ForensicTrigger, IssuerClass,
-    MetricValue, NtFilingState, RegimeThresholds, ValuationState, classify_crowd,
-    classify_valuation_with_forensics, has_cheap_valuation_anchor, round2,
+    AcuteSecEventSummary, CrowdState, EmpiricalFlagInputs, ForensicTrigger, InsiderRegime,
+    IssuerClass, MetricValue, NtFilingState, RefinancingTier, RegimeThresholds, ValuationState,
+    classify_crowd, classify_valuation_with_forensics, has_cheap_valuation_anchor, round2,
 };
 
 use super::{
@@ -93,7 +93,7 @@ pub(super) struct McpValuation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) operating_lease_mrq_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) net_cash_lease_adjusted_usd: Option<f64>,
+    pub(super) net_debt_lease_adjusted_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) pe_ttm_x: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -363,14 +363,14 @@ pub(super) fn empty_uncached_dossier(symbol: String, as_of_utc: String) -> McpTi
         symbol: symbol.clone(),
         name: symbol,
         cik: None,
-        issuer_class: "general_corporate".to_string(),
+        issuer_class: "unknown_uncached".to_string(),
         archetype_tags: Vec::new(),
         as_of_utc,
         cache_age_hours: None,
         is_stale: true,
         last_synced_accession: None,
         last_synced_edgar_url: None,
-        triage_bucket: "quiet_thesis_intact".to_string(),
+        triage_bucket: "uncached_sync_required".to_string(),
         confidence_cap: "low".to_string(),
         cap_reasons: vec!["ticker_not_cached".to_string()],
         enhancers_inactive: Vec::new(),
@@ -379,7 +379,10 @@ pub(super) fn empty_uncached_dossier(symbol: String, as_of_utc: String) -> McpTi
         valuation_state: None,
         crowd_state: None,
         not_applicable: Vec::new(),
-        allowed_verdicts: Vec::new(),
+        allowed_verdicts: vec![
+            "Consensus Aligned — No Edge".to_string(),
+            "Avoid / Wait".to_string(),
+        ],
         mandatory_disclosures: vec![
             "confidence_cap=low".to_string(),
             "cap_reasons=ticker_not_cached".to_string(),
@@ -516,21 +519,11 @@ pub(super) fn project_mcp_dossier(
         .ev_components
         .as_ref()
         .and_then(|ev| ev.operating_lease_liability_usd);
-    let net_cash_lease_adjusted_usd = if dossier
-        .fundamental_context
-        .forensic_summary
-        .archetype_tags
-        .iter()
-        .any(|t| t == "retailer_leases")
-    {
-        match (net_debt_mrq_usd, operating_lease_mrq_usd) {
-            (Some(nd), Some(lease)) if nd.is_finite() && lease.is_finite() => {
-                Some(round2(-(nd + lease)))
-            }
-            _ => None,
+    let net_debt_lease_adjusted_usd = match (net_debt_mrq_usd, operating_lease_mrq_usd) {
+        (Some(nd), Some(lease)) if nd.is_finite() && lease.is_finite() && lease > 0.0 => {
+            Some(round2(nd + lease))
         }
-    } else {
-        None
+        _ => None,
     };
 
     let ev_ebitda_suppressed = val
@@ -581,7 +574,7 @@ pub(super) fn project_mcp_dossier(
         net_debt_mrq_usd,
         net_cash_pct_mcap: val.net_cash_pct_mcap,
         operating_lease_mrq_usd,
-        net_cash_lease_adjusted_usd,
+        net_debt_lease_adjusted_usd,
         pe_ttm_x: val.pe_ttm,
         pe_ttm_display: val.pe_ttm_display.clone(),
         earnings_yield_ttm_pct: val.earnings_yield_ttm_pct,
@@ -688,14 +681,28 @@ pub(super) fn project_mcp_dossier(
             st_debt_pct_total_debt: cliff.map(|c| c.near_term_debt_share_pct),
             operating_lease_pct_debt: f_ctx.forensic_summary.operating_lease_pct_debt,
             xbrl_edgar_url,
-            acute_events_90d: f_ctx
-                .forensics
-                .acute_sec_events_90d
-                .iter()
-                .take(5)
-                .cloned()
-                .map(project_acute_event)
-                .collect(),
+            acute_events_90d: {
+                let material_debt_shock = f_ctx
+                    .forensic_summary
+                    .forensic_triggers
+                    .contains(&ForensicTrigger::MaterialDebtShock);
+                f_ctx
+                    .forensics
+                    .acute_sec_events_90d
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .map(|mut ev| {
+                        if material_debt_shock
+                            && ev.event_kind
+                                == crate::db::repo::SecAcuteEventKind::Item203DirectFinancialObligation
+                        {
+                            ev.is_distress_shock = true;
+                        }
+                        project_acute_event(ev)
+                    })
+                    .collect()
+            },
         }
     });
 
@@ -978,7 +985,11 @@ pub(super) fn project_mcp_dossier(
                 "Consensus Aligned — No Edge".to_string(),
                 "Avoid / Wait".to_string(),
             ],
-            _ => vec![
+            ValuationState::Unobservable => vec![
+                "Consensus Aligned — No Edge".to_string(),
+                "Avoid / Wait".to_string(),
+            ],
+            ValuationState::Cheap | ValuationState::Neutral => vec![
                 "Contrarian Undervalued Divergence".to_string(),
                 "Crowded Popularity Risk".to_string(),
                 "Consensus Aligned — No Edge".to_string(),
@@ -988,7 +999,7 @@ pub(super) fn project_mcp_dossier(
     };
     let mut falsification_anchors = vec![
         "forensic_gate_active=true".to_string(),
-        "ins_regime=heavy_selling".to_string(),
+        format!("ins_regime={}", enum_snake(&InsiderRegime::ClusteredSelling)),
     ];
     if forensics
         .as_ref()
@@ -1000,7 +1011,10 @@ pub(super) fn project_mcp_dossier(
         .as_ref()
         .is_some_and(|f| f.refinancing_tier.is_some())
     {
-        falsification_anchors.push("refinancing_tier=stressed".to_string());
+        falsification_anchors.push(format!(
+            "refinancing_tier={}",
+            enum_snake(&RefinancingTier::Stressed)
+        ));
     }
 
     let mut payload = McpTickerDossier {

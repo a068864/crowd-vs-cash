@@ -301,11 +301,16 @@ fn compute_waterfall(
             });
             continue;
         }
-        let any = recs.iter().any(|r| field(r, key).is_some());
+        let requires_all = matches!(*key, "ocf" | "capex" | "sbc" | "cash_change");
+        let complete = if requires_all {
+            recs.iter().all(|r| field(r, key).is_some())
+        } else {
+            recs.iter().any(|r| field(r, key).is_some())
+        };
         let sum = recs.iter().filter_map(|r| field(r, key)).sum::<f64>();
         steps.push(WaterfallStep {
             label: (*label).to_string(),
-            usd: if any { Some(round2(sum)) } else { None },
+            usd: if complete { Some(round2(sum)) } else { None },
         });
     }
     let dominant = recs
@@ -810,6 +815,80 @@ mod tests {
             bank.shareholder_yield,
             MetricValue::NotApplicable { .. }
         ));
+    }
+
+    #[test]
+    fn waterfall_ttm_requires_all_quarters_for_recurring_items_and_allows_episodic_items() {
+        let mut r1 = row("2025-03-31", "Q1");
+        set(&mut r1, 400.0, 100.0);
+        r1.sbc_usd = Some(20.0);
+        r1.cash_change_usd = Some(10.0);
+        r1.acquisitions_usd = Some(75.0);
+
+        let mut r2 = row("2025-06-30", "Q2");
+        set(&mut r2, 410.0, 110.0);
+        r2.sbc_usd = Some(22.0);
+        r2.cash_change_usd = Some(15.0);
+        r2.debt_repayment_usd = Some(40.0);
+
+        let mut r3 = row("2025-09-30", "Q3");
+        set(&mut r3, 420.0, 120.0);
+        r3.sbc_usd = Some(24.0);
+        r3.cash_change_usd = Some(20.0);
+
+        // Q4 omits sbc_usd and cash_change_usd -> recurring 4Q totals must be None.
+        let mut r4 = row("2025-12-31", "Q4");
+        set(&mut r4, 430.0, 130.0);
+        r4.buybacks_usd = Some(150.0);
+        r4.dividends_paid_usd = Some(30.0);
+        r4.debt_issuance_usd = Some(90.0);
+
+        let stats = compute_capital(CapitalInput {
+            rows: &[r1, r2, r3, r4],
+            issuer: IssuerClass::GeneralCorporate,
+            cik: Some("0000000000"),
+            ..Default::default()
+        });
+        let wf = match &stats.waterfall_ttm {
+            MetricValue::Computed { value, .. } => value,
+            other => panic!("expected computed waterfall, got {other:?}"),
+        };
+        let step_usd = |label: &str| wf.iter().find(|s| s.label == label).and_then(|s| s.usd);
+        assert_eq!(
+            step_usd("stock_based_compensation"),
+            None,
+            "partial-quarter sbc must be None"
+        );
+        assert_eq!(
+            step_usd("net_cash_change"),
+            None,
+            "partial-quarter net_cash_change must be None"
+        );
+        assert_eq!(
+            step_usd("buybacks"),
+            Some(150.0),
+            "episodic buybacks must still sum"
+        );
+        assert_eq!(
+            step_usd("dividends_paid"),
+            Some(30.0),
+            "episodic dividends_paid must still sum"
+        );
+        assert_eq!(
+            step_usd("acquisitions"),
+            Some(75.0),
+            "episodic acquisitions must still sum"
+        );
+        assert_eq!(
+            step_usd("debt_repayment"),
+            Some(40.0),
+            "episodic debt_repayment must still sum"
+        );
+        assert_eq!(
+            step_usd("debt_issuance"),
+            Some(90.0),
+            "episodic debt_issuance must still sum"
+        );
     }
 
     #[test]

@@ -380,12 +380,7 @@ pub fn classify_crowd(inputs: &EmpiricalFlagInputs<'_>, t: &RegimeThresholds) ->
     if let Some(p) = wiki_pctl {
         valid_baselines.push(p);
     }
-    let retail_pctl = retail_fresh_ok.and_then(|c| {
-        finite(c.percentile_90d).or_else(|| {
-            (c.sample_days >= super::RETAIL_CHATTER_MIN_SAMPLE_DAYS && c.mentions_24h == Some(0))
-                .then_some(0.0)
-        })
-    });
+    let retail_pctl = retail_fresh_ok.and_then(|c| finite(c.percentile_90d));
     if let Some(p) = retail_pctl {
         valid_baselines.push(p);
     }
@@ -875,7 +870,7 @@ pub fn evaluate_forensic_gate(
     let mut has_non_nt_distress_shock = inputs.forensics.is_some_and(|f| {
         f.acute_sec_shocks_90d
             .iter()
-            .any(|s| !is_nt_event(s.event_kind))
+            .any(|s| s.event_kind.is_distress_shock() && !is_nt_event(s.event_kind))
     });
     let mut has_restatement_event = inputs.forensics.is_some_and(|f| {
         f.acute_sec_shocks_90d
@@ -884,7 +879,7 @@ pub fn evaluate_forensic_gate(
     });
     let mut has_recent_debt_203 = false;
     let mut max_debt_203_principal_usd: Option<f64> = None;
-    let mut has_unparsed_distress_debt_203 = false;
+    let mut has_distress_debt_203 = false;
     if let Some(events) = inputs.acute_events {
         for ev in events {
             if ev.event_kind.is_distress_shock()
@@ -907,8 +902,9 @@ pub fn evaluate_forensic_gate(
                 if let Some(p) = finite_pos(ev.obligation_principal_usd) {
                     max_debt_203_principal_usd =
                         Some(max_debt_203_principal_usd.map_or(p, |cur| cur.max(p)));
-                } else if ev.obligation_distress_indicator == Some(true) {
-                    has_unparsed_distress_debt_203 = true;
+                }
+                if ev.obligation_distress_indicator == Some(true) {
+                    has_distress_debt_203 = true;
                 }
             }
         }
@@ -1016,16 +1012,21 @@ pub fn evaluate_forensic_gate(
     if has_recent_debt_203 {
         let principal_mat = max_debt_203_principal_usd
             .map(|p| assess_debt_obligation_materiality(inputs, Some(p), t));
-        let distress_mat = has_unparsed_distress_debt_203
-            .then(|| assess_debt_obligation_materiality(inputs, None, t));
+        let distress_mat =
+            has_distress_debt_203.then(|| assess_debt_obligation_materiality(inputs, None, t));
         let is_material = |m: &Option<DebtObligationMateriality>| {
             m.as_ref()
                 .is_some_and(DebtObligationMateriality::is_material)
         };
         if is_material(&principal_mat) || is_material(&distress_mat) {
             push(ForensicTrigger::MaterialDebtShock);
-        } else if let Some(DebtObligationMateriality::DataUnavailable { reason }) =
-            principal_mat.or(distress_mat)
+        } else if let Some(reason) = [principal_mat, distress_mat]
+            .into_iter()
+            .flatten()
+            .find_map(|m| match m {
+                DebtObligationMateriality::DataUnavailable { reason } => Some(reason),
+                _ => None,
+            })
         {
             suppressed_metrics.push(super::valuation::SuppressedMetric {
                 metric: "material_sec_debt_shock".to_string(),

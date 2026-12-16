@@ -190,6 +190,14 @@ pub(crate) fn summarize_acute_sec_events_90d(
                 let shock = state.is_delinquent_active();
                 let note = state.annotation(&e.form);
                 (state, shock, note)
+            } else if e.event_kind
+                == crate::db::repo::SecAcuteEventKind::Item203DirectFinancialObligation
+            {
+                (
+                    super::regime::NtFilingState::None,
+                    e.obligation_distress_indicator == Some(true),
+                    None,
+                )
             } else {
                 (
                     super::regime::NtFilingState::None,
@@ -218,4 +226,30 @@ pub(crate) fn summarize_acute_sec_events_90d(
             .then_with(|| a.accession_no.cmp(&b.accession_no))
     });
     summaries
+}
+
+pub(crate) fn apply_material_debt_shock_to_acute_events(
+    forensics: &mut ForensicsStats,
+    material_debt_shock: bool,
+) {
+    if !material_debt_shock {
+        return;
+    }
+    let mut changed = false;
+    for ev in &mut forensics.acute_sec_events_90d {
+        if ev.event_kind == crate::db::repo::SecAcuteEventKind::Item203DirectFinancialObligation
+            && !ev.is_distress_shock
+        {
+            ev.is_distress_shock = true;
+            changed = true;
+        }
+    }
+    if changed {
+        forensics.acute_sec_shocks_90d = forensics
+            .acute_sec_events_90d
+            .iter()
+            .filter(|e| e.is_distress_shock)
+            .cloned()
+            .collect();
+    }
 }

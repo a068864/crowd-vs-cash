@@ -244,7 +244,7 @@ async fn cached_service_json_outputs_match_baseline_goldens() {
                 name: "Acme Corp".into(),
                 cik: Some("0000123456".into()),
                 wiki_slug: Some("Acme_Corp".into()),
-                added_at: fixed_ts,
+                added_at: now_ts - 12 * 3_600,
             },
             "2026-12-01T00:00:00Z",
         )
@@ -1775,16 +1775,22 @@ async fn mcp_retailer_leases_emits_lease_adjusted_net_cash() {
     let lease = retl_val["valuation"]["operating_lease_mrq_usd"]
         .as_f64()
         .unwrap();
-    let lease_adj = retl_val["valuation"]["net_cash_lease_adjusted_usd"]
+    let lease_adj = retl_val["valuation"]["net_debt_lease_adjusted_usd"]
         .as_f64()
-        .expect("retailer_leases should emit net_cash_lease_adjusted_usd");
+        .expect("retailer_leases should emit net_debt_lease_adjusted_usd");
     assert!(
-        (lease_adj - (-(net_debt + lease))).abs() < 0.02,
-        "expected -(net_debt + lease), got {lease_adj} vs {}",
-        -(net_debt + lease)
+        (lease_adj - (net_debt + lease)).abs() < 0.02,
+        "expected net_debt + lease, got {lease_adj} vs {}",
+        net_debt + lease
+    );
+    assert!(
+        retl_val["valuation"]
+            .get("net_cash_lease_adjusted_usd")
+            .is_none(),
+        "deprecated net_cash_lease_adjusted_usd must not be emitted"
     );
 
-    // 2. Seed INDU from industrial fixture and verify net_cash_lease_adjusted_usd is omitted
+    // 2. Seed INDU from industrial fixture (no operating leases) and verify net_debt_lease_adjusted_usd is omitted
     let indu_raw = std::fs::read_to_string(
         manifest_dir.join("tests/fixtures/xbrl/industrial/companyfacts.json"),
     )
@@ -1821,8 +1827,8 @@ async fn mcp_retailer_leases_emits_lease_adjusted_net_cash() {
         serde_json::from_str(&indu_res.content[0].as_text().unwrap().text).unwrap();
     assert!(
         indu_val["valuation"]
-            .get("net_cash_lease_adjusted_usd")
+            .get("net_debt_lease_adjusted_usd")
             .is_none(),
-        "non-retailer must omit net_cash_lease_adjusted_usd"
+        "issuer without operating leases must omit net_debt_lease_adjusted_usd"
     );
 }

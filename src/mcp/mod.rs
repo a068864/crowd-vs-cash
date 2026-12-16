@@ -95,6 +95,9 @@ pub(crate) struct SyncTickerArgs {
     /// Bypass local HTTP TTL cache (default false)
     #[serde(default)]
     pub force_refresh: Option<bool>,
+    /// Also enroll ticker into tracked watchlist (default false)
+    #[serde(default)]
+    pub watch: Option<bool>,
 }
 
 fn default_sort() -> String {
@@ -412,7 +415,7 @@ impl CvcMcpServer {
                 Some(age) if freshness.tracked_count > 0 => format!(
                     "Local watchlist cache is {age:.1}h old (or has unsynced tickers). Call sync_ticker() for fresh data, or retry with allow_stale=true."
                 ),
-                _ => "Local watchlist cache is missing. Call sync_ticker(ticker='AAPL') to add and sync tickers, or retry with allow_stale=true.".to_string(),
+                _ => "Local watchlist cache is missing. Call sync_ticker(ticker='AAPL', watch=true) or CLI `cvc watch add <SYM>` to enroll and sync tickers, or retry with allow_stale=true.".to_string(),
             };
             return err_text(&msg);
         }
@@ -764,6 +767,7 @@ impl CvcMcpServer {
     async fn sync_ticker(&self, Parameters(args): Parameters<SyncTickerArgs>) -> CallToolResult {
         let force_refresh = args.force_refresh.unwrap_or(false);
         let include_macro = args.include_macro.unwrap_or(false);
+        let watch = args.watch.unwrap_or(false);
         let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
         let mut synced_symbols = Vec::new();
@@ -774,7 +778,7 @@ impl CvcMcpServer {
         if let Some(raw_ticker) = args.ticker.as_deref().filter(|s| !s.trim().is_empty()) {
             match self
                 .service
-                .sync_single_ticker(raw_ticker, force_refresh)
+                .sync_single_ticker_with_watch(raw_ticker, force_refresh, watch)
                 .await
             {
                 Ok((ticker_rec, errs)) => {
@@ -1042,7 +1046,7 @@ mod tests {
             mandatory_disclosures: Vec::new(),
             falsification_anchors: vec![
                 "forensic_gate_active=true".into(),
-                "ins_regime=heavy_selling".into(),
+                "ins_regime=clustered_selling".into(),
                 "sbc_adj_fcf_ttm_usd<=0".into(),
                 "refinancing_tier=stressed".into(),
             ],
@@ -1053,7 +1057,7 @@ mod tests {
                 net_debt_mrq_usd: Some(1_850_000_000.0),
                 net_cash_pct_mcap: Some(-43.5),
                 operating_lease_mrq_usd: Some(900_000_000.0),
-                net_cash_lease_adjusted_usd: Some(-2_750_000_000.0),
+                net_debt_lease_adjusted_usd: Some(2_750_000_000.0),
                 pe_ttm_x: Some(18.4),
                 pe_ttm_display: None,
                 earnings_yield_ttm_pct: None,
@@ -1149,7 +1153,7 @@ mod tests {
                 ins_10b5_1_sells_90d_usd: Some(1_000_000.0),
                 ins_ex_fin_sells_90d_usd: None,
                 ins_net_90d_usd: Some(-5_000_000.0),
-                ins_regime: "heavy_selling".into(),
+                ins_regime: "clustered_selling".into(),
                 ins_latest_accession: None,
                 ins_latest_edgar_url: None,
                 ins_notable: (0..6)
@@ -2268,6 +2272,7 @@ mod tests {
                 ticker: Some("FOO".to_string()),
                 include_macro: Some(false),
                 force_refresh: Some(false),
+                watch: None,
             }))
             .await;
         assert_eq!(sync_res.is_error, Some(false));
@@ -2286,11 +2291,36 @@ mod tests {
             serde_json::from_str(&dos_res.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(dos_json["symbol"], "FOO");
 
-        let scan_res = invoke_scan_watchlist_for_test(svc, "flag_count", 25, Some(true)).await;
+        let scan_res =
+            invoke_scan_watchlist_for_test(svc.clone(), "flag_count", 25, Some(true)).await;
         assert_eq!(scan_res.is_error, Some(false));
         let scan_json: Value =
             serde_json::from_str(&scan_res.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(scan_json["rows"]["rows"], json!([]));
+
+        // Passing watch=true enrolls the ticker into tracked_tickers and scan_watchlist.
+        let watch_res = mcp
+            .sync_ticker(Parameters(SyncTickerArgs {
+                ticker: Some("FOO".to_string()),
+                include_macro: Some(false),
+                force_refresh: Some(false),
+                watch: Some(true),
+            }))
+            .await;
+        assert_eq!(watch_res.is_error, Some(false));
+        let watch_json: Value =
+            serde_json::from_str(&watch_res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(watch_json["tracked_tickers"], 1);
+        let watched = db.get_ticker("FOO").await.unwrap().unwrap();
+        assert!(watched.watched_at.is_some());
+
+        let scan_after_watch =
+            invoke_scan_watchlist_for_test(svc, "flag_count", 25, Some(true)).await;
+        assert_eq!(scan_after_watch.is_error, Some(false));
+        let scan_after_json: Value =
+            serde_json::from_str(&scan_after_watch.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(scan_after_json["rows"]["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(scan_after_json["rows"]["rows"][0][0], "FOO");
 
         server.abort();
     }
