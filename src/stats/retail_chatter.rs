@@ -11,6 +11,8 @@ use super::{
     empirical_percentile, round2,
 };
 
+const MIN_POSITIVE_CHATTER_DAYS: usize = 5;
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
     description = "Zero-key finance-native retail discussion rank and mention velocity from ApeWisdom (Reddit + 4chan /biz)."
@@ -146,37 +148,44 @@ pub fn compute_retail_chatter_stats(
         })
         .collect();
     let sample_days = mentions_series.len();
-    let has_any_mentions = mentions_series.iter().any(|&m| m > 0.0);
+    let positive_days = mentions_series.iter().filter(|&&m| m > 0.0).count();
+    let has_sufficient_positive_days = positive_days >= MIN_POSITIVE_CHATTER_DAYS;
     let latest_mentions_opt: Option<f64> = match by_date.get(&latest_date) {
         Some(row) => row.mentions_24h.map(|m| m.max(0) as f64),
         // Absent from top-200 on a synced date means 0 mentions by design (rank data).
         None => Some(0.0),
     };
-    let mentions_log_mad_z = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_any_mentions {
-        latest_mentions_opt
-            .and_then(|latest_m| {
-                crate::stats::math::log_mad_z_with_fallback(&mentions_series, latest_m)
-            })
-            .map(round2)
-    } else {
-        None
-    };
-
-    if let Some(latest) = by_date.get(&latest_date) {
-        let percentile_90d = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_any_mentions {
-            latest
-                .mentions_24h
-                .and_then(|m| empirical_percentile(&mentions_series, m.max(0) as f64))
+    let mentions_log_mad_z =
+        if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_sufficient_positive_days {
+            latest_mentions_opt
+                .and_then(|latest_m| {
+                    crate::stats::math::log_mad_z_with_fallback(&mentions_series, latest_m)
+                })
+                .map(round2)
         } else {
             None
         };
+
+    if let Some(latest) = by_date.get(&latest_date) {
+        let percentile_90d =
+            if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_sufficient_positive_days {
+                latest
+                    .mentions_24h
+                    .and_then(|m| empirical_percentile(&mentions_series, m.max(0) as f64))
+            } else {
+                None
+            };
 
         let reason = if sample_days < RETAIL_CHATTER_MIN_SAMPLE_DAYS {
             Some(format!(
                 "rank/mentions live; 90d percentile nulled until {RETAIL_CHATTER_MIN_SAMPLE_DAYS} daily snapshots accumulate ({sample_days}d)"
             ))
-        } else if !has_any_mentions {
+        } else if positive_days == 0 {
             Some("no positive ApeWisdom mentions recorded in trailing 90d".to_string())
+        } else if !has_sufficient_positive_days {
+            Some(format!(
+                "sparse ApeWisdom coverage ({positive_days} positive day(s) in trailing 90d; requires >= {MIN_POSITIVE_CHATTER_DAYS} for 90d percentile)"
+            ))
         } else {
             None
         };
@@ -207,20 +216,25 @@ pub fn compute_retail_chatter_stats(
             mentions_24h_ratio,
         }
     } else {
-        let percentile_90d = if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_any_mentions {
-            empirical_percentile(&mentions_series, 0.0)
-        } else {
-            None
-        };
+        let percentile_90d =
+            if sample_days >= RETAIL_CHATTER_MIN_SAMPLE_DAYS && has_sufficient_positive_days {
+                empirical_percentile(&mentions_series, 0.0)
+            } else {
+                None
+            };
         let reason = if sample_days < RETAIL_CHATTER_MIN_SAMPLE_DAYS {
             Some(format!(
                 "not in ApeWisdom top-200 discussed stocks; 90d percentile nulled until {RETAIL_CHATTER_MIN_SAMPLE_DAYS} daily snapshots accumulate ({sample_days}d)"
             ))
-        } else if !has_any_mentions {
+        } else if positive_days == 0 {
             Some(
                 "not in ApeWisdom top-200 discussed stocks (no appearances in trailing 90d)"
                     .to_string(),
             )
+        } else if !has_sufficient_positive_days {
+            Some(format!(
+                "not in ApeWisdom top-200 discussed stocks; sparse coverage ({positive_days} positive day(s) in trailing 90d; requires >= {MIN_POSITIVE_CHATTER_DAYS} for 90d percentile)"
+            ))
         } else {
             Some("not in ApeWisdom top-200 discussed stocks".to_string())
         };

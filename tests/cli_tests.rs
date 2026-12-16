@@ -635,13 +635,20 @@ fn analyze_total_upstream_failure_on_known_empty_ticker_exits_three() {
     );
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(
-        val["data_completeness"]["ok_dimensions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|v| v == "insiders"),
+        val["data_completeness"]
+            .get("ok_dimensions")
+            .and_then(|v| v.as_array())
+            .is_none_or(Vec::is_empty),
         "unexpected ok_dimensions: {}",
         val["data_completeness"]["ok_dimensions"]
+    );
+    assert_eq!(
+        val["insiders"]["status"], "missing",
+        "unsynced CIK must report missing insiders"
+    );
+    assert_eq!(
+        val["insiders"]["reason"], "SEC Form 4 never synced",
+        "unsynced CIK must report SEC Form 4 never synced"
     );
     assert!(val["insiders"]["as_of"].is_null());
     assert_eq!(val["market_context"]["quote"]["status"], "missing");

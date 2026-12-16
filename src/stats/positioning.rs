@@ -671,15 +671,58 @@ fn build_insider_bucket(txs: &[&InsiderTxRecord]) -> InsiderBucket {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InsiderEvalContext<'a> {
+    pub has_cik: bool,
+    pub finra_sample_days: usize,
+    pub sync_meta: Option<&'a InsiderSyncMetaRecord>,
+    /// Optional `(now_ts, max_cache_age_hours)` to gate Form 4 staleness strictly on
+    /// `sync_meta.updated_at` exceeding cache TTL.
+    pub cache_freshness: Option<(i64, f64)>,
+}
+
 pub fn compute_insider_stats(
     txs: &[InsiderTxRecord],
     has_cik: bool,
     finra_sample_days: usize,
 ) -> InsiderStats {
-    if !has_cik && txs.is_empty() {
+    compute_insider_stats_inner(
+        txs,
+        InsiderEvalContext {
+            has_cik,
+            finra_sample_days,
+            sync_meta: None,
+            cache_freshness: None,
+        },
+        false,
+    )
+}
+
+pub fn compute_insider_stats_with_context(
+    txs: &[InsiderTxRecord],
+    ctx: InsiderEvalContext<'_>,
+) -> InsiderStats {
+    let mut stats = compute_insider_stats_inner(txs, ctx, true);
+    apply_insider_sync_meta_with_freshness(&mut stats, ctx.sync_meta, ctx.cache_freshness);
+    stats
+}
+
+fn compute_insider_stats_inner(
+    txs: &[InsiderTxRecord],
+    ctx: InsiderEvalContext<'_>,
+    require_sync_meta_when_empty: bool,
+) -> InsiderStats {
+    let has_cik = ctx.has_cik;
+    let finra_sample_days = ctx.finra_sample_days;
+    if txs.is_empty() && (!has_cik || (require_sync_meta_when_empty && ctx.sync_meta.is_none())) {
+        let reason = if has_cik {
+            "SEC Form 4 never synced".to_string()
+        } else {
+            "SEC CIK unresolved".to_string()
+        };
         return InsiderStats {
             status: MetricStatus::Missing,
-            reason: Some("SEC CIK unresolved".to_string()),
+            reason: Some(reason),
             as_of: None,
             net_30d_usd: None,
             net_30d_window_end: None,
@@ -1314,9 +1357,38 @@ pub(super) fn compute_stake_change_pct(t: &InsiderTxRecord) -> Option<f64> {
 
 /// Attaches Form 4 sync hygiene metadata (non-issuer skips and fetch-cap truncation) to `InsiderStats`.
 pub fn apply_insider_sync_meta(insiders: &mut InsiderStats, meta: Option<&InsiderSyncMetaRecord>) {
+    apply_insider_sync_meta_with_freshness(insiders, meta, None);
+}
+
+/// Attaches Form 4 sync hygiene metadata and TTL freshness gating to `InsiderStats`.
+pub fn apply_insider_sync_meta_with_freshness(
+    insiders: &mut InsiderStats,
+    meta: Option<&InsiderSyncMetaRecord>,
+    cache_freshness: Option<(i64, f64)>,
+) {
     let Some(m) = meta else { return };
     if m.skipped_non_issuer_filings > 0 {
         insiders.skipped_non_issuer_filings = Some(m.skipped_non_issuer_filings);
+    }
+    if let Some((now_ts, max_age_hours)) = cache_freshness {
+        let age_hours = (now_ts.saturating_sub(m.updated_at).max(0) as f64) / 3600.0;
+        let is_stale = max_age_hours <= 0.0 || age_hours > max_age_hours;
+        if is_stale {
+            let stale_note =
+                format!("Form 4 cache is stale ({age_hours:.1}h old > {max_age_hours:.0}h TTL)");
+            if insiders.status == MetricStatus::Ok {
+                insiders.status = MetricStatus::Thin;
+                insiders.confidence_flag = Some("form4_cache_stale".to_string());
+            } else if insiders.confidence_flag.is_none()
+                || insiders.confidence_flag.as_deref() == Some("issuer_cik_verified")
+            {
+                insiders.confidence_flag = Some("form4_cache_stale".to_string());
+            }
+            insiders.reason = Some(match insiders.reason.take() {
+                Some(existing) => format!("{existing}; {stale_note}"),
+                None => stale_note,
+            });
+        }
     }
     if m.truncated_by_fetch_cap {
         insiders.truncated_by_fetch_cap = Some(true);

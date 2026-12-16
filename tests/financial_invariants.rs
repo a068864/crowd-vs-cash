@@ -3,6 +3,8 @@
 
 use chrono::{Duration, NaiveDate};
 
+mod common;
+
 use crowd_vs_cash::db::repo::{
     CompanyValuationRecord, DailyMetricRow, EarningsRecord, EpsEstimateSnapshotRecord,
     EquityDailyPriceRecord, MarketQuoteRecord, SecAcuteEventKind, SecAcuteEventRecord,
@@ -3084,5 +3086,922 @@ fn prop_guard_percentile_feasibility() {
     assert!(
         !is_percentile_guard_feasible(8, 95.0),
         "N=8 mid-rank ceiling (93.75%) must not be marked feasible for 95th-percentile threshold"
+    );
+}
+
+#[tokio::test]
+async fn falsification_anchors_deserialize_into_live_enums() {
+    use chrono::Utc;
+    use crowd_vs_cash::config::AppConfig;
+    use crowd_vs_cash::db::repo::TickerMetadata;
+    use crowd_vs_cash::mcp::invoke_get_dossier_for_test;
+    use crowd_vs_cash::stats::{InsiderRegime, RefinancingTier};
+    use serde_json::Value;
+
+    let db = common::db().await;
+    let svc = common::svc_with_config(
+        AppConfig {
+            finnhub_api_key: Some("test-fh".to_string()),
+            ..AppConfig::default()
+        },
+        db.clone(),
+    );
+    let now_ts = Utc::now().timestamp();
+
+    // 1. D-09: Uncached ticker with allow_stale=true returns explicit unknown_uncached + safe verdicts.
+    let uncached = invoke_get_dossier_for_test(svc.clone(), "UNCA", Some("summary"), Some(true)).await;
+    assert_eq!(
+        uncached.is_error,
+        Some(false),
+        "uncached dossier with allow_stale=true must succeed"
+    );
+    let uncached_val: Value =
+        serde_json::from_str(&uncached.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(
+        uncached_val["issuer_class"], "unknown_uncached",
+        "D-09: uncached issuer_class must be unknown_uncached"
+    );
+    assert_eq!(
+        uncached_val["triage_bucket"], "uncached_sync_required",
+        "D-09: uncached triage_bucket must be uncached_sync_required"
+    );
+    assert_eq!(
+        uncached_val["allowed_verdicts"],
+        serde_json::json!(["Consensus Aligned — No Edge", "Avoid / Wait"]),
+        "D-09: uncached allowed_verdicts must be restricted"
+    );
+
+    // 2. D-10 & D-01: Cached ticker with Unobservable valuation (no forensic gate) never allows
+    //    Contrarian Undervalued Divergence, and falsification_anchors deserialize into live enums.
+    db.upsert_cached_ticker(&TickerMetadata {
+        symbol: "UNOB".into(),
+        name: "Unobservable Corp".into(),
+        cik: Some("0000101010".into()),
+        wiki_slug: None,
+        added_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "UNOB".into(),
+        source: "finnhub".into(),
+        price: 20.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    let mut fy = blank_xbrl_row("2025-12-31", "FY", "2026-02-15");
+    fy.symbol = "UNOB".into();
+    fy.operating_income_usd = Some(50_000_000.0);
+    fy.da_usd = Some(10_000_000.0);
+    fy.interest_expense_usd = Some(5_000_000.0);
+    fy.total_debt_usd = Some(100_000_000.0);
+    fy.ocf_usd = Some(60_000_000.0);
+    fy.capex_usd = Some(10_000_000.0);
+    fy.sbc_usd = Some(5_000_000.0);
+    fy.net_income_usd = Some(30_000_000.0);
+    fy.total_assets_usd = Some(500_000_000.0);
+    fy.updated_at = now_ts;
+    db.upsert_sec_xbrl_quarters(std::slice::from_ref(&fy)).await.unwrap();
+
+    let dos = invoke_get_dossier_for_test(svc, "UNOB", Some("summary"), Some(true)).await;
+    assert_eq!(dos.is_error, Some(false), "cached dossier must succeed");
+    let dos_val: Value = serde_json::from_str(&dos.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(
+        dos_val["valuation_state"], "unobservable",
+        "UNOB valuation_state must be unobservable"
+    );
+    let verdicts: Vec<&str> = dos_val["allowed_verdicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !verdicts.contains(&"Contrarian Undervalued Divergence"),
+        "D-10: Unobservable valuation must never allow Contrarian Undervalued Divergence: {verdicts:?}"
+    );
+    assert_eq!(
+        verdicts,
+        vec!["Consensus Aligned — No Edge", "Avoid / Wait"],
+        "D-10: Unobservable valuation must restrict allowed_verdicts"
+    );
+
+    let anchors: Vec<&str> = dos_val["falsification_anchors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let ins_anchor = anchors
+        .iter()
+        .find_map(|a| a.strip_prefix("ins_regime="))
+        .expect("falsification_anchors must include ins_regime=");
+    assert_ne!(
+        ins_anchor, "heavy_selling",
+        "D-01: impossible heavy_selling falsifier must be removed"
+    );
+    let parsed_ins: InsiderRegime =
+        serde_json::from_value(Value::String(ins_anchor.to_string()))
+            .expect("ins_regime falsification anchor must deserialize into InsiderRegime");
+    assert_eq!(
+        parsed_ins,
+        InsiderRegime::ClusteredSelling,
+        "D-01: ins_regime falsifier must deserialize to ClusteredSelling"
+    );
+
+    let refi_anchor = anchors
+        .iter()
+        .find_map(|a| a.strip_prefix("refinancing_tier="))
+        .expect("falsification_anchors must include refinancing_tier=");
+    let parsed_refi: RefinancingTier =
+        serde_json::from_value(Value::String(refi_anchor.to_string()))
+            .expect("refinancing_tier falsification anchor must deserialize into RefinancingTier");
+    assert_eq!(
+        parsed_refi,
+        RefinancingTier::Stressed,
+        "refinancing_tier falsifier must deserialize to Stressed"
+    );
+}
+
+#[tokio::test]
+async fn unsynced_cik_is_missing_while_fresh_zero_tx_is_ok_and_stale_tx_is_thin() {
+    use chrono::Utc;
+    use crowd_vs_cash::config::AppConfig;
+    use crowd_vs_cash::db::repo::{InsiderSyncMetaRecord, InsiderTxRecord, TickerMetadata};
+    use crowd_vs_cash::mcp::invoke_get_dossier_for_test;
+    use crowd_vs_cash::stats::{InsiderEvalContext, compute_insider_stats_with_context};
+    use serde_json::Value;
+
+    let now_ts = Utc::now().timestamp();
+    let max_sec_ttl_hours = 168.0;
+
+    // 1. Unit-level checks across all 4 states
+    let unsynced_with_cik = compute_insider_stats_with_context(
+        &[],
+        InsiderEvalContext {
+            has_cik: true,
+            finra_sample_days: 30,
+            sync_meta: None,
+            cache_freshness: Some((now_ts, max_sec_ttl_hours)),
+        },
+    );
+    assert_eq!(
+        unsynced_with_cik.status,
+        MetricStatus::Missing,
+        "resolved CIK with meta=None and empty txs must be Missing"
+    );
+    assert_eq!(
+        unsynced_with_cik.reason.as_deref(),
+        Some("SEC Form 4 never synced"),
+        "unsynced CIK must report SEC Form 4 never synced"
+    );
+
+    let unresolved_cik = compute_insider_stats_with_context(
+        &[],
+        InsiderEvalContext {
+            has_cik: false,
+            finra_sample_days: 30,
+            sync_meta: None,
+            cache_freshness: Some((now_ts, max_sec_ttl_hours)),
+        },
+    );
+    assert_eq!(
+        unresolved_cik.status,
+        MetricStatus::Missing,
+        "unresolved CIK must be Missing"
+    );
+    assert_eq!(
+        unresolved_cik.reason.as_deref(),
+        Some("SEC CIK unresolved"),
+        "unresolved CIK must report SEC CIK unresolved"
+    );
+
+    let fresh_meta = InsiderSyncMetaRecord {
+        symbol: "ZERO".into(),
+        skipped_non_issuer_filings: 0,
+        truncated_by_fetch_cap: false,
+        updated_at: now_ts - 3600,
+    };
+    let fresh_zero = compute_insider_stats_with_context(
+        &[],
+        InsiderEvalContext {
+            has_cik: true,
+            finra_sample_days: 30,
+            sync_meta: Some(&fresh_meta),
+            cache_freshness: Some((now_ts, max_sec_ttl_hours)),
+        },
+    );
+    assert_eq!(
+        fresh_zero.status,
+        MetricStatus::Ok,
+        "fresh sync_meta with zero txs must be Ok"
+    );
+    assert!(
+        (fresh_zero.discretionary_buys.total_usd - 0.0).abs() < 1e-6,
+        "fresh zero-tx discretionary_buys must be 0.0"
+    );
+
+    let stale_meta = InsiderSyncMetaRecord {
+        symbol: "STAL".into(),
+        skipped_non_issuer_filings: 0,
+        truncated_by_fetch_cap: false,
+        updated_at: now_ts - 200 * 3600,
+    };
+    let stale_zero = compute_insider_stats_with_context(
+        &[],
+        InsiderEvalContext {
+            has_cik: true,
+            finra_sample_days: 30,
+            sync_meta: Some(&stale_meta),
+            cache_freshness: Some((now_ts, max_sec_ttl_hours)),
+        },
+    );
+    assert_eq!(
+        stale_zero.status,
+        MetricStatus::Thin,
+        "stale sync_meta with zero txs must downgrade to Thin"
+    );
+    assert_eq!(
+        stale_zero.confidence_flag.as_deref(),
+        Some("form4_cache_stale"),
+        "stale zero-tx must set form4_cache_stale"
+    );
+
+    let sample_tx = InsiderTxRecord {
+        accession_no: "0001-26-000001".into(),
+        line_idx: 0,
+        symbol: "STAL".into(),
+        filing_date: "2026-12-01".into(),
+        trade_date: "2026-12-01".into(),
+        insider_name: "JANE DOE".into(),
+        insider_title: "CEO".into(),
+        tx_code: "P".into(),
+        shares: 1000.0,
+        price: 50.0,
+        usd_value: 50_000.0,
+        is_corporate_insider: true,
+        ownership_type: "D".into(),
+        ..Default::default()
+    };
+    let stale_with_tx = compute_insider_stats_with_context(
+        &[sample_tx],
+        InsiderEvalContext {
+            has_cik: true,
+            finra_sample_days: 30,
+            sync_meta: Some(&stale_meta),
+            cache_freshness: Some((now_ts, max_sec_ttl_hours)),
+        },
+    );
+    assert_eq!(
+        stale_with_tx.status,
+        MetricStatus::Thin,
+        "stale sync_meta with txs.len() > 0 must still downgrade to Thin"
+    );
+    assert_eq!(
+        stale_with_tx.confidence_flag.as_deref(),
+        Some("form4_cache_stale"),
+        "stale non-empty Form 4 must set form4_cache_stale"
+    );
+
+    // 2. End-to-end MCP check: unsynced CIK omits ins_*_usd; fresh zero-tx with unrelated degraded
+    //    edgar_xbrl stays Ok and emits 0.0.
+    let db = common::db().await;
+    let svc = common::svc_with_config(AppConfig::default(), db.clone());
+    for (sym, cik) in [("UNSY", "0000777001"), ("ZERO", "0000777002")] {
+        db.upsert_cached_ticker(&TickerMetadata {
+            symbol: sym.into(),
+            name: format!("{sym} Corp"),
+            cik: Some(cik.into()),
+            wiki_slug: None,
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_market_quote(&MarketQuoteRecord {
+            symbol: sym.into(),
+            source: "finnhub".into(),
+            price: 30.0,
+            change: None,
+            change_pct: None,
+            high: None,
+            low: None,
+            open: None,
+            prev_close: None,
+            quote_ts: Some(now_ts),
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+    }
+    db.upsert_insider_sync_meta(&fresh_meta).await.unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO source_sync_health (scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail)
+             VALUES ('ZERO', 'edgar_xbrl', NULL, '2026-12-16T00:00:00Z', 'timeout', '504')",
+            [],
+        )
+    })
+    .await
+    .unwrap();
+
+    let unsy_res = invoke_get_dossier_for_test(svc.clone(), "UNSY", Some("all"), Some(true)).await;
+    assert_eq!(unsy_res.is_error, Some(false), "UNSY dossier must succeed");
+    let unsy_val: Value =
+        serde_json::from_str(&unsy_res.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(
+        unsy_val["positioning"]["ins_status"], "missing",
+        "UNSY must report ins_status=missing"
+    );
+    assert!(
+        unsy_val["positioning"]
+            .get("ins_disc_buys_90d_usd")
+            .is_none(),
+        "UNSY must omit ins_disc_buys_90d_usd instead of emitting 0.0"
+    );
+    assert!(
+        unsy_val["positioning"].get("ins_net_90d_usd").is_none(),
+        "UNSY must omit ins_net_90d_usd instead of emitting 0.0"
+    );
+
+    let zero_res = invoke_get_dossier_for_test(svc, "ZERO", Some("all"), Some(true)).await;
+    assert_eq!(zero_res.is_error, Some(false), "ZERO dossier must succeed");
+    let zero_val: Value =
+        serde_json::from_str(&zero_res.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(
+        zero_val["positioning"]["ins_status"], "ok",
+        "ZERO with fresh meta and degraded edgar_xbrl must stay ok"
+    );
+    assert!(
+        (zero_val["positioning"]["ins_disc_buys_90d_usd"]
+            .as_f64()
+            .unwrap()
+            - 0.0)
+            .abs()
+            < 1e-6,
+        "ZERO must emit confirmed 0.0 ins_disc_buys_90d_usd"
+    );
+}
+
+#[test]
+fn negative_sofr_iorb_never_fires_funding_divergence() {
+    use crowd_vs_cash::service::FredSeriesSummary;
+    use crowd_vs_cash::stats::evaluate_macro_regime_synthesis_as_of;
+
+    let today = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+    let mk_fred = |id: &str, val: f64, pctl: f64| FredSeriesSummary {
+        series_id: id.into(),
+        label: id.into(),
+        category: "Rates & Credit".into(),
+        unit: "bps".into(),
+        observation_date: "2026-12-10".into(),
+        latest_value: val,
+        percentile_52w: Some(pctl),
+        ..Default::default()
+    };
+
+    for (val, pctl) in [(-2.0, 95.0), (0.0, 95.0), (4.9, 99.0)] {
+        let syn = evaluate_macro_regime_synthesis_as_of(
+            &[
+                mk_fred("BAMLH0A0HYM2", 3.0, 15.0),
+                mk_fred("DERIVED_SOFR_IORB_BPS", val, pctl),
+            ],
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            None,
+            Some(today),
+        );
+        assert!(
+            !syn.divergence_flags
+                .iter()
+                .any(|f| f.contains("Credit vs. funding")),
+            "SOFR-IORB={val} bps at {pctl}th pctl must never fire Credit vs. funding: {:?}",
+            syn.divergence_flags
+        );
+    }
+
+    let fire_5bps = evaluate_macro_regime_synthesis_as_of(
+        &[
+            mk_fred("BAMLH0A0HYM2", 3.0, 15.0),
+            mk_fred("DERIVED_SOFR_IORB_BPS", 5.0, 85.0),
+        ],
+        &[],
+        &[],
+        None,
+        &[],
+        &[],
+        None,
+        Some(today),
+    );
+    assert!(
+        fire_5bps
+            .divergence_flags
+            .iter()
+            .any(|f| f.contains("Credit vs. funding")),
+        "SOFR-IORB=5.0 bps at 85th pctl should fire Credit vs. funding"
+    );
+}
+
+#[test]
+fn sparse_apewisdom_mentions_with_missing_wiki_news_yields_unconfirmed_crowd() {
+    use crowd_vs_cash::db::repo::RetailChatterRecord;
+    use crowd_vs_cash::stats::{
+        CrowdState, RegimeThresholds, classify_crowd, compute_news_velocity_stats,
+        compute_retail_chatter_stats,
+    };
+
+    let base = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+    let sync_dates: Vec<String> = (0..45)
+        .map(|i| (base + Duration::days(i)).format("%Y-%m-%d").to_string())
+        .collect();
+
+    // Only 3 positive days (< MIN_POSITIVE_CHATTER_DAYS = 5), latest day has 0 mentions (not in top-200).
+    let sparse_rows: Vec<RetailChatterRecord> = [2, 10, 25]
+        .into_iter()
+        .map(|idx| RetailChatterRecord {
+            symbol: "SPRS".into(),
+            trade_date: sync_dates[idx].clone(),
+            source: "apewisdom".into(),
+            rank: Some(180),
+            rank_24h_ago: Some(190),
+            mentions_24h: Some(2),
+            mentions_24h_ago: Some(1),
+            upvotes_24h: Some(3),
+            updated_at: 0,
+        })
+        .collect();
+
+    let chatter = compute_retail_chatter_stats(&sparse_rows, &sync_dates, true);
+    assert_eq!(
+        chatter.percentile_90d, None,
+        "sparse ApeWisdom (<5 positive days) must null percentile_90d"
+    );
+    assert_eq!(
+        chatter.mentions_log_mad_z, None,
+        "sparse ApeWisdom (<5 positive days) must null mentions_log_mad_z"
+    );
+    assert!(
+        chatter.reason.as_deref().is_some_and(|r| r.contains("sparse")),
+        "sparse ApeWisdom must emit explicit sparse reason: {:?}",
+        chatter.reason
+    );
+
+    let wiki_missing = compute_wiki_stats(&[], None, "SPRS", "Sparse");
+    let news_missing =
+        compute_news_velocity_stats(&[], "rss_local", "SPRS", "Sparse", &[], 0, None);
+    let crowd = classify_crowd(
+        &EmpiricalFlagInputs {
+            wiki: Some(&wiki_missing),
+            news_velocity: Some(&news_missing),
+            retail_chatter: Some(&chatter),
+            as_of: chatter.as_of.as_deref(),
+            ..Default::default()
+        },
+        &RegimeThresholds::DEFAULT,
+    );
+    assert_eq!(
+        crowd,
+        CrowdState::Unconfirmed,
+        "sparse ApeWisdom with missing wiki/news must yield CrowdState::Unconfirmed, never Cooling"
+    );
+}
+
+#[test]
+fn reit_refinancing_cliff_uses_ebitda_and_ffo_proxy() {
+    use crowd_vs_cash::stats::{MetricValue, compute_refinancing_cliff};
+
+    // REIT with negative OCF - CapEx (capex-heavy property acquisitions) but strong FFO (NI + |DA|)
+    // and EBITDA (OI + |DA|) must use EBITDA for coverage and reit_ffo_proxy for FCF burden.
+    let mut reit_fy = blank_xbrl_row("2025-12-31", "FY", "2026-02-15");
+    reit_fy.operating_income_usd = Some(100_000_000.0);
+    reit_fy.da_usd = Some(-100_000_000.0); // negative D&A magnitude test -> EBITDA = 200M
+    reit_fy.net_income_usd = Some(50_000_000.0); // FFO proxy = 150M
+    reit_fy.interest_expense_usd = Some(50_000_000.0); // trailing cov = 200/50 = 4.0x (EBIT alone would be 2.0x)
+    reit_fy.total_debt_usd = Some(1_000_000_000.0);
+    reit_fy.short_term_debt_usd = Some(400_000_000.0); // 400M * (9% - 5%) = 16M incremental -> 16/150 = 10.67%
+    reit_fy.cash_st_inv_usd = Some(50_000_000.0);
+    reit_fy.ocf_usd = Some(80_000_000.0);
+    reit_fy.capex_usd = Some(200_000_000.0); // OCF - CapEx = -120M (must NOT be used for REIT)
+
+    let res = compute_refinancing_cliff(ForensicsInput {
+        rows: &[reit_fy.clone()],
+        issuer: IssuerClass::Reit,
+        benchmark_5y_treasury_pct: Some(4.0),
+        ig_oas_pct: Some(1.0), // 5.0% refi rate -> wait, effective is 5.0%, use higher benchmark
+        hy_oas_pct: Some(5.0),
+        ..Default::default()
+    });
+    let prof = res.as_value().expect("REIT refinancing_cliff must compute");
+    assert!(
+        (prof.trailing_interest_coverage_x - 4.0).abs() < 0.01,
+        "REIT trailing coverage must use EBITDA=200M/50M=4.0x, got {}",
+        prof.trailing_interest_coverage_x
+    );
+    assert!(
+        !prof.refinancing_cliff,
+        "healthy REIT EBITDA/FFO must not falsely trigger cliff from negative OCF-CapEx"
+    );
+
+    // Now reprice with high treasury (9.0% + 1.0% = 10.0%): incremental = 400M * 5% = 20M;
+    // FFO proxy = 150M -> incremental_interest_pct_fcf = 13.33%; if NI = -70M -> FFO = 30M -> 66.67% > 25% -> cliff!
+    let mut stressed_reit = reit_fy.clone();
+    stressed_reit.net_income_usd = Some(-70_000_000.0); // FFO proxy = 30M
+    let stressed_res = compute_refinancing_cliff(ForensicsInput {
+        rows: &[stressed_reit],
+        issuer: IssuerClass::Reit,
+        benchmark_5y_treasury_pct: Some(9.0),
+        ig_oas_pct: Some(1.0),
+        ..Default::default()
+    });
+    let stressed_prof = stressed_res
+        .as_value()
+        .expect("stressed REIT refinancing_cliff must compute");
+    let pct_ffo = stressed_prof
+        .incremental_interest_pct_fcf
+        .expect("REIT must compute incremental_interest_pct_fcf against reit_ffo_proxy");
+    assert!(
+        (pct_ffo - 66.67).abs() < 0.1,
+        "expected incremental interest / FFO proxy = 66.67%, got {pct_ffo}"
+    );
+    assert!(
+        stressed_prof.refinancing_cliff,
+        "REIT with incremental interest > 25% of FFO proxy must trigger refinancing_cliff"
+    );
+
+    // Missing D&A on REIT must return Unavailable for operating_income + da.
+    let mut missing_da_reit = reit_fy;
+    missing_da_reit.da_usd = None;
+    let missing_res = compute_refinancing_cliff(ForensicsInput {
+        rows: &[missing_da_reit],
+        issuer: IssuerClass::Reit,
+        ..Default::default()
+    });
+    assert!(
+        matches!(
+            missing_res,
+            MetricValue::Unavailable { ref missing_inputs }
+                if missing_inputs.iter().any(|m| m.contains("DepreciationDepletionAndAmortization"))
+        ),
+        "REIT missing da_usd must return Unavailable citing D&A: {missing_res:?}"
+    );
+}
+
+#[tokio::test]
+async fn item_203_small_principal_with_distress_indicator_escalates() {
+    use chrono::Utc;
+    use crowd_vs_cash::config::AppConfig;
+    use crowd_vs_cash::db::repo::TickerMetadata;
+    use crowd_vs_cash::mcp::invoke_get_dossier_for_test;
+    use crowd_vs_cash::stats::{EvComponents, ForensicTrigger, evaluate_forensic_gate};
+    use serde_json::Value;
+
+    // 1. Direct gate check: small principal (1% of assets/mcap) + distress indicator == Some(true)
+    //    on a levered issuer (debt/EV = 0.35 >= 0.15) must escalate to MaterialDebtShock.
+    let mut val = compute_valuation_stats(None, None, &[]);
+    val.market_cap_usd = Some(6_500_000_000.0);
+    val.enterprise_value_usd = Some(10_000_000_000.0);
+    val.ev_components = Some(EvComponents {
+        market_cap_usd: Some(6_500_000_000.0),
+        total_debt_usd: Some(3_500_000_000.0),
+        cash_st_inv_usd: Some(0.0),
+        preferred_stock_usd: None,
+        minority_interest_usd: None,
+        operating_lease_liability_usd: None,
+    });
+    let mut fy = blank_xbrl_row("2025-12-31", "FY", "2026-02-15");
+    fy.symbol = "DSTR".into();
+    fy.revenue_usd = Some(2_000_000_000.0);
+    fy.operating_income_usd = Some(300_000_000.0);
+    fy.net_income_usd = Some(150_000_000.0);
+    fy.ocf_usd = Some(250_000_000.0);
+    fy.capex_usd = Some(50_000_000.0);
+    fy.sbc_usd = Some(10_000_000.0);
+    fy.total_assets_usd = Some(10_000_000_000.0);
+    fy.total_debt_usd = Some(3_500_000_000.0);
+    fy.cash_st_inv_usd = Some(0.0);
+    let forensics = compute_forensics(ForensicsInput {
+        rows: std::slice::from_ref(&fy),
+        issuer: IssuerClass::GeneralCorporate,
+        ..Default::default()
+    });
+
+    let distress_ev = SecAcuteEventRecord {
+        symbol: "DSTR".into(),
+        accession_no: "0001-26-000203".into(),
+        event_kind: SecAcuteEventKind::Item203DirectFinancialObligation,
+        form: "8-K".into(),
+        item_code: Some("2.03".into()),
+        filing_date: "2026-12-01".into(),
+        obligation_principal_usd: Some(50_000_000.0), // < 1% of mcap/assets
+        obligation_distress_indicator: Some(true),
+        updated_at: 0,
+        ..Default::default()
+    };
+    let gate_distress = evaluate_forensic_gate(
+        &EmpiricalFlagInputs {
+            valuation: Some(&val),
+            forensics: Some(&forensics),
+            acute_events: Some(std::slice::from_ref(&distress_ev)),
+            total_assets_usd: Some(10_000_000_000.0),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        },
+        &crowd_vs_cash::stats::RegimeThresholds::DEFAULT,
+    );
+    assert!(
+        gate_distress
+            .triggers
+            .contains(&ForensicTrigger::MaterialDebtShock),
+        "small-principal Item 2.03 with obligation_distress_indicator=Some(true) must fire MaterialDebtShock"
+    );
+    assert!(
+        gate_distress.active,
+        "MaterialDebtShock must activate forensic_gate"
+    );
+
+    let mut non_distress_ev = distress_ev.clone();
+    non_distress_ev.obligation_distress_indicator = Some(false);
+    let gate_routine = evaluate_forensic_gate(
+        &EmpiricalFlagInputs {
+            valuation: Some(&val),
+            forensics: Some(&forensics),
+            acute_events: Some(&[non_distress_ev]),
+            total_assets_usd: Some(10_000_000_000.0),
+            as_of: Some("2026-12-11"),
+            ..Default::default()
+        },
+        &crowd_vs_cash::stats::RegimeThresholds::DEFAULT,
+    );
+    assert!(
+        !gate_routine
+            .triggers
+            .contains(&ForensicTrigger::MaterialDebtShock),
+        "small-principal Item 2.03 with obligation_distress_indicator=Some(false) must remain immaterial"
+    );
+
+    // 2. End-to-end MCP dossier check: is_distress_shock=true for both distress_indicator=Some(true)
+    //    and large-principal MaterialDebtShock.
+    let db = common::db().await;
+    let svc = common::svc_with_config(AppConfig::default(), db.clone());
+    let now = Utc::now();
+    let now_ts = now.timestamp();
+    let filing_date = (now.date_naive() - Duration::days(3))
+        .format("%Y-%m-%d")
+        .to_string();
+    db.upsert_cached_ticker(&TickerMetadata {
+        symbol: "DSTR".into(),
+        name: "Distress Debt Corp".into(),
+        cik: Some("0000777203".into()),
+        wiki_slug: None,
+        added_at: now_ts,
+    })
+    .await
+    .unwrap();
+    fy.updated_at = now_ts;
+    db.upsert_sec_xbrl_quarters(std::slice::from_ref(&fy)).await.unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "DSTR".into(),
+        source: "finnhub".into(),
+        price: 65.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_company_valuation(&CompanyValuationRecord {
+        symbol: "DSTR".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: Some("Industrials".into()),
+        market_cap_usd: Some(6_500_000_000.0),
+        shares_outstanding: Some(100_000_000.0),
+        pe_ttm: None,
+        forward_pe: None,
+        pb_annual: None,
+        equity_p_fcf_ttm: None,
+        ev_to_ebitda_ttm: None,
+        operating_margin_ttm_pct: None,
+        week_52_high: None,
+        week_52_low: None,
+        series_json: None,
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_sec_acute_events(&[SecAcuteEventRecord {
+        filing_date,
+        updated_at: now_ts,
+        ..distress_ev.clone()
+    }])
+    .await
+    .unwrap();
+
+    let res = invoke_get_dossier_for_test(svc.clone(), "DSTR", Some("all"), Some(true)).await;
+    assert_eq!(res.is_error, Some(false), "DSTR dossier must succeed");
+    let dos_val: Value = serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(
+        dos_val["forensics"]["forensic_gate_active"], true,
+        "DSTR forensic_gate_active must be true"
+    );
+    assert_eq!(
+        dos_val["forensics"]["acute_events_90d"][0]["is_distress_shock"], true,
+        "DSTR Item 2.03 acute event must project is_distress_shock=true"
+    );
+
+    // Also verify large-principal MaterialDebtShock with distress_indicator=Some(false)
+    // sets is_distress_shock=true on Item 2.03 in MCP dossier.
+    let mut fy_bigd = fy;
+    fy_bigd.symbol = "BIGD".into();
+    db.upsert_cached_ticker(&TickerMetadata {
+        symbol: "BIGD".into(),
+        name: "Big Debt Corp".into(),
+        cik: Some("0000777204".into()),
+        wiki_slug: None,
+        added_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_sec_xbrl_quarters(&[fy_bigd]).await.unwrap();
+    db.upsert_market_quote(&MarketQuoteRecord {
+        symbol: "BIGD".into(),
+        source: "finnhub".into(),
+        price: 65.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(now_ts),
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_company_valuation(&CompanyValuationRecord {
+        symbol: "BIGD".into(),
+        source: "finnhub".into(),
+        currency: Some("USD".into()),
+        finnhub_industry: Some("Industrials".into()),
+        market_cap_usd: Some(6_500_000_000.0),
+        shares_outstanding: Some(100_000_000.0),
+        pe_ttm: None,
+        forward_pe: None,
+        pb_annual: None,
+        equity_p_fcf_ttm: None,
+        ev_to_ebitda_ttm: None,
+        operating_margin_ttm_pct: None,
+        week_52_high: None,
+        week_52_low: None,
+        series_json: None,
+        updated_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_sec_acute_events(&[SecAcuteEventRecord {
+        symbol: "BIGD".into(),
+        accession_no: "0001-26-000204".into(),
+        filing_date: (now.date_naive() - Duration::days(3))
+            .format("%Y-%m-%d")
+            .to_string(),
+        obligation_principal_usd: Some(1_500_000_000.0),
+        obligation_distress_indicator: Some(false),
+        updated_at: now_ts,
+        ..distress_ev
+    }])
+    .await
+    .unwrap();
+    let bigd_res = invoke_get_dossier_for_test(svc, "BIGD", Some("all"), Some(true)).await;
+    assert_eq!(bigd_res.is_error, Some(false), "BIGD dossier must succeed");
+    let bigd_val: Value = serde_json::from_str(&bigd_res.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(
+        bigd_val["forensics"]["acute_events_90d"][0]["is_distress_shock"], true,
+        "BIGD large-principal MaterialDebtShock Item 2.03 must project is_distress_shock=true"
+    );
+}
+
+#[tokio::test]
+async fn lease_adjusted_net_debt_obeys_additive_sign_identity() {
+    use chrono::Utc;
+    use crowd_vs_cash::config::AppConfig;
+    use crowd_vs_cash::db::repo::TickerMetadata;
+    use crowd_vs_cash::mcp::invoke_get_dossier_for_test;
+    use serde_json::Value;
+
+    let db = common::db().await;
+    let svc = common::svc_with_config(AppConfig::default(), db.clone());
+    let now_ts = Utc::now().timestamp();
+
+    // 1. Levered non-retailer (operating_lease > 0, no retailer_leases tag: lease / debt = 5% < 20%)
+    // 2. Net-cash issuer with operating leases
+    // 3. Issuer with operating_lease == 0.0 -> omitted
+    for (sym, cik, debt, cash, lease) in [
+        ("LEVR", "0000888001", 2_000_000_000.0, 500_000_000.0, 100_000_000.0),
+        ("NCAS", "0000888002", 200_000_000.0, 1_000_000_000.0, 150_000_000.0),
+        ("NOLZ", "0000888003", 500_000_000.0, 100_000_000.0, 0.0),
+    ] {
+        db.upsert_cached_ticker(&TickerMetadata {
+            symbol: sym.into(),
+            name: format!("{sym} Corp"),
+            cik: Some(cik.into()),
+            wiki_slug: None,
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_market_quote(&MarketQuoteRecord {
+            symbol: sym.into(),
+            source: "finnhub".into(),
+            price: 50.0,
+            change: None,
+            change_pct: None,
+            high: None,
+            low: None,
+            open: None,
+            prev_close: None,
+            quote_ts: Some(now_ts),
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_company_valuation(&CompanyValuationRecord {
+            symbol: sym.into(),
+            source: "finnhub".into(),
+            currency: Some("USD".into()),
+            finnhub_industry: Some("Industrials".into()),
+            market_cap_usd: Some(5_000_000_000.0),
+            shares_outstanding: Some(100_000_000.0),
+            pe_ttm: None,
+            forward_pe: None,
+            pb_annual: None,
+            equity_p_fcf_ttm: None,
+            ev_to_ebitda_ttm: None,
+            operating_margin_ttm_pct: None,
+            week_52_high: None,
+            week_52_low: None,
+            series_json: None,
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        let mut fy = blank_xbrl_row("2025-12-31", "FY", "2026-02-15");
+        fy.symbol = sym.into();
+        fy.total_debt_usd = Some(debt);
+        fy.cash_st_inv_usd = Some(cash);
+        fy.operating_lease_liability_usd = Some(lease);
+        fy.updated_at = now_ts;
+        db.upsert_sec_xbrl_quarters(&[fy]).await.unwrap();
+    }
+
+    for (sym, expected_adj) in [("LEVR", Some(1_600_000_000.0)), ("NCAS", Some(-650_000_000.0))] {
+        let res = invoke_get_dossier_for_test(svc.clone(), sym, Some("valuation"), Some(true)).await;
+        assert_eq!(res.is_error, Some(false), "{sym} dossier must succeed");
+        let val: Value = serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
+        let nd = val["valuation"]["net_debt_mrq_usd"].as_f64().unwrap();
+        let lease = val["valuation"]["operating_lease_mrq_usd"].as_f64().unwrap();
+        let adj = val["valuation"]["net_debt_lease_adjusted_usd"]
+            .as_f64()
+            .expect("issuer with operating_lease > 0 must emit net_debt_lease_adjusted_usd");
+        assert!(
+            (adj - (nd + lease)).abs() < 1e-2,
+            "{sym}: expected net_debt_lease_adjusted_usd == net_debt + lease ({} + {} = {}), got {adj}",
+            nd,
+            lease,
+            nd + lease
+        );
+        assert!(
+            (adj - expected_adj.unwrap()).abs() < 1e-2,
+            "{sym}: expected {expected_adj:?}, got {adj}"
+        );
+        assert!(
+            val["valuation"].get("net_cash_lease_adjusted_usd").is_none(),
+            "{sym}: deprecated net_cash_lease_adjusted_usd must not be emitted"
+        );
+    }
+
+    let nolz_res = invoke_get_dossier_for_test(svc, "NOLZ", Some("valuation"), Some(true)).await;
+    assert_eq!(nolz_res.is_error, Some(false), "NOLZ dossier must succeed");
+    let nolz_val: Value =
+        serde_json::from_str(&nolz_res.content[0].as_text().unwrap().text).unwrap();
+    assert!(
+        nolz_val["valuation"]
+            .get("net_debt_lease_adjusted_usd")
+            .is_none(),
+        "NOLZ with operating_lease == 0.0 must omit net_debt_lease_adjusted_usd"
     );
 }
