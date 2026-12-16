@@ -50,6 +50,24 @@ fn manifest_identity_parity() {
     }
     // The three plugin manifests also share description and license verbatim.
     let reference = read_json("plugin.json");
+    let ref_desc = reference["description"]
+        .as_str()
+        .expect("plugin.json description must be a string");
+    for source in [
+        "SEC EDGAR",
+        "FRED",
+        "US Treasury",
+        "CFTC COT",
+        "FINRA",
+        "Yahoo Finance",
+        "Kalshi",
+        "Polymarket",
+    ] {
+        assert!(
+            ref_desc.contains(source),
+            "plugin.json description missing upstream data source `{source}`"
+        );
+    }
     for rel in [".claude-plugin/plugin.json", "gemini-extension.json"] {
         let manifest = read_json(rel);
         for field in ["description", "license"] {
@@ -64,12 +82,9 @@ fn mcp_server_config_parity() {
     let mcp = read_json("mcp.json");
     let gemini = read_json("gemini-extension.json");
     let ref_cfg = &dot_mcp["mcpServers"]["crowd-vs-cash"];
-    assert_eq!(ref_cfg["command"].as_str(), Some("cvc"));
-    assert_eq!(ref_cfg["args"][0].as_str(), Some("mcp"));
-    assert_eq!(
-        mcp["mcpServers"]["crowd-vs-cash"]["type"].as_str(),
-        Some("stdio")
-    );
+    assert_eq!(ref_cfg["type"].as_str(), Some("stdio"), ".mcp.json type");
+    assert_eq!(ref_cfg["command"].as_str(), Some("cvc"), ".mcp.json command");
+    assert_eq!(ref_cfg["args"][0].as_str(), Some("mcp"), ".mcp.json args");
 
     for (label, cfg) in [
         ("mcp.json", &mcp["mcpServers"]["crowd-vs-cash"]),
@@ -78,9 +93,10 @@ fn mcp_server_config_parity() {
             &gemini["mcpServers"]["crowd-vs-cash"],
         ),
     ] {
-        for field in ["command", "args", "env"] {
-            assert_eq!(cfg[field], ref_cfg[field], "{label} mcp server {field}");
-        }
+        assert_eq!(
+            cfg, ref_cfg,
+            "{label} mcpServers.crowd-vs-cash must match .mcp.json"
+        );
     }
 }
 
@@ -247,6 +263,9 @@ fn collect_schema_tokens(val: &serde_json::Value, out: &mut std::collections::BT
                     }
                 }
             }
+            if let Some(serde_json::Value::String(c)) = map.get("const") {
+                out.insert(c.clone());
+            }
             for child in map.values() {
                 collect_schema_tokens(child, out);
             }
@@ -271,16 +290,88 @@ fn is_snake_case_identifier(s: &str) -> bool {
         && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
 }
 
-fn collect_src_corpus(dir: &Path, out: &mut String) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            collect_src_corpus(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push_str(&std::fs::read_to_string(&path).unwrap());
-            out.push('\n');
-        }
+fn build_mcp_wire_identifier_set() -> std::collections::BTreeSet<String> {
+    use std::collections::BTreeSet;
+
+    use crowd_vs_cash::db::repo::LinkBasis;
+    use crowd_vs_cash::stats::{
+        ConfidenceCap, ContrarianRegime, CrowdState, DiffSeverity, EmpiricalFlag, ForensicTrigger,
+        InsiderRegime, IssuerClass, MetricStatus, NtFilingState, PeSuppressionReason, PeriodBasis,
+        RefinancingTier, TriageBucket, ValuationState,
+    };
+
+    let mut wire_ids: BTreeSet<String> = BTreeSet::new();
+
+    // (a) Compiled MCP wire JsonSchema property names & CompactTable column headers
+    for schema in crowd_vs_cash::mcp::wire_output_schemas_for_test()
+        .expect("MCP wire output schemas must serialize")
+    {
+        collect_schema_tokens(&schema, &mut wire_ids);
     }
+    for col in crowd_vs_cash::mcp::wire_compact_table_columns_for_test() {
+        wire_ids.insert(col.to_string());
+    }
+
+    // (b) MCP tool names & inputSchema parameter/enum names
+    for tool in crowd_vs_cash::mcp::list_tools_for_test() {
+        wire_ids.insert(tool.name.to_string());
+        let input_schema = serde_json::to_value(&tool.input_schema)
+            .expect("MCP tool input_schema must serialize");
+        collect_schema_tokens(&input_schema, &mut wire_ids);
+    }
+
+    // (c) Serialized enum variant strings & exact MCP wire literals
+    for flag in EmpiricalFlag::ALL {
+        wire_ids.insert(flag.as_str().to_string());
+    }
+    for tr in ForensicTrigger::ALL {
+        wire_ids.insert(tr.as_str().to_string());
+    }
+    for reg in ContrarianRegime::ALL {
+        wire_ids.insert(reg.as_str().to_string());
+    }
+    for vs in ValuationState::ALL {
+        wire_ids.insert(vs.as_str().to_string());
+    }
+    for cs in CrowdState::ALL {
+        wire_ids.insert(cs.as_str().to_string());
+    }
+    for schema in [
+        serde_json::to_value(schemars::schema_for!(InsiderRegime)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(TriageBucket)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(IssuerClass)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(RefinancingTier)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(PeSuppressionReason)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(MetricStatus)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(ConfidenceCap)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(LinkBasis)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(NtFilingState)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(DiffSeverity)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(PeriodBasis)).unwrap(),
+    ] {
+        collect_schema_tokens(&schema, &mut wire_ids);
+    }
+    for lit in crowd_vs_cash::mcp::wire_vocabulary_for_test() {
+        wire_ids.insert(lit.to_string());
+    }
+
+    wire_ids
+}
+
+fn unknown_doc_identifiers(
+    raw: &str,
+    wire_ids: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let mut unknown = Vec::new();
+    let mut parts = raw.split('`');
+    let _ = parts.next();
+    while let Some(span) = parts.next() {
+        if is_snake_case_identifier(span) && !wire_ids.contains(span) {
+            unknown.push(span.to_string());
+        }
+        let _ = parts.next();
+    }
+    unknown
 }
 
 #[test]
@@ -294,14 +385,6 @@ fn test_doc_to_code_identifier_sync() {
 }
 
 fn assert_doc_to_code_identifier_sync() {
-    use std::collections::BTreeSet;
-
-    use crowd_vs_cash::service::{FundamentalContext, TickerDossier, WatchlistScanRow};
-    use crowd_vs_cash::stats::{
-        ContrarianRegime, CrowdState, EmpiricalFlag, ForensicTrigger, SnapshotDiffReport,
-        ValuationState,
-    };
-
     let banned_legacy = [
         "Value-trap gate",
         "Value-Trap Gate",
@@ -327,53 +410,42 @@ fn assert_doc_to_code_identifier_sync() {
         }
     }
 
-    let mut compiled_ids: BTreeSet<String> = BTreeSet::new();
-    for schema in [
-        serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap(),
-        serde_json::to_value(schemars::schema_for!(FundamentalContext)).unwrap(),
-        serde_json::to_value(schemars::schema_for!(WatchlistScanRow)).unwrap(),
-        serde_json::to_value(schemars::schema_for!(SnapshotDiffReport)).unwrap(),
-    ] {
-        collect_schema_tokens(&schema, &mut compiled_ids);
-    }
-    for flag in EmpiricalFlag::ALL {
-        compiled_ids.insert(flag.as_str().to_string());
-    }
-    for tr in ForensicTrigger::ALL {
-        compiled_ids.insert(tr.as_str().to_string());
-    }
-    for reg in ContrarianRegime::ALL {
-        compiled_ids.insert(reg.as_str().to_string());
-    }
-    for vs in ValuationState::ALL {
-        compiled_ids.insert(vs.as_str().to_string());
-    }
-    for cs in CrowdState::ALL {
-        compiled_ids.insert(cs.as_str().to_string());
-    }
-
-    let mut src_corpus = String::new();
-    collect_src_corpus(&root().join("src"), &mut src_corpus);
+    let wire_ids = build_mcp_wire_identifier_set();
 
     // Check every backticked snake_case identifier across skills and root rules
-    // resolves to either a compiled schema/enum identifier or a symbol/string in `src/`.
+    // resolves strictly to an MCP wire schema field, CompactTable column, tool inputSchema,
+    // or serialized enum/wire literal.
     for rel in audited_docs {
         let raw = std::fs::read_to_string(root().join(rel))
             .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        let unknown = unknown_doc_identifiers(&raw, &wire_ids);
+        assert!(
+            unknown.is_empty(),
+            "{rel} references unknown/stale identifier(s) {unknown:?} not found in MCP wire schemas, CompactTable columns, tool inputSchemas, or serialized enums"
+        );
+    }
+}
 
-        let mut parts = raw.split('`');
-        let _ = parts.next();
-        while let Some(span) = parts.next() {
-            if is_snake_case_identifier(span) {
-                let in_compiled = compiled_ids.contains(span);
-                let in_src = src_corpus.contains(span);
-                assert!(
-                    in_compiled || in_src,
-                    "{rel} references unknown/stale identifier `{span}` not found in compiled schemas, typed enums, or src/"
-                );
-            }
-            let _ = parts.next();
-        }
+#[test]
+fn wire_identifier_validator_rejects_cli_only_and_phantom_fields() {
+    let wire_ids = build_mcp_wire_identifier_set();
+    for bad in [
+        "suppressed_metrics",
+        "data_status",
+        "heavy_selling",
+        "data_completeness",
+        "mandatory_disclosures",
+        "ar_vs_rev_pp",
+        "inv_vs_rev_pp",
+        "level_band",
+    ] {
+        let sample = format!("Check `{bad}` before concluding.");
+        let unknown = unknown_doc_identifiers(&sample, &wire_ids);
+        assert_eq!(
+            unknown,
+            vec![bad.to_string()],
+            "validator must reject CLI-only/phantom identifier `{bad}`"
+        );
     }
 }
 
@@ -390,8 +462,6 @@ fn rules_and_skills_preserve_provenance_without_legacy_prose_clamps() {
         "falsification_anchors",
         "allowed_verdicts",
         "confidence_cap",
-        "\"no data\"",
-        "\"no red flags\"",
     ];
     let banned_prose_clamps = [
         "two hundred eighty",
@@ -401,6 +471,13 @@ fn rules_and_skills_preserve_provenance_without_legacy_prose_clamps() {
         "zero repeated table decimals",
         "without repeating any decimal",
         "obey per-section length caps",
+        "mandatory_disclosures",
+        "suppressed_metrics",
+        "data_status",
+        "data_completeness",
+        "ar_vs_rev_pp",
+        "inv_vs_rev_pp",
+        "recommended_verdict",
     ];
 
     for rel in audited_docs {
@@ -415,13 +492,19 @@ fn rules_and_skills_preserve_provenance_without_legacy_prose_clamps() {
         for clamp in banned_prose_clamps {
             assert!(
                 !text.contains(clamp),
-                "{rel} re-introduced legacy prose clamp `{clamp}`"
+                "{rel} contains banned prose clamp or phantom identifier `{clamp}`"
             );
         }
     }
 
     let rules = std::fs::read_to_string(root().join("rules/AGENTS.md"))
         .expect("rules/AGENTS.md must exist");
+    for req in ["\"no data\"", "\"no red flags\"", "not_applicable"] {
+        assert!(
+            rules.contains(req),
+            "rules/AGENTS.md missing required hygiene invariant `{req}`"
+        );
+    }
     for leak in [
         "Form 4",
         "10b5-1",
@@ -436,23 +519,42 @@ fn rules_and_skills_preserve_provenance_without_legacy_prose_clamps() {
             "rules/AGENTS.md must stay cross-skill; found single-skill leak `{leak}`"
         );
     }
+    assert!(
+        rules.len() <= 1_300,
+        "rules/AGENTS.md is {} bytes, exceeds 1,300 byte ceiling",
+        rules.len()
+    );
 
     let equity_skill = std::fs::read_to_string(root().join("skills/expectations-audit/SKILL.md"))
         .expect("skills/expectations-audit/SKILL.md must exist");
     for term in [
         "FINRA daily short volume (not short interest)",
         "analyst buy rating",
+        "quant_prior_verdict",
+        "downgrade_triggers",
     ] {
         assert!(
             equity_skill.contains(term),
             "skills/expectations-audit/SKILL.md missing required terminology `{term}`"
         );
     }
+    assert!(
+        equity_skill.len() <= 5_800,
+        "skills/expectations-audit/SKILL.md is {} bytes, exceeds 5,800 byte ceiling",
+        equity_skill.len()
+    );
 
     let macro_skill = std::fs::read_to_string(root().join("skills/macro-regime/SKILL.md"))
         .expect("skills/macro-regime/SKILL.md must exist");
+    for term in ["quant_prior_regime", "`band`"] {
+        assert!(
+            macro_skill.contains(term),
+            "skills/macro-regime/SKILL.md missing required guard `{term}`"
+        );
+    }
     assert!(
-        macro_skill.contains("level_band"),
-        "skills/macro-regime/SKILL.md missing `level_band` semantics guard"
+        macro_skill.len() <= 4_400,
+        "skills/macro-regime/SKILL.md is {} bytes, exceeds 4,400 byte ceiling",
+        macro_skill.len()
     );
 }

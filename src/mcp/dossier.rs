@@ -1,25 +1,65 @@
 use std::collections::BTreeMap;
 
+use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::db::repo::{InsiderTxRecord, prediction_market_url};
 use crate::service::{DegradedSource, TickerDossier, UntrustedTextBlock};
 use crate::stats::{
-    AcuteSecEventSummary, CrowdState, EmpiricalFlagInputs, ForensicTrigger, InsiderRegime,
-    IssuerClass, MetricValue, NtFilingState, RefinancingTier, RegimeThresholds, ValuationState,
-    classify_crowd, classify_valuation_with_forensics, has_cheap_valuation_anchor, round2,
+    AcuteSecEventSummary, ContrarianRegime, CrowdState, EmpiricalFlag, EmpiricalFlagInputs,
+    ForensicTrigger, InsiderRegime, IssuerClass, MetricValue, NtFilingState, RefinancingTier,
+    RegimeThresholds, ValuationState, classify_crowd, classify_valuation_with_forensics,
+    has_cheap_valuation_anchor, round2,
 };
 
 use super::{DossierSection, MCP_UNTRUSTED_TEXT_BOUNDARY, edgar_url_base, enum_snake, is_false};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) const DOWNGRADE_FILING_DIFF_ADVERSE_REDLINE: &str = "filing_diff_adverse_redline";
+pub(super) const DOWNGRADE_ATTENTION_SPIKE_NEGATIVE_CATALYST: &str =
+    "attention_spike_negative_catalyst";
+pub(super) const DOWNGRADE_ACUTE_SEC_EVENT_REVIEW: &str = "acute_sec_event_review";
+pub(super) const ALL_DOWNGRADE_TRIGGERS: &[&str] = &[
+    DOWNGRADE_FILING_DIFF_ADVERSE_REDLINE,
+    DOWNGRADE_ATTENTION_SPIKE_NEGATIVE_CATALYST,
+    DOWNGRADE_ACUTE_SEC_EVENT_REVIEW,
+];
+pub(super) const DOSSIER_WIRE_LITERALS: &[&str] = &[
+    "retailer_leases",
+    "saas_high_sbc",
+    "not_in_top_200",
+    "ranked",
+    "unavailable",
+    "financial_or_reit",
+    "non_positive_earnings",
+    "negative_book_equity",
+    "non_positive_ev_or_ebitda",
+    "missing_total_debt",
+    "interim_only",
+    "material_agreement",
+    "agreement_termination",
+    "debt_obligation",
+    "debt_acceleration",
+    "auditor_change",
+    "restatement",
+    "exec_change",
+    "late_10k",
+    "late_10q",
+    "form_144",
+    "sc_13d",
+    "sc_13g",
+    "unknown_uncached",
+    "uncached_sync_required",
+    "ticker_not_cached",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub(super) struct McpNotApplicableGroup {
     pub(super) reason: String,
     pub(super) metrics: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpTickerDossier {
     pub(super) symbol: String,
     pub(super) name: String,
@@ -53,6 +93,9 @@ pub(super) struct McpTickerDossier {
     pub(super) not_applicable: Vec<McpNotApplicableGroup>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) allowed_verdicts: Vec<String>,
+    pub(super) quant_prior_verdict: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) downgrade_triggers: Vec<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) active_warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -81,7 +124,7 @@ pub(super) struct McpTickerDossier {
     pub(super) untrusted_text: Option<UntrustedTextBlock>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpValuation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) price_usd: Option<f64>,
@@ -149,7 +192,7 @@ pub(super) struct McpValuation {
     pub(super) eps_diluted_latest_q_usd: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpForensics {
     pub(super) forensic_gate_active: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -242,7 +285,7 @@ pub(super) struct McpForensics {
     pub(super) acute_events_90d: Vec<McpAcuteEvent>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpAcuteEvent {
     pub(super) form: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,7 +317,7 @@ pub(super) struct McpAcuteEvent {
     pub(super) approx_sale_date: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpPositioning {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) short_10d_avg_pct: Option<f64>,
@@ -313,7 +356,7 @@ pub(super) struct McpPositioning {
     pub(super) pm_contracts: Vec<McpContractSummary>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpNotableInsider {
     pub(super) date: String,
     pub(super) insider: String,
@@ -324,7 +367,7 @@ pub(super) struct McpNotableInsider {
     pub(super) accession_no: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpContractSummary {
     pub(super) venue: String,
     pub(super) contract_id: String,
@@ -340,7 +383,7 @@ pub(super) struct McpContractSummary {
     pub(super) url: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpAttention {
     pub(super) wiki_status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -365,7 +408,7 @@ pub(super) struct McpAttention {
     pub(super) retail_chatter_status: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpFilingDiffPreview {
     pub(super) form: String,
     pub(super) item_code: String,
@@ -377,7 +420,7 @@ pub(super) struct McpFilingDiffPreview {
     pub(super) risk_keywords: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpRecentFiling {
     pub(super) date: String,
     pub(super) summary: String,
@@ -385,7 +428,7 @@ pub(super) struct McpRecentFiling {
     pub(super) edgar_url: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpSnapshotDiffCompact {
     pub(super) baseline_date: String,
     pub(super) current_date: String,
@@ -423,6 +466,8 @@ pub(super) fn empty_uncached_dossier(symbol: String, as_of_utc: String) -> McpTi
             "Consensus Aligned — No Edge".to_string(),
             "Avoid / Wait".to_string(),
         ],
+        quant_prior_verdict: "Consensus Aligned — No Edge".to_string(),
+        downgrade_triggers: Vec::new(),
         active_warnings: vec![
             "stale_cache=missing".to_string(),
             "confidence_cap=low".to_string(),
@@ -1048,50 +1093,6 @@ pub(super) fn project_mcp_dossier(
         Vec::new()
     };
 
-    let changes_since_last_scan = if want_diff {
-        dossier
-            .changes_since_last_scan
-            .map(|d| McpSnapshotDiffCompact {
-                baseline_date: d.previous_snapshot_date,
-                current_date: d.current_snapshot_date,
-                severity: enum_snake(&d.severity),
-                added_flags: d.added_flags,
-                removed_flags: d.removed_flags,
-                top_moves: d
-                    .material_metric_moves
-                    .into_iter()
-                    .take(5)
-                    .map(|m| {
-                        json!({
-                            "metric": m.metric,
-                            "prev": m.previous_value,
-                            "curr": m.current_value,
-                            "delta": m.delta,
-                            "unit": m.unit,
-                        })
-                    })
-                    .collect(),
-            })
-    } else {
-        None
-    };
-
-    let untrusted_text = if want_att {
-        let mut ut = dossier.untrusted_text;
-        ut.trust_boundary = MCP_UNTRUSTED_TEXT_BOUNDARY.to_string();
-        let max_rows = if want_summary { 5 } else { 12 };
-        ut.headlines.rows.truncate(max_rows);
-        if want_summary && ut.headlines.columns.last().is_some_and(|c| c == "url") {
-            ut.headlines.columns.pop();
-            for row in &mut ut.headlines.rows {
-                row.pop();
-            }
-        }
-        (!ut.headlines.rows.is_empty()).then_some(ut)
-    } else {
-        None
-    };
-
     let enhancers_inactive: Vec<String> = dossier
         .data_completeness
         .optional_enhancers_inactive
@@ -1203,6 +1204,54 @@ pub(super) fn project_mcp_dossier(
         ));
     }
 
+    let quant_prior_verdict =
+        compute_quant_prior_verdict(&dossier, valuation_state, crowd_state, &allowed_verdicts);
+    let downgrade_triggers = compute_downgrade_triggers(&dossier, crowd_state);
+
+    let changes_since_last_scan = if want_diff {
+        dossier
+            .changes_since_last_scan
+            .map(|d| McpSnapshotDiffCompact {
+                baseline_date: d.previous_snapshot_date,
+                current_date: d.current_snapshot_date,
+                severity: enum_snake(&d.severity),
+                added_flags: d.added_flags,
+                removed_flags: d.removed_flags,
+                top_moves: d
+                    .material_metric_moves
+                    .into_iter()
+                    .take(5)
+                    .map(|m| {
+                        json!({
+                            "metric": m.metric,
+                            "prev": m.previous_value,
+                            "curr": m.current_value,
+                            "delta": m.delta,
+                            "unit": m.unit,
+                        })
+                    })
+                    .collect(),
+            })
+    } else {
+        None
+    };
+
+    let untrusted_text = if want_att {
+        let mut ut = dossier.untrusted_text;
+        ut.trust_boundary = MCP_UNTRUSTED_TEXT_BOUNDARY.to_string();
+        let max_rows = if want_summary { 5 } else { 12 };
+        ut.headlines.rows.truncate(max_rows);
+        if want_summary && ut.headlines.columns.last().is_some_and(|c| c == "url") {
+            ut.headlines.columns.pop();
+            for row in &mut ut.headlines.rows {
+                row.pop();
+            }
+        }
+        (!ut.headlines.rows.is_empty()).then_some(ut)
+    } else {
+        None
+    };
+
     let ins_truncated = dossier.insiders.truncated_by_fetch_cap == Some(true);
     let active_warnings = build_dossier_active_warnings(
         &dossier.data_completeness.confidence_cap,
@@ -1236,6 +1285,8 @@ pub(super) fn project_mcp_dossier(
         crowd_state: Some(crowd_state.as_str().to_string()),
         not_applicable,
         allowed_verdicts,
+        quant_prior_verdict,
+        downgrade_triggers,
         active_warnings,
         falsification_anchors,
         valuation,
@@ -1250,6 +1301,160 @@ pub(super) fn project_mcp_dossier(
         truncated_fields: Vec::new(),
         untrusted_text,
     }
+}
+
+fn compute_quant_prior_verdict(
+    dossier: &TickerDossier,
+    valuation_state: ValuationState,
+    crowd_state: CrowdState,
+    allowed_verdicts: &[String],
+) -> String {
+    if allowed_verdicts.len() == 1 {
+        return allowed_verdicts[0].clone();
+    }
+    let allowed = |v: &str| allowed_verdicts.iter().any(|a| a == v);
+    let has_flag = |f: EmpiricalFlag| dossier.empirical_flags.iter().any(|s| s == f.as_str());
+
+    let regime = dossier
+        .divergence_context
+        .contrarian_regime
+        .as_ref()
+        .and_then(|r| r.regime);
+    let f_ctx = &dossier.fundamental_context;
+    let forensic_gate_active = f_ctx.forensic_summary.forensic_gate_active;
+    let forensic_triggers = &f_ctx.forensic_summary.forensic_triggers;
+    let confidence_cap = dossier.data_completeness.confidence_cap.as_str();
+    let issuer_class = f_ctx.issuer_class;
+    let expectations_gap_pp = f_ctx
+        .expectations
+        .as_value()
+        .and_then(|e| e.expectations_gap_pp);
+    let pb_mrq_x = dossier.market_context.valuation.pb;
+    let uncovered_payout = f_ctx
+        .capital
+        .shareholder_yield
+        .as_value()
+        .map(|s| s.uncovered_payout);
+    let ins_regime = dossier.insiders.signal_regime;
+    let eps_rev_30d_pct = dossier.market_context.eps_revisions.rev_30d_pct;
+    let analyst_buy_pct = dossier.market_context.analyst_ratings.buy_pct;
+
+    if valuation_state != ValuationState::Rich
+        && matches!(
+            regime,
+            Some(
+                ContrarianRegime::ValueTrap
+                    | ContrarianRegime::CrowdedValueTrap
+                    | ContrarianRegime::ContestedCompounder
+                    | ContrarianRegime::CrowdedContestedCompounder
+            )
+        )
+        && allowed("Value Trap")
+    {
+        return "Value Trap".to_string();
+    }
+
+    if valuation_state == ValuationState::Cheap
+        && confidence_cap != "low"
+        && !forensic_gate_active
+        && forensic_triggers.is_empty()
+        && allowed("Contrarian Undervalued Divergence")
+    {
+        let bank_or_reit_support = matches!(
+            issuer_class,
+            IssuerClass::BankOrInsurer | IssuerClass::Reit
+        ) && pb_mrq_x.is_some_and(|p| p.is_finite() && p < 1.0)
+            && uncovered_payout != Some(true)
+            && (ins_regime == InsiderRegime::NetBuying
+                || eps_rev_30d_pct.is_some_and(|r| r.is_finite() && r > 0.0));
+        let supportive = regime == Some(ContrarianRegime::ContrarianNeglect)
+            || expectations_gap_pp.is_some_and(|g| g.is_finite() && g < 0.0)
+            || has_flag(EmpiricalFlag::CompoundingMoat)
+            || has_flag(EmpiricalFlag::ValuationDislocationPositiveRevisions)
+            || has_flag(EmpiricalFlag::AnalystCrowdedSellOrHold)
+            || analyst_buy_pct.is_some_and(|p| p.is_finite() && p < 50.0)
+            || bank_or_reit_support;
+        if supportive {
+            return "Contrarian Undervalued Divergence".to_string();
+        }
+    }
+
+    if allowed("Crowded Popularity Risk")
+        && (valuation_state == ValuationState::Rich
+            || (valuation_state == ValuationState::Neutral
+                && expectations_gap_pp.is_some_and(|g| g.is_finite() && g > 0.0)))
+        && (matches!(
+            regime,
+            Some(
+                ContrarianRegime::CrowdedRichDivergence
+                    | ContrarianRegime::RichMultipleDivergence
+            )
+        ) || crowd_state == CrowdState::Elevated
+            || has_flag(EmpiricalFlag::AnalystCrowdedBuy)
+            || ins_regime == InsiderRegime::ClusteredSelling
+            || has_flag(EmpiricalFlag::FinraShortTopDecile)
+            || eps_rev_30d_pct.is_some_and(|r| r.is_finite() && r < 0.0))
+    {
+        return "Crowded Popularity Risk".to_string();
+    }
+
+    if allowed("Avoid / Wait")
+        && (regime == Some(ContrarianRegime::FundamentalDeterioration)
+            || (forensic_gate_active
+                && matches!(
+                    valuation_state,
+                    ValuationState::Rich | ValuationState::Unobservable
+                )
+                && crowd_state != CrowdState::Elevated))
+    {
+        return "Avoid / Wait".to_string();
+    }
+
+    if allowed("Consensus Aligned — No Edge") {
+        "Consensus Aligned — No Edge".to_string()
+    } else {
+        allowed_verdicts
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Consensus Aligned — No Edge".to_string())
+    }
+}
+
+fn compute_downgrade_triggers(
+    dossier: &TickerDossier,
+    crowd_state: CrowdState,
+) -> Vec<&'static str> {
+    let f_ctx = &dossier.fundamental_context;
+    let mut triggers = Vec::new();
+    if !f_ctx.forensic_summary.filing_diff_risk_keywords.is_empty()
+        || f_ctx.filing_text_diffs.iter().any(|d| d.is_material)
+        || f_ctx.forensic_summary.forensic_triggers.iter().any(|t| {
+            matches!(
+                t,
+                ForensicTrigger::SevereFilingDistressKeywords | ForensicTrigger::FilingRiskChurn
+            )
+        })
+    {
+        triggers.push(DOWNGRADE_FILING_DIFF_ADVERSE_REDLINE);
+    }
+    if !f_ctx.forensics.acute_sec_events_90d.is_empty() {
+        triggers.push(DOWNGRADE_ACUTE_SEC_EVENT_REVIEW);
+    }
+    if crowd_state == CrowdState::Elevated
+        || dossier.empirical_flags.iter().any(|f| {
+            matches!(
+                f.as_str(),
+                "wiki_attention_spike"
+                    | "news_volume_spike"
+                    | "news_narrative_spike_no_catalyst"
+                    | "news_volume_spike_catalyst_unavailable"
+                    | "retail_chatter_spike"
+            )
+        })
+    {
+        triggers.push(DOWNGRADE_ATTENTION_SPIKE_NEGATIVE_CATALYST);
+    }
+    triggers
 }
 
 fn build_dossier_active_warnings(
