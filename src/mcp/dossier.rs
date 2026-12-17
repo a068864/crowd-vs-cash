@@ -338,7 +338,8 @@ pub(super) struct McpPositioning {
     pub(super) ins_ex_fin_sells_90d_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) ins_net_90d_usd: Option<f64>,
-    pub(super) ins_regime: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ins_regime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) ins_latest_accession: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -600,6 +601,7 @@ fn canonical_na_reason(raw_reason: &str, issuer_class: IssuerClass) -> String {
     {
         "bank_or_insurer".to_string()
     } else if raw_reason.contains("for reit issuers")
+        || raw_reason.contains("to reit issuers")
         || (issuer_class == IssuerClass::Reit && raw_reason.contains("financial/REIT"))
     {
         "reit".to_string()
@@ -988,7 +990,7 @@ pub(super) fn project_mcp_dossier(
                         - dossier.insiders.other_sells.total_usd,
                 )
             }),
-            ins_regime: enum_snake(&dossier.insiders.signal_regime),
+            ins_regime: ins_available.then(|| enum_snake(&dossier.insiders.signal_regime)),
             ins_latest_accession: dossier.insiders.latest_accession_no.clone(),
             ins_truncated_by_fetch_cap: (dossier.insiders.truncated_by_fetch_cap == Some(true))
                 .then_some(true),
@@ -1172,16 +1174,10 @@ pub(super) fn project_mcp_dossier(
             enum_snake(&InsiderRegime::ClusteredSelling)
         ),
     ];
-    if forensics
-        .as_ref()
-        .is_some_and(|f| f.sbc_adj_fcf_ttm_usd.is_some())
-    {
+    if f_ctx.forensics.sbc_fcf.as_value().is_some() {
         falsification_anchors.push("sbc_adj_fcf_ttm_usd<=0".to_string());
     }
-    if forensics
-        .as_ref()
-        .is_some_and(|f| f.refinancing_tier.is_some())
-    {
+    if f_ctx.capital.refinancing.as_value().is_some() {
         falsification_anchors.push(format!(
             "refinancing_tier={}",
             enum_snake(&RefinancingTier::Stressed)
