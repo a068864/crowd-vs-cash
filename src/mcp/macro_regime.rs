@@ -327,14 +327,25 @@ pub(super) fn project_mcp_macro(
         }
     });
 
-    let mut fred_series_ids: Vec<String> = Vec::new();
+    let mut anchor_seen = BTreeSet::new();
+    let mut falsification_anchors = Vec::new();
+    for s in &report.fred_macro {
+        if let Some(a) = fred_level_band_anchors(&s.series_id)
+            && anchor_seen.insert(a)
+        {
+            falsification_anchors.push(a.to_string());
+        }
+        if falsification_anchors.len() >= 6 {
+            break;
+        }
+    }
+
     let fred_series: Option<CompactTable> = if want_fred {
         let rows: Vec<Vec<Value>> = report
             .fred_macro
             .into_iter()
             .filter(|s| !is_summary || KEY_SUMMARY_SERIES.contains(&s.series_id.as_str()))
             .map(|s| {
-                fred_series_ids.push(s.series_id.clone());
                 vec![
                     json!(s.series_id),
                     json!(s.observation_date),
@@ -555,18 +566,6 @@ pub(super) fn project_mcp_macro(
             "Mixed Mid-Range".to_string(),
         ],
     };
-    let mut anchor_seen = BTreeSet::new();
-    let mut falsification_anchors = Vec::new();
-    for id in &fred_series_ids {
-        if let Some(a) = fred_level_band_anchors(id)
-            && anchor_seen.insert(a)
-        {
-            falsification_anchors.push(a.to_string());
-        }
-        if falsification_anchors.len() >= 6 {
-            break;
-        }
-    }
 
     let synthesis = McpMacroSynthesis {
         extreme_flags: report.synthesis.extreme_flags,

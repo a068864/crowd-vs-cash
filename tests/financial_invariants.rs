@@ -3614,6 +3614,10 @@ async fn unsynced_cik_is_missing_while_fresh_zero_tx_is_ok_and_stale_tx_is_thin(
         unsy_val["positioning"].get("ins_net_90d_usd").is_none(),
         "UNSY must omit ins_net_90d_usd instead of emitting 0.0"
     );
+    assert!(
+        unsy_val["positioning"].get("ins_regime").is_none(),
+        "UNSY must omit ins_regime when ins_status=missing"
+    );
 
     let zero_res = invoke_get_dossier_for_test(svc, "ZERO", Some("all"), Some(true)).await;
     assert_eq!(zero_res.is_error, Some(false), "ZERO dossier must succeed");
@@ -3631,6 +3635,10 @@ async fn unsynced_cik_is_missing_while_fresh_zero_tx_is_ok_and_stale_tx_is_thin(
             .abs()
             < 1e-6,
         "ZERO must emit confirmed 0.0 ins_disc_buys_90d_usd"
+    );
+    assert_eq!(
+        zero_val["positioning"]["ins_regime"], "quiet",
+        "ZERO with fresh sync_meta must emit ins_regime=quiet"
     );
 }
 

@@ -3699,6 +3699,7 @@ mod tests {
         let sections = ["summary", "fred", "cot", "odds", "news", "flags", "all"];
         let mut baseline_prior: Option<String> = None;
         let mut baseline_cap: Option<String> = None;
+        let mut baseline_anchors: Option<Vec<String>> = None;
         for sec in sections {
             let res =
                 invoke_get_macro_regime_for_test(svc.clone(), Some(sec), None, Some(true)).await;
@@ -3716,6 +3717,16 @@ mod tests {
                 .as_str()
                 .expect("confidence_cap string")
                 .to_string();
+            let anchors: Vec<String> = val["falsification_anchors"]
+                .as_array()
+                .expect("falsification_anchors array")
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            assert!(
+                !anchors.is_empty(),
+                "section={sec} must emit non-empty falsification_anchors: {val}"
+            );
             assert_eq!(
                 prior, "Late-Cycle Plumbing Strain",
                 "section={sec} must preserve Late-Cycle Plumbing Strain (not flip to Mixed Mid-Range): {val}"
@@ -3740,6 +3751,14 @@ mod tests {
                 );
             } else {
                 baseline_cap = Some(cap);
+            }
+            if let Some(ref expected_anchors) = baseline_anchors {
+                assert_eq!(
+                    &anchors, expected_anchors,
+                    "falsification_anchors diverged on section={sec}"
+                );
+            } else {
+                baseline_anchors = Some(anchors);
             }
         }
     }

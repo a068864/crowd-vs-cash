@@ -2319,6 +2319,32 @@ async fn skill_dry_run_payload_keys_align_with_memo_structure() {
     assert!(acme["quant_prior_verdict"].is_string());
     assert!(acme["downgrade_triggers"].is_array());
     assert!(acme["falsification_anchors"].is_array());
+    let acme_val: Value = serde_json::from_str(
+        &invoke_get_dossier_for_test(svc.clone(), "ACME", Some("valuation"), None)
+            .await
+            .content[0]
+            .as_text()
+            .unwrap()
+            .text,
+    )
+    .unwrap();
+    assert_eq!(
+        acme_val["falsification_anchors"], acme["falsification_anchors"],
+        "falsification_anchors must be invariant across dossier sections"
+    );
+    let acme_anchors = acme_val["falsification_anchors"].as_array().unwrap();
+    assert!(
+        acme_anchors
+            .iter()
+            .any(|v| v.as_str() == Some("sbc_adj_fcf_ttm_usd<=0")),
+        "missing sbc_adj_fcf_ttm_usd<=0 anchor: {acme_anchors:?}"
+    );
+    assert!(
+        acme_anchors
+            .iter()
+            .any(|v| v.as_str() == Some("refinancing_tier=stressed")),
+        "missing refinancing_tier=stressed anchor: {acme_anchors:?}"
+    );
     assert!(acme["edgar_url_base"].is_string());
     assert!(acme.get("recommended_verdict").is_none());
     let fdiff: Value = serde_json::from_str(
@@ -2356,6 +2382,21 @@ async fn skill_dry_run_payload_keys_align_with_memo_structure() {
     )
     .unwrap();
     assert!(reit["forensics"]["reit_ffo_proxy_usd"].is_number());
+    let reit_na = reit["not_applicable"].as_array().unwrap();
+    assert_eq!(
+        reit_na.len(),
+        1,
+        "REIT not_applicable should merge into a single group: {reit_na:?}"
+    );
+    assert_eq!(reit_na[0]["reason"], "reit");
+    assert!(
+        reit_na[0]["metrics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str() == Some("expectations")),
+        "REIT expectations should merge under reason='reit': {reit_na:?}"
+    );
 
     // Case 3: MISS (isError=true -> allow_stale=true)
     let miss_err = invoke_get_dossier_for_test(svc.clone(), "MISS", None, Some(false)).await;
