@@ -75,7 +75,8 @@ pub use forensics::{
     ttm_sbc_adjusted_fcf_usd,
 };
 pub(crate) use forensics::{
-    apply_material_debt_shock_to_acute_events, summarize_acute_sec_events_90d,
+    apply_material_debt_shock_to_acute_events, apply_material_debt_shock_to_forensics,
+    summarize_acute_sec_events_90d,
 };
 pub use fundamentals::{
     AnalystRatingStats, EarningsStats, MarketQuoteStats, RecentFilingsStats, SecFundamentalsStats,
@@ -130,8 +131,8 @@ pub use regime::{
     RegimeThresholds, assess_debt_obligation_materiality, beneish_hypergrowth_suppression,
     classify_crowd, classify_nt_filing_state, classify_regime, classify_valuation,
     classify_valuation_with_forensics, evaluate_forensic_gate, has_cheap_valuation_anchor,
-    is_icfr_or_enforcement_keyword, is_restatement_disclosure_keyword,
-    is_severe_filing_distress_keyword,
+    is_icfr_or_enforcement_keyword, is_item_203_event_material_debt_shock,
+    is_restatement_disclosure_keyword, is_severe_filing_distress_keyword,
 };
 pub use retail_chatter::{RetailChatterStats, compute_retail_chatter_stats};
 pub(crate) use valuation::ttm_xbrl_sum;

@@ -116,10 +116,6 @@ pub(super) struct McpTickerDossier {
     pub(super) changes_since_last_scan: Option<McpSnapshotDiffCompact>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) degraded_sources: Vec<DegradedSource>,
-    #[serde(skip_serializing_if = "is_false")]
-    pub(super) truncated: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) truncated_fields: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) untrusted_text: Option<UntrustedTextBlock>,
 }
@@ -481,8 +477,6 @@ pub(super) fn empty_uncached_dossier(symbol: String, as_of_utc: String) -> McpTi
         recent_filings: Vec::new(),
         changes_since_last_scan: None,
         degraded_sources: Vec::new(),
-        truncated: false,
-        truncated_fields: Vec::new(),
         untrusted_text: None,
     }
 }
@@ -846,7 +840,8 @@ pub(super) fn project_mcp_dossier(
             .map(|s| enum_snake(&s.period_basis))
             .or_else(|| sy.map(|s| enum_snake(&s.period_basis)))
             .or_else(|| cliff.map(|c| enum_snake(&c.period_basis)));
-        let cliff_with_debt = cliff.filter(|c| c.total_debt_usd.is_finite() && c.total_debt_usd > 0.0);
+        let cliff_with_debt =
+            cliff.filter(|c| c.total_debt_usd.is_finite() && c.total_debt_usd > 0.0);
 
         McpForensics {
             forensic_gate_active: f_ctx.forensic_summary.forensic_gate_active,
@@ -902,28 +897,14 @@ pub(super) fn project_mcp_dossier(
             xbrl_period_end,
             xbrl_filed_date,
             period_basis,
-            acute_events_90d: {
-                let material_debt_shock = f_ctx
-                    .forensic_summary
-                    .forensic_triggers
-                    .contains(&ForensicTrigger::MaterialDebtShock);
-                f_ctx
-                    .forensics
-                    .acute_sec_events_90d
-                    .iter()
-                    .take(5)
-                    .cloned()
-                    .map(|mut ev| {
-                        if material_debt_shock
-                            && ev.event_kind
-                                == crate::db::repo::SecAcuteEventKind::Item203DirectFinancialObligation
-                        {
-                            ev.is_distress_shock = true;
-                        }
-                        project_acute_event(ev)
-                    })
-                    .collect()
-            },
+            acute_events_90d: f_ctx
+                .forensics
+                .acute_sec_events_90d
+                .iter()
+                .take(5)
+                .cloned()
+                .map(project_acute_event)
+                .collect(),
         }
     });
 
@@ -1300,8 +1281,6 @@ pub(super) fn project_mcp_dossier(
         recent_filings,
         changes_since_last_scan,
         degraded_sources: dossier.degraded_sources,
-        truncated: false,
-        truncated_fields: Vec::new(),
         untrusted_text,
     }
 }

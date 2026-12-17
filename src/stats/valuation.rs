@@ -568,13 +568,14 @@ fn compute_pit_5y_valuation_percentiles_diagnosed(
     if xbrl_rows.iter().any(has_xbrl_multi_class_share_ambiguity) {
         return Err(None);
     }
-    let raw_with_filed: Vec<(NaiveDate, &SecXbrlQuarterRecord)> = xbrl_rows
+    let mut raw_with_filed: Vec<(NaiveDate, &SecXbrlQuarterRecord)> = xbrl_rows
         .iter()
         .filter_map(|r| pit_filed_date(r).map(|fd| (fd, r)))
         .collect();
     if raw_with_filed.is_empty() {
         return Err(None);
     }
+    raw_with_filed.sort_by_key(|(fd, _)| *fd);
     let distinct_quarterly_anchors: std::collections::BTreeSet<&str> = raw_with_filed
         .iter()
         .filter(|(_, r)| r.fiscal_period != "FY")
@@ -597,16 +598,22 @@ fn compute_pit_5y_valuation_percentiles_diagnosed(
     let mut ev_pos: Vec<f64> = Vec::new();
     let mut sample_points = 0_usize;
 
+    let mut cursor = 0_usize;
+    let mut pit_raw: Vec<SecXbrlQuarterRecord> = Vec::with_capacity(raw_with_filed.len());
+    let mut pit_canonical: Vec<SecXbrlQuarterRecord> = Vec::new();
+
     for (dt, px) in monthly.values().copied() {
-        let pit_raw: Vec<SecXbrlQuarterRecord> = raw_with_filed
-            .iter()
-            .filter(|(fd, _)| *fd <= dt)
-            .map(|(_, r)| (*r).clone())
-            .collect();
-        if pit_raw.is_empty() {
+        let prev_cursor = cursor;
+        while cursor < raw_with_filed.len() && raw_with_filed[cursor].0 <= dt {
+            pit_raw.push(raw_with_filed[cursor].1.clone());
+            cursor += 1;
+        }
+        if cursor == 0 {
             continue;
         }
-        let pit_canonical = canonicalize_xbrl_rows(&pit_raw);
+        if cursor != prev_cursor {
+            pit_canonical = canonicalize_xbrl_rows(&pit_raw);
+        }
         let mut pit_all: Vec<&SecXbrlQuarterRecord> = pit_canonical.iter().collect();
         if pit_all.is_empty() {
             continue;

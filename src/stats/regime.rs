@@ -1192,6 +1192,49 @@ pub fn assess_debt_obligation_materiality(
     }
 }
 
+/// Evaluates whether a single 8-K Item 2.03 acute event qualifies as a material debt shock
+/// on its own principal or distress indicator (never cross-contaminating sibling Item 2.03 events).
+#[must_use]
+pub fn is_item_203_event_material_debt_shock(
+    ev: &super::forensics::AcuteSecEventSummary,
+    inputs: &EmpiricalFlagInputs<'_>,
+    t: &RegimeThresholds,
+) -> bool {
+    if ev.event_kind != SecAcuteEventKind::Item203DirectFinancialObligation {
+        return false;
+    }
+    let as_of_date = inputs
+        .as_of
+        .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
+    if !is_date_within_age(
+        &ev.filing_date,
+        as_of_date,
+        t.debt_obligation_acute_window_days,
+    ) {
+        return false;
+    }
+    if finite_pos(ev.obligation_principal_usd)
+        .is_some_and(|p| assess_debt_obligation_materiality(inputs, Some(p), t).is_material())
+    {
+        return true;
+    }
+    if ev.obligation_distress_indicator == Some(true) {
+        let single_event = [crate::db::repo::SecAcuteEventRecord {
+            event_kind: ev.event_kind,
+            filing_date: ev.filing_date.clone(),
+            obligation_principal_usd: ev.obligation_principal_usd,
+            obligation_distress_indicator: ev.obligation_distress_indicator,
+            ..Default::default()
+        }];
+        let single_inputs = EmpiricalFlagInputs {
+            acute_events: Some(&single_event),
+            ..*inputs
+        };
+        return assess_debt_obligation_materiality(&single_inputs, None, t).is_material();
+    }
+    false
+}
+
 fn is_cash_generative_compounder(forensics: Option<&ForensicsStats>) -> bool {
     let Some(f) = forensics else {
         return false;

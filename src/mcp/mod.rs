@@ -16,8 +16,7 @@ use serde_json::{Value, json};
 use crate::db::repo::edgar_filing_index_url;
 use crate::error::{CvcError, SourceErrorRecord};
 use crate::service::{
-    CvcService, DegradedSource, MacroRegimeOptions, MacroSection, TickerCacheFreshness,
-    normalize_symbol,
+    CvcService, DegradedSource, MacroRegimeOptions, TickerCacheFreshness, normalize_symbol,
 };
 use crate::stats::{CompactTable, MacroDiffWindow, round1};
 
@@ -53,19 +52,6 @@ pub(crate) enum MacroSectionArg {
     News,
     Flags,
     All,
-}
-
-impl MacroSectionArg {
-    pub(super) fn to_service_section(self) -> Option<MacroSection> {
-        match self {
-            Self::Summary | Self::All => None,
-            Self::Fred => Some(MacroSection::Fred),
-            Self::Cot => Some(MacroSection::Cot),
-            Self::Odds => Some(MacroSection::Odds),
-            Self::News => Some(MacroSection::News),
-            Self::Flags => Some(MacroSection::Flags),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -164,7 +150,7 @@ pub(crate) struct GetDossierArgs {
     /// View filter (default summary)
     #[serde(default)]
     pub section: Option<DossierSection>,
-    /// Snapshot diff lookback when section=diff (default last)
+    /// Snapshot diff lookback for summary, diff, or all (default last)
     #[serde(default)]
     pub since: Option<DiffWindow>,
     /// Allow stale/missing cache (default false)
@@ -254,8 +240,6 @@ struct McpWatchlistScan {
     returned_count: usize,
     #[serde(skip_serializing_if = "is_zero_usize")]
     degraded_tickers: usize,
-    #[serde(skip_serializing_if = "is_false")]
-    truncated: bool,
     rows: CompactTable,
 }
 
@@ -746,7 +730,6 @@ impl CvcMcpServer {
             tracked_count: freshness.tracked_count,
             returned_count: table_rows.len(),
             degraded_tickers,
-            truncated: false,
             rows: CompactTable::new(WATCHLIST_SCAN_COLUMNS, table_rows),
         };
 
@@ -765,6 +748,21 @@ impl CvcMcpServer {
     )]
     async fn get_dossier(&self, Parameters(args): Parameters<GetDossierArgs>) -> CallToolResult {
         let section = args.section.unwrap_or_default();
+        let want_diff = matches!(
+            section,
+            DossierSection::Summary | DossierSection::Diff | DossierSection::All
+        );
+        if args.since.is_some() && !want_diff {
+            return mcp_error(
+                "invalid_argument",
+                format!(
+                    "since is only supported for summary, diff, or all sections (got '{}')",
+                    enum_snake(&section)
+                ),
+                None,
+                None,
+            );
+        }
 
         let (symbol, freshness) = match self
             .check_ticker_freshness(&args.ticker, args.allow_stale)
@@ -786,9 +784,7 @@ impl CvcMcpServer {
                 Err(e) => return service_error(&e),
             };
 
-        if section == DossierSection::Diff
-            && let Some(since @ (DiffWindow::Days7 | DiffWindow::Days30)) = args.since
-        {
+        if want_diff && let Some(since @ (DiffWindow::Days7 | DiffWindow::Days30)) = args.since {
             match self
                 .service
                 .get_ticker_diff(&symbol, Some(since.as_str()))
@@ -958,7 +954,7 @@ impl CvcMcpServer {
             .read_cached_macro_regime(MacroRegimeOptions {
                 force_refresh: false,
                 diff,
-                section: section.to_service_section(),
+                section: None,
                 compact: false,
             })
             .await
@@ -2118,7 +2114,6 @@ mod tests {
             1,
             "upcoming_catalysts must not be popped"
         );
-        assert!(!projected.truncated, "truncated must remain false");
 
         let json = serde_json::to_string(&projected).unwrap();
         assert!(json.len() <= 7_500, "macro {} > 7500", json.len());
@@ -3423,5 +3418,451 @@ mod tests {
             triggers.contains(&"acute_sec_event_review"),
             "90d acute SEC event must trigger acute_sec_event_review: {triggers:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn bitemporal_restated_bs_and_per_event_item_203_parity_across_dossier_and_filing_diff() {
+        use crate::db::repo::{
+            CompanyValuationRecord, MarketQuoteRecord, SecAcuteEventKind, SecAcuteEventRecord,
+            SecXbrlQuarterRecord, TickerMetadata,
+        };
+
+        let db = Db::open_in_memory().await.unwrap();
+        let config = AppConfig {
+            finnhub_api_key: Some("test-fh".into()),
+            ..AppConfig::default()
+        };
+        let svc = CvcService::from_parts(
+            config,
+            db.clone(),
+            SourceClients::new(&AppConfig::default()).unwrap(),
+        );
+        let now = Utc::now();
+        let today = now.date_naive();
+        let now_ts = now.timestamp();
+        let recent_date = (today - chrono::Duration::days(5))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        db.upsert_cached_ticker(&TickerMetadata {
+            symbol: "RSTD".into(),
+            name: "Restated Retail Corp".into(),
+            cik: Some("0000777888".into()),
+            wiki_slug: None,
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+
+        // Two bitemporal versions of the latest quarter (2026-09-30):
+        // v1 (pre-restatement): $10B assets, $1B leases, $2B debt (50% lease/debt; $500M loan = 5% < 10%)
+        // v2 (restated 10-Q/A): $4B assets, $3B leases, $2B debt (150% lease/debt; $500M loan = 12.5% >= 10%)
+        let v1 = SecXbrlQuarterRecord {
+            symbol: "RSTD".into(),
+            period_end: "2026-09-30".into(),
+            fiscal_period: "Q3".into(),
+            form: "10-Q".into(),
+            filed_date: Some("2026-11-01".into()),
+            first_filed_date: Some("2026-11-01".into()),
+            effective_filed_date: "2026-11-01".into(),
+            total_assets_usd: Some(10_000_000_000.0),
+            operating_lease_liability_usd: Some(1_000_000_000.0),
+            total_debt_usd: Some(2_000_000_000.0),
+            equity_usd: Some(5_000_000_000.0),
+            revenue_usd: Some(1_500_000_000.0),
+            accession_no: Some("0000777888-26-000010".into()),
+            updated_at: now_ts,
+            ..Default::default()
+        };
+        let v2 = SecXbrlQuarterRecord {
+            form: "10-Q/A".into(),
+            filed_date: Some("2026-12-01".into()),
+            effective_filed_date: "2026-12-01".into(),
+            total_assets_usd: Some(4_000_000_000.0),
+            operating_lease_liability_usd: Some(3_000_000_000.0),
+            accession_no: Some("0000777888-26-000020".into()),
+            ..v1.clone()
+        };
+        db.upsert_sec_xbrl_quarters(&[v1, v2]).await.unwrap();
+
+        db.upsert_market_quote(&MarketQuoteRecord {
+            symbol: "RSTD".into(),
+            source: "finnhub".into(),
+            price: 120.0,
+            change: None,
+            change_pct: None,
+            high: None,
+            low: None,
+            open: None,
+            prev_close: None,
+            quote_ts: Some(now_ts),
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_company_valuation(&CompanyValuationRecord {
+            symbol: "RSTD".into(),
+            source: "finnhub".into(),
+            currency: Some("USD".into()),
+            finnhub_industry: Some("Retail".into()),
+            market_cap_usd: Some(12_000_000_000.0),
+            shares_outstanding: Some(100_000_000.0),
+            pe_ttm: Some(18.0),
+            forward_pe: Some(16.0),
+            pb_annual: Some(2.4),
+            equity_p_fcf_ttm: None,
+            ev_to_ebitda_ttm: None,
+            operating_margin_ttm_pct: Some(10.0),
+            week_52_high: None,
+            week_52_low: None,
+            series_json: None,
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+
+        // Two Item 2.03 filings in the acute window: a $500M material loan and a $5M routine revolver.
+        db.upsert_sec_acute_events(&[
+            SecAcuteEventRecord {
+                symbol: "RSTD".into(),
+                accession_no: "0000777888-26-000500".into(),
+                event_kind: SecAcuteEventKind::Item203DirectFinancialObligation,
+                form: "8-K".into(),
+                item_code: Some("2.03".into()),
+                filing_date: recent_date.clone(),
+                obligation_principal_usd: Some(500_000_000.0),
+                obligation_distress_indicator: Some(false),
+                updated_at: now_ts,
+                ..Default::default()
+            },
+            SecAcuteEventRecord {
+                symbol: "RSTD".into(),
+                accession_no: "0000777888-26-000005".into(),
+                event_kind: SecAcuteEventKind::Item203DirectFinancialObligation,
+                form: "8-K".into(),
+                item_code: Some("2.03".into()),
+                filing_date: recent_date,
+                obligation_principal_usd: Some(5_000_000.0),
+                obligation_distress_indicator: Some(false),
+                updated_at: now_ts,
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+
+        // Service-level check: forensic_summary must use restated $4B/$3B and include ONLY the $500M shock.
+        let (dossier, _, _) = svc
+            .read_cached_ticker_dossier("RSTD")
+            .await
+            .unwrap()
+            .expect("RSTD dossier must exist");
+        let summary = &dossier.fundamental_context.forensic_summary;
+        assert_eq!(
+            summary.operating_lease_pct_debt,
+            Some(150.0),
+            "must use restated $3B leases / $2B debt = 150%, not pre-restatement 50%"
+        );
+        assert!(
+            summary
+                .archetype_tags
+                .iter()
+                .any(|t| t == "retailer_leases"),
+            "restated $3B leases must tag retailer_leases: {:?}",
+            summary.archetype_tags
+        );
+        assert!(
+            summary
+                .forensic_triggers
+                .contains(&crate::stats::ForensicTrigger::MaterialDebtShock),
+            "$500M / restated $4B assets (12.5% >= 10%) must trigger MaterialDebtShock: {:?}",
+            summary.forensic_triggers
+        );
+        assert_eq!(
+            summary.acute_distress_shocks_90d.len(),
+            1,
+            "forensic_summary.acute_distress_shocks_90d must contain only the $500M loan: {:?}",
+            summary.acute_distress_shocks_90d
+        );
+
+        // MCP get_dossier check
+        let dos_res =
+            invoke_get_dossier_for_test(svc.clone(), "RSTD", Some("forensics"), Some(true)).await;
+        assert_eq!(dos_res.is_error, Some(false), "get_dossier must succeed");
+        let dos_val: Value =
+            serde_json::from_str(&dos_res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(
+            dos_val["forensics"]["operating_lease_pct_debt"], 150.0,
+            "MCP dossier must report restated 150% lease/debt"
+        );
+        let dos_events = dos_val["forensics"]["acute_events_90d"]
+            .as_array()
+            .expect("dossier acute_events_90d array");
+        let dos_big = dos_events
+            .iter()
+            .find(|e| e["accession_no"] == "0000777888-26-000500")
+            .expect("$500M event in dossier");
+        let dos_small = dos_events
+            .iter()
+            .find(|e| e["accession_no"] == "0000777888-26-000005")
+            .expect("$5M event in dossier");
+        assert_eq!(
+            dos_big["is_distress_shock"], true,
+            "$500M loan must have is_distress_shock=true in get_dossier"
+        );
+        assert!(
+            dos_small.get("is_distress_shock").is_none(),
+            "$5M routine revolver must keep is_distress_shock=false (omitted) in get_dossier: {dos_small}"
+        );
+
+        // MCP get_filing_diff parity check
+        let diff_res =
+            invoke_get_filing_diff_for_test(svc, "RSTD", None, Some(5), Some(true)).await;
+        assert_eq!(
+            diff_res.is_error,
+            Some(false),
+            "get_filing_diff must succeed"
+        );
+        let diff_val: Value =
+            serde_json::from_str(&diff_res.content[0].as_text().unwrap().text).unwrap();
+        let diff_events = diff_val["acute_events_90d"]
+            .as_array()
+            .expect("filing_diff acute_events_90d array");
+        let diff_big = diff_events
+            .iter()
+            .find(|e| e["accession_no"] == "0000777888-26-000500")
+            .expect("$500M event in get_filing_diff");
+        let diff_small = diff_events
+            .iter()
+            .find(|e| e["accession_no"] == "0000777888-26-000005")
+            .expect("$5M event in get_filing_diff");
+        assert_eq!(
+            diff_big["is_distress_shock"], true,
+            "$500M loan must have is_distress_shock=true in get_filing_diff"
+        );
+        assert!(
+            diff_small.get("is_distress_shock").is_none(),
+            "$5M routine revolver must keep is_distress_shock=false (omitted) in get_filing_diff: {diff_small}"
+        );
+    }
+
+    #[tokio::test]
+    async fn macro_quant_prior_regime_and_confidence_cap_are_invariant_across_all_sections() {
+        use crate::db::repo::MacroSeriesObservationRecord;
+
+        let db = Db::open_in_memory().await.unwrap();
+        let config = AppConfig {
+            fred_api_key: Some("test-fred".into()),
+            ..AppConfig::default()
+        };
+        let svc = CvcService::from_parts(
+            config,
+            db.clone(),
+            SourceClients::new(&AppConfig::default()).unwrap(),
+        );
+        let now = Utc::now();
+        let today = now.date_naive();
+        let now_ts = now.timestamp();
+
+        // Seed tightening credit (NFCI = 0.20 -> tightening) + depleted RRP ($40B < $100B)
+        // + benign labor (SAHM = 0.10, ICSA = 210k, CCSA = 1.8M) so:
+        // - quant_prior_regime == "Late-Cycle Plumbing Strain" (depends on RRPONTSYD in fred_macro)
+        // - confidence_cap clamped to "moderate" (conflicting benign labor vs tightening credit)
+        let mut obs = Vec::new();
+        for w in 0..10 {
+            let d = (today - chrono::Duration::days(w * 7))
+                .format("%Y-%m-%d")
+                .to_string();
+            for (series_id, val) in [
+                ("BAMLH0A0HYM2", 4.6),
+                ("NFCI", 0.20),
+                ("T10Y2Y", 0.25),
+                ("T10Y3M", 0.20),
+                ("DFII10", 1.50),
+                ("T5YIFR", 2.25),
+                ("SAHMREALTIME", 0.10),
+                ("ICSA", 210_000.0),
+                ("CCSA", 1_800_000.0),
+                ("RRPONTSYD", 40.0),
+                ("VIXCLS", 16.0),
+            ] {
+                obs.push(MacroSeriesObservationRecord {
+                    series_id: series_id.into(),
+                    observation_date: d.clone(),
+                    value: val,
+                    fetched_at: now_ts,
+                });
+            }
+        }
+        db.upsert_macro_series_observations(&obs).await.unwrap();
+
+        let sections = ["summary", "fred", "cot", "odds", "news", "flags", "all"];
+        let mut baseline_prior: Option<String> = None;
+        let mut baseline_cap: Option<String> = None;
+        for sec in sections {
+            let res =
+                invoke_get_macro_regime_for_test(svc.clone(), Some(sec), None, Some(true)).await;
+            assert_eq!(
+                res.is_error,
+                Some(false),
+                "get_macro_regime(section={sec}) must succeed"
+            );
+            let val: Value = serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
+            let prior = val["quant_prior_regime"]
+                .as_str()
+                .expect("quant_prior_regime string")
+                .to_string();
+            let cap = val["confidence_cap"]
+                .as_str()
+                .expect("confidence_cap string")
+                .to_string();
+            assert_eq!(
+                prior, "Late-Cycle Plumbing Strain",
+                "section={sec} must preserve Late-Cycle Plumbing Strain (not flip to Mixed Mid-Range): {val}"
+            );
+            assert_eq!(
+                val["view_filtered"],
+                sec != "all",
+                "view_filtered mismatch for section={sec}"
+            );
+            if let Some(ref expected) = baseline_prior {
+                assert_eq!(
+                    &prior, expected,
+                    "quant_prior_regime diverged on section={sec}"
+                );
+            } else {
+                baseline_prior = Some(prior);
+            }
+            if let Some(ref expected_cap) = baseline_cap {
+                assert_eq!(
+                    &cap, expected_cap,
+                    "confidence_cap diverged on section={sec}"
+                );
+            } else {
+                baseline_cap = Some(cap);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_dossier_since_honors_summary_diff_all_and_rejects_non_diff_sections() {
+        use crate::db::repo::{MarketQuoteRecord, TickerMetadata, TickerSnapshotRecord};
+
+        let db = Db::open_in_memory().await.unwrap();
+        let svc = CvcService::from_parts(
+            AppConfig::default(),
+            db.clone(),
+            SourceClients::new(&AppConfig::default()).unwrap(),
+        );
+        let now = Utc::now();
+        let today = now.date_naive();
+        let now_ts = now.timestamp();
+
+        db.upsert_cached_ticker(&TickerMetadata {
+            symbol: "SNCE".into(),
+            name: "Since Window Corp".into(),
+            cik: Some("0000999111".into()),
+            wiki_slug: None,
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_market_quote(&MarketQuoteRecord {
+            symbol: "SNCE".into(),
+            source: "finnhub".into(),
+            price: 50.0,
+            change: None,
+            change_pct: None,
+            high: None,
+            low: None,
+            open: None,
+            prev_close: None,
+            quote_ts: Some(now_ts),
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+
+        let d30 = (today - chrono::Duration::days(30))
+            .format("%Y-%m-%d")
+            .to_string();
+        let d7 = (today - chrono::Duration::days(7))
+            .format("%Y-%m-%d")
+            .to_string();
+        let d0 = today.format("%Y-%m-%d").to_string();
+        for (date, pe) in [(&d30, 15.0), (&d7, 20.0), (&d0, 25.0)] {
+            db.upsert_snapshot(&TickerSnapshotRecord {
+                id: 0,
+                symbol: "SNCE".into(),
+                snapshot_date: date.clone(),
+                captured_at: format!("{date}T00:00:00Z"),
+                schema_version: 1,
+                active_flags_json: "[]".into(),
+                metrics_json: serde_json::to_string(&crate::service::SnapshotMetrics {
+                    pe_ttm: Some(pe),
+                    ..Default::default()
+                })
+                .unwrap(),
+                fingerprint: format!("fp-{pe}"),
+            })
+            .await
+            .unwrap();
+        }
+
+        // Default summary without since -> baseline is d7 ("last")
+        let last_res = invoke_get_dossier_with_since_for_test(
+            svc.clone(),
+            "SNCE",
+            Some("summary"),
+            None,
+            Some(true),
+        )
+        .await;
+        assert_eq!(last_res.is_error, Some(false), "summary last must succeed");
+        let last_val: Value =
+            serde_json::from_str(&last_res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(
+            last_val["changes_since_last_scan"]["baseline_date"], d7,
+            "default summary must diff against last snapshot (d7)"
+        );
+
+        // summary, diff, and all with since="30d" -> baseline is d30
+        for sec in ["summary", "diff", "all"] {
+            let res = invoke_get_dossier_with_since_for_test(
+                svc.clone(),
+                "SNCE",
+                Some(sec),
+                Some("30d"),
+                Some(true),
+            )
+            .await;
+            assert_eq!(
+                res.is_error,
+                Some(false),
+                "section={sec} with since=30d must succeed"
+            );
+            let val: Value = serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
+            assert_eq!(
+                val["changes_since_last_scan"]["baseline_date"], d30,
+                "section={sec} with since=30d must diff against d30: {val}"
+            );
+        }
+
+        // Non-diff sections with since="30d" -> structured invalid_argument error
+        for bad_sec in ["valuation", "forensics", "positioning", "attention"] {
+            let err_res = invoke_get_dossier_with_since_for_test(
+                svc.clone(),
+                "SNCE",
+                Some(bad_sec),
+                Some("30d"),
+                Some(true),
+            )
+            .await;
+            let err_json = parse_err_json(&err_res);
+            assert_eq!(
+                err_json["code"], "invalid_argument",
+                "section={bad_sec} with since=30d must return invalid_argument: {err_json}"
+            );
+        }
     }
 }

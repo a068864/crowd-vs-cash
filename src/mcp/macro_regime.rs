@@ -12,7 +12,7 @@ use crate::stats::{
     fred_level_band_anchors, is_fomc_meeting_past, round1,
 };
 
-use super::{MCP_UNTRUSTED_TEXT_BOUNDARY, MacroSectionArg, enum_snake, is_false};
+use super::{MCP_UNTRUSTED_TEXT_BOUNDARY, MacroSectionArg, enum_snake};
 
 pub(super) const FRED_SERIES_COLUMNS: &[&str] = &[
     "id", "obs_date", "val", "unit", "chg_4w", "pctl_52w", "band",
@@ -92,10 +92,6 @@ pub(super) struct McpMacroHistoricalDiff {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "flat MCP wire payload preserving existing schema fields"
-)]
 pub(super) struct McpMacroRegime {
     pub(super) as_of_utc: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -144,10 +140,6 @@ pub(super) struct McpMacroRegime {
     pub(super) upcoming_catalysts: Vec<MacroCatalystDate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) historical_diff: Option<McpMacroHistoricalDiff>,
-    #[serde(skip_serializing_if = "is_false")]
-    pub(super) truncated: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) truncated_fields: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) trust_boundary: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -539,13 +531,15 @@ pub(super) fn project_mcp_macro(
     let headline_cap = if is_summary { 5 } else { 12 };
     macro_headlines.truncate(headline_cap);
 
-    let copper_gold = report.copper_gold.map(|cg| McpCopperGoldSummary {
+    let full_copper_gold = report.copper_gold.map(|cg| McpCopperGoldSummary {
         stance: cg.stance,
         positioning_spread_pp: cg.positioning_spread_pp,
         copper_net_pct_oi: cg.copper_net_pct_oi,
         gold_net_pct_oi: cg.gold_net_pct_oi,
     });
-    let news_velocity_status = report.macro_news_velocity.map(|nv| enum_snake(&nv.status));
+    let news_velocity_status = want_news
+        .then(|| report.macro_news_velocity.map(|nv| enum_snake(&nv.status)))
+        .flatten();
 
     let labor_status = labor_decomposition
         .as_ref()
@@ -586,8 +580,9 @@ pub(super) fn project_mcp_macro(
         net_liquidity_4w_band: net_liquidity_4w_band.as_deref(),
         sofr_iorb_funding_pressure,
         vix_fear: vix_backwardation || vix_elevated,
-        copper_gold: copper_gold.as_ref(),
+        copper_gold: full_copper_gold.as_ref(),
     });
+    let copper_gold = if want_cot { full_copper_gold } else { None };
     let conflicting_signals = has_conflicting_macro_transmission_signals(
         labor_status,
         transmission_states.as_ref(),
@@ -626,7 +621,7 @@ pub(super) fn project_mcp_macro(
         missing_core_series: report.data_completeness.missing_core_series,
         stale_series: report.data_completeness.stale_series,
         degraded_feeds: report.data_completeness.degraded_feeds,
-        view_filtered: report.data_completeness.view_filtered || is_summary,
+        view_filtered: report.data_completeness.view_filtered || !is_all,
         allowed_verdicts,
         quant_prior_regime,
         active_warnings,
@@ -642,10 +637,12 @@ pub(super) fn project_mcp_macro(
         fred_series,
         cot_positioning,
         odds,
-        upcoming_catalysts: report.upcoming_catalysts.into_iter().take(4).collect(),
+        upcoming_catalysts: if section == MacroSectionArg::Flags {
+            Vec::new()
+        } else {
+            report.upcoming_catalysts.into_iter().take(4).collect()
+        },
         historical_diff,
-        truncated: false,
-        truncated_fields: Vec::new(),
         trust_boundary: (!macro_headlines.is_empty())
             .then(|| MCP_UNTRUSTED_TEXT_BOUNDARY.to_string()),
         macro_headlines,

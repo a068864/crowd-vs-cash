@@ -753,52 +753,52 @@ fn field_materially_changed(old: Option<f64>, new: Option<f64>) -> bool {
     }
 }
 
-fn has_material_financial_change(old: &SecXbrlQuarterRecord, new: &SecXbrlQuarterRecord) -> bool {
+fn has_material_financial_change(old: &SecXbrlQuarterRecord, new: &XbrlPeriodBucket) -> bool {
     let pairs = [
-        (old.revenue_usd, new.revenue_usd),
+        (old.revenue_usd, new.revenue),
         (old.eps_diluted, new.eps_diluted),
-        (old.operating_income_usd, new.operating_income_usd),
-        (old.da_usd, new.da_usd),
-        (old.net_income_usd, new.net_income_usd),
-        (old.ocf_usd, new.ocf_usd),
-        (old.capex_usd, new.capex_usd),
-        (old.buybacks_usd, new.buybacks_usd),
-        (old.cash_st_inv_usd, new.cash_st_inv_usd),
-        (old.total_debt_usd, new.total_debt_usd),
-        (old.short_term_debt_usd, new.short_term_debt_usd),
-        (old.equity_usd, new.equity_usd),
+        (old.operating_income_usd, new.operating_income),
+        (old.da_usd, new.da),
+        (old.net_income_usd, new.net_income),
+        (old.ocf_usd, new.ocf),
+        (old.capex_usd, new.capex),
+        (old.buybacks_usd, new.buybacks),
+        (old.cash_st_inv_usd, new.cash_st_inv),
+        (old.total_debt_usd, new.total_debt),
+        (old.short_term_debt_usd, new.short_term_debt),
+        (old.equity_usd, new.equity),
         (old.basic_shares, new.basic_shares),
         (old.diluted_shares, new.diluted_shares),
         (old.repurchased_shares, new.repurchased_shares),
-        (old.commercial_paper_usd, new.commercial_paper_usd),
-        (old.tax_expense_usd, new.tax_expense_usd),
-        (old.pretax_income_usd, new.pretax_income_usd),
-        (old.total_assets_usd, new.total_assets_usd),
-        (old.current_assets_usd, new.current_assets_usd),
-        (old.current_liabilities_usd, new.current_liabilities_usd),
-        (old.accounts_receivable_usd, new.accounts_receivable_usd),
-        (old.inventory_usd, new.inventory_usd),
-        (old.ppe_net_usd, new.ppe_net_usd),
-        (old.goodwill_intangibles_usd, new.goodwill_intangibles_usd),
+        (old.commercial_paper_usd, new.commercial_paper),
+        (old.tax_expense_usd, new.tax_expense),
+        (old.pretax_income_usd, new.pretax_income),
+        (old.total_assets_usd, new.total_assets),
+        (old.current_assets_usd, new.current_assets),
+        (old.current_liabilities_usd, new.current_liabilities),
+        (old.accounts_receivable_usd, new.accounts_receivable),
+        (old.inventory_usd, new.inventory),
+        (old.ppe_net_usd, new.ppe_net),
+        (old.goodwill_intangibles_usd, new.goodwill_intangibles),
         (
             old.operating_lease_liability_usd,
-            new.operating_lease_liability_usd,
+            new.operating_lease_liability,
         ),
-        (old.sbc_usd, new.sbc_usd),
-        (old.interest_expense_usd, new.interest_expense_usd),
-        (old.cogs_usd, new.cogs_usd),
-        (old.sga_usd, new.sga_usd),
-        (old.total_liabilities_usd, new.total_liabilities_usd),
-        (old.dividends_paid_usd, new.dividends_paid_usd),
-        (old.acquisitions_usd, new.acquisitions_usd),
-        (old.debt_repayment_usd, new.debt_repayment_usd),
-        (old.debt_issuance_usd, new.debt_issuance_usd),
-        (old.cash_change_usd, new.cash_change_usd),
-        (old.preferred_stock_usd, new.preferred_stock_usd),
-        (old.minority_interest_usd, new.minority_interest_usd),
+        (old.sbc_usd, new.sbc),
+        (old.interest_expense_usd, new.interest_expense),
+        (old.cogs_usd, new.cogs),
+        (old.sga_usd, new.sga),
+        (old.total_liabilities_usd, new.total_liabilities),
+        (old.dividends_paid_usd, new.dividends_paid),
+        (old.acquisitions_usd, new.acquisitions),
+        (old.debt_repayment_usd, new.debt_repayment),
+        (old.debt_issuance_usd, new.debt_issuance),
+        (old.cash_change_usd, new.cash_change),
+        (old.preferred_stock_usd, new.preferred_stock),
+        (old.minority_interest_usd, new.minority_interest),
         (
             old.real_estate_gain_on_sale_usd,
-            new.real_estate_gain_on_sale_usd,
+            new.real_estate_gain_on_sale,
         ),
     ];
     pairs
@@ -1068,25 +1068,37 @@ pub fn parse_xbrl_company_facts_json(
                 let Some(fp) = retained_fps.get(&(period_end.clone(), is_annual)).cloned() else {
                     continue;
                 };
-                let mut cand = bucket_to_record(
-                    &sym,
-                    &primary_ccy,
-                    now,
-                    period_end.clone(),
-                    is_annual,
-                    fp,
-                    b,
-                    &earliest_filed,
-                );
-                let versions = versions_by_key.entry((period_end, is_annual)).or_default();
+                let versions = versions_by_key
+                    .entry((period_end.clone(), is_annual))
+                    .or_default();
                 if let Some(prev) = versions.last() {
                     if cutoff.as_str() > prev.effective_filed_date.as_str()
-                        && has_material_financial_change(prev, &cand)
+                        && has_material_financial_change(prev, &b)
                     {
+                        let mut cand = bucket_to_record(
+                            &sym,
+                            &primary_ccy,
+                            now,
+                            period_end,
+                            is_annual,
+                            fp,
+                            b,
+                            &earliest_filed,
+                        );
                         cand.effective_filed_date = cutoff.clone();
                         versions.push(cand);
                     }
                 } else {
+                    let mut cand = bucket_to_record(
+                        &sym,
+                        &primary_ccy,
+                        now,
+                        period_end,
+                        is_annual,
+                        fp,
+                        b,
+                        &earliest_filed,
+                    );
                     let init_eff = cand
                         .first_filed_date
                         .as_deref()
