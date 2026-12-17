@@ -237,22 +237,36 @@ pub(crate) fn summarize_acute_sec_events_90d(
 }
 
 pub(crate) fn apply_material_debt_shock_to_acute_events(
-    forensics: &mut ForensicsStats,
-    material_debt_shock: bool,
-) {
-    if !material_debt_shock {
-        return;
-    }
+    events: &mut [AcuteSecEventSummary],
+    inputs: &super::EmpiricalFlagInputs<'_>,
+    t: &super::RegimeThresholds,
+) -> bool {
     let mut changed = false;
-    for ev in &mut forensics.acute_sec_events_90d {
-        if ev.event_kind == crate::db::repo::SecAcuteEventKind::Item203DirectFinancialObligation
-            && !ev.is_distress_shock
+    for ev in events.iter_mut() {
+        if !ev.is_distress_shock
+            && super::regime::is_item_203_event_material_debt_shock(ev, inputs, t)
         {
             ev.is_distress_shock = true;
             changed = true;
         }
     }
     if changed {
+        events.sort_by(|a, b| {
+            b.filing_date
+                .cmp(&a.filing_date)
+                .then_with(|| b.is_distress_shock.cmp(&a.is_distress_shock))
+                .then_with(|| a.accession_no.cmp(&b.accession_no))
+        });
+    }
+    changed
+}
+
+pub(crate) fn apply_material_debt_shock_to_forensics(
+    forensics: &mut ForensicsStats,
+    inputs: &super::EmpiricalFlagInputs<'_>,
+    t: &super::RegimeThresholds,
+) {
+    if apply_material_debt_shock_to_acute_events(&mut forensics.acute_sec_events_90d, inputs, t) {
         forensics.acute_sec_shocks_90d = forensics
             .acute_sec_events_90d
             .iter()
