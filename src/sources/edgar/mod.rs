@@ -14,7 +14,7 @@ pub use client::{
 pub use filings::{
     extract_8k_one_line_summary, extract_exhibit_99_1_headline, find_exhibit_99_1_href,
     has_item_203_distress_or_replacement_indicator, html_to_clean_lines, html_to_prose_lines,
-    is_priority_8k_item, parse_item_203_obligation_principal_usd,
+    is_priority_8k_item, normalize_8k_item_code, parse_item_203_obligation_principal_usd,
     parse_submissions_material_filings,
 };
 pub use form4::{Form4ParseResult, dedup_form4_transactions, parse_form4_xml_strict};

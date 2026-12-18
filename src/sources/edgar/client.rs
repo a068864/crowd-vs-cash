@@ -15,8 +15,9 @@ use crate::sources::{
     FetchSpec, HttpProfile, SourceClients, clean_snippet, evidence_id, parse_source_json,
 };
 use crate::stats::{
-    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, QUARTERLY_REPORT_SECTIONS,
-    compute_filing_text_diffs, new_priority_8k_items,
+    ANNUAL_REPORT_SECTIONS, FILING_DIFF_EXTRACTOR_VERSION, FilingText, PROXY_SECTIONS,
+    QUARTERLY_REPORT_SECTIONS, compute_filing_text_diffs_with_annual_baseline,
+    needs_annual_risk_factors_baseline, new_priority_8k_items,
 };
 
 use super::filings::{
@@ -749,6 +750,8 @@ pub async fn fetch_filing_text_diffs(
     let mut rows = Vec::new();
     let mut doc_budget = MAX_FILING_TEXT_DOCS_PER_SYNC;
     let mut last_fetch_err: Option<CvcError> = None;
+    let mut fetched_10ks: Vec<FilingText> = Vec::new();
+    let extractor_ver_marker = format!("\"extractor_version\":{FILING_DIFF_EXTRACTOR_VERSION}");
 
     for (form, specs) in [
         ("10-K", ANNUAL_REPORT_SECTIONS),
@@ -757,7 +760,11 @@ pub async fn fetch_filing_text_diffs(
     ] {
         let mut filings: Vec<&FilingIndexEntry> =
             entries.iter().filter(|e| e.form == form).collect();
-        filings.sort_by(|a, b| b.filing_date.cmp(&a.filing_date));
+        filings.sort_by(|a, b| {
+            b.filing_date
+                .cmp(&a.filing_date)
+                .then_with(|| b.accession_number.cmp(&a.accession_number))
+        });
         if filings.len() < 2 {
             continue;
         }
@@ -766,7 +773,7 @@ pub async fn fetch_filing_text_diffs(
                 r.form == form
                     && r.accession_no == filings[0].accession_number
                     && r.prev_accession.as_deref() == Some(filings[1].accession_number.as_str())
-                    && r.provenance_json.contains("\"extractor_version\":2")
+                    && r.provenance_json.contains(&extractor_ver_marker)
             })
         {
             continue;
@@ -801,7 +808,66 @@ pub async fn fetch_filing_text_diffs(
             }
         };
         doc_budget -= 2;
-        let form_rows = compute_filing_text_diffs(symbol, form, specs, &cur_text, Some(&prev_text));
+
+        if form == "10-K" {
+            fetched_10ks.push(cur_text.clone());
+            fetched_10ks.push(prev_text.clone());
+        }
+
+        let prior_annual = if form == "10-Q" {
+            if let Some(annual_entry) = select_prior_annual_entry(&entries, &cur_text.filing_date) {
+                if needs_annual_risk_factors_baseline(
+                    &cur_text,
+                    &prev_text,
+                    Some(annual_entry.filing_date.as_str()),
+                ) {
+                    if let Some(cached) = fetched_10ks
+                        .iter()
+                        .find(|t| t.accession_no == annual_entry.accession_number)
+                    {
+                        Some(cached.clone())
+                    } else if doc_budget >= 1 {
+                        match fetch_filing_lines(clients, cik_num, annual_entry).await {
+                            Ok(Some(annual_text)) => {
+                                doc_budget -= 1;
+                                fetched_10ks.push(annual_text.clone());
+                                Some(annual_text)
+                            }
+                            Ok(None) => None,
+                            Err(e) => {
+                                if e.to_string().contains("HTTP 403") {
+                                    return Err(e);
+                                }
+                                tracing::warn!(
+                                    symbol,
+                                    accession = %annual_entry.accession_number,
+                                    error = %e,
+                                    "prior 10-K fallback fetch failed; continuing with 10-Q pair only"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let form_rows = compute_filing_text_diffs_with_annual_baseline(
+            symbol,
+            form,
+            specs,
+            &cur_text,
+            Some(&prev_text),
+            prior_annual.as_ref(),
+        );
         if form_rows.is_empty() {
             if let Err(e) = db
                 .cache_put(&empty_key, "__EMPTY__", TTL_SUBMISSIONS_SECS)
@@ -868,6 +934,20 @@ pub async fn fetch_filing_text_diffs(
     }
 
     Ok(rows)
+}
+
+fn select_prior_annual_entry<'a>(
+    entries: &'a [FilingIndexEntry],
+    current_filing_date: &str,
+) -> Option<&'a FilingIndexEntry> {
+    entries
+        .iter()
+        .filter(|e| e.form == "10-K" && e.filing_date.as_str() < current_filing_date)
+        .max_by(|a, b| {
+            a.filing_date
+                .cmp(&b.filing_date)
+                .then_with(|| a.accession_number.cmp(&b.accession_number))
+        })
 }
 
 fn extend_entries_dedup(
@@ -1093,6 +1173,37 @@ mod ticker_lookup_tests {
             proxies.len(),
             2,
             "must discover prior DEF 14A from overflow"
+        );
+    }
+
+    #[test]
+    fn select_prior_annual_entry_picks_latest_preexisting_10k() {
+        let mk = |acc: &str, date: &str, form: &str| FilingIndexEntry {
+            accession_number: acc.to_string(),
+            filing_date: date.to_string(),
+            report_date: None,
+            acceptance_datetime: None,
+            form: form.to_string(),
+            primary_document: "doc.htm".to_string(),
+            items: Vec::new(),
+            primary_doc_description: form.to_string(),
+        };
+        let entries = vec![
+            mk("0001-27-0001", "2027-02-25", "10-K"),
+            mk("0001-26-0003", "2026-08-27", "10-Q"),
+            mk("0001-26-0002", "2026-05-28", "10-Q"),
+            mk("0001-26-0001", "2026-02-26", "10-K"),
+            mk("0001-25-0001", "2025-02-26", "10-K"),
+        ];
+        let picked = super::select_prior_annual_entry(&entries, "2026-08-27")
+            .expect("must find pre-existing 10-K");
+        assert_eq!(
+            picked.accession_number, "0001-26-0001",
+            "must select the latest 10-K strictly predating the current 10-Q"
+        );
+        assert!(
+            super::select_prior_annual_entry(&entries, "2025-02-26").is_none(),
+            "must not select a 10-K filed on or after the current filing date"
         );
     }
 }

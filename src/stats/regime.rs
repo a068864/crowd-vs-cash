@@ -415,10 +415,11 @@ pub fn classify_crowd(inputs: &EmpiricalFlagInputs<'_>, t: &RegimeThresholds) ->
 
 /// High-severity distress vocabulary in filing diffs capable of activating the hard forensic gate.
 ///
-/// Tier 1 includes concrete accounting, ICFR, distress, and enforcement disclosures.
-/// Tier 2 context-dependent risk nouns (`impairment`, `ransomware`, `default`,
-/// `cybersecurity incident`, `data breach`) qualify only via their explicit realized tags emitted
-/// by [`super::filing_diff::classify_paragraph_risk_keywords`] (`event of default`,
+/// Both Tier 1 accounting/ICFR/distress/enforcement terms and Tier 2 context-dependent risk nouns
+/// (`impairment`, `ransomware`, `default`, `cybersecurity incident`, `data breach`) are guarded at
+/// extraction time by [`super::filing_diff::classify_paragraph_risk_keywords_in_section`] against
+/// hypothetical/modal boilerplate, negation/remediation statements, and third-party counterparty
+/// attribution. Tier 2 nouns promote here only via their explicit realized tags (`event of default`,
 /// `notice of default`, `impairment charge`, `impairment loss`, `realized ransomware`, etc.).
 #[must_use]
 pub fn is_severe_filing_distress_keyword(kw: &str) -> bool {
@@ -611,25 +612,26 @@ pub fn classify_nt_filing_state(
     let earliest_subsequent = periodic_filings
         .iter()
         .filter_map(|p| {
-            let norm = p.form.trim().to_ascii_uppercase();
+            let norm_raw = p.form.trim().to_ascii_uppercase();
+            let norm = norm_raw.strip_prefix("FORM ").unwrap_or(&norm_raw);
             if norm != target_base {
                 return None;
             }
             let filed = NaiveDate::parse_from_str(p.filing_date.trim(), "%Y-%m-%d").ok()?;
-            (filed >= nt_date).then_some((filed, norm, p.form.trim(), p.filing_date.trim()))
+            (filed >= nt_date).then_some((filed, norm.to_string(), p.filing_date.trim()))
         })
-        .min_by_key(|(filed, norm, _, _)| (*filed, norm.ends_with("/A")));
+        .min_by_key(|(filed, norm, _)| (*filed, norm.ends_with("/A")));
 
-    let Some((filed_date_parsed, _, filed_form_raw, filed_date_str)) = earliest_subsequent else {
+    let Some((filed_date_parsed, filed_form_norm, filed_date_str)) = earliest_subsequent else {
         return NtFilingState::DelinquentActive {
             deadline: Some(deadline_str),
             has_restatement: false,
         };
     };
-    let filed_form = if filed_form_raw.is_empty() {
+    let filed_form = if filed_form_norm.is_empty() {
         target_base.to_string()
     } else {
-        filed_form_raw.to_string()
+        filed_form_norm
     };
     if filed_date_parsed <= deadline {
         NtFilingState::CuredTimely {
@@ -840,7 +842,11 @@ pub fn evaluate_forensic_gate(
                     // "restatement" in hypothetical recoupment terms, not an accounting restatement.
                     let proxy_clawback_boilerplate =
                         d.form == "DEF 14A" && d.item_code == "clawback" && kw_low == "restatement";
-                    if !proxy_clawback_boilerplate && is_severe_filing_distress_keyword(&kw_low) {
+                    if proxy_clawback_boilerplate {
+                        if !informational_keywords.contains(&kw_low) {
+                            informational_keywords.push(kw_low);
+                        }
+                    } else if is_severe_filing_distress_keyword(&kw_low) {
                         if !severe_keywords.contains(&kw_low) {
                             severe_keywords.push(kw_low);
                         }
@@ -3325,5 +3331,72 @@ mod tests {
         assert!(!is_cash_generative_compounder(Some(&short_hist)));
         let trough_low = mk_series_forensics(&[7.5, 20.0, 22.0, 24.0, 25.0]);
         assert!(!is_cash_generative_compounder(Some(&trough_low)));
+    }
+
+    #[test]
+    fn def14a_clawback_boilerplate_and_form_prefix_nt_cure() {
+        // Legacy DEF 14A clawback "restatement" must not trigger SevereFilingDistressKeywords
+        // OR FilingRiskChurn even when a quantitative trigger is present.
+        let quant_for = clean_forensics(0.18, 100.0, 80.0); // triggers SloanAccrualsHigh
+        let clawback_diff = vec![FilingDiffGateInput {
+            form: "DEF 14A",
+            item_code: "clawback",
+            is_material: true,
+            jaccard_churn: Some(0.80),
+            risk_keywords: Some("restatement"),
+        }];
+        let gate = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                forensics: Some(&quant_for),
+                filing_diffs: Some(&clawback_diff),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            !gate
+                .triggers
+                .contains(&ForensicTrigger::SevereFilingDistressKeywords),
+            "DEF 14A clawback boilerplate must not trigger SevereFilingDistressKeywords: {gate:?}"
+        );
+        assert!(
+            !gate.triggers.contains(&ForensicTrigger::FilingRiskChurn),
+            "DEF 14A clawback boilerplate must not trigger FilingRiskChurn: {gate:?}"
+        );
+
+        // NT 10-Q cure matching must accept "Form 10-Q" prefix while rejecting "Form 10-Q/A".
+        let amended_only = vec![super::super::forensics::PeriodicFilingRef {
+            form: "Form 10-Q/A".into(),
+            filing_date: "2026-12-08".into(),
+        }];
+        assert!(
+            classify_nt_filing_state(
+                SecAcuteEventKind::LateFilingNt10q,
+                "2026-12-04",
+                &amended_only,
+                false,
+            )
+            .is_delinquent_active(),
+            "Form 10-Q/A amendment must not cure missing initial 10-Q"
+        );
+
+        let form_prefixed = vec![super::super::forensics::PeriodicFilingRef {
+            form: "Form 10-Q".into(),
+            filing_date: "2026-12-08".into(),
+        }];
+        assert_eq!(
+            classify_nt_filing_state(
+                SecAcuteEventKind::LateFilingNt10q,
+                "2026-12-04",
+                &form_prefixed,
+                false,
+            ),
+            NtFilingState::CuredTimely {
+                filed_form: "10-Q".into(),
+                filed_date: "2026-12-08".into(),
+                grace_days: 5,
+            },
+            "Form-prefixed timely 10-Q must cure NT 10-Q"
+        );
     }
 }

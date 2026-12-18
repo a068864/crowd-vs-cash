@@ -49,12 +49,18 @@ pub use expectations::{
     compute_expectations_with_cagr_outcome, implied_fcf_cagr,
 };
 pub use filing_diff::{
-    ANNUAL_REPORT_SECTIONS, FilingText, PROXY_SECTIONS, QUARTERLY_REPORT_SECTIONS,
-    RedlineComputation, RedlineKind, RedlineToken, SectionSpec, classify_diff_excerpt_noise,
-    classify_net_added_paragraph_risk_keywords, classify_paragraph_risk_keywords,
-    compute_filing_text_diffs, detect_modal_hardening, format_diff_baseline, new_priority_8k_items,
-    parse_redline_from_provenance, parse_redline_from_provenance_value,
-    parse_redline_tokens_from_provenance, strip_date_rollforwards,
+    ANNUAL_REPORT_SECTIONS, FILING_DIFF_EXTRACTOR_VERSION, FilingSectionContext, FilingText,
+    KeywordSentenceContext, PROXY_SECTIONS, QUARTERLY_REPORT_SECTIONS, RedlineComputation,
+    RedlineKind, RedlineToken, RiskFactorsBaselineMode, RiskFactorsBodyKind, SectionSpec,
+    classify_diff_excerpt_noise, classify_keyword_sentence_context,
+    classify_net_added_paragraph_risk_keywords,
+    classify_net_added_paragraph_risk_keywords_in_section, classify_paragraph_risk_keywords,
+    classify_paragraph_risk_keywords_in_section, classify_risk_factors_body,
+    compute_filing_text_diffs, compute_filing_text_diffs_with_annual_baseline,
+    detect_modal_hardening, format_diff_baseline, is_risk_factors_stub_paragraph,
+    needs_annual_risk_factors_baseline, new_priority_8k_items, parse_redline_from_provenance,
+    parse_redline_from_provenance_value, parse_redline_tokens_from_provenance,
+    strip_date_rollforwards,
 };
 pub(crate) use flags::evaluate_empirical_flags_with_regime;
 pub use flags::{

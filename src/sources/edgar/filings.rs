@@ -58,7 +58,7 @@ pub(super) fn extract_acute_events_from_entries(
 
         if matches!(form, "8-K" | "8-K/A") {
             for raw_item in &entry.items {
-                let code = raw_item.trim();
+                let code = normalize_8k_item_code(raw_item);
                 let kind = match code {
                     "1.01" => Some(SecAcuteEventKind::Item101MaterialAgreement),
                     "1.02" => Some(SecAcuteEventKind::Item102TerminationAgreement),
@@ -162,10 +162,23 @@ pub(super) fn extract_material_filings_from_entries(
     out
 }
 
+/// Normalizes a Form 8-K item code by trimming whitespace, stripping an optional
+/// case-insensitive `"Item "` prefix, and removing trailing punctuation (e.g. `"Item 4.02."` -> `"4.02"`).
+#[must_use]
+pub fn normalize_8k_item_code(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let without_prefix = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("item ") {
+        trimmed[5..].trim_start()
+    } else {
+        trimmed
+    };
+    without_prefix.trim_end_matches(['.', ':', ';'])
+}
+
 #[must_use]
 pub fn is_priority_8k_item(code: &str) -> bool {
     matches!(
-        code.trim(),
+        normalize_8k_item_code(code),
         "4.02"
             | "4.01"
             | "2.04"
@@ -503,8 +516,75 @@ fn is_8k_boilerplate(line: &str) -> bool {
         || low.starts_with("results of operations and financial condition")
         || low.starts_with("entry into a material definitive agreement")
         || low.starts_with("termination of a material definitive agreement")
+        || low.starts_with("bankruptcy or receivership")
+        || low.starts_with("material cybersecurity incidents")
+        || low.starts_with("completion of acquisition or disposition of assets")
+        || low.starts_with("creation of a direct financial obligation")
+        || low.starts_with("triggering events that accelerate or increase")
+        || low.starts_with("costs associated with exit or disposal activities")
+        || low.starts_with("material impairments")
+        || low.starts_with("changes in registrant's certifying accountant")
+        || low.starts_with("changes in registrant\u{2019}s certifying accountant")
+        || low.starts_with("non-reliance on previously issued financial statements")
         || low.starts_with("other events")
         || low.starts_with("financial statements and exhibits")
+}
+
+/// Returns `true` when `line` is a genuine Form 8-K heading for `item_code` (not a prose
+/// cross-reference like "The information set forth in Item 1.01 above is incorporated..."
+/// and not a TOC line ending with a page number).
+fn is_8k_item_heading_line(line: &str, item_code: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("...") || low.contains("…") {
+        return false;
+    }
+    let needle = format!("item {item_code}");
+    let Some(pos) = low.find(&needle) else {
+        return false;
+    };
+    let end = pos + needle.len();
+    let left_ok = pos == 0 || !low.as_bytes()[pos - 1].is_ascii_alphanumeric();
+    let right_ok = end == low.len() || !low.as_bytes()[end].is_ascii_alphanumeric();
+    if !left_ok || !right_ok {
+        return false;
+    }
+    // Reject prose cross-references mentioning "Item X.XX" mid-sentence.
+    let before = low[..pos].trim();
+    if !before.is_empty() {
+        let is_section_prefix = before.starts_with("section ")
+            || before.starts_with("part ")
+            || before.ends_with('-')
+            || before.ends_with('—')
+            || before.ends_with('–')
+            || before.ends_with(':');
+        if !is_section_prefix {
+            return false;
+        }
+    }
+    if low.contains("incorporated herein by reference")
+        || low.contains("incorporated by reference")
+        || low.contains("set forth in item ")
+        || low.contains("see item ")
+        || low.contains("refer to item ")
+    {
+        return false;
+    }
+    // Reject TOC line ending with bare page number (e.g. "Item 2.03 Creation... 2").
+    if !low.ends_with('.') {
+        let tokens: Vec<&str> = low.split_whitespace().collect();
+        if tokens.len() >= 3
+            && tokens.last().is_some_and(|last| {
+                (1..=3).contains(&last.len()) && last.chars().all(|c| c.is_ascii_digit())
+            })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Deterministically extracts a concise 1-line summary for target 8-K item codes from primary 8-K HTML.
@@ -522,29 +602,25 @@ pub fn extract_8k_one_line_summary(html: &str, item_codes: &[String]) -> Option<
     let target_codes: Vec<&str> = priority_order
         .iter()
         .copied()
-        .filter(|code| item_codes.iter().any(|c| c == code))
+        .filter(|code| {
+            item_codes
+                .iter()
+                .any(|c| normalize_8k_item_code(c) == *code)
+        })
         .collect();
 
     for code in target_codes {
         let needle_a = format!("item {code}");
-        let mut start_idx = None;
-        for (i, line) in lines.iter().enumerate() {
-            let low = line.to_lowercase();
-            if low.starts_with(&needle_a)
-                || low.contains(&format!("item {code}."))
-                || low.contains(&format!("item {code} "))
-            {
-                start_idx = Some(i);
-                break;
-            }
-        }
+        let start_idx = lines
+            .iter()
+            .position(|line| is_8k_item_heading_line(line, code));
         let Some(idx) = start_idx else {
             continue;
         };
 
         for line in lines.iter().skip(idx + 1).take(12) {
-            let low = line.to_lowercase();
-            if low.starts_with("item ") && !low.starts_with(&needle_a) {
+            let low = line.trim().to_lowercase();
+            if is_other_item_heading(&low, &needle_a) {
                 break;
             }
             if low.starts_with("signature") {
@@ -562,18 +638,10 @@ pub fn extract_8k_one_line_summary(html: &str, item_codes: &[String]) -> Option<
 
 fn extract_item_section_lines(lines: &[String], item_code: &str) -> Vec<String> {
     let needle = format!("item {item_code}");
-    let mut start_idx = None;
-    for (i, line) in lines.iter().enumerate() {
-        let low = line.trim().to_ascii_lowercase();
-        if low.starts_with(&needle)
-            || low.contains(&format!("{needle}."))
-            || low.contains(&format!("{needle} "))
-        {
-            start_idx = Some(i);
-            break;
-        }
-    }
-    let Some(start) = start_idx else {
+    let Some(start) = lines
+        .iter()
+        .position(|line| is_8k_item_heading_line(line, item_code))
+    else {
         return Vec::new();
     };
     let mut section = Vec::new();
@@ -654,7 +722,7 @@ fn extract_max_principal_usd(lines: &[String]) -> Option<f64> {
         let mut idx = 0usize;
         while let Some(rel) = low[idx..].find('$') {
             let dollar_pos = idx + rel;
-            let prefix = local_context_window(&low, dollar_pos, dollar_pos + 1);
+            let before_dollar = low[..dollar_pos].trim_end();
             let mut cursor = dollar_pos + 1;
             while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
                 cursor += 1;
@@ -705,7 +773,10 @@ fn extract_max_principal_usd(lines: &[String]) -> Option<f64> {
             };
             let end_byte = if mult > 1.0 { unit_end } else { cursor };
             let win = local_context_window(&low, dollar_pos, end_byte);
-            let is_denomination_noise = prefix.trim_end().ends_with("per")
+            let is_denomination_noise = before_dollar
+                .rsplit_once(|c: char| !c.is_ascii_alphabetic())
+                .map_or(before_dollar, |(_, tail)| tail)
+                == "per"
                 || win.contains("par value")
                 || win.contains("per share")
                 || win.contains("minimum denomination")
@@ -820,7 +891,21 @@ pub fn has_item_203_distress_or_replacement_indicator(text_or_html: &str) -> boo
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
-    const DISTRESS_OR_REPLACEMENT_MARKERS: &[&str] = &[
+
+    // Credit-agreement replacement / restructuring statements are factual transaction descriptors.
+    const REPLACEMENT_MARKERS: &[&str] = &[
+        "amended and restated credit agreement",
+        "credit agreement replacement",
+        "replaces its existing credit facility",
+        "replaced its existing credit facility",
+        "refinancing credit facility",
+        "debt restructuring",
+    ];
+    // Distress / default / acceleration markers require non-hypothetical, non-negated,
+    // non-customary-boilerplate sentence context so standard indenture/facility terms
+    // ("contains customary events of default, upon which lenders may declare acceleration")
+    // do not fire false positives.
+    const DISTRESS_MARKERS: &[&str] = &[
         "event of default",
         "notice of default",
         "acceleration",
@@ -829,17 +914,55 @@ pub fn has_item_203_distress_or_replacement_indicator(text_or_html: &str) -> boo
         "covenant default",
         "covenant violation",
         "covenant waiver",
-        "amended and restated credit agreement",
-        "credit agreement replacement",
-        "replaces its existing credit facility",
-        "replaced its existing credit facility",
-        "refinancing credit facility",
-        "debt restructuring",
         "going concern",
     ];
-    DISTRESS_OR_REPLACEMENT_MARKERS
-        .iter()
-        .any(|m| normalized.contains(m))
+    const CUSTOMARY_OR_HYPOTHETICAL_CUES: &[&str] = &[
+        "customary",
+        "contains events of default",
+        "contains customary",
+        "includes customary",
+        "provides for acceleration",
+        "subject to acceleration",
+        "upon an event of default",
+        "upon the occurrence of an event of default",
+        "upon the occurrence of a default",
+        "if an event of default",
+        "in the event of a default",
+        "in the event of default",
+        "may accelerate",
+        "may declare",
+        "could accelerate",
+        "would accelerate",
+        "may result in",
+        "could result in",
+        "would result in",
+        "no event of default",
+        "no default has occurred",
+        "not in default",
+        "without default",
+        "no covenant breach",
+        "no covenant violation",
+        "not raise substantial doubt",
+        "no substantial doubt",
+    ];
+
+    for sentence in normalized.split(['.', ';', '!', '?']) {
+        let sent = sentence.trim();
+        if sent.is_empty() {
+            continue;
+        }
+        if REPLACEMENT_MARKERS.iter().any(|m| sent.contains(m)) {
+            return true;
+        }
+        if DISTRESS_MARKERS.iter().any(|m| sent.contains(m))
+            && !CUSTOMARY_OR_HYPOTHETICAL_CUES
+                .iter()
+                .any(|cue| sent.contains(cue))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Finds a relative `.htm` / `.html` Exhibit 99.1 href inside an 8-K HTML document.
@@ -1105,5 +1228,77 @@ The Company discussed market acceleration in Europe.
         assert!(has_item_203_distress_or_replacement_indicator(
             multiline_excerpt
         ));
+    }
+
+    #[test]
+    fn item_203_distress_indicator_rejects_customary_indenture_boilerplate_and_keeps_realized() {
+        let routine_revolver = r#"
+Item 1.01 Entry into a Material Definitive Agreement.
+On June 10, 2026, the Company entered into a $3.0 billion revolving credit facility. The Credit Agreement contains customary affirmative and negative covenants and customary events of default, upon the occurrence of which the lenders may accelerate the maturity of the loans. No event of default has occurred under the facility.
+
+Item 2.03 Creation of a Direct Financial Obligation.
+The information set forth in Item 1.01 above is incorporated herein by reference.
+"#;
+        assert!(
+            !has_item_203_distress_or_replacement_indicator(routine_revolver),
+            "routine Item 2.03 credit facility describing customary events of default / may accelerate must not flag distress"
+        );
+
+        let realized_forbearance = r#"
+Item 2.03 Creation of a Direct Financial Obligation.
+On June 10, 2026, following a covenant breach, the Company entered into a forbearance agreement with its senior lenders.
+"#;
+        assert!(
+            has_item_203_distress_or_replacement_indicator(realized_forbearance),
+            "realized covenant breach / forbearance under Item 2.03 must flag distress"
+        );
+    }
+
+    #[test]
+    fn extract_8k_items_skips_cross_references_titles_and_per_dollar_denominations() {
+        // Two-line headings for Items 4.02, 4.01, 2.04, 2.03 must skip SEC item titles.
+        let html_402 = r#"<html><body>
+            <p>See Item 4.02 below for additional accounting disclosures.</p>
+            <p>Item 4.02</p>
+            <p>Non-Reliance on Previously Issued Financial Statements or a Related Audit Report or Completed Interim Review.</p>
+            <p>On October 5, 2026, the Audit Committee concluded that previously issued FY2025 financial statements should no longer be relied upon.</p>
+            <p>SIGNATURES</p>
+        </body></html>"#;
+        let summary_402 =
+            extract_8k_one_line_summary(html_402, &["Item 4.02.".to_string()]).expect("4.02");
+        assert!(
+            summary_402.starts_with("On October 5, 2026, the Audit Committee concluded"),
+            "Item 4.02 summary must skip cross-reference and SEC item title: {summary_402}"
+        );
+
+        let html_204 = r#"<html><body>
+            <p>Item 2.04</p>
+            <p>Triggering Events That Accelerate or Increase a Direct Financial Obligation or an Obligation under an Off-Balance Sheet Arrangement.</p>
+            <p>On November 2, 2026, the administrative agent delivered an acceleration notice demanding immediate repayment of $450 million.</p>
+        </body></html>"#;
+        let summary_204 =
+            extract_8k_one_line_summary(html_204, &["2.04".to_string()]).expect("2.04");
+        assert!(
+            summary_204.starts_with("On November 2, 2026, the administrative agent delivered"),
+            "Item 2.04 summary must skip official SEC title line: {summary_204}"
+        );
+
+        // Item 2.03 principal parser must ignore "per $100,000" denomination noise and cross-ref preamble.
+        let per_denom_8k = r#"
+The information required by Item 2.03 is set forth below following our Item 1.01 summary.
+Item 2.03 Creation of a Direct Financial Obligation.
+The notes pay $52.50 interest per $100,000 principal amount and were issued in aggregate principal amount of $250 million.
+"#;
+        let parsed = parse_item_203_obligation_principal_usd(per_denom_8k);
+        assert!(
+            parsed.is_some_and(|v| (v - 250_000_000.0).abs() < 1.0),
+            "expected $250M aggregate principal while skipping preamble cross-ref and 'per $100,000': {parsed:?}"
+        );
+
+        assert_eq!(
+            normalize_8k_item_code("  Item 4.02. "),
+            "4.02",
+            "normalize_8k_item_code must strip whitespace, Item prefix, and trailing dot"
+        );
     }
 }

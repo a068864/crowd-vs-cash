@@ -272,7 +272,12 @@ pub const PROXY_SECTIONS: &[SectionSpec] = &[
     },
     SectionSpec {
         item_code: "clawback",
-        headings: &["clawback", "recoupment"],
+        headings: &[
+            "clawback",
+            "recoupment",
+            "compensation recoupment",
+            "compensation recovery",
+        ],
     },
     SectionSpec {
         item_code: "related_party",
@@ -284,6 +289,100 @@ pub const PROXY_SECTIONS: &[SectionSpec] = &[
     },
 ];
 
+/// Current filing-text diff extractor version persisted in `provenance_json`.
+pub const FILING_DIFF_EXTRACTOR_VERSION: u32 = 3;
+
+/// Typed filing section context used to calibrate risk-keyword guards across
+/// 10-K/10-Q narrative sections, DEF 14A proxy disclosures, and Form 8-K reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilingSectionContext {
+    RiskFactors,
+    Mda,
+    LegalProceedings,
+    DebtCovenants,
+    Proxy,
+    CurrentReport8k,
+    General,
+}
+
+impl FilingSectionContext {
+    /// Derives section context from SEC form type and canonical `item_code`.
+    #[must_use]
+    pub fn from_form_and_item(form: &str, item_code: &str) -> Self {
+        let form_up = form.trim().to_ascii_uppercase();
+        if form_up == "DEF 14A" || form_up.starts_with("DEF 14A") {
+            return Self::Proxy;
+        }
+        if form_up == "8-K" || form_up.starts_with("8-K/") {
+            return Self::CurrentReport8k;
+        }
+        Self::from_item_code(item_code)
+    }
+
+    /// Derives section context from canonical `item_code` alone.
+    #[must_use]
+    pub fn from_item_code(item_code: &str) -> Self {
+        match item_code.trim() {
+            "risk_factors" => Self::RiskFactors,
+            "mda" | "liquidity" | "critical_accounting" => Self::Mda,
+            "legal_proceedings" => Self::LegalProceedings,
+            "debt_covenants" => Self::DebtCovenants,
+            "executive_comp" | "say_on_pay" | "golden_parachutes" | "clawback"
+            | "related_party" => Self::Proxy,
+            _ => Self::General,
+        }
+    }
+}
+
+/// Deterministic sentence/clause-level context classification for a matched risk keyword.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeywordSentenceContext {
+    /// Explicit absence, negation, covenant compliance, or completed remediation.
+    NegatedOrRemediated,
+    /// Distress attributed to a third-party counterparty (customer, supplier, vendor, tenant, etc.).
+    CounterpartyAttributed,
+    /// Hypothetical, conditional, prospective, or routine policy boilerplate.
+    HypotheticalModal,
+    /// Non-modal, non-negated realized disclosure attributable to the registrant.
+    RealizedIssuerDistress,
+}
+
+/// Structural classification of a Form 10-Q Item 1A Risk Factors section body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RiskFactorsBodyKind {
+    /// Section absent from the filing.
+    Missing,
+    /// Pure "no material changes from Form 10-K" stub with no substantive risk paragraphs.
+    PureStub,
+    /// Incremental update referencing Form 10-K with only delta paragraphs rather than full text.
+    IncrementalUpdate,
+    /// Full or substantially restated Risk Factors section.
+    FullSection,
+}
+
+/// Baseline strategy applied when diffing Form 10-Q Item 1A Risk Factors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RiskFactorsBaselineMode {
+    Prior10qDirect,
+    CurrentStubNoChange,
+    Prior10qSupplementedWith10k,
+    IncrementalAgainst10k,
+    PriorStubNoAnnualFallback,
+}
+
+impl RiskFactorsBaselineMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prior10qDirect => "prior_10q_direct",
+            Self::CurrentStubNoChange => "current_stub_no_change",
+            Self::Prior10qSupplementedWith10k => "prior_10q_supplemented_with_10k",
+            Self::IncrementalAgainst10k => "incremental_against_10k",
+            Self::PriorStubNoAnnualFallback => "prior_stub_no_annual_fallback",
+        }
+    }
+}
+
 /// Red-flag vocabulary scanned in newly added paragraphs (case-insensitive).
 pub(super) const RISK_KEYWORDS: &[&str] = &[
     "going concern",
@@ -291,6 +390,8 @@ pub(super) const RISK_KEYWORDS: &[&str] = &[
     "substantial doubt",
     "restatement",
     "non-reliance",
+    "auditor resignation",
+    "auditor dismissal",
     "impairment",
     "cybersecurity incident",
     "data breach",
@@ -299,9 +400,11 @@ pub(super) const RISK_KEYWORDS: &[&str] = &[
     "chapter 11",
     "receivership",
     "delisting",
+    "insolvency",
     "covenant violation",
     "covenant breach",
     "covenant default",
+    "covenant waiver",
     "credit facility default",
     "liquidity crisis",
     "liquidity shortfall",
@@ -312,28 +415,40 @@ pub(super) const RISK_KEYWORDS: &[&str] = &[
     "subpoena",
 ];
 
-const TIER1_CONCRETE_KEYWORDS: &[&str] = &[
-    "going concern",
-    "material weakness",
-    "substantial doubt",
-    "restatement",
-    "non-reliance",
-    "covenant violation",
-    "covenant breach",
-    "covenant default",
-    "covenant waiver",
-    "credit facility default",
-    "liquidity crisis",
-    "liquidity shortfall",
-    "bankruptcy",
-    "chapter 11",
-    "receivership",
-    "delisting",
-    "insolvency",
-    "sec investigation",
-    "doj investigation",
-    "wells notice",
-    "subpoena",
+/// `(canonical_tag, surface_forms)` for Tier-1 concrete distress/accounting/enforcement disclosures.
+const TIER1_CONCRETE_PATTERNS: &[(&str, &[&str])] = &[
+    ("going concern", &["going concern"]),
+    (
+        "material weakness",
+        &["material weakness", "material weaknesses"],
+    ),
+    ("substantial doubt", &["substantial doubt"]),
+    ("restatement", &["restatement", "restatements"]),
+    ("non-reliance", &["non-reliance"]),
+    ("auditor resignation", &["auditor resignation"]),
+    ("auditor dismissal", &["auditor dismissal"]),
+    (
+        "covenant violation",
+        &["covenant violation", "covenant violations"],
+    ),
+    ("covenant breach", &["covenant breach", "covenant breaches"]),
+    (
+        "covenant default",
+        &["covenant default", "covenant defaults"],
+    ),
+    ("covenant waiver", &["covenant waiver", "covenant waivers"]),
+    ("credit facility default", &["credit facility default"]),
+    ("liquidity crisis", &["liquidity crisis"]),
+    ("liquidity shortfall", &["liquidity shortfall"]),
+    ("bankruptcy", &["bankruptcy"]),
+    ("chapter 11", &["chapter 11"]),
+    ("receivership", &["receivership"]),
+    ("delisting", &["delisting"]),
+    ("insolvency", &["insolvency"]),
+    ("sec investigation", &["sec investigation"]),
+    ("doj investigation", &["doj investigation"]),
+    ("wells notice", &["wells notice", "wells notices"]),
+    ("subpoena", &["subpoena", "subpoenas"]),
 ];
 
 const TIER2_RISK_NOUNS: &[&str] = &[
@@ -344,11 +459,11 @@ const TIER2_RISK_NOUNS: &[&str] = &[
     "default",
 ];
 
-fn count_ascii_word_occurrences(haystack: &str, phrase: &str) -> usize {
+fn find_ascii_word_spans(haystack: &str, phrase: &str) -> Vec<(usize, usize)> {
     if phrase.is_empty() || haystack.len() < phrase.len() {
-        return 0;
+        return Vec::new();
     }
-    let mut count = 0;
+    let mut spans = Vec::new();
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(phrase) {
         let abs = start + pos;
@@ -356,50 +471,754 @@ fn count_ascii_word_occurrences(haystack: &str, phrase: &str) -> usize {
         let left_ok = abs == 0 || !haystack.as_bytes()[abs - 1].is_ascii_alphanumeric();
         let right_ok = end == haystack.len() || !haystack.as_bytes()[end].is_ascii_alphanumeric();
         if left_ok && right_ok {
-            count += 1;
+            spans.push((abs, end));
             start = end;
         } else {
             start = abs + 1;
         }
     }
-    count
+    spans
+}
+
+fn count_ascii_word_occurrences(haystack: &str, phrase: &str) -> usize {
+    find_ascii_word_spans(haystack, phrase).len()
 }
 
 fn contains_ascii_word(haystack: &str, word: &str) -> bool {
-    count_ascii_word_occurrences(haystack, word) > 0
+    !find_ascii_word_spans(haystack, word).is_empty()
 }
 
-fn is_hypothetical_modal_sentence(low_sentence: &str) -> bool {
+fn split_sentence_clauses(low_sentence: &str) -> Vec<&str> {
+    const DELIMITERS: &[&str] = &[
+        ", which ",
+        ", and ",
+        ", but ",
+        ", however,",
+        ", however ",
+        ", although ",
+        ", though ",
+        ", while ",
+        ", whereas ",
+        " — ",
+        " -- ",
+    ];
+    let mut clauses = Vec::new();
+    let mut start = 0usize;
+    let bytes_len = low_sentence.len();
+    while start < bytes_len {
+        let rest = &low_sentence[start..];
+        let next_cut = DELIMITERS
+            .iter()
+            .filter_map(|delim| rest.find(delim).map(|pos| (pos, delim.len())))
+            .min_by_key(|(pos, _)| *pos);
+        if let Some((rel, dlen)) = next_cut {
+            let clause = rest[..rel].trim();
+            if !clause.is_empty() {
+                clauses.push(clause);
+            }
+            // Keep conjunction/relative word at the start of the next clause when useful
+            // (e.g. "although ...", "however ...", "which ...") by stepping past leading comma/space.
+            let step = if rest[rel..].starts_with(',') {
+                rel + 1
+            } else {
+                rel + dlen
+            };
+            start += step;
+            while start < bytes_len
+                && low_sentence
+                    .as_bytes()
+                    .get(start)
+                    .is_some_and(u8::is_ascii_whitespace)
+            {
+                start += 1;
+            }
+        } else {
+            let tail = rest.trim();
+            if !tail.is_empty() {
+                clauses.push(tail);
+            }
+            break;
+        }
+    }
+    clauses
+}
+
+fn sentence_has_leading_conditional(low_sentence: &str) -> bool {
+    let trimmed = low_sentence.trim_start();
+    const LEADING_CUES: &[&str] = &[
+        "if ",
+        "in the event ",
+        "unless ",
+        "were we to ",
+        "should we ",
+        "should our ",
+        "should any ",
+        "should a ",
+        "should an ",
+        "should the ",
+        "whether ",
+    ];
+    LEADING_CUES.iter().any(|cue| trimmed.starts_with(cue))
+}
+
+fn clause_has_non_reliance_assertion(low_clause: &str) -> bool {
+    low_clause.contains("should no longer be relied upon")
+        || low_clause.contains("should not be relied upon")
+        || low_clause.contains("no longer be relied upon")
+}
+
+fn clause_has_explicit_realized_event(low_clause: &str) -> bool {
+    if clause_has_non_reliance_assertion(low_clause) {
+        return true;
+    }
+    const REALIZED_CUES: &[&str] = &[
+        "we identified",
+        "management identified",
+        "has identified",
+        "have identified",
+        "we discovered",
+        "we determined",
+        "audit committee concluded",
+        "audit committee determined",
+        "board concluded",
+        "board determined",
+        "we experienced",
+        "company experienced",
+        "has experienced",
+        "have experienced",
+        "we suffered",
+        "has suffered",
+        "have suffered",
+        "we received",
+        "company received",
+        "has received",
+        "have received",
+        "was served with",
+        "were served with",
+        "we recorded",
+        "we recognized",
+        "has recorded",
+        "have recorded",
+        "we incurred",
+        "has incurred",
+        "have incurred",
+        "we filed for",
+        "company filed for",
+        "filed a voluntary petition",
+        "filed for bankruptcy",
+        "filed for chapter 11",
+        "raises substantial doubt",
+        "raise substantial doubt",
+        "raised substantial doubt",
+        "raising substantial doubt",
+        "created substantial doubt",
+        "creates substantial doubt",
+        "there is substantial doubt",
+        "have adversely affected",
+        "has adversely affected",
+        "caused a covenant",
+        "resulted in a covenant",
+        "entered into a covenant waiver",
+        "obtained a covenant waiver",
+        "entered into a forbearance",
+        "we restated",
+        "company restated",
+        "restated its financial statements",
+        "restated our financial statements",
+    ];
+    REALIZED_CUES.iter().any(|cue| low_clause.contains(cue))
+}
+
+fn slice_before_chars(s: &str, byte_end: usize, max_chars: usize) -> &str {
+    let start = s[..byte_end]
+        .char_indices()
+        .rev()
+        .nth(max_chars)
+        .map_or(0, |(idx, _)| idx);
+    &s[start..byte_end]
+}
+
+fn slice_after_chars(s: &str, byte_start: usize, max_chars: usize) -> &str {
+    let end = s[byte_start..]
+        .char_indices()
+        .nth(max_chars)
+        .map_or(s.len(), |(idx, _)| byte_start + idx);
+    &s[byte_start..end]
+}
+
+fn is_negated_or_remediated_match(
+    low_clause: &str,
+    kw_start: usize,
+    kw_end: usize,
+    canonical_kw: &str,
+) -> bool {
+    if clause_has_non_reliance_assertion(low_clause)
+        && matches!(canonical_kw, "restatement" | "non-reliance")
+    {
+        return false;
+    }
+
+    // 1. Completed remediation / alleviation / resolution (excluding incomplete/future remediation).
+    const INCOMPLETE_REMEDIATION: &[&str] = &[
+        "not been remediated",
+        "not yet remediated",
+        "not be remediated",
+        "not be considered remediated",
+        "cannot be considered remediated",
+        "until remediated",
+        "remediation plan",
+        "remediation efforts",
+        "working to remediate",
+        "steps to remediate",
+        "in the process of remediating",
+    ];
+    const COMPLETED_REMEDIATION: &[&str] = &[
+        "has been remediated",
+        "have been remediated",
+        "was remediated",
+        "were remediated",
+        "fully remediated",
+        "successfully remediated",
+        "remediated the material weakness",
+        "remediated all material weaknesses",
+        "remediated our material weakness",
+        "remediated our material weaknesses",
+        "remediated the previously identified",
+        "completed remediation",
+        "completed our remediation",
+        "remediation was completed",
+        "remediation is complete",
+        "resolved the material weakness",
+        "alleviated substantial doubt",
+        "alleviates substantial doubt",
+        "substantial doubt has been alleviated",
+        "emerged from bankruptcy",
+        "emerged from chapter 11",
+        "closed the investigation",
+        "closed its investigation",
+        "terminated the investigation",
+        "withdrew the subpoena",
+        "quashed the subpoena",
+    ];
+    if !INCOMPLETE_REMEDIATION
+        .iter()
+        .any(|p| low_clause.contains(p))
+        && COMPLETED_REMEDIATION.iter().any(|p| low_clause.contains(p))
+        && matches!(
+            canonical_kw,
+            "material weakness"
+                | "substantial doubt"
+                | "going concern"
+                | "bankruptcy"
+                | "chapter 11"
+                | "subpoena"
+                | "sec investigation"
+                | "doj investigation"
+        )
+    {
+        return true;
+    }
+
+    // 2. Local negation/absence directly governing the keyword.
+    let pre = slice_before_chars(low_clause, kw_start, 70);
+    let post = slice_after_chars(low_clause, kw_end, 55);
+
+    // Direct negative determiner within 4 words before the keyword (e.g. "no material weakness",
+    // "no events of default", "without restatement", "free of material weakness").
+    let pre_words: Vec<&str> = pre
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let tail_start = pre_words.len().saturating_sub(5);
+    let recent_words = &pre_words[tail_start..];
+    for (i, &w) in recent_words.iter().enumerate() {
+        let next = recent_words.get(i + 1).copied().unwrap_or("");
+        let is_no_longer = w == "no" && next == "longer";
+        let is_no_assurance = w == "no" && next == "assurance";
+        if matches!(w, "no" | "without" | "neither" | "nor" | "zero")
+            && !is_no_longer
+            && !is_no_assurance
+        {
+            return true;
+        }
+    }
+
+    const NEGATED_PRE_PHRASES: &[&str] = &[
+        "not raise",
+        "not raised",
+        "not create",
+        "not created",
+        "is not",
+        "are not",
+        "was not",
+        "were not",
+        "did not identify",
+        "have not identified",
+        "has not identified",
+        "did not experience",
+        "have not experienced",
+        "has not experienced",
+        "did not suffer",
+        "have not suffered",
+        "has not suffered",
+        "did not receive",
+        "have not received",
+        "has not received",
+        "did not record",
+        "have not recorded",
+        "has not recorded",
+        "did not recognize",
+        "have not recognized",
+        "has not recognized",
+        "did not incur",
+        "have not incurred",
+        "has not incurred",
+        "did not require",
+        "not required",
+        "not in default",
+        "not in breach",
+        "not in violation",
+        "not aware of any",
+        "not subject to any",
+        "free of",
+        "absence of",
+        "never experienced",
+        "never suffered",
+        "never received",
+        "in compliance with all",
+    ];
+    if NEGATED_PRE_PHRASES.iter().any(|p| pre.contains(p))
+        && !pre.contains("not able to")
+        && !pre.contains("not comply")
+        && !pre.contains("not in compliance")
+        && !pre.contains("no longer in compliance")
+        && !pre.contains("not currently have a waiver")
+    {
+        return true;
+    }
+
+    const NEGATED_POST_PHRASES: &[&str] = &[
+        "was not identified",
+        "were not identified",
+        "did not occur",
+        "has not occurred",
+        "have not occurred",
+        "was not required",
+        "were not required",
+        "is not required",
+        "was not recorded",
+        "were not recorded",
+        "does not exist",
+        "do not exist",
+        "did not exist",
+        "was avoided",
+        "were avoided",
+        "has been alleviated",
+        "have been alleviated",
+    ];
+    NEGATED_POST_PHRASES.iter().any(|p| post.contains(p))
+}
+
+fn is_counterparty_attributed_match(
+    low_clause: &str,
+    kw_start: usize,
+    kw_end: usize,
+    canonical_kw: &str,
+) -> bool {
+    const COUNTERPARTY_NOUNS: &[&str] = &[
+        "customer",
+        "customers",
+        "supplier",
+        "suppliers",
+        "vendor",
+        "vendors",
+        "partner",
+        "partners",
+        "tenant",
+        "tenants",
+        "counterparty",
+        "counterparties",
+        "distributor",
+        "distributors",
+        "reseller",
+        "resellers",
+        "borrower",
+        "borrowers",
+        "lessee",
+        "lessees",
+        "subcontractor",
+        "subcontractors",
+        "foundry",
+        "foundries",
+        "manufacturer",
+        "manufacturers",
+        "third party",
+        "third-party",
+        "third parties",
+        "financial institution",
+        "financial institutions",
+        "depository institution",
+        "bank",
+        "banks",
+        "insurer",
+        "insurers",
+        "reinsurer",
+        "reinsurers",
+        "oem",
+        "oems",
+        "cloud provider",
+        "service provider",
+        "licensee",
+        "licensor",
+    ];
+    // Core issuer-only accounting/enforcement terms are never attributed to customers/suppliers
+    // except via explicit third-party modifier right before the term.
+    let pre_raw = slice_before_chars(low_clause, kw_start, 100);
+    // If an explicit issuer subject/ownership phrase appears AFTER any earlier counterparty mention
+    // (e.g. "Due to the loss of a key customer, we experienced a covenant breach"), scope only to
+    // the slice after the issuer phrase.
+    const ISSUER_OWNERSHIP_ANCHORS: &[&str] = &[
+        "we identified",
+        "we experienced",
+        "we received",
+        "we suffered",
+        "we recorded",
+        "we recognized",
+        "we filed",
+        "we entered into",
+        "we are in",
+        "we were in",
+        "our ability to",
+        "our operating liquidity",
+        "our credit facility",
+        "our debt",
+        "the company identified",
+        "the company experienced",
+        "the company received",
+        "the company filed",
+    ];
+    let pre = ISSUER_OWNERSHIP_ANCHORS
+        .iter()
+        .filter_map(|anchor| pre_raw.rfind(anchor).map(|pos| pos + anchor.len()))
+        .max()
+        .map_or(pre_raw, |cut| &pre_raw[cut..]);
+
+    // 1. Direct preceding modifier/possessive within ~35 chars before keyword
+    //    (e.g., "customer insolvency", "supplier's bankruptcy", "third-party data breach").
+    let immediate_pre = slice_before_chars(pre, pre.len(), 38);
+    if COUNTERPARTY_NOUNS
+        .iter()
+        .any(|cp| contains_ascii_word(immediate_pre, cp))
+    {
+        return true;
+    }
+
+    // 2. Counterparty as subject of a distress verb before keyword
+    //    (e.g., "if suppliers or customers experience insolvency or bankruptcy",
+    //     "a major tenant filed for bankruptcy").
+    const COUNTERPARTY_DISTRESS_VERBS: &[&str] = &[
+        "experience",
+        "experiences",
+        "experienced",
+        "experiencing",
+        "suffer",
+        "suffers",
+        "suffered",
+        "face",
+        "faces",
+        "faced",
+        "facing",
+        "enter",
+        "enters",
+        "entered",
+        "file",
+        "files",
+        "filed",
+        "filing",
+        "declare",
+        "declares",
+        "declared",
+        "undergo",
+        "undergoes",
+        "underwent",
+        "become",
+        "becomes",
+        "became",
+        "default",
+        "defaults",
+        "defaulted",
+        "incur",
+        "incurs",
+        "incurred",
+    ];
+    if let Some(cp_pos) = COUNTERPARTY_NOUNS
+        .iter()
+        .filter_map(|cp| find_ascii_word_spans(pre, cp).last().map(|(_, end)| *end))
+        .max()
+    {
+        let between = &pre[cp_pos..];
+        if COUNTERPARTY_DISTRESS_VERBS
+            .iter()
+            .any(|v| contains_ascii_word(between, v))
+        {
+            return true;
+        }
+    }
+
+    // 3. Following prepositional counterparty attribution within ~85 chars after keyword
+    //    (e.g., "insolvency or bankruptcy of one or more of our customers",
+    //     "data breach at a third-party service provider").
+    if matches!(
+        canonical_kw,
+        "insolvency"
+            | "bankruptcy"
+            | "chapter 11"
+            | "receivership"
+            | "default"
+            | "event of default"
+            | "notice of default"
+            | "liquidity crisis"
+            | "liquidity shortfall"
+            | "cybersecurity incident"
+            | "data breach"
+            | "ransomware"
+            | "delisting"
+    ) {
+        let post = slice_after_chars(low_clause, kw_end, 85);
+        const PREP_CUES: &[&str] = &[" of ", " by ", " at ", " involving ", " affecting ", " among "];
+        for prep in PREP_CUES {
+            if let Some(p_idx) = post.find(prep)
+                && p_idx <= 35
+            {
+                let after_prep = &post[p_idx + prep.len()..];
+                if COUNTERPARTY_NOUNS
+                    .iter()
+                    .any(|cp| contains_ascii_word(after_prep, cp))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn is_hypothetical_modal_clause(
+    low_clause: &str,
+    kw_start: usize,
+    kw_end: usize,
+    canonical_kw: &str,
+    section: FilingSectionContext,
+) -> bool {
+    // DEF 14A SEC Rule 10D-1 clawback / recoupment policy boilerplate routinely references
+    // "accounting restatement" declaratively without any actual restatement having occurred.
+    if section == FilingSectionContext::Proxy
+        && matches!(canonical_kw, "restatement" | "non-reliance")
+    {
+        const PROXY_CLAWBACK_POLICY_CUES: &[&str] = &[
+            "clawback",
+            "recoupment",
+            "recovery policy",
+            "forfeiture policy",
+            "rule 10d-1",
+            "erroneously awarded",
+            "incentive-based compensation",
+            "incentive compensation",
+            "listing standards",
+            "adopted a",
+            "provides for",
+            "requires recovery",
+            "required to prepare an accounting restatement",
+        ];
+        const PROXY_REALIZED_RESTATEMENT_CUES: &[&str] = &[
+            "we restated",
+            "company restated",
+            "restated its",
+            "restated our",
+            "had a restatement",
+            "required a restatement",
+            "restatement occurred",
+            "resulting from the restatement",
+            "due to the restatement",
+            "recouped $",
+        ];
+        if PROXY_CLAWBACK_POLICY_CUES
+            .iter()
+            .any(|c| low_clause.contains(c))
+            && !PROXY_REALIZED_RESTATEMENT_CUES
+                .iter()
+                .any(|c| low_clause.contains(c))
+        {
+            return true;
+        }
+    }
+
     const MODAL_WORDS: &[&str] = &[
         "may",
         "could",
         "might",
         "would",
-        "should",
         "potential",
         "potentially",
         "if",
         "unless",
         "hypothetical",
         "whether",
+        "possibly",
+        "possible",
     ];
-    const MODAL_PHRASES: &[&str] = &[
-        "risk of",
-        "risks of",
+    const INVERTED_SHOULD: &[&str] = &[
+        "should we",
+        "should our",
+        "should any",
+        "should a",
+        "should an",
+        "should the",
+        "should such",
+        "should one",
+        "should they",
+        "should it",
+    ];
+    const STRICT_MODAL_PHRASES: &[&str] = &[
         "risk that",
         "risks that",
+        "risks related to",
+        "risk related to",
+        "risks associated with",
+        "risk associated with",
         "in the event",
+        "in case of",
         "subject to",
         "unable to",
+        "inability to",
+        "were to",
         "could result",
         "may result",
         "might result",
         "would result",
+        "can result",
+        "can lead to",
+        "can cause",
+        "can expose",
+        "failure to",
+        "any failure",
+        "expose us to",
+        "exposure to",
+        "threat of",
+        "threats of",
+        "possibility of",
+        "possibility that",
+        "susceptible to",
+        "vulnerable to",
+        "in the ordinary course",
+        "ordinary course of business",
+        "there can be no assurance",
+        "no assurance that",
+        "cannot assure",
+        "in the future",
+        "future restatement",
+        "future material weakness",
+        "future impairment",
+        "future bankruptcy",
+        "future insolvency",
+        "future subpoena",
+        "future default",
     ];
-    MODAL_WORDS
-        .iter()
-        .any(|w| contains_ascii_word(low_sentence, w))
-        || MODAL_PHRASES.iter().any(|p| low_sentence.contains(p))
+
+    let has_modal = |text: &str| {
+        MODAL_WORDS.iter().any(|w| contains_ascii_word(text, w))
+            || INVERTED_SHOULD.iter().any(|p| contains_ascii_word(text, p))
+            || STRICT_MODAL_PHRASES.iter().any(|p| text.contains(p))
+    };
+
+    // If the text up through the keyword explicitly asserts a realized issuer event (e.g.
+    // "We received a subpoena from the DOJ and SEC ...") with no preceding conditional/modal,
+    // a trailing modal consequence ("...and cannot predict what actions regulators may take")
+    // does not downgrade the realized event to hypothetical.
+    let pre_kw = &low_clause[..kw_start];
+    let through_kw = &low_clause[..kw_end];
+    if clause_has_explicit_realized_event(through_kw) && !has_modal(pre_kw) {
+        return false;
+    }
+
+    if has_modal(low_clause) {
+        return true;
+    }
+
+    // "risk of" / "risks of" is hypothetical unless paired with a realized emergence verb
+    // (e.g. "A completely new risk of material weakness and restatement of prior filings emerged.").
+    if (low_clause.contains("risk of") || low_clause.contains("risks of"))
+        && !contains_ascii_word(low_clause, "emerged")
+        && !contains_ascii_word(low_clause, "materialized")
+        && !contains_ascii_word(low_clause, "occurred")
+    {
+        return true;
+    }
+
+    // In Item 1A Risk Factors, generic "from time to time" routine litigation prose
+    // (e.g. "from time to time we receive subpoenas") without realized past-tense action is boilerplate.
+    if section == FilingSectionContext::RiskFactors
+        && low_clause.contains("from time to time")
+        && !clause_has_explicit_realized_event(low_clause)
+    {
+        return true;
+    }
+
+    false
+}
+
+fn classify_clause_match_context(
+    low_clause: &str,
+    kw_start: usize,
+    kw_end: usize,
+    canonical_kw: &str,
+    sentence_leading_conditional: bool,
+    section: FilingSectionContext,
+) -> KeywordSentenceContext {
+    if is_negated_or_remediated_match(low_clause, kw_start, kw_end, canonical_kw) {
+        return KeywordSentenceContext::NegatedOrRemediated;
+    }
+    if is_counterparty_attributed_match(low_clause, kw_start, kw_end, canonical_kw) {
+        return KeywordSentenceContext::CounterpartyAttributed;
+    }
+    if is_hypothetical_modal_clause(low_clause, kw_start, kw_end, canonical_kw, section)
+        || (sentence_leading_conditional && !clause_has_explicit_realized_event(low_clause))
+    {
+        return KeywordSentenceContext::HypotheticalModal;
+    }
+    KeywordSentenceContext::RealizedIssuerDistress
+}
+
+/// Classifies the deterministic context of a keyword phrase inside a single filing sentence.
+#[must_use]
+pub fn classify_keyword_sentence_context(
+    sentence: &str,
+    kw_phrase: &str,
+    section: FilingSectionContext,
+) -> KeywordSentenceContext {
+    let low = sentence.to_lowercase();
+    let kw_low = kw_phrase.trim().to_ascii_lowercase();
+    let leading_cond = sentence_has_leading_conditional(&low);
+    let mut best: Option<KeywordSentenceContext> = None;
+    for clause in split_sentence_clauses(&low) {
+        for (start, end) in find_ascii_word_spans(clause, &kw_low) {
+            let ctx = classify_clause_match_context(
+                clause,
+                start,
+                end,
+                &kw_low,
+                leading_cond,
+                section,
+            );
+            if ctx == KeywordSentenceContext::RealizedIssuerDistress {
+                return ctx;
+            }
+            best = Some(best.unwrap_or(ctx));
+        }
+    }
+    best.unwrap_or(KeywordSentenceContext::HypotheticalModal)
 }
 
 fn push_unique_kw(target: &mut Vec<&'static str>, kw: &'static str) {
@@ -408,14 +1227,85 @@ fn push_unique_kw(target: &mut Vec<&'static str>, kw: &'static str) {
     }
 }
 
-/// Classifies risk keywords in a filing paragraph into `(severe_realized, corroborating_modal)`.
-///
-/// Tier 1 accounting/enforcement disclosures classify into `severe_realized`. Tier 2 context-dependent
-/// risk nouns (`impairment`, `ransomware`, `default`, `cybersecurity incident`, `data breach`) promote
-/// to explicit realized tags only in non-modal sentences with realized event phrasing; hypothetical or
-/// modal risk-factor boilerplate is relegated to `corroborating_modal`.
+fn realized_tier2_tag(low_clause: &str, noun: &str) -> Option<&'static str> {
+    match noun {
+        "default" => {
+            if contains_ascii_word(low_clause, "notice of default") {
+                Some("notice of default")
+            } else if contains_ascii_word(low_clause, "event of default")
+                || contains_ascii_word(low_clause, "defaulted under")
+                || contains_ascii_word(low_clause, "defaulted on")
+                || contains_ascii_word(low_clause, "in default")
+            {
+                Some("event of default")
+            } else {
+                None
+            }
+        }
+        "impairment" => {
+            if contains_ascii_word(low_clause, "impairment loss")
+                || contains_ascii_word(low_clause, "impairment losses")
+            {
+                Some("impairment loss")
+            } else if contains_ascii_word(low_clause, "impairment charge")
+                || contains_ascii_word(low_clause, "impairment charges")
+                || contains_ascii_word(low_clause, "recorded an impairment")
+                || contains_ascii_word(low_clause, "recognized an impairment")
+                || contains_ascii_word(low_clause, "recorded impairment")
+                || contains_ascii_word(low_clause, "recognized impairment")
+            {
+                Some("impairment charge")
+            } else {
+                None
+            }
+        }
+        "ransomware" => {
+            if contains_ascii_word(low_clause, "realized ransomware")
+                || contains_ascii_word(low_clause, "experienced a ransomware")
+                || contains_ascii_word(low_clause, "suffered a ransomware")
+                || contains_ascii_word(low_clause, "detected a ransomware")
+                || contains_ascii_word(low_clause, "ransomware attack occurred")
+                || contains_ascii_word(low_clause, "ransomware incident occurred")
+            {
+                Some("realized ransomware")
+            } else {
+                None
+            }
+        }
+        "cybersecurity incident" => {
+            if contains_ascii_word(low_clause, "experienced a cybersecurity incident")
+                || contains_ascii_word(low_clause, "suffered a cybersecurity incident")
+                || contains_ascii_word(low_clause, "detected a cybersecurity incident")
+                || contains_ascii_word(low_clause, "identified a cybersecurity incident")
+            {
+                Some("realized cybersecurity incident")
+            } else {
+                None
+            }
+        }
+        "data breach" => {
+            if contains_ascii_word(low_clause, "experienced a data breach")
+                || contains_ascii_word(low_clause, "suffered a data breach")
+                || contains_ascii_word(low_clause, "detected a data breach")
+                || contains_ascii_word(low_clause, "discovered a data breach")
+            {
+                Some("realized data breach")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Classifies risk keywords in a filing paragraph into `(severe_realized, corroborating_modal)`
+/// using deterministic sentence/clause-level modal, negation/remediation, counterparty, and
+/// section-context guards across all Tier-1 and Tier-2 keywords.
 #[must_use]
-pub fn classify_paragraph_risk_keywords(paragraph: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+pub fn classify_paragraph_risk_keywords_in_section(
+    paragraph: &str,
+    section: FilingSectionContext,
+) -> (Vec<&'static str>, Vec<&'static str>) {
     let low = paragraph.to_lowercase();
     let mut severe = Vec::new();
     let mut corroborating = Vec::new();
@@ -425,90 +1315,90 @@ pub fn classify_paragraph_risk_keywords(paragraph: &str) -> (Vec<&'static str>, 
         if sent.is_empty() {
             continue;
         }
-        for &kw in TIER1_CONCRETE_KEYWORDS {
-            if contains_ascii_word(sent, kw) {
-                push_unique_kw(&mut severe, kw);
-            }
-        }
-        let is_modal = is_hypothetical_modal_sentence(sent);
-        for &noun in TIER2_RISK_NOUNS {
-            let noun_present = if noun == "default" {
-                contains_ascii_word(sent, "default") || contains_ascii_word(sent, "defaulted")
-            } else {
-                contains_ascii_word(sent, noun)
-            };
-            if !noun_present {
-                continue;
-            }
-            if !is_modal {
-                let realized: Option<&'static str> = match noun {
-                    "default" => {
-                        if contains_ascii_word(sent, "notice of default") {
-                            Some("notice of default")
-                        } else if contains_ascii_word(sent, "event of default")
-                            || contains_ascii_word(sent, "defaulted under")
-                            || contains_ascii_word(sent, "defaulted on")
-                            || contains_ascii_word(sent, "in default")
+        let leading_cond = sentence_has_leading_conditional(sent);
+        for clause in split_sentence_clauses(sent) {
+            for &(canonical_kw, forms) in TIER1_CONCRETE_PATTERNS {
+                let mut realized_hit = false;
+                for &form in forms {
+                    for (start, end) in find_ascii_word_spans(clause, form) {
+                        if classify_clause_match_context(
+                            clause,
+                            start,
+                            end,
+                            canonical_kw,
+                            leading_cond,
+                            section,
+                        ) == KeywordSentenceContext::RealizedIssuerDistress
                         {
-                            Some("event of default")
-                        } else {
-                            None
+                            realized_hit = true;
+                            break;
                         }
                     }
-                    "impairment" => {
-                        if contains_ascii_word(sent, "impairment loss") {
-                            Some("impairment loss")
-                        } else if contains_ascii_word(sent, "impairment charge")
-                            || contains_ascii_word(sent, "recorded an impairment")
-                            || contains_ascii_word(sent, "recognized an impairment")
-                            || contains_ascii_word(sent, "recorded impairment")
-                        {
-                            Some("impairment charge")
-                        } else {
-                            None
-                        }
+                    if realized_hit {
+                        break;
                     }
-                    "ransomware" => {
-                        if contains_ascii_word(sent, "realized ransomware")
-                            || contains_ascii_word(sent, "experienced a ransomware")
-                            || contains_ascii_word(sent, "suffered a ransomware")
-                            || contains_ascii_word(sent, "ransomware attack occurred")
-                        {
-                            Some("realized ransomware")
-                        } else {
-                            None
-                        }
-                    }
-                    "cybersecurity incident" => {
-                        if contains_ascii_word(sent, "experienced a cybersecurity incident")
-                            || contains_ascii_word(sent, "suffered a cybersecurity incident")
-                        {
-                            Some("realized cybersecurity incident")
-                        } else {
-                            None
-                        }
-                    }
-                    "data breach" => {
-                        if contains_ascii_word(sent, "experienced a data breach")
-                            || contains_ascii_word(sent, "suffered a data breach")
-                        {
-                            Some("realized data breach")
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(tag) = realized {
-                    push_unique_kw(&mut severe, tag);
-                    continue;
+                }
+                if realized_hit {
+                    push_unique_kw(&mut severe, canonical_kw);
                 }
             }
-            push_unique_kw(&mut corroborating, noun);
+
+            for &noun in TIER2_RISK_NOUNS {
+                let spans: Vec<(usize, usize)> = if noun == "default" {
+                    let mut s = find_ascii_word_spans(clause, "default");
+                    s.extend(find_ascii_word_spans(clause, "defaulted"));
+                    s
+                } else {
+                    find_ascii_word_spans(clause, noun)
+                };
+                if spans.is_empty() {
+                    continue;
+                }
+                let mut any_realized_tag: Option<&'static str> = None;
+                let mut any_corroborating = false;
+                for (start, end) in spans {
+                    match classify_clause_match_context(
+                        clause,
+                        start,
+                        end,
+                        noun,
+                        leading_cond,
+                        section,
+                    ) {
+                        KeywordSentenceContext::NegatedOrRemediated => {}
+                        KeywordSentenceContext::RealizedIssuerDistress => {
+                            if let Some(tag) = realized_tier2_tag(clause, noun) {
+                                any_realized_tag = Some(tag);
+                            } else {
+                                any_corroborating = true;
+                            }
+                        }
+                        KeywordSentenceContext::HypotheticalModal
+                        | KeywordSentenceContext::CounterpartyAttributed => {
+                            any_corroborating = true;
+                        }
+                    }
+                }
+                if let Some(tag) = any_realized_tag {
+                    push_unique_kw(&mut severe, tag);
+                } else if any_corroborating {
+                    push_unique_kw(&mut corroborating, noun);
+                }
+            }
         }
     }
 
     (severe, corroborating)
+}
+
+/// Classifies risk keywords in a filing paragraph into `(severe_realized, corroborating_modal)`.
+///
+/// Both Tier 1 accounting/enforcement disclosures and Tier 2 context-dependent risk nouns apply
+/// deterministic modal, negation/remediation, and third-party counterparty guards so hypothetical
+/// boilerplate, clean audit statements, and counterparty distress never promote into `severe_realized`.
+#[must_use]
+pub fn classify_paragraph_risk_keywords(paragraph: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+    classify_paragraph_risk_keywords_in_section(paragraph, FilingSectionContext::General)
 }
 
 fn normalized_sentence_key(sentence: &str) -> String {
@@ -525,20 +1415,18 @@ fn risk_tag_occurrence_count(low_text: &str, tag: &str) -> usize {
     }
 }
 
-/// Classifies only net-newly-introduced risk keywords in `curr` relative to an optional matched
-/// prior paragraph `prev`. Pre-existing distress tokens carried over in modified paragraphs are
-/// suppressed unless their occurrence count increased or a prior modal risk noun hardened into a
-/// realized event disclosure.
+/// Section-aware net-new risk keyword classifier comparing `curr` against optional prior `prev`.
 #[must_use]
-pub fn classify_net_added_paragraph_risk_keywords(
+pub fn classify_net_added_paragraph_risk_keywords_in_section(
     prev: Option<&str>,
     curr: &str,
+    section: FilingSectionContext,
 ) -> (Vec<&'static str>, Vec<&'static str>) {
     let Some(prev_text) = prev else {
-        return classify_paragraph_risk_keywords(curr);
+        return classify_paragraph_risk_keywords_in_section(curr, section);
     };
 
-    let (prev_severe, prev_corr) = classify_paragraph_risk_keywords(prev_text);
+    let (prev_severe, prev_corr) = classify_paragraph_risk_keywords_in_section(prev_text, section);
     let prev_low = prev_text.to_lowercase();
     let curr_low = curr.to_lowercase();
 
@@ -555,7 +1443,7 @@ pub fn classify_net_added_paragraph_risk_keywords(
         if sent_key.is_empty() || prev_sentences.contains(&sent_key) {
             continue;
         }
-        let (s_sev, s_corr) = classify_paragraph_risk_keywords(sentence);
+        let (s_sev, s_corr) = classify_paragraph_risk_keywords_in_section(sentence, section);
         for kw in s_sev {
             if !prev_severe.contains(&kw) {
                 push_unique_kw(&mut net_severe, kw);
@@ -575,25 +1463,170 @@ pub fn classify_net_added_paragraph_risk_keywords(
     (net_severe, net_corr)
 }
 
+/// Classifies only net-newly-introduced risk keywords in `curr` relative to an optional matched
+/// prior paragraph `prev`. Pre-existing distress tokens carried over in modified paragraphs are
+/// suppressed unless their occurrence count increased or a prior modal risk noun hardened into a
+/// realized event disclosure.
+#[must_use]
+pub fn classify_net_added_paragraph_risk_keywords(
+    prev: Option<&str>,
+    curr: &str,
+) -> (Vec<&'static str>, Vec<&'static str>) {
+    classify_net_added_paragraph_risk_keywords_in_section(prev, curr, FilingSectionContext::General)
+}
+
 /// Heading detection heuristic: a heading line is short, starts with the pattern,
 /// and stays within a small word count so body prose starting with the phrase
 /// is not mistaken for a heading.
 #[cfg(test)]
 fn is_heading(line: &str, pattern: &str) -> bool {
-    line.len() <= 90 && is_heading_low(&line.to_lowercase(), pattern)
+    let trimmed = line.trim();
+    trimmed.len() <= 90 && is_heading_low(&trimmed.to_lowercase(), pattern)
+}
+
+fn is_toc_heading_line_low(low: &str) -> bool {
+    let trimmed = low.trim();
+    if trimmed.contains("...") || trimmed.contains("…") {
+        return true;
+    }
+    if trimmed.ends_with('.') {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    tokens.len() >= 2
+        && tokens.last().is_some_and(|last| {
+            (1..=4).contains(&last.len()) && last.chars().all(|c| c.is_ascii_digit())
+        })
+        && !matches!(
+            tokens[tokens.len() - 2],
+            "item" | "proposal" | "no." | "part" | "section" | "chapter" | "rule"
+        )
+}
+
+fn matches_item_heading_prefix(low: &str, pattern: &str) -> bool {
+    if low.starts_with(pattern) {
+        return true;
+    }
+    // Support standalone or punctuation-delimited SEC item headings (e.g. "item 1a",
+    // "item 1a:", "item 1a—risk factors") without matching sibling items like "item 7a" for "item 7".
+    if let Some(stem) = pattern.strip_suffix('.').or_else(|| pattern.strip_suffix(' '))
+        && stem.starts_with("item ")
+        && let Some(rest) = low.strip_prefix(stem)
+    {
+        return rest.is_empty()
+            || rest
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_ascii_alphanumeric());
+    }
+    false
 }
 
 fn is_heading_low(low: &str, pattern: &str) -> bool {
-    low.starts_with(pattern) && low.split_whitespace().count() <= 10
+    let trimmed = low.trim();
+    if trimmed.is_empty()
+        || trimmed.split_whitespace().count() > 10
+        || is_toc_heading_line_low(trimmed)
+    {
+        return false;
+    }
+    if matches_item_heading_prefix(trimmed, pattern) {
+        return true;
+    }
+    // Proxy subheadings frequently embed "clawback" / "recoupment" / "say-on-pay" after a
+    // proposal prefix (e.g. "Proposal 2: Advisory Vote on Executive Compensation (Say-on-Pay)").
+    if matches!(pattern, "clawback" | "recoupment" | "say-on-pay" | "say on pay")
+        && !trimmed.ends_with('.')
+        && contains_ascii_word(trimmed, pattern)
+    {
+        return true;
+    }
+    false
 }
 
 /// End-of-section markers: the next heading of any spec, any "Item N" heading,
-/// or signature blocks. Note: standalone "table of contents" running page headers
+/// Part dividers, or signature blocks. Note: standalone "table of contents" running page headers
 /// inside a section body are skipped rather than terminating extraction.
 fn is_section_boundary_low(low: &str) -> bool {
-    (low.starts_with("item ") && low.len() <= 90 && low.split_whitespace().count() <= 14)
-        || low == "signatures"
-        || low.starts_with("signatures ")
+    let trimmed = low.trim();
+    (trimmed.starts_with("item ")
+        && trimmed.len() <= 90
+        && trimmed.split_whitespace().count() <= 14
+        && !is_toc_heading_line_low(trimmed))
+        || trimmed == "signatures"
+        || trimmed.starts_with("signatures ")
+        || matches!(trimmed, "part i" | "part ii" | "part iii" | "part iv")
+        || trimmed.starts_with("part i ")
+        || trimmed.starts_with("part ii ")
+        || trimmed.starts_with("part iii ")
+        || trimmed.starts_with("part iv ")
+}
+
+fn is_proxy_boundary_low(low: &str) -> bool {
+    let trimmed = low.trim();
+    if trimmed.len() > 90
+        || trimmed.split_whitespace().count() > 12
+        || is_toc_heading_line_low(trimmed)
+    {
+        return false;
+    }
+    const PROXY_BOUNDARY_PREFIXES: &[&str] = &[
+        "proposal 1",
+        "proposal 2",
+        "proposal 3",
+        "proposal 4",
+        "proposal 5",
+        "proposal 6",
+        "proposal 7",
+        "proposal 8",
+        "proposal 9",
+        "proposal no.",
+        "director compensation",
+        "security ownership",
+        "beneficial ownership",
+        "stock ownership",
+        "audit committee report",
+        "report of the audit committee",
+        "pay versus performance",
+        "ceo pay ratio",
+        "corporate governance",
+        "stockholder proposals",
+        "shareholder proposals",
+        "other matters",
+        "questions and answers",
+        "general information",
+        "householding",
+        "annex ",
+        "appendix ",
+    ];
+    PROXY_BOUNDARY_PREFIXES
+        .iter()
+        .any(|p| trimmed.starts_with(p))
+}
+
+fn is_boundary_for_spec_low(low: &str, spec: &SectionSpec, is_proxy: bool) -> bool {
+    if is_proxy {
+        return PROXY_SECTIONS
+            .iter()
+            .any(|s| s.headings.iter().any(|h| is_heading_low(low, h)))
+            || is_proxy_boundary_low(low)
+            || low.trim() == "signatures";
+    }
+    if is_section_boundary_low(low) {
+        return true;
+    }
+    if spec.item_code == "risk_factors" {
+        // Inside Item 1A Risk Factors, subheadings such as "Going Concern", "Credit Facilities",
+        // or "Long-Term Debt" are risk subtopics — never terminate Item 1A early on them.
+        return ANNUAL_REPORT_SECTIONS
+            .iter()
+            .filter(|s| matches!(s.item_code, "legal_proceedings" | "mda"))
+            .any(|s| s.headings.iter().any(|h| is_heading_low(low, h)));
+    }
+    ANNUAL_REPORT_SECTIONS
+        .iter()
+        .chain(QUARTERLY_REPORT_SECTIONS)
+        .any(|s| s.headings.iter().any(|h| is_heading_low(low, h)))
 }
 
 /// Maximum raw body lines read from one section. Longer sections are compared
@@ -606,13 +1639,17 @@ const SECTION_LINE_CAP: usize = 4_000;
 /// them. On success returns `(substantive lines, truncated)`.
 #[must_use]
 pub(super) fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<(Vec<String>, bool)> {
+    let is_proxy = PROXY_SECTIONS
+        .iter()
+        .any(|s| s.item_code == spec.item_code);
     let mut start = 0usize;
     while start < lines.len() {
         let rel = lines[start..].iter().position(|l| {
-            if l.len() > 90 {
+            let trimmed = l.trim();
+            if trimmed.len() > 90 {
                 return false;
             }
-            let low = l.to_lowercase();
+            let low = trimmed.to_lowercase();
             spec.headings.iter().any(|h| is_heading_low(&low, h))
         })?;
         let head = start + rel;
@@ -622,14 +1659,10 @@ pub(super) fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<(V
         let mut truncated = false;
         while end < lines.len() {
             let line = &lines[end];
-            if line.len() <= 90 {
-                let low = line.to_lowercase();
-                if is_section_boundary_low(&low)
-                    || ANNUAL_REPORT_SECTIONS
-                        .iter()
-                        .chain(PROXY_SECTIONS)
-                        .any(|s| s.headings.iter().any(|h| is_heading_low(&low, h)))
-                {
+            let trimmed = line.trim();
+            if trimmed.len() <= 90 {
+                let low = trimmed.to_lowercase();
+                if is_boundary_for_spec_low(&low, spec, is_proxy) {
                     break;
                 }
                 if low == "table of contents" {
@@ -637,14 +1670,18 @@ pub(super) fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<(V
                     continue;
                 }
             }
-            if line.chars().count() >= 40 {
+            if trimmed.chars().count() >= 40 && !is_toc_or_page_artifact(trimmed) {
                 substantive.push(line.clone());
             }
             line_count += 1;
             end += 1;
             if line_count >= SECTION_LINE_CAP {
-                // Head-first extraction: only truncated when lines remain.
-                truncated = end < lines.len();
+                // Head-first extraction: only truncated when substantive non-boundary lines remain.
+                truncated = lines.get(end).is_some_and(|next| {
+                    let next_trim = next.trim();
+                    !(next_trim.len() <= 90
+                        && is_boundary_for_spec_low(&next_trim.to_lowercase(), spec, is_proxy))
+                });
                 break;
             }
         }
@@ -1218,10 +2255,11 @@ pub fn format_diff_baseline(
     )
 }
 
-/// Diffs one section between the previous and current filing text.
+/// Diffs one section between the previous and current filing text using explicit section context.
 #[must_use]
-pub(super) fn diff_section(
+pub(super) fn diff_section_in_context(
     item_code: &'static str,
+    section: FilingSectionContext,
     prev: &[String],
     curr: &[String],
 ) -> SectionDiff {
@@ -1343,8 +2381,11 @@ pub(super) fn diff_section(
             }
             let numeric_changed =
                 matched_prev_norm.is_some_and(|r| has_numeric_threshold_change(r, a_norm.as_str()));
-            let (net_severe, net_corr) =
-                classify_net_added_paragraph_risk_keywords(matched_prev_orig, a_orig);
+            let (net_severe, net_corr) = classify_net_added_paragraph_risk_keywords_in_section(
+                matched_prev_orig,
+                a_orig,
+                section,
+            );
             let net_kw_count = net_severe.len() + net_corr.len();
             for kw in net_severe.into_iter().chain(net_corr) {
                 push_unique_kw(&mut risk_keywords, kw);
@@ -1433,6 +2474,23 @@ pub(super) fn diff_section(
     }
 }
 
+/// Diffs one section between the previous and current filing text, deriving section context
+/// from `item_code`.
+#[cfg(test)]
+#[must_use]
+pub(super) fn diff_section(
+    item_code: &'static str,
+    prev: &[String],
+    curr: &[String],
+) -> SectionDiff {
+    diff_section_in_context(
+        item_code,
+        FilingSectionContext::from_item_code(item_code),
+        prev,
+        curr,
+    )
+}
+
 fn pick_best_redline(removed: &[&String], added: &[&String]) -> RedlineComputation {
     let clean_r: Vec<(String, bool)> = removed
         .iter()
@@ -1489,9 +2547,192 @@ pub struct FilingText {
     pub lines: Vec<String>,
 }
 
+/// Returns `true` for Form 10-Q Part II Item 1A stub / Form 10-K incorporation-by-reference
+/// boilerplate paragraphs (e.g. "There have been no material changes from the risk factors
+/// previously disclosed in our Annual Report on Form 10-K...").
+#[must_use]
+pub fn is_risk_factors_stub_paragraph(p: &str) -> bool {
+    let decoded = decode_html_entities(p);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || trimmed.len() > 650 {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let has_stub_phrase = [
+        "no material changes",
+        "have not materially changed",
+        "not materially changed",
+        "no significant changes",
+        "carefully consider the factors discussed",
+        "carefully consider the risk factors",
+        "incorporated herein by reference",
+        "incorporated by reference",
+        "other than the risk factors set forth below",
+        "other than as set forth below",
+        "except as set forth below",
+        "in addition to the other information set forth",
+        "in addition to the risk factors",
+        "supplements the risk factors",
+        "updates the risk factors",
+    ]
+    .iter()
+    .any(|cue| low.contains(*cue));
+    if !has_stub_phrase {
+        return false;
+    }
+    [
+        "10-k",
+        "annual report",
+        "item 1a",
+        "risk factors",
+        "previously disclosed",
+        "most recent",
+    ]
+    .iter()
+    .any(|ptr| low.contains(*ptr))
+}
+
+/// Classifies a Form 10-Q Item 1A Risk Factors body as missing, pure no-change stub,
+/// incremental update referencing the 10-K, or full/restated section.
+#[must_use]
+pub fn classify_risk_factors_body(
+    body: &[String],
+    prior_annual: Option<&[String]>,
+) -> RiskFactorsBodyKind {
+    if body.is_empty() {
+        return RiskFactorsBodyKind::Missing;
+    }
+    let has_stub_cue = body.iter().any(|p| is_risk_factors_stub_paragraph(p));
+    let substantive: Vec<&String> = body
+        .iter()
+        .filter(|p| !is_risk_factors_stub_paragraph(p) && classify_diff_excerpt_noise(p).is_none())
+        .collect();
+    if substantive.is_empty() {
+        return if has_stub_cue {
+            RiskFactorsBodyKind::PureStub
+        } else {
+            RiskFactorsBodyKind::Missing
+        };
+    }
+    if !has_stub_cue {
+        return RiskFactorsBodyKind::FullSection;
+    }
+    if let Some(annual) = prior_annual {
+        let annual_keys: BTreeSet<String> = annual
+            .iter()
+            .filter(|p| classify_diff_excerpt_noise(p).is_none())
+            .map(|p| normalize_paragraph_for_diff(p))
+            .filter(|k| !k.is_empty())
+            .collect();
+        if !annual_keys.is_empty() {
+            let overlap = substantive
+                .iter()
+                .map(|p| normalize_paragraph_for_diff(p))
+                .filter(|k| annual_keys.contains(k))
+                .count();
+            // If >= 25% of annual paragraphs are carried over or body is at least half the annual
+            // corpus, treat as a restated full section rather than an incremental stub update.
+            if overlap * 4 >= annual_keys.len() || substantive.len() * 2 >= annual_keys.len() {
+                return RiskFactorsBodyKind::FullSection;
+            }
+            return RiskFactorsBodyKind::IncrementalUpdate;
+        }
+    }
+    if substantive.len() <= 8 {
+        RiskFactorsBodyKind::IncrementalUpdate
+    } else {
+        RiskFactorsBodyKind::FullSection
+    }
+}
+
+/// Returns `true` when diffing two sequential Form 10-Qs benefits from loading the most recent
+/// pre-existing Form 10-K Item 1A baseline (stub/missing/incremental prior 10-Q, incremental
+/// current 10-Q, or a newer 10-K filed between `previous` and `current`).
+#[must_use]
+pub fn needs_annual_risk_factors_baseline(
+    current: &FilingText,
+    previous: &FilingText,
+    prior_annual_filing_date: Option<&str>,
+) -> bool {
+    let Some(annual_date) = prior_annual_filing_date else {
+        return false;
+    };
+    if annual_date >= current.filing_date.as_str() {
+        return false;
+    }
+    let rf_spec = &QUARTERLY_REPORT_SECTIONS[0];
+    let Some((curr_body, _)) = extract_section(&current.lines, rf_spec) else {
+        return false;
+    };
+    let curr_kind = classify_risk_factors_body(&curr_body, None);
+    if curr_kind == RiskFactorsBodyKind::PureStub {
+        return false;
+    }
+    if curr_kind == RiskFactorsBodyKind::IncrementalUpdate {
+        return true;
+    }
+    if annual_date > previous.filing_date.as_str() {
+        return true;
+    }
+    let Some((prev_body, _)) = extract_section(&previous.lines, rf_spec) else {
+        return true;
+    };
+    let prev_kind = classify_risk_factors_body(&prev_body, None);
+    matches!(
+        prev_kind,
+        RiskFactorsBodyKind::Missing
+            | RiskFactorsBodyKind::PureStub
+            | RiskFactorsBodyKind::IncrementalUpdate
+    )
+}
+
+fn non_stub_paragraphs(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|p| !is_risk_factors_stub_paragraph(p))
+        .cloned()
+        .collect()
+}
+
+/// Builds `effective_curr` for an incremental 10-Q update by keeping unchanged annual paragraphs
+/// while dropping any annual paragraph that is superseded by a modified update paragraph
+/// (token Jaccard >= 0.25) so net-new keyword and modal-hardening pairing stay intact.
+fn build_incremental_curr_with_annual(annual: &[String], curr_updates: &[String]) -> Vec<String> {
+    let update_norm_set: BTreeSet<String> = curr_updates
+        .iter()
+        .filter(|p| classify_diff_excerpt_noise(p).is_none())
+        .map(|p| normalize_paragraph_for_diff(p))
+        .filter(|k| !k.is_empty())
+        .collect();
+    let update_tokens: Vec<Vec<String>> = update_norm_set
+        .iter()
+        .map(|k| sorted_unique_tokens(k))
+        .collect();
+
+    let mut combined = Vec::with_capacity(annual.len() + curr_updates.len());
+    for ann_p in annual {
+        if classify_diff_excerpt_noise(ann_p).is_some() {
+            continue;
+        }
+        let ann_norm = normalize_paragraph_for_diff(ann_p);
+        if ann_norm.is_empty() || update_norm_set.contains(&ann_norm) {
+            continue;
+        }
+        let ann_tok = sorted_unique_tokens(&ann_norm);
+        let replaced_by_edit = update_tokens
+            .iter()
+            .any(|u_tok| sorted_token_jaccard(&ann_tok, u_tok) >= 0.25);
+        if !replaced_by_edit {
+            combined.push(ann_p.clone());
+        }
+    }
+    combined.extend(curr_updates.iter().cloned());
+    combined
+}
+
 /// Builds `edgar_filing_text_diffs` rows for one form pair (e.g. this year's 10-K vs
-/// last year's 10-K). Returns an empty vec when no prior filing is available or no
-/// section could be extracted.
+/// last year's 10-K, or sequential 10-Qs). Returns an empty vec when no prior filing is
+/// available or no section could be extracted.
 #[must_use]
 pub fn compute_filing_text_diffs(
     symbol: &str,
@@ -1500,9 +2741,35 @@ pub fn compute_filing_text_diffs(
     current: &FilingText,
     previous: Option<&FilingText>,
 ) -> Vec<FilingTextDiffRecord> {
+    compute_filing_text_diffs_with_annual_baseline(symbol, form, specs, current, previous, None)
+}
+
+/// Builds `edgar_filing_text_diffs` rows for one form pair with an optional pre-existing
+/// annual Form 10-K baseline used to prevent synthetic stub-to-full restatement churn on
+/// Form 10-Q Part II Item 1A Risk Factors.
+#[must_use]
+pub fn compute_filing_text_diffs_with_annual_baseline(
+    symbol: &str,
+    form: &str,
+    specs: &[SectionSpec],
+    current: &FilingText,
+    previous: Option<&FilingText>,
+    prior_annual: Option<&FilingText>,
+) -> Vec<FilingTextDiffRecord> {
     let Some(previous) = previous else {
         return Vec::new();
     };
+    let valid_prior_annual =
+        prior_annual.filter(|ann| ann.filing_date.as_str() < current.filing_date.as_str());
+    let annual_rf_extracted = if form == "10-Q" {
+        valid_prior_annual.and_then(|ann| {
+            extract_section(&ann.lines, &ANNUAL_REPORT_SECTIONS[0])
+                .map(|(body, trunc)| (ann, body, trunc))
+        })
+    } else {
+        None
+    };
+
     let period_key: String = if form == "10-Q" {
         current.filing_date.clone()
     } else {
@@ -1524,11 +2791,105 @@ pub fn compute_filing_text_diffs(
         let Some((curr_body, curr_truncated)) = extract_section(&current.lines, spec) else {
             continue;
         };
+        let section_ctx = FilingSectionContext::from_form_and_item(form, spec.item_code);
         // zero-fill: an absent prior section diffs as all-new lines
         let prev_extracted = extract_section(&previous.lines, spec);
-        let prior_missing = prev_extracted.is_none();
-        let (prev_body, prev_truncated) = prev_extracted.unwrap_or((Vec::new(), false));
-        let diff = diff_section(spec.item_code, &prev_body, &curr_body);
+        let mut prior_missing = prev_extracted.is_none();
+        let (prev_body_raw, mut prev_truncated) = prev_extracted.unwrap_or((Vec::new(), false));
+        let mut baseline_mode: Option<RiskFactorsBaselineMode> = None;
+        let mut annual_baseline_accession: Option<&str> = None;
+
+        let (eff_prev, eff_curr) = if form == "10-Q" && spec.item_code == "risk_factors" {
+            let annual_body_slice = annual_rf_extracted.as_ref().map(|(_, b, _)| b.as_slice());
+            let curr_kind = classify_risk_factors_body(&curr_body, annual_body_slice);
+            let prev_kind = classify_risk_factors_body(&prev_body_raw, annual_body_slice);
+            match curr_kind {
+                RiskFactorsBodyKind::PureStub => {
+                    baseline_mode = Some(RiskFactorsBaselineMode::CurrentStubNoChange);
+                    prior_missing = false;
+                    (Vec::new(), Vec::new())
+                }
+                RiskFactorsBodyKind::IncrementalUpdate => {
+                    let curr_updates = non_stub_paragraphs(&curr_body);
+                    let prev_updates = non_stub_paragraphs(&prev_body_raw);
+                    if let Some((ann, ann_body, ann_trunc)) = &annual_rf_extracted {
+                        baseline_mode = Some(RiskFactorsBaselineMode::IncrementalAgainst10k);
+                        annual_baseline_accession = Some(ann.accession_no.as_str());
+                        prior_missing = false;
+                        prev_truncated |= *ann_trunc;
+                        let mut base = ann_body.clone();
+                        if ann.filing_date.as_str() <= previous.filing_date.as_str() {
+                            base.extend(prev_updates);
+                        }
+                        let curr_eff = build_incremental_curr_with_annual(ann_body, &curr_updates);
+                        (base, curr_eff)
+                    } else if matches!(
+                        prev_kind,
+                        RiskFactorsBodyKind::Missing | RiskFactorsBodyKind::PureStub
+                    ) {
+                        baseline_mode = Some(RiskFactorsBaselineMode::PriorStubNoAnnualFallback);
+                        prior_missing = true;
+                        (prev_updates, curr_updates)
+                    } else {
+                        baseline_mode = Some(RiskFactorsBaselineMode::Prior10qDirect);
+                        (prev_updates, curr_updates)
+                    }
+                }
+                RiskFactorsBodyKind::FullSection => {
+                    let curr_clean = non_stub_paragraphs(&curr_body);
+                    let prev_clean = non_stub_paragraphs(&prev_body_raw);
+                    let needs_supplement = matches!(
+                        prev_kind,
+                        RiskFactorsBodyKind::Missing
+                            | RiskFactorsBodyKind::PureStub
+                            | RiskFactorsBodyKind::IncrementalUpdate
+                    ) || annual_rf_extracted
+                        .as_ref()
+                        .is_some_and(|(ann, _, _)| {
+                            ann.filing_date.as_str() > previous.filing_date.as_str()
+                        });
+                    if needs_supplement {
+                        if let Some((ann, ann_body, ann_trunc)) = &annual_rf_extracted {
+                            baseline_mode =
+                                Some(RiskFactorsBaselineMode::Prior10qSupplementedWith10k);
+                            annual_baseline_accession = Some(ann.accession_no.as_str());
+                            prior_missing = false;
+                            prev_truncated |= *ann_trunc;
+                            let mut base = ann_body.clone();
+                            // Include prior 10-Q incremental paragraphs only when the prior 10-Q
+                            // post-dates the annual 10-K (same fiscal year).
+                            if ann.filing_date.as_str() <= previous.filing_date.as_str() {
+                                base.extend(prev_clean);
+                            }
+                            (base, curr_clean)
+                        } else if matches!(
+                            prev_kind,
+                            RiskFactorsBodyKind::Missing | RiskFactorsBodyKind::PureStub
+                        ) {
+                            baseline_mode =
+                                Some(RiskFactorsBaselineMode::PriorStubNoAnnualFallback);
+                            prior_missing = true;
+                            (prev_clean, curr_clean)
+                        } else {
+                            baseline_mode = Some(RiskFactorsBaselineMode::Prior10qDirect);
+                            (prev_clean, curr_clean)
+                        }
+                    } else {
+                        baseline_mode = Some(RiskFactorsBaselineMode::Prior10qDirect);
+                        (prev_clean, curr_clean)
+                    }
+                }
+                RiskFactorsBodyKind::Missing => {
+                    baseline_mode = Some(RiskFactorsBaselineMode::CurrentStubNoChange);
+                    prior_missing = false;
+                    (Vec::new(), Vec::new())
+                }
+            }
+        } else {
+            (prev_body_raw, curr_body)
+        };
+
+        let diff = diff_section_in_context(spec.item_code, section_ctx, &eff_prev, &eff_curr);
         let truncated_head = curr_truncated || prev_truncated;
         let is_material = diff.added_paragraphs > 0
             || diff.removed_paragraphs > 0
@@ -1536,17 +2897,19 @@ pub fn compute_filing_text_diffs(
             || diff.modal_hardening_count > 0
             || truncated_head;
         let provenance = serde_json::json!({
-            "extractor_version": 2,
+            "extractor_version": FILING_DIFF_EXTRACTOR_VERSION,
             "accession_no": current.accession_no,
             "prev_accession_no": previous.accession_no,
+            "annual_baseline_accession_no": annual_baseline_accession,
+            "risk_factors_baseline_mode": baseline_mode.map(RiskFactorsBaselineMode::as_str),
             "form": form,
             "filed_date": current.filing_date,
             "prev_filed_date": previous.filing_date,
             "report_date": current.report_date,
             "prev_report_date": previous.report_date,
             "diff_baseline": diff_baseline,
-            "lines_examined_curr": curr_body.len(),
-            "lines_examined_prev": prev_body.len(),
+            "lines_examined_curr": eff_curr.len(),
+            "lines_examined_prev": eff_prev.len(),
             "raw_added_paragraphs": diff.raw_added_paragraphs,
             "raw_removed_paragraphs": diff.raw_removed_paragraphs,
             "suppressed_noise_paragraphs": diff.suppressed_paragraphs,
@@ -1605,12 +2968,12 @@ pub fn new_priority_8k_items(
 ) -> Vec<String> {
     let current: BTreeSet<&str> = current_items
         .iter()
-        .map(|c| c.trim())
+        .map(|c| edgar::normalize_8k_item_code(c))
         .filter(|c| edgar::is_priority_8k_item(c))
         .collect();
     let mut historical: BTreeSet<&str> = BTreeSet::new();
     for items in historical_8k_items {
-        historical.extend(items.iter().map(|c| c.trim()));
+        historical.extend(items.iter().map(|c| edgar::normalize_8k_item_code(c)));
     }
     current
         .difference(&historical)
@@ -2154,5 +3517,481 @@ mod tests {
         );
         assert!(sev_unchanged.is_empty(), "{sev_unchanged:?}");
         assert!(corr_unchanged.is_empty(), "{corr_unchanged:?}");
+    }
+
+    #[test]
+    fn tier1_hypothetical_negated_remediated_and_counterparty_guards_preserve_realized_recall() {
+        // (a) Hypothetical Item 1A Risk Factor boilerplate must NOT promote Tier-1 keywords.
+        let hypothetical_cases = [
+            "If suppliers or customers experience insolvency or bankruptcy, our collections and supply chain could be harmed.",
+            "If we identify a material weakness in internal control over financial reporting in the future, investor confidence could decline.",
+            "We may receive a subpoena in the ordinary course of business or face regulatory inquiries.",
+            "Failure to maintain effective internal controls can lead to a material weakness and a restatement.",
+            "From time to time we receive subpoenas and regulatory inquiries in connection with industry reviews.",
+        ];
+        for text in hypothetical_cases {
+            let (sev, corr) = classify_paragraph_risk_keywords_in_section(
+                text,
+                FilingSectionContext::RiskFactors,
+            );
+            assert!(
+                sev.is_empty(),
+                "hypothetical Item 1A boilerplate must emit zero severe keywords for '{text}': {sev:?}"
+            );
+            assert!(
+                corr.is_empty(),
+                "hypothetical Tier-1 boilerplate must not pollute corroborating keywords for '{text}': {corr:?}"
+            );
+        }
+
+        // (b) Clean/negated audit statements and completed remediation disclosures must suppress.
+        let negated_or_remediated = [
+            "Management concluded that no material weakness was identified in internal control over financial reporting as of December 31, 2026.",
+            "Management concluded there is not substantial doubt about our ability to continue as a going concern.",
+            "We are not in default and no events of default have occurred under our senior credit facility.",
+            "No impairment charges were recorded during fiscal 2026 and we have not experienced any data breach.",
+            "The previously identified material weakness in revenue recognition has been fully remediated as of year-end.",
+        ];
+        for text in negated_or_remediated {
+            let (sev, corr) =
+                classify_paragraph_risk_keywords_in_section(text, FilingSectionContext::Mda);
+            assert!(
+                sev.is_empty() && corr.is_empty(),
+                "negated/remediated statement must emit zero keywords for '{text}': sev={sev:?}, corr={corr:?}"
+            );
+        }
+
+        // Incomplete remediation and contrast clauses MUST preserve recall on active distress.
+        let (sev_incomplete, _) = classify_paragraph_risk_keywords_in_section(
+            "We identified a material weakness in IT general controls that has not yet been remediated and our remediation plan remains ongoing.",
+            FilingSectionContext::Mda,
+        );
+        assert!(
+            sev_incomplete.contains(&"material weakness"),
+            "active unremediated material weakness must fire: {sev_incomplete:?}"
+        );
+
+        let (sev_mixed, _) = classify_paragraph_risk_keywords_in_section(
+            "Although we remediated the 2024 material weakness, we identified a new material weakness in Q3 2026.",
+            FilingSectionContext::Mda,
+        );
+        assert!(
+            sev_mixed.contains(&"material weakness"),
+            "contrast clause introducing a new material weakness must fire: {sev_mixed:?}"
+        );
+
+        // (c) Third-party counterparty attribution must suppress issuer severe gate, while
+        //     issuer distress caused by losing a customer must still fire.
+        let counterparty_cases = [
+            "A major tenant filed for bankruptcy during the third quarter, reducing rental income.",
+            "Insolvency or bankruptcy of one or more of our foundry suppliers disrupted wafer deliveries.",
+            "A third-party vendor experienced a cybersecurity incident and data breach.",
+        ];
+        for text in counterparty_cases {
+            let (sev, _) = classify_paragraph_risk_keywords_in_section(
+                text,
+                FilingSectionContext::RiskFactors,
+            );
+            assert!(
+                sev.is_empty(),
+                "counterparty distress must not fire issuer severe gate for '{text}': {sev:?}"
+            );
+        }
+
+        let (sev_customer_caused, _) = classify_paragraph_risk_keywords_in_section(
+            "Due to the loss of a key customer, we experienced a covenant breach and received a notice of default.",
+            FilingSectionContext::DebtCovenants,
+        );
+        assert!(
+            sev_customer_caused.contains(&"covenant breach")
+                && sev_customer_caused.contains(&"notice of default"),
+            "issuer covenant breach caused by customer loss must still fire: {sev_customer_caused:?}"
+        );
+
+        // (d) Section context: DEF 14A Rule 10D-1 clawback policy boilerplate vs. realized restatement,
+        //     and 8-K Item 4.02 non-reliance phrasing containing "should".
+        let (sev_proxy_policy, _) = classify_paragraph_risk_keywords_in_section(
+            "Our clawback policy provides for the recovery of erroneously awarded incentive-based compensation following an accounting restatement.",
+            FilingSectionContext::Proxy,
+        );
+        assert!(
+            sev_proxy_policy.is_empty(),
+            "DEF 14A Rule 10D-1 policy prose must not emit severe restatement: {sev_proxy_policy:?}"
+        );
+
+        let (sev_proxy_realized, _) = classify_paragraph_risk_keywords_in_section(
+            "In 2026, the Company restated its financial statements and recouped $2.4 million due to the restatement.",
+            FilingSectionContext::Proxy,
+        );
+        assert!(
+            sev_proxy_realized.contains(&"restatement"),
+            "DEF 14A realized restatement disclosure must fire: {sev_proxy_realized:?}"
+        );
+
+        let (sev_402, _) = classify_paragraph_risk_keywords_in_section(
+            "Our Audit Committee concluded that previously issued financial statements should no longer be relied upon due to an error requiring a restatement.",
+            FilingSectionContext::CurrentReport8k,
+        );
+        assert!(
+            sev_402.contains(&"restatement"),
+            "Item 4.02 'should no longer be relied upon' restatement must fire: {sev_402:?}"
+        );
+
+        // (e) 100% recall on realized issuer distress (including mixed realized + modal clauses & plurals).
+        let realized_expectations: &[(&str, FilingSectionContext, &[&str])] = &[
+            (
+                "We identified a material weakness in internal control over financial reporting, which could adversely affect our stock price.",
+                FilingSectionContext::RiskFactors,
+                &["material weakness"],
+            ),
+            (
+                "These conditions raise substantial doubt about our ability to continue as a going concern, and we may be unable to obtain financing.",
+                FilingSectionContext::Mda,
+                &["substantial doubt", "going concern"],
+            ),
+            (
+                "We received a subpoena from the DOJ and SEC and cannot predict what actions regulators may take.",
+                FilingSectionContext::LegalProceedings,
+                &["subpoena"],
+            ),
+            (
+                "We experienced a covenant breach under our senior credit facility, which could result in acceleration.",
+                FilingSectionContext::DebtCovenants,
+                &["covenant breach"],
+            ),
+            (
+                "We identified material weaknesses in internal controls and received subpoenas from the SEC.",
+                FilingSectionContext::Mda,
+                &["material weakness", "subpoena"],
+            ),
+        ];
+        for (text, ctx, expected) in realized_expectations {
+            let (sev, _) = classify_paragraph_risk_keywords_in_section(text, *ctx);
+            for kw in *expected {
+                assert!(
+                    sev.contains(kw),
+                    "realized issuer distress '{kw}' missed in '{text}': {sev:?}"
+                );
+            }
+        }
+
+        // Modal-to-realized Tier-1 transition must fire via net-added classifier.
+        let (net_sev, net_corr) = classify_net_added_paragraph_risk_keywords_in_section(
+            Some("If we identify a material weakness in ICFR, our stock price could decline."),
+            "In Q3 2026, we identified a material weakness in ICFR.",
+            FilingSectionContext::RiskFactors,
+        );
+        assert_eq!(
+            net_sev,
+            vec!["material weakness"],
+            "modal-to-realized Tier-1 transition must fire"
+        );
+        assert!(
+            net_corr.is_empty(),
+            "realized Tier-1 transition must not duplicate into corroborating: {net_corr:?}"
+        );
+    }
+
+    #[test]
+    fn quarterly_stub_to_full_restatement_uses_10k_baseline_and_catches_new_risks() {
+        let ten_k_paragraphs = [
+            "Demand for our accelerated computing platforms depends on hyperscaler capital expenditure cycles across global markets.",
+            "If suppliers or customers experience insolvency or bankruptcy, our collections and supply chain could be disrupted.",
+            "Export control restrictions and licensing rules may limit our ability to ship products into restricted regions.",
+            "If we identify a material weakness in internal control over financial reporting, investor confidence could decline.",
+            "Concentration among semiconductor foundry partners could constrain supply during periods of rapid demand growth.",
+        ];
+        let mut annual_lines = vec!["Item 1A. Risk Factors".to_string()];
+        annual_lines.extend(ten_k_paragraphs.iter().map(|s| (*s).to_string()));
+        let annual_10k = FilingText {
+            accession_no: "0001-26-000010".into(),
+            filing_date: "2026-02-26".into(),
+            report_date: Some("2026-01-25".into()),
+            lines: annual_lines,
+        };
+
+        // Prior 10-Q[1]: classic 1-paragraph "no material changes" stub.
+        let stub_q1 = FilingText {
+            accession_no: "0001-26-000020".into(),
+            filing_date: "2026-05-28".into(),
+            report_date: Some("2026-04-26".into()),
+            lines: lines(&[
+                "Item 1A. Risk Factors",
+                "There have been no material changes from the risk factors previously disclosed in Part I, Item 1A of our Annual Report on Form 10-K for the fiscal year ended January 25, 2026.",
+            ]),
+        };
+
+        // Current 10-Q[0]: restates full 10-K Item 1A verbatim with zero genuinely new paragraphs.
+        let mut restated_q2_lines = vec!["Item 1A. Risk Factors".to_string()];
+        restated_q2_lines.extend(ten_k_paragraphs.iter().map(|s| (*s).to_string()));
+        let restated_q2 = FilingText {
+            accession_no: "0001-26-000030".into(),
+            filing_date: "2026-08-27".into(),
+            report_date: Some("2026-07-26".into()),
+            lines: restated_q2_lines.clone(),
+        };
+
+        assert!(
+            needs_annual_risk_factors_baseline(
+                &restated_q2,
+                &stub_q1,
+                Some(annual_10k.filing_date.as_str())
+            ),
+            "stub 10-Q -> full 10-Q must request pre-existing 10-K baseline"
+        );
+
+        let rows_verbatim = compute_filing_text_diffs_with_annual_baseline(
+            "TEST",
+            "10-Q",
+            QUARTERLY_REPORT_SECTIONS,
+            &restated_q2,
+            Some(&stub_q1),
+            Some(&annual_10k),
+        );
+        assert_eq!(rows_verbatim.len(), 1, "expected 1 risk_factors row");
+        let r_verb = &rows_verbatim[0];
+        assert_eq!(
+            r_verb.added_paragraphs, 0,
+            "carried-over 10-K risk factors must not count as added"
+        );
+        assert_eq!(
+            r_verb.removed_paragraphs, 0,
+            "carried-over 10-K risk factors must not count as removed"
+        );
+        assert_eq!(
+            r_verb.jaccard_churn,
+            Some(0.0),
+            "stub-to-full verbatim 10-K restatement must yield 0.0 churn"
+        );
+        assert_eq!(
+            r_verb.risk_keywords, None,
+            "carried-over hypothetical boilerplate must emit no risk keywords"
+        );
+        assert!(
+            r_verb
+                .provenance_json
+                .contains("\"risk_factors_baseline_mode\":\"prior_10q_supplemented_with_10k\""),
+            "provenance must record annual-supplemented baseline mode: {}",
+            r_verb.provenance_json
+        );
+
+        // Without annual fallback, stub baseline must NOT fabricate synthetic 1.0 churn.
+        let rows_no_fallback = compute_filing_text_diffs_with_annual_baseline(
+            "TEST",
+            "10-Q",
+            QUARTERLY_REPORT_SECTIONS,
+            &restated_q2,
+            Some(&stub_q1),
+            None,
+        );
+        assert_eq!(
+            rows_no_fallback[0].jaccard_churn, None,
+            "stub prior without 10-K fallback must suppress synthetic churn"
+        );
+        assert_eq!(
+            rows_no_fallback[0].extraction_confidence, "prior_missing",
+            "stub prior without 10-K fallback must mark prior_missing"
+        );
+
+        // Genuinely new intra-year realized distress paragraph added alongside restated 10-K paragraphs.
+        let mut q2_with_new_risk_lines = restated_q2_lines;
+        q2_with_new_risk_lines.push(
+            "In July 2026, we experienced a covenant breach under our term loan and received a subpoena from the SEC."
+                .to_string(),
+        );
+        let q2_with_new_risk = FilingText {
+            accession_no: "0001-26-000031".into(),
+            filing_date: "2026-08-27".into(),
+            report_date: Some("2026-07-26".into()),
+            lines: q2_with_new_risk_lines,
+        };
+        let rows_new_risk = compute_filing_text_diffs_with_annual_baseline(
+            "TEST",
+            "10-Q",
+            QUARTERLY_REPORT_SECTIONS,
+            &q2_with_new_risk,
+            Some(&stub_q1),
+            Some(&annual_10k),
+        );
+        let r_new = &rows_new_risk[0];
+        assert_eq!(
+            r_new.added_paragraphs, 1,
+            "only the 1 genuinely new intra-year risk paragraph should count as added"
+        );
+        assert_eq!(
+            r_new.removed_paragraphs, 0,
+            "no 10-K risk paragraphs were removed"
+        );
+        assert!(
+            r_new.jaccard_churn.is_some_and(|c| c < 0.25),
+            "single added paragraph against 5 carried-over 10-K paragraphs must have low churn: {:?}",
+            r_new.jaccard_churn
+        );
+        let kws = r_new
+            .risk_keywords
+            .as_deref()
+            .expect("genuinely new realized distress paragraph must emit risk keywords");
+        assert!(
+            kws.contains("covenant breach") && kws.contains("subpoena"),
+            "genuinely new covenant breach & subpoena must fire: {kws}"
+        );
+        assert!(
+            !kws.contains("insolvency") && !kws.contains("bankruptcy"),
+            "carried-over hypothetical counterparty terms must remain suppressed: {kws}"
+        );
+
+        // Reverse direction: full 10-Q[1] -> pure "no material changes" stub 10-Q[0] must yield 0 churn.
+        let rows_full_to_stub = compute_filing_text_diffs_with_annual_baseline(
+            "TEST",
+            "10-Q",
+            QUARTERLY_REPORT_SECTIONS,
+            &stub_q1,
+            Some(&restated_q2),
+            Some(&annual_10k),
+        );
+        assert_eq!(
+            rows_full_to_stub[0].added_paragraphs, 0,
+            "full-to-stub must report 0 added"
+        );
+        assert_eq!(
+            rows_full_to_stub[0].removed_paragraphs, 0,
+            "full-to-stub must report 0 removed"
+        );
+        assert_eq!(
+            rows_full_to_stub[0].jaccard_churn,
+            Some(0.0),
+            "full-to-stub must report 0.0 churn"
+        );
+        assert!(
+            rows_full_to_stub[0]
+                .provenance_json
+                .contains("\"is_material\":false"),
+            "full-to-stub no-change affirmation must set is_material=false: {}",
+            rows_full_to_stub[0].provenance_json
+        );
+
+        // Incremental 10-Q update referencing 10-K: 1 modified 10-K paragraph hardening from modal to realized.
+        let incremental_q2 = FilingText {
+            accession_no: "0001-26-000032".into(),
+            filing_date: "2026-08-27".into(),
+            report_date: Some("2026-07-26".into()),
+            lines: lines(&[
+                "Item 1A. Risk Factors",
+                "Other than as set forth below, there have been no material changes from the risk factors previously disclosed in our Annual Report on Form 10-K.",
+                "Export control restrictions and licensing rules have adversely affected our ability to ship products into restricted regions.",
+            ]),
+        };
+        let rows_inc = compute_filing_text_diffs_with_annual_baseline(
+            "TEST",
+            "10-Q",
+            QUARTERLY_REPORT_SECTIONS,
+            &incremental_q2,
+            Some(&stub_q1),
+            Some(&annual_10k),
+        );
+        assert_eq!(
+            rows_inc[0].added_paragraphs, 1,
+            "incremental 10-Q update must count only the 1 updated paragraph as added"
+        );
+        assert_eq!(
+            rows_inc[0].removed_paragraphs, 1,
+            "superseded 10-K paragraph must pair as removed for redline/modal hardening"
+        );
+        assert!(
+            rows_inc[0].modal_hardening_count >= 1,
+            "modal hardening against superseded 10-K paragraph must be detected"
+        );
+        assert!(
+            rows_inc[0].jaccard_churn.is_some_and(|c| c < 0.40),
+            "incremental update against 10-K must not fabricate 1.0 churn: {:?}",
+            rows_inc[0].jaccard_churn
+        );
+    }
+
+    #[test]
+    fn section_boundaries_prevent_def14a_bleed_toc_capture_and_false_truncation() {
+        // 1. DEF 14A clawback stops cleanly at Proposal / Director Compensation boundaries
+        //    and ignores long TOC entries ending with page numbers.
+        let proxy_lines = lines(&[
+            "Table of Contents",
+            "Compensation Discussion and Analysis 24",
+            "Overview of Our Fiscal 2026 Pay for Performance Governance Framework 26",
+            "Clawback Policy 55",
+            "Director Compensation 60",
+            "Compensation Recoupment (Clawback) Policy",
+            "Our clawback policy provides for recovery of erroneously awarded compensation following an accounting restatement.",
+            "Proposal 3: Ratification of Independent Registered Public Accounting Firm",
+            "The Audit Committee has appointed our independent registered public accounting firm for fiscal 2027.",
+        ]);
+        let (clawback, clawback_trunc) =
+            extract_section(&proxy_lines, &PROXY_SECTIONS[3]).expect("clawback extracted");
+        assert!(!clawback_trunc, "bounded clawback section must not truncate");
+        assert_eq!(
+            clawback.len(),
+            1,
+            "DEF 14A clawback must stop at Proposal 3 and not bleed through proxy: {clawback:?}"
+        );
+        assert!(
+            clawback[0].contains("clawback policy"),
+            "must extract real clawback body rather than TOC entry: {clawback:?}"
+        );
+
+        // 2. 10-K Item 1A Risk Factors must NOT truncate early on subheadings like "Going Concern"
+        //    or "Credit Facilities", and must support standalone "Item 1A" heading lines.
+        let ten_k_lines = lines(&[
+            "Item 1A",
+            "Risk Factors",
+            "General macroeconomic volatility may impact demand across customer segments.",
+            "Going Concern",
+            "Recurring operating losses raise substantial doubt about our ability to continue as a going concern.",
+            "Credit Facilities",
+            "We experienced a covenant breach under our senior revolving credit facility in Q4.",
+            "Item 1B. Unresolved Staff Comments",
+            "None.",
+        ]);
+        let (rf, rf_trunc) =
+            extract_section(&ten_k_lines, &ANNUAL_REPORT_SECTIONS[0]).expect("risk_factors");
+        assert!(!rf_trunc, "short risk factors must not truncate");
+        assert_eq!(
+            rf.len(),
+            3,
+            "Item 1A must continue past 'Going Concern' and 'Credit Facilities' subheadings: {rf:?}"
+        );
+        assert!(
+            rf.iter().any(|l| l.contains("covenant breach")),
+            "paragraphs after Credit Facilities subheading inside Item 1A must be preserved: {rf:?}"
+        );
+
+        // 3. Item 7A must NOT falsely match Item 7 (MD&A).
+        let item7a_only = lines(&[
+            "Item 7A. Quantitative and Qualitative Disclosures About Market Risk",
+            "We are exposed to market risk related to changes in foreign currency exchange rates.",
+        ]);
+        assert!(
+            extract_section(&item7a_only, &ANNUAL_REPORT_SECTIONS[2]).is_none(),
+            "Item 7A heading must not match Item 7 MD&A"
+        );
+
+        // 4. Exact SECTION_LINE_CAP lines immediately followed by next Item boundary must NOT
+        //    falsely mark truncated_head.
+        let mut exact_cap = vec!["Item 1A. Risk Factors".to_string()];
+        for i in 0..SECTION_LINE_CAP {
+            exact_cap.push(format!(
+                "Risk factor number {i} involves normal operating competition across markets."
+            ));
+        }
+        exact_cap.push("Item 1B. Unresolved Staff Comments".to_string());
+        exact_cap.push("We have no unresolved SEC staff comments at this time.".to_string());
+        let (exact_body, exact_trunc) =
+            extract_section(&exact_cap, &ANNUAL_REPORT_SECTIONS[0]).expect("exact cap");
+        assert_eq!(
+            exact_body.len(),
+            SECTION_LINE_CAP,
+            "all SECTION_LINE_CAP paragraphs should be extracted"
+        );
+        assert!(
+            !exact_trunc,
+            "exact cap immediately followed by next section boundary must not set truncated_head"
+        );
     }
 }
