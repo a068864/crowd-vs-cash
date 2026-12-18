@@ -22,6 +22,25 @@ pub(crate) fn replace_sec_xbrl_quarters_tx(
     upsert_sec_xbrl_quarters_tx(tx, rows)
 }
 
+fn resolve_effective_filed_date(row: &SecXbrlQuarterRecord) -> String {
+    let eff = row.effective_filed_date.trim();
+    if !eff.is_empty() {
+        return eff.to_string();
+    }
+    row.first_filed_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            row.filed_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| row.period_end.trim())
+        .to_string()
+}
+
 pub(crate) fn upsert_sec_xbrl_quarters_tx(
     tx: &Transaction<'_>,
     rows: &[SecXbrlQuarterRecord],
@@ -31,12 +50,13 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
     }
     let mut clear_conflicting_fp = tx.prepare_cached(
         "DELETE FROM sec_xbrl_quarters
-         WHERE symbol = ?1 AND period_end = ?2 AND fiscal_period != 'FY' AND fiscal_period != ?3",
+         WHERE symbol = ?1 AND period_end = ?2 AND fiscal_period != 'FY' AND fiscal_period != ?3
+           AND effective_filed_date = ?4",
     )?;
     let mut stmt = tx.prepare_cached(
         r"
         INSERT INTO sec_xbrl_quarters
-            (symbol, period_end, fiscal_period, form, revenue_usd, eps_diluted,
+            (symbol, period_end, fiscal_period, effective_filed_date, form, revenue_usd, eps_diluted,
              operating_income_usd, da_usd, net_income_usd, ocf_usd, capex_usd, buybacks_usd,
              cash_st_inv_usd, total_debt_usd, short_term_debt_usd, equity_usd, basic_shares,
              diluted_shares, tax_expense_usd, pretax_income_usd,
@@ -48,12 +68,12 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
              debt_repayment_usd, debt_issuance_usd, cash_change_usd,
              accession_no, fact_provenance_json, currency,
              filed_date, first_filed_date, updated_at, preferred_stock_usd, minority_interest_usd,
-             repurchased_shares, commercial_paper_usd)
+             repurchased_shares, commercial_paper_usd, real_estate_gain_on_sale_usd)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                 ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30,
                 ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46,
-                ?47, ?48)
-        ON CONFLICT(symbol, period_end, fiscal_period) DO UPDATE SET
+                ?47, ?48, ?49, ?50)
+        ON CONFLICT(symbol, period_end, fiscal_period, effective_filed_date) DO UPDATE SET
             form = excluded.form,
             revenue_usd = excluded.revenue_usd,
             eps_diluted = excluded.eps_diluted,
@@ -93,6 +113,7 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
             minority_interest_usd = excluded.minority_interest_usd,
             repurchased_shares = excluded.repurchased_shares,
             commercial_paper_usd = excluded.commercial_paper_usd,
+            real_estate_gain_on_sale_usd = excluded.real_estate_gain_on_sale_usd,
             accession_no = excluded.accession_no,
             fact_provenance_json = excluded.fact_provenance_json,
             currency = excluded.currency,
@@ -102,13 +123,20 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
         ",
     )?;
     for row in rows {
+        let effective_filed_date = resolve_effective_filed_date(row);
         if row.fiscal_period != "FY" {
-            clear_conflicting_fp.execute(params![row.symbol, row.period_end, row.fiscal_period])?;
+            clear_conflicting_fp.execute(params![
+                row.symbol,
+                row.period_end,
+                row.fiscal_period,
+                effective_filed_date
+            ])?;
         }
         stmt.execute(params![
             row.symbol,
             row.period_end,
             row.fiscal_period,
+            effective_filed_date,
             row.form,
             row.revenue_usd,
             row.eps_diluted,
@@ -154,6 +182,7 @@ pub(crate) fn upsert_sec_xbrl_quarters_tx(
             row.minority_interest_usd,
             row.repurchased_shares,
             row.commercial_paper_usd,
+            row.real_estate_gain_on_sale_usd,
         ])?;
     }
     Ok(())
@@ -166,7 +195,7 @@ pub(crate) fn get_sec_xbrl_quarters_conn(
 ) -> rusqlite::Result<Vec<SecXbrlQuarterRecord>> {
     let mut stmt = conn.prepare_cached(
         r"
-        SELECT symbol, period_end, fiscal_period, form, revenue_usd, eps_diluted,
+        SELECT symbol, period_end, fiscal_period, effective_filed_date, form, revenue_usd, eps_diluted,
                operating_income_usd, da_usd, net_income_usd, ocf_usd, capex_usd, buybacks_usd,
                cash_st_inv_usd, total_debt_usd, short_term_debt_usd, equity_usd, basic_shares,
                diluted_shares, tax_expense_usd, pretax_income_usd,
@@ -178,10 +207,10 @@ pub(crate) fn get_sec_xbrl_quarters_conn(
                debt_repayment_usd, debt_issuance_usd, cash_change_usd,
                accession_no, fact_provenance_json, currency,
                filed_date, first_filed_date, updated_at, preferred_stock_usd, minority_interest_usd,
-               repurchased_shares, commercial_paper_usd
+               repurchased_shares, commercial_paper_usd, real_estate_gain_on_sale_usd
         FROM sec_xbrl_quarters
         WHERE symbol = ?1
-        ORDER BY period_end DESC, fiscal_period DESC
+        ORDER BY period_end DESC, fiscal_period DESC, effective_filed_date DESC
         LIMIT ?2
         ",
     )?;
@@ -191,51 +220,53 @@ pub(crate) fn get_sec_xbrl_quarters_conn(
                 symbol: r.get(0)?,
                 period_end: r.get(1)?,
                 fiscal_period: r.get(2)?,
-                form: r.get(3)?,
-                revenue_usd: r.get(4)?,
-                eps_diluted: r.get(5)?,
-                operating_income_usd: r.get(6)?,
-                da_usd: r.get(7)?,
-                net_income_usd: r.get(8)?,
-                ocf_usd: r.get(9)?,
-                capex_usd: r.get(10)?,
-                buybacks_usd: r.get(11)?,
-                cash_st_inv_usd: r.get(12)?,
-                total_debt_usd: r.get(13)?,
-                short_term_debt_usd: r.get(14)?,
-                equity_usd: r.get(15)?,
-                basic_shares: r.get(16)?,
-                diluted_shares: r.get(17)?,
-                tax_expense_usd: r.get(18)?,
-                pretax_income_usd: r.get(19)?,
-                total_assets_usd: r.get(20)?,
-                current_assets_usd: r.get(21)?,
-                current_liabilities_usd: r.get(22)?,
-                accounts_receivable_usd: r.get(23)?,
-                inventory_usd: r.get(24)?,
-                ppe_net_usd: r.get(25)?,
-                goodwill_intangibles_usd: r.get(26)?,
-                operating_lease_liability_usd: r.get(27)?,
-                sbc_usd: r.get(28)?,
-                interest_expense_usd: r.get(29)?,
-                cogs_usd: r.get(30)?,
-                sga_usd: r.get(31)?,
-                total_liabilities_usd: r.get(32)?,
-                dividends_paid_usd: r.get(33)?,
-                acquisitions_usd: r.get(34)?,
-                debt_repayment_usd: r.get(35)?,
-                debt_issuance_usd: r.get(36)?,
-                cash_change_usd: r.get(37)?,
-                accession_no: r.get(38)?,
-                fact_provenance_json: r.get(39)?,
-                currency: r.get(40)?,
-                filed_date: r.get(41)?,
-                first_filed_date: r.get(42)?,
-                updated_at: r.get(43)?,
-                preferred_stock_usd: r.get(44)?,
-                minority_interest_usd: r.get(45)?,
-                repurchased_shares: r.get(46)?,
-                commercial_paper_usd: r.get(47)?,
+                effective_filed_date: r.get(3)?,
+                form: r.get(4)?,
+                revenue_usd: r.get(5)?,
+                eps_diluted: r.get(6)?,
+                operating_income_usd: r.get(7)?,
+                da_usd: r.get(8)?,
+                net_income_usd: r.get(9)?,
+                ocf_usd: r.get(10)?,
+                capex_usd: r.get(11)?,
+                buybacks_usd: r.get(12)?,
+                cash_st_inv_usd: r.get(13)?,
+                total_debt_usd: r.get(14)?,
+                short_term_debt_usd: r.get(15)?,
+                equity_usd: r.get(16)?,
+                basic_shares: r.get(17)?,
+                diluted_shares: r.get(18)?,
+                tax_expense_usd: r.get(19)?,
+                pretax_income_usd: r.get(20)?,
+                total_assets_usd: r.get(21)?,
+                current_assets_usd: r.get(22)?,
+                current_liabilities_usd: r.get(23)?,
+                accounts_receivable_usd: r.get(24)?,
+                inventory_usd: r.get(25)?,
+                ppe_net_usd: r.get(26)?,
+                goodwill_intangibles_usd: r.get(27)?,
+                operating_lease_liability_usd: r.get(28)?,
+                sbc_usd: r.get(29)?,
+                interest_expense_usd: r.get(30)?,
+                cogs_usd: r.get(31)?,
+                sga_usd: r.get(32)?,
+                total_liabilities_usd: r.get(33)?,
+                dividends_paid_usd: r.get(34)?,
+                acquisitions_usd: r.get(35)?,
+                debt_repayment_usd: r.get(36)?,
+                debt_issuance_usd: r.get(37)?,
+                cash_change_usd: r.get(38)?,
+                accession_no: r.get(39)?,
+                fact_provenance_json: r.get(40)?,
+                currency: r.get(41)?,
+                filed_date: r.get(42)?,
+                first_filed_date: r.get(43)?,
+                updated_at: r.get(44)?,
+                preferred_stock_usd: r.get(45)?,
+                minority_interest_usd: r.get(46)?,
+                repurchased_shares: r.get(47)?,
+                commercial_paper_usd: r.get(48)?,
+                real_estate_gain_on_sale_usd: r.get(49)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

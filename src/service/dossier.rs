@@ -30,14 +30,15 @@ use crate::stats::{
     AcuteSecEventSummary, AnalystRatingStats, CapitalInput, CapitalStats, CompactTable,
     ConfidenceCap, ContrarianRegimeAssessment, DataReadiness, EarningsStats, EmpiricalFlag,
     EmpiricalFlagInputs, EpsRevisionStats, ExpectationsStats, FilingDiffGateInput, FinraShortStats,
-    ForensicsInput, ForensicsStats, InsiderStats, IssuerClass, LinkedMarketStats, MarketQuoteStats,
-    MetricStatus, MetricValue, NewsVelocityStats, PeriodicFilingRef, PredictionMarketsStats,
-    RecentFilingsStats, RegimeThresholds, RetailChatterStats, SecFundamentalsStats, SnapshotDiff,
-    SnapshotDiffReport, SnapshotDiffStatus, SuppressedMetric, TriageBucket, ValuationStats,
-    WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter, classify_contrarian_regime,
-    compute_analyst_rating_stats, compute_capital, compute_earnings_stats_with_alignment,
+    ForensicsInput, ForensicsStats, InsiderEvalContext, InsiderStats, IssuerClass,
+    LinkedMarketStats, MarketQuoteStats, MetricStatus, MetricValue, NewsVelocityStats,
+    PeriodicFilingRef, PredictionMarketsStats, RecentFilingsStats, RegimeThresholds,
+    RetailChatterStats, SecFundamentalsStats, SnapshotDiff, SnapshotDiffReport, SnapshotDiffStatus,
+    SuppressedMetric, TriageBucket, ValuationStats, WikiStats, apply_wiki_spike_filter,
+    canonicalize_xbrl_rows, classify_contrarian_regime, compute_analyst_rating_stats,
+    compute_capital, compute_earnings_stats_with_alignment,
     compute_eps_revision_stats_with_splits, compute_expectations_with_cagr_outcome,
-    compute_finra_short_stats, compute_forensics, compute_insider_stats,
+    compute_finra_short_stats, compute_forensics, compute_insider_stats_with_context,
     compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
     compute_retail_chatter_stats, compute_sec_fundamentals_stats,
     compute_valuation_stats_with_history, compute_wiki_stats, detect_financial_co_movement,
@@ -241,6 +242,28 @@ fn filing_diff_gate_inputs(diffs: &[FilingTextDiffSummary]) -> Vec<FilingDiffGat
         .collect()
 }
 
+fn latest_canonical_balance_sheet(
+    canon_xbrl_rows: &[SecXbrlQuarterRecord],
+) -> Option<&SecXbrlQuarterRecord> {
+    canon_xbrl_rows.iter().max_by(|a, b| {
+        a.period_end
+            .cmp(&b.period_end)
+            .then_with(|| (a.fiscal_period == "FY").cmp(&(b.fiscal_period == "FY")))
+    })
+}
+
+fn latest_canonical_total_assets_usd(canon_xbrl_rows: &[SecXbrlQuarterRecord]) -> Option<f64> {
+    canon_xbrl_rows
+        .iter()
+        .filter(|r| r.total_assets_usd.is_some_and(|v| v.is_finite() && v > 0.0))
+        .max_by(|a, b| {
+            a.period_end
+                .cmp(&b.period_end)
+                .then_with(|| (a.fiscal_period == "FY").cmp(&(b.fiscal_period == "FY")))
+        })
+        .and_then(|r| r.total_assets_usd)
+}
+
 fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary {
     let ForensicSummaryInput {
         issuer_class,
@@ -257,9 +280,7 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
     let mut archetype_tags = vec![issuer_class.as_str().to_string()];
 
     // Check latest balance sheet for material ASC 842 operating leases (retailer/lease-heavy).
-    let latest_bs = xbrl_rows
-        .iter()
-        .max_by(|a, b| a.period_end.cmp(&b.period_end));
+    let latest_bs = latest_canonical_balance_sheet(xbrl_rows);
     let operating_lease_usd = latest_bs
         .and_then(|r| r.operating_lease_liability_usd)
         .filter(|v| v.is_finite() && *v > 0.0);
@@ -348,11 +369,7 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
         &capital.refinancing,
     );
 
-    let latest_total_assets_usd = xbrl_rows
-        .iter()
-        .filter(|r| r.total_assets_usd.is_some_and(|v| v.is_finite() && v > 0.0))
-        .max_by(|a, b| a.period_end.cmp(&b.period_end))
-        .and_then(|r| r.total_assets_usd);
+    let latest_total_assets_usd = latest_canonical_total_assets_usd(xbrl_rows);
     let diff_gate_inputs = filing_diff_gate_inputs(filing_text_diffs);
     let gate = evaluate_forensic_gate(
         &EmpiricalFlagInputs {
@@ -885,7 +902,7 @@ impl CvcService {
                 let Some(ticker) = get_ticker_conn(conn, &sym_q)? else {
                     return Ok(None);
                 };
-                let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 64)?;
+                let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 256)?;
                 let daily_prices = get_equity_daily_prices_conn(conn, &ticker.symbol, 1900)?;
                 let quote_rec = get_market_quote_conn(conn, &ticker.symbol)?;
                 let val_cache = get_company_valuation_conn(conn, &ticker.symbol)?;
@@ -931,6 +948,7 @@ impl CvcService {
             ))
         })?;
 
+        let canon_q_rows = canonicalize_xbrl_rows(&q_rows);
         let valuation = compute_valuation_stats_with_history(
             quote_rec.as_ref(),
             val_cache.as_ref(),
@@ -943,10 +961,10 @@ impl CvcService {
             build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &q_rows);
         let periodic_filings = collect_periodic_filing_refs(&q_rows, &filing_text_diffs, None);
         let has_restatement_disclosure = diffs_have_restatement_disclosure(&filing_text_diffs);
-        let (forensics, expectations, capital) = compute_fundamental_stats(
+        let (mut forensics, expectations, capital) = compute_fundamental_stats(
             valuation.market_cap_usd,
             quote_rec.as_ref(),
-            &q_rows,
+            &canon_q_rows,
             issuer_class,
             ticker.cik.as_deref(),
             FundamentalContextInputs {
@@ -958,13 +976,32 @@ impl CvcService {
                 daily_prices: &daily_prices,
             },
         );
+        let latest_total_assets_usd = latest_canonical_total_assets_usd(&canon_q_rows);
+        let debt_total_assets_usd = latest_total_assets_usd.or_else(|| {
+            forensics
+                .sloan_accruals
+                .as_value()
+                .map(|s| s.avg_total_assets_usd)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
+        let debt_eval_inputs = EmpiricalFlagInputs {
+            valuation: Some(&valuation),
+            total_assets_usd: debt_total_assets_usd,
+            as_of: Some(&today_str),
+            ..Default::default()
+        };
+        crate::stats::apply_material_debt_shock_to_forensics(
+            &mut forensics,
+            &debt_eval_inputs,
+            &RegimeThresholds::DEFAULT,
+        );
         let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
             issuer_class,
             valuation: &valuation,
             forensics: &forensics,
             expectations: &expectations,
             capital: &capital,
-            xbrl_rows: &q_rows,
+            xbrl_rows: &canon_q_rows,
             acute_events: &acute_events,
             periodic_filings: &periodic_filings,
             filing_text_diffs: &filing_text_diffs,
@@ -1121,6 +1158,7 @@ impl CvcService {
                 &degraded_sources,
                 &[],
                 self.config.finnhub_api_key.is_some(),
+                self.config.max_sec_cache_age_hours,
             );
             let insider_data_available = st.insiders.status != MetricStatus::Missing;
 
@@ -1290,6 +1328,7 @@ impl CvcService {
             &degraded_sources,
             errors,
             self.config.finnhub_api_key.is_some(),
+            self.config.max_sec_cache_age_hours,
         );
         if !include_dossier_extras {
             txs.clear();
@@ -1675,6 +1714,7 @@ impl CvcService {
         let symbol = normalize_symbol(raw_symbol)?;
         let today = Utc::now().date_naive();
         let acute_since = (today - Duration::days(90)).format("%Y-%m-%d").to_string();
+        let today_str = today.format("%Y-%m-%d").to_string();
         let sym_q = symbol.clone();
         let loaded = self
             .db
@@ -1683,16 +1723,40 @@ impl CvcService {
                     return Ok(None);
                 };
                 let diff_rows = list_filing_text_diffs_conn(conn, &ticker.symbol, 64)?;
-                let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 64)?;
+                let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 256)?;
+                let quote_rec = get_market_quote_conn(conn, &ticker.symbol)?;
+                let val_cache = get_company_valuation_conn(conn, &ticker.symbol)?;
+                let issuer_class = get_issuer_class_conn(conn, &ticker.symbol)?
+                    .and_then(|label| IssuerClass::from_label(&label))
+                    .unwrap_or_default();
                 let raw_filings =
                     query_text_evidence_conn(conn, &ticker.symbol, &["sec_filing"], None, 16)?;
                 let acute_events =
                     list_sec_acute_events_conn(conn, &ticker.symbol, &acute_since, 100)?;
-                Ok(Some((ticker, diff_rows, q_rows, raw_filings, acute_events)))
+                Ok(Some((
+                    ticker,
+                    diff_rows,
+                    q_rows,
+                    quote_rec,
+                    val_cache,
+                    issuer_class,
+                    raw_filings,
+                    acute_events,
+                )))
             })
             .await?;
 
-        let Some((ticker, diff_rows, q_rows, raw_filings, acute_events)) = loaded else {
+        let Some((
+            ticker,
+            diff_rows,
+            q_rows,
+            quote_rec,
+            val_cache,
+            issuer_class,
+            raw_filings,
+            acute_events,
+        )) = loaded
+        else {
             return Ok(None);
         };
 
@@ -1701,6 +1765,7 @@ impl CvcService {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
 
+        let canon_q_rows = canonicalize_xbrl_rows(&q_rows);
         let all_diffs = build_filing_text_diff_summaries(diff_rows, ticker.cik.as_deref(), &q_rows);
         let periodic_refs = collect_periodic_filing_refs(&q_rows, &all_diffs, Some(&raw_filings));
         let has_restatement_diff = diffs_have_restatement_disclosure(&all_diffs);
@@ -1721,12 +1786,32 @@ impl CvcService {
         let total_matching = diffs.len();
         diffs.truncate(limit.clamp(1, 20));
 
-        let acute_summaries = crate::stats::summarize_acute_sec_events_90d(
+        let mut acute_summaries = crate::stats::summarize_acute_sec_events_90d(
             &acute_events,
             today,
             ticker.cik.as_deref(),
             &periodic_refs,
             has_restatement_diff,
+        );
+        let valuation = compute_valuation_stats_with_history(
+            quote_rec.as_ref(),
+            val_cache.as_ref(),
+            &canon_q_rows,
+            issuer_class,
+            &[],
+            &[],
+        );
+        let latest_total_assets_usd = latest_canonical_total_assets_usd(&canon_q_rows);
+        let debt_eval_inputs = EmpiricalFlagInputs {
+            valuation: Some(&valuation),
+            total_assets_usd: latest_total_assets_usd,
+            as_of: Some(&today_str),
+            ..Default::default()
+        };
+        crate::stats::apply_material_debt_shock_to_acute_events(
+            &mut acute_summaries,
+            &debt_eval_inputs,
+            &RegimeThresholds::DEFAULT,
         );
 
         Ok(Some((ticker, diffs, acute_summaries, total_matching)))
@@ -2365,7 +2450,7 @@ fn load_ticker_inputs_conn(
         Some(tp) => get_eps_estimate_snapshots_conn(conn, &ticker.symbol, tp)?,
         None => Vec::new(),
     };
-    let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 64)?;
+    let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 256)?;
     let daily_prices = get_equity_daily_prices_conn(conn, &ticker.symbol, 1900)?;
     let issuer_class = get_issuer_class_conn(conn, &ticker.symbol)?
         .and_then(|label| IssuerClass::from_label(&label))
@@ -2439,6 +2524,7 @@ fn assemble_ticker_state(
     degraded_sources: &[DegradedSource],
     errors: &[SourceErrorRecord],
     finnhub_configured: bool,
+    max_sec_cache_age_hours: f64,
 ) -> (ComputedTickerState, Vec<InsiderTxRecord>) {
     let mut wiki = compute_wiki_stats(
         &inputs.daily,
@@ -2448,9 +2534,15 @@ fn assemble_ticker_state(
     );
     let short_volume = compute_finra_short_stats(&inputs.daily);
 
-    let mut insiders =
-        compute_insider_stats(&inputs.txs, ticker.cik.is_some(), short_volume.sample_days);
-    apply_insider_sync_meta(&mut insiders, inputs.meta.as_ref());
+    let mut insiders = compute_insider_stats_with_context(
+        &inputs.txs,
+        InsiderEvalContext {
+            has_cik: ticker.cik.is_some(),
+            finra_sample_days: short_volume.sample_days,
+            sync_meta: inputs.meta.as_ref(),
+            cache_freshness: Some((now_ts, max_sec_cache_age_hours)),
+        },
+    );
     insiders.latest_edgar_url = insiders
         .latest_accession_no
         .as_deref()
@@ -2470,7 +2562,8 @@ fn assemble_ticker_state(
         inputs.quote_rec.as_ref().map(|q| q.price),
         &inputs.daily_prices,
     );
-    let sec_fundamentals = compute_sec_fundamentals_stats(&inputs.q_rows);
+    let canon_q_rows = canonicalize_xbrl_rows(&inputs.q_rows);
+    let sec_fundamentals = compute_sec_fundamentals_stats(&canon_q_rows);
     let valuation = compute_valuation_stats_with_history(
         inputs.quote_rec.as_ref(),
         inputs.val_cache.as_ref(),
@@ -2488,10 +2581,10 @@ fn assemble_ticker_state(
         Some(&inputs.raw_filings),
     );
     let has_restatement_disclosure = diffs_have_restatement_disclosure(&filing_text_diffs);
-    let (forensics, expectations, capital) = compute_fundamental_stats(
+    let (mut forensics, expectations, capital) = compute_fundamental_stats(
         valuation.market_cap_usd,
         inputs.quote_rec.as_ref(),
-        &inputs.q_rows,
+        &canon_q_rows,
         inputs.issuer_class,
         ticker.cik.as_deref(),
         FundamentalContextInputs {
@@ -2552,14 +2645,32 @@ fn assemble_ticker_state(
     );
     apply_wiki_spike_filter(&mut wiki, inputs.wiki_audit.as_ref(), has_fin_comove);
 
-    let q_slice = &inputs.q_rows[..inputs.q_rows.len().min(4)];
+    let latest_total_assets_usd = latest_canonical_total_assets_usd(&canon_q_rows);
+    let debt_total_assets_usd = latest_total_assets_usd.or_else(|| {
+        forensics
+            .sloan_accruals
+            .as_value()
+            .map(|s| s.avg_total_assets_usd)
+            .filter(|v| v.is_finite() && *v > 0.0)
+    });
+    let debt_eval_inputs = EmpiricalFlagInputs {
+        valuation: Some(&valuation),
+        total_assets_usd: debt_total_assets_usd,
+        as_of: Some(today_str),
+        ..Default::default()
+    };
+    crate::stats::apply_material_debt_shock_to_forensics(
+        &mut forensics,
+        &debt_eval_inputs,
+        &RegimeThresholds::DEFAULT,
+    );
     let forensic_summary = compute_forensic_summary(ForensicSummaryInput {
         issuer_class: inputs.issuer_class,
         valuation: &valuation,
         forensics: &forensics,
         expectations: &expectations,
         capital: &capital,
-        xbrl_rows: q_slice,
+        xbrl_rows: &canon_q_rows,
         acute_events: &inputs.acute_events,
         periodic_filings: &periodic_filings,
         filing_text_diffs: &filing_text_diffs,
@@ -2581,13 +2692,6 @@ fn assemble_ticker_state(
         finnhub_configured,
     );
     let diff_gate_inputs = filing_diff_gate_inputs(&filing_text_diffs);
-
-    let latest_total_assets_usd = inputs
-        .q_rows
-        .iter()
-        .filter(|r| r.total_assets_usd.is_some_and(|v| v.is_finite() && v > 0.0))
-        .max_by(|a, b| a.period_end.cmp(&b.period_end))
-        .and_then(|r| r.total_assets_usd);
 
     let flag_inputs = EmpiricalFlagInputs {
         wiki: Some(&wiki),

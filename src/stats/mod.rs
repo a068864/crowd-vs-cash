@@ -71,7 +71,6 @@ pub use flags::{
     evaluate_macro_regime_synthesis, evaluate_macro_regime_synthesis_as_of,
     fred_series_max_age_days, is_wiki_spiking,
 };
-pub(crate) use forensics::summarize_acute_sec_events_90d;
 pub use forensics::{
     AcuteSecEventSummary, BalanceSheetDeltaProfile, BeneishComponents, BeneishProfile,
     DilutionProfile, FcfCagrOutcome, ForensicsInput, ForensicsStats, PeriodicFilingRef,
@@ -81,6 +80,10 @@ pub use forensics::{
     fcf_cagr_5y_detailed, fcf_provenance, fiscal_period_label, sbc_adjusted_fcf_cagr_5y,
     sbc_adjusted_fcf_cagr_5y_detailed, sbc_adjusted_fcf_provenance, ttm_fcf_usd,
     ttm_sbc_adjusted_fcf_usd,
+};
+pub(crate) use forensics::{
+    apply_material_debt_shock_to_acute_events, apply_material_debt_shock_to_forensics,
+    summarize_acute_sec_events_90d,
 };
 pub use fundamentals::{
     AnalystRatingStats, EarningsStats, MarketQuoteStats, RecentFilingsStats, SecFundamentalsStats,
@@ -125,9 +128,10 @@ pub(crate) use news_velocity::{
     STORY_CLUSTER_WINDOW_SECS, extract_publisher_name,
 };
 pub use positioning::{
-    CftcCotStats, DiscretionaryClusterBuy30d, FinraShortStats, InsiderBucket, InsiderStats,
-    TenPctOwnerSummary, apply_insider_sync_meta, compute_cftc_cot_stats, compute_finra_short_stats,
-    compute_insider_stats, count_14d_clusters,
+    CftcCotStats, DiscretionaryClusterBuy30d, FinraShortStats, InsiderBucket, InsiderEvalContext,
+    InsiderStats, TenPctOwnerSummary, apply_insider_sync_meta,
+    apply_insider_sync_meta_with_freshness, compute_cftc_cot_stats, compute_finra_short_stats,
+    compute_insider_stats, compute_insider_stats_with_context, count_14d_clusters,
 };
 pub use regime::{
     BeneishCounterfactualOutcome, DebtObligationMateriality, FilingDiffGateInput,
@@ -135,8 +139,9 @@ pub use regime::{
     beneish_hypergrowth_suppression, classify_crowd, classify_nt_filing_state, classify_regime,
     classify_valuation, classify_valuation_with_forensics, evaluate_beneish_counterfactual,
     evaluate_forensic_gate, has_cheap_valuation_anchor, is_cash_generative_compounder,
-    is_icfr_or_enforcement_keyword, is_restatement_disclosure_keyword,
-    is_severe_filing_distress_keyword, sloan_hypergrowth_suppression, wc_hypergrowth_suppression,
+    is_icfr_or_enforcement_keyword, is_item_203_event_material_debt_shock,
+    is_restatement_disclosure_keyword, is_severe_filing_distress_keyword,
+    sloan_hypergrowth_suppression, wc_hypergrowth_suppression,
 };
 pub use retail_chatter::{RetailChatterStats, compute_retail_chatter_stats};
 pub(crate) use valuation::ttm_xbrl_sum;

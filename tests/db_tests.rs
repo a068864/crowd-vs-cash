@@ -1190,6 +1190,8 @@ async fn audit_xbrl_upsert_updates_ev_components_and_clears_stale_fields_on_conf
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
         first_filed_date: Some("2026-02-15".into()),
+        effective_filed_date: "2026-02-15".into(),
+        real_estate_gain_on_sale_usd: None,
         repurchased_shares: None,
         commercial_paper_usd: None,
         updated_at: now,
@@ -1361,7 +1363,7 @@ async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() 
         .await
         .unwrap();
 
-    assert_eq!(ver, 9, "Db::open must migrate to latest schema v9");
+    assert_eq!(ver, 10, "Db::open must migrate to latest schema v10");
     assert_eq!(
         txs,
         vec![
@@ -1512,7 +1514,7 @@ async fn v2_database_migrates_to_v3_and_upgrades_filing_diff_index() {
         .await
         .unwrap();
 
-    assert_eq!(ver, 9, "Db::open must migrate to latest schema v9");
+    assert_eq!(ver, 10, "Db::open must migrate to latest schema v10");
     assert!(
         diff_plan.contains("idx_filing_diffs_symbol_date"),
         "{diff_plan}"
@@ -1573,7 +1575,7 @@ async fn migration_0003_to_0004_preserves_valid_watchlist_and_excludes_ghosts_an
         .await
         .unwrap();
 
-    assert_eq!(ver, 9, "Db::open must migrate to latest schema v9");
+    assert_eq!(ver, 10, "Db::open must migrate to latest schema v10");
     assert!(
         has_idx,
         "idx_tickers_watched_at must exist after v4 migration"
@@ -1755,10 +1757,9 @@ async fn v8_to_v9_migration_adds_repurchased_cp_and_distress_columns() {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "
-            CREATE TABLE tracked_tickers (
-                symbol TEXT PRIMARY KEY, cik TEXT, name TEXT, sic TEXT,
-                sector TEXT, industry TEXT, is_active INTEGER NOT NULL DEFAULT 1,
-                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            CREATE TABLE tickers (
+                symbol TEXT PRIMARY KEY, name TEXT NOT NULL, cik TEXT,
+                wiki_slug TEXT, added_at INTEGER NOT NULL
             );
             CREATE TABLE sec_xbrl_quarters (
                 symbol TEXT NOT NULL, period_end TEXT NOT NULL, fiscal_period TEXT NOT NULL,
@@ -1790,7 +1791,7 @@ async fn v8_to_v9_migration_adds_repurchased_cp_and_distress_columns() {
                 obligation_principal_usd REAL, updated_at INTEGER NOT NULL,
                 PRIMARY KEY (symbol, accession_no, event_kind)
             );
-            INSERT INTO tracked_tickers (symbol, created_at, updated_at) VALUES ('MIG9', 1, 1);
+            INSERT INTO tickers (symbol, name, added_at) VALUES ('MIG9', 'Mig9 Corp', 1);
             INSERT INTO sec_xbrl_quarters (symbol, period_end, fiscal_period, form, revenue_usd, updated_at)
                 VALUES ('MIG9', '2025-12-31', 'FY', '10-K', 1000.0, 1);
             INSERT INTO sec_acute_events (symbol, accession_no, event_kind, form, filing_date, updated_at)
@@ -1806,7 +1807,7 @@ async fn v8_to_v9_migration_adds_repurchased_cp_and_distress_columns() {
         .with_conn(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(v, 9);
+    assert_eq!(v, 10);
 
     let qs = db.get_sec_xbrl_quarters("MIG9", 10).await.unwrap();
     assert_eq!(qs.len(), 1);
@@ -2030,4 +2031,103 @@ async fn stage4_filing_diffs_10k_retention_eps_target_period_deactivate_and_sync
         "newer ticker success and __MACRO__:CPI scope must not degrade CPI dossier: {:?}",
         dossier.degraded_sources
     );
+}
+
+#[tokio::test]
+async fn v9_to_v10_migration_rebuilds_sec_xbrl_quarters_bitemporal_pk() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!("cvc_v9_to_v10_{nanos}.sqlite"));
+    let _ = std::fs::remove_file(&db_path);
+
+    // Seed a genuine v9 DB using migrations 0001..0009.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        for sql in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_high_precision_monitor.sql"),
+            include_str!("../migrations/0003_filing_diff_index.sql"),
+            include_str!("../migrations/0004_watchlist_separation.sql"),
+            include_str!("../migrations/0005_audit_repairs.sql"),
+            include_str!("../migrations/0006_daily_prices.sql"),
+            include_str!("../migrations/0007_pit_valuation_inputs.sql"),
+            include_str!("../migrations/0008_item_203_obligation_principal.sql"),
+            include_str!("../migrations/0009_accounting_pit_integrity.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        let ver: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 9);
+
+        conn.execute(
+            "INSERT INTO tickers (symbol, name, cik, added_at) VALUES ('BITEMP', 'Bitemporal Corp', '0000123456', 1)",
+            [],
+        )
+        .unwrap();
+        // Exercise all 3 effective_filed_date backfill branches:
+        // 1) first_filed_date present, 2) only filed_date present, 3) neither present -> period_end.
+        conn.execute(
+            "INSERT INTO sec_xbrl_quarters (symbol, period_end, fiscal_period, form, net_income_usd, filed_date, first_filed_date, updated_at)
+             VALUES
+             ('BITEMP', '2022-12-31', 'FY', '10-K', 100000000.0, '2024-02-15', '2023-02-15', 1),
+             ('BITEMP', '2023-12-31', 'FY', '10-K', 120000000.0, '2024-02-20', NULL, 1),
+             ('BITEMP', '2024-12-31', 'FY', '10-K', 140000000.0, NULL, NULL, 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&db_path).await.unwrap();
+    let (ver, is_strict): (i64, bool) = db
+        .with_conn(|c| {
+            let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            let sql: String = c.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sec_xbrl_quarters'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((v, sql.trim_end().ends_with(") STRICT")))
+        })
+        .await
+        .unwrap();
+    assert_eq!(ver, 10);
+    assert!(is_strict, "rebuilt sec_xbrl_quarters must remain STRICT");
+
+    let rows = db.get_sec_xbrl_quarters("BITEMP", 10).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].period_end, "2024-12-31");
+    assert_eq!(rows[0].effective_filed_date, "2024-12-31");
+    assert_eq!(rows[1].period_end, "2023-12-31");
+    assert_eq!(rows[1].effective_filed_date, "2024-02-20");
+    assert_eq!(rows[2].period_end, "2022-12-31");
+    assert_eq!(rows[2].effective_filed_date, "2023-02-15");
+
+    // Upsert a second bitemporal version (10-K/A restatement) for FY2022 and verify coexistence + DESC order.
+    let mut restated = rows[2].clone();
+    restated.form = "10-K/A".to_string();
+    restated.filed_date = Some("2025-02-15".to_string());
+    restated.effective_filed_date = "2025-02-15".to_string();
+    restated.net_income_usd = Some(50_000_000.0);
+    restated.real_estate_gain_on_sale_usd = Some(12_500_000.0);
+    restated.updated_at = 2;
+    db.upsert_sec_xbrl_quarters(&[restated]).await.unwrap();
+
+    let after = db.get_sec_xbrl_quarters("BITEMP", 10).await.unwrap();
+    let fy22: Vec<_> = after
+        .iter()
+        .filter(|r| r.period_end == "2022-12-31")
+        .collect();
+    assert_eq!(fy22.len(), 2);
+    assert_eq!(fy22[0].effective_filed_date, "2025-02-15");
+    assert_eq!(fy22[0].net_income_usd, Some(50_000_000.0));
+    assert_eq!(fy22[0].real_estate_gain_on_sale_usd, Some(12_500_000.0));
+    assert_eq!(fy22[1].effective_filed_date, "2023-02-15");
+    assert_eq!(fy22[1].net_income_usd, Some(100_000_000.0));
+
+    drop(db);
+    let _ = std::fs::remove_file(&db_path);
 }

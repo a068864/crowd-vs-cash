@@ -2837,11 +2837,33 @@ fn retail_chatter_zero_day_fill_unbiases_percentile_and_clears_stale_spikes() {
         })
         .collect();
 
-    // Ticker only appeared in ApeWisdom top-200 on 3 of 30 synced days, spiking on day 30
+    // Ticker appeared in ApeWisdom top-200 on 5 of 30 synced days, spiking on day 30
     let spike_rows = vec![
         crowd_vs_cash::db::repo::RetailChatterRecord {
             symbol: "ORCL".into(),
             trade_date: sync_dates_30[5].clone(),
+            source: "apewisdom".into(),
+            rank: Some(150),
+            rank_24h_ago: Some(160),
+            mentions_24h: Some(2),
+            mentions_24h_ago: Some(1),
+            upvotes_24h: Some(5),
+            updated_at: 0,
+        },
+        crowd_vs_cash::db::repo::RetailChatterRecord {
+            symbol: "ORCL".into(),
+            trade_date: sync_dates_30[12].clone(),
+            source: "apewisdom".into(),
+            rank: Some(140),
+            rank_24h_ago: Some(155),
+            mentions_24h: Some(3),
+            mentions_24h_ago: Some(2),
+            upvotes_24h: Some(7),
+            updated_at: 0,
+        },
+        crowd_vs_cash::db::repo::RetailChatterRecord {
+            symbol: "ORCL".into(),
+            trade_date: sync_dates_30[20].clone(),
             source: "apewisdom".into(),
             rank: Some(120),
             rank_24h_ago: Some(150),
@@ -2966,7 +2988,7 @@ async fn eps_revisions_23d_guard_and_watchlist_free_global_snapshots() {
         .with_conn(|c| c.pragma_query_value(None, "user_version", |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(user_ver, 9, "Db::open must migrate to latest schema v9");
+    assert_eq!(user_ver, 10, "Db::open must migrate to latest schema v10");
 
     // Must succeed WITHOUT inserting ORCL into `tickers`
     db.upsert_eps_estimate_snapshots(&[
@@ -6339,6 +6361,8 @@ fn audit_xbrl_row(
         currency: Some("USD".into()),
         filed_date: Some("2026-02-15".into()),
         first_filed_date: None,
+        effective_filed_date: String::new(),
+        real_estate_gain_on_sale_usd: None,
         repurchased_shares: None,
         commercial_paper_usd: None,
         updated_at: 1,

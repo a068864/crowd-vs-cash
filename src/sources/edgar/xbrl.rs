@@ -60,12 +60,17 @@ struct InstantPoint {
 
 const REVENUE_CONCEPTS: &[&str] = &[
     "Revenues",
+    "RevenuesNetOfInterestExpense",
     "RevenueFromContractWithCustomerExcludingAssessedTax",
     "SalesRevenueNet",
     "RevenueFromContractWithCustomerIncludingAssessedTax",
     "RevenueFromContractWithCustomer",
     "Revenue",
+    "RealEstateRevenueNet",
+    "OperatingLeaseLeaseIncome",
 ];
+const BANK_NII_CONCEPTS: &[&str] = &["InterestIncomeExpenseNet"];
+const BANK_NONINTEREST_INCOME_CONCEPTS: &[&str] = &["NoninterestIncome"];
 const OPINC_CONCEPTS: &[&str] = &["OperatingIncomeLoss", "ProfitLossFromOperatingActivities"];
 const NET_INCOME_CONCEPTS: &[&str] = &[
     "NetIncomeLoss",
@@ -97,6 +102,7 @@ const DA_COMBINED_CONCEPTS: &[&str] = &[
     "DepreciationAmortizationAndAccretionNet",
     "AdjustmentsForDepreciationAndAmortisationExpense",
     "DepreciationAndAmortisationExpense",
+    "RealEstateDepreciationAndAmortization",
 ];
 const DA_DEP_COMPONENT_CONCEPTS: &[&str] = &["Depreciation"];
 const DA_AMORT_COMPONENT_CONCEPTS: &[&str] = &["AmortizationOfIntangibleAssets"];
@@ -116,6 +122,16 @@ const CAPEX_CONCEPTS: &[&str] = &[
     "PurchaseOfPropertyPlantAndEquipment",
     "AdditionsToPropertyPlantAndEquipment",
 ];
+const CAP_SOFTWARE_CONCEPTS: &[&str] = &[
+    "PaymentsToDevelopSoftware",
+    "CapitalizedComputerSoftwareAdditions",
+];
+const RE_GAIN_LOSS_NET_CONCEPTS: &[&str] = &[
+    "GainsLossesOnSalesOfInvestmentRealEstate",
+    "GainLossOnSaleOfProperties",
+];
+const RE_GAIN_COMPONENT_CONCEPTS: &[&str] = &["GainOnSaleOfProperties"];
+const RE_LOSS_COMPONENT_CONCEPTS: &[&str] = &["LossOnSaleOfProperties"];
 const BUYBACK_CONCEPTS: &[&str] = &[
     "PaymentsForRepurchaseOfCommonStock",
     "PaymentsForRepurchaseOfEquity",
@@ -321,6 +337,7 @@ const KNOWN_CONCEPTS: &[&str] = &[
     "AvailableForSaleSecuritiesCurrent",
     "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
     "Borrowings",
+    "CapitalizedComputerSoftwareAdditions",
     "Cash",
     "CashAndCashEquivalents",
     "CashAndCashEquivalentsAtCarryingValue",
@@ -359,6 +376,9 @@ const KNOWN_CONCEPTS: &[&str] = &[
     "FinanceLeaseLiabilityCurrent",
     "FinanceLeaseLiabilityNoncurrent",
     "FiniteLivedIntangibleAssetsNet",
+    "GainLossOnSaleOfProperties",
+    "GainOnSaleOfProperties",
+    "GainsLossesOnSalesOfInvestmentRealEstate",
     "GeneralAndAdministrativeExpense",
     "Goodwill",
     "IncomeLossFromContinuingOperationsBeforeIncomeTaxesDomestic",
@@ -372,6 +392,7 @@ const KNOWN_CONCEPTS: &[&str] = &[
     "InterestExpenseDebt",
     "InterestExpenseLongTermDebt",
     "InterestExpenseNonoperating",
+    "InterestIncomeExpenseNet",
     "Inventories",
     "InventoryGross",
     "InventoryNet",
@@ -395,6 +416,7 @@ const KNOWN_CONCEPTS: &[&str] = &[
     "LongTermNotesAndLoans",
     "LongTermNotesPayable",
     "LongtermBorrowings",
+    "LossOnSaleOfProperties",
     "MarketableSecuritiesCurrent",
     "MinorityInterest",
     "NetCashProvidedByUsedInOperatingActivities",
@@ -404,11 +426,13 @@ const KNOWN_CONCEPTS: &[&str] = &[
     "NetIncreaseDecreaseInCashCashEquivalentsAndRestrictedCash",
     "NoncontrollingInterests",
     "NoncurrentPortionOfNoncurrentBorrowings",
+    "NoninterestIncome",
     "NotesAndLoansPayable",
     "NotesAndLoansPayableCurrent",
     "NotesPayable",
     "NotesPayableCurrent",
     "OperatingIncomeLoss",
+    "OperatingLeaseLeaseIncome",
     "OperatingLeaseLiabilitiesCurrent",
     "OperatingLeaseLiabilitiesNoncurrent",
     "OperatingLeaseLiability",
@@ -432,6 +456,7 @@ const KNOWN_CONCEPTS: &[&str] = &[
     "PaymentsToAcquireProductiveAssets",
     "PaymentsToAcquirePropertyPlantAndEquipment",
     "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
+    "PaymentsToDevelopSoftware",
     "PreferredStockValue",
     "ProceedsFromIssuanceOfDebt",
     "ProceedsFromIssuanceOfLongTermDebt",
@@ -446,7 +471,9 @@ const KNOWN_CONCEPTS: &[&str] = &[
     "PurchaseOfPropertyPlantAndEquipment",
     "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
     "PurchaseOfTreasuryShares",
+    "RealEstateDepreciationAndAmortization",
     "RealEstateHeldForInvestment",
+    "RealEstateRevenueNet",
     "ReceivablesNetCurrent",
     "RedeemableNoncontrollingInterestEquityCarryingAmount",
     "RedeemablePreferredStockCarryingAmount",
@@ -458,6 +485,7 @@ const KNOWN_CONCEPTS: &[&str] = &[
     "RevenueFromContractWithCustomerExcludingAssessedTax",
     "RevenueFromContractWithCustomerIncludingAssessedTax",
     "Revenues",
+    "RevenuesNetOfInterestExpense",
     "SalesRevenueNet",
     "SellingAndMarketingExpense",
     "SellingExpense",
@@ -666,8 +694,258 @@ struct XbrlPeriodBucket {
     debt_repayment: Option<f64>,
     debt_issuance: Option<f64>,
     cash_change: Option<f64>,
+    real_estate_gain_on_sale: Option<f64>,
     accession_no: String,
     fact_meta: std::collections::BTreeMap<String, FactMeta>,
+}
+
+fn exceeds_cutoff(filed: &str, cutoff_filed: Option<&str>) -> bool {
+    let Some(cutoff) = cutoff_filed else {
+        return false;
+    };
+    let f = filed.trim();
+    !f.is_empty() && f > cutoff
+}
+
+fn concept_all_tags_in(concept: &str, allowed: &[&str]) -> bool {
+    let base = concept.strip_suffix(" - sum(Q1..Q3)").unwrap_or(concept);
+    let mut any = false;
+    for part in base.split(" - ") {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let tag = trimmed.split_once(':').map_or(trimmed, |(_, t)| t);
+        if !allowed.contains(&tag) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+fn is_ppe_only_capex_concept(concept: &str) -> bool {
+    concept_all_tags_in(
+        concept,
+        &[
+            "PaymentsToAcquirePropertyPlantAndEquipment",
+            "AdditionsToPropertyPlantAndEquipment",
+        ],
+    )
+}
+
+fn is_asc606_contract_revenue_concept(concept: &str) -> bool {
+    concept_all_tags_in(
+        concept,
+        &[
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            "RevenueFromContractWithCustomerIncludingAssessedTax",
+            "RevenueFromContractWithCustomer",
+        ],
+    )
+}
+
+fn field_materially_changed(old: Option<f64>, new: Option<f64>) -> bool {
+    match (old, new) {
+        (None, Some(_)) => true,
+        (Some(o), Some(n)) => (n - o).abs() > 1e-6 * o.abs().max(1.0),
+        _ => false,
+    }
+}
+
+fn has_material_financial_change(old: &SecXbrlQuarterRecord, new: &XbrlPeriodBucket) -> bool {
+    let pairs = [
+        (old.revenue_usd, new.revenue),
+        (old.eps_diluted, new.eps_diluted),
+        (old.operating_income_usd, new.operating_income),
+        (old.da_usd, new.da),
+        (old.net_income_usd, new.net_income),
+        (old.ocf_usd, new.ocf),
+        (old.capex_usd, new.capex),
+        (old.buybacks_usd, new.buybacks),
+        (old.cash_st_inv_usd, new.cash_st_inv),
+        (old.total_debt_usd, new.total_debt),
+        (old.short_term_debt_usd, new.short_term_debt),
+        (old.equity_usd, new.equity),
+        (old.basic_shares, new.basic_shares),
+        (old.diluted_shares, new.diluted_shares),
+        (old.repurchased_shares, new.repurchased_shares),
+        (old.commercial_paper_usd, new.commercial_paper),
+        (old.tax_expense_usd, new.tax_expense),
+        (old.pretax_income_usd, new.pretax_income),
+        (old.total_assets_usd, new.total_assets),
+        (old.current_assets_usd, new.current_assets),
+        (old.current_liabilities_usd, new.current_liabilities),
+        (old.accounts_receivable_usd, new.accounts_receivable),
+        (old.inventory_usd, new.inventory),
+        (old.ppe_net_usd, new.ppe_net),
+        (old.goodwill_intangibles_usd, new.goodwill_intangibles),
+        (
+            old.operating_lease_liability_usd,
+            new.operating_lease_liability,
+        ),
+        (old.sbc_usd, new.sbc),
+        (old.interest_expense_usd, new.interest_expense),
+        (old.cogs_usd, new.cogs),
+        (old.sga_usd, new.sga),
+        (old.total_liabilities_usd, new.total_liabilities),
+        (old.dividends_paid_usd, new.dividends_paid),
+        (old.acquisitions_usd, new.acquisitions),
+        (old.debt_repayment_usd, new.debt_repayment),
+        (old.debt_issuance_usd, new.debt_issuance),
+        (old.cash_change_usd, new.cash_change),
+        (old.preferred_stock_usd, new.preferred_stock),
+        (old.minority_interest_usd, new.minority_interest),
+        (
+            old.real_estate_gain_on_sale_usd,
+            new.real_estate_gain_on_sale,
+        ),
+    ];
+    pairs
+        .into_iter()
+        .any(|(o, n)| field_materially_changed(o, n))
+}
+
+fn collect_cutoff_dates(
+    facts: &[ConceptMap; 3],
+    min_end: &str,
+    max_end: &str,
+) -> (std::collections::BTreeSet<String>, bool) {
+    let mut per_end_filed: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+    let mut all_cutoffs = std::collections::BTreeSet::new();
+    for tax_obj in facts {
+        for units in tax_obj.values() {
+            for entries in units.values() {
+                for e in entries {
+                    let Some(form) = e.form.as_deref().map(str::trim) else {
+                        continue;
+                    };
+                    if !matches!(
+                        form,
+                        "10-Q" | "10-K" | "10-Q/A" | "10-K/A" | "20-F" | "20-F/A"
+                    ) {
+                        continue;
+                    }
+                    let Some(end_str) = e.end.as_deref().map(str::trim).filter(|s| s.len() == 10)
+                    else {
+                        continue;
+                    };
+                    if end_str < min_end || end_str > max_end {
+                        continue;
+                    }
+                    let Some(filed) = e.filed.as_deref().map(str::trim).filter(|s| s.len() == 10)
+                    else {
+                        continue;
+                    };
+                    all_cutoffs.insert(filed.to_string());
+                    per_end_filed
+                        .entry(end_str.to_string())
+                        .or_default()
+                        .insert(filed.to_string());
+                }
+            }
+        }
+    }
+    let has_multiple = per_end_filed.values().any(|s| s.len() > 1);
+    (all_cutoffs, has_multiple)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "flat record constructor from parsed period bucket"
+)]
+fn bucket_to_record(
+    sym: &str,
+    primary_ccy: &str,
+    now: i64,
+    period_end: String,
+    is_annual: bool,
+    fiscal_period: String,
+    b: XbrlPeriodBucket,
+    earliest_filed: &HashMap<(String, bool), String>,
+) -> SecXbrlQuarterRecord {
+    let first_filed_date = earliest_filed
+        .get(&(period_end.clone(), is_annual))
+        .or_else(|| {
+            if !is_annual && fiscal_period == "Q4" {
+                earliest_filed.get(&(period_end.clone(), true))
+            } else {
+                None
+            }
+        })
+        .cloned()
+        .or_else(|| (!b.filed_date.is_empty()).then(|| b.filed_date.clone()));
+    let effective_filed_date = first_filed_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!b.filed_date.trim().is_empty()).then_some(b.filed_date.trim()))
+        .unwrap_or(period_end.as_str())
+        .to_string();
+    SecXbrlQuarterRecord {
+        symbol: sym.to_string(),
+        period_end,
+        fiscal_period,
+        effective_filed_date,
+        form: b.form,
+        revenue_usd: b.revenue,
+        eps_diluted: b.eps_diluted,
+        operating_income_usd: b.operating_income,
+        da_usd: b.da,
+        net_income_usd: b.net_income,
+        ocf_usd: b.ocf,
+        capex_usd: b.capex,
+        buybacks_usd: b.buybacks,
+        cash_st_inv_usd: b.cash_st_inv,
+        total_debt_usd: b.total_debt,
+        short_term_debt_usd: b.short_term_debt,
+        equity_usd: b.equity,
+        basic_shares: b.basic_shares,
+        diluted_shares: b.diluted_shares,
+        repurchased_shares: b.repurchased_shares,
+        commercial_paper_usd: b.commercial_paper,
+        tax_expense_usd: b.tax_expense,
+        pretax_income_usd: b.pretax_income,
+        total_assets_usd: b.total_assets,
+        current_assets_usd: b.current_assets,
+        current_liabilities_usd: b.current_liabilities,
+        accounts_receivable_usd: b.accounts_receivable,
+        inventory_usd: b.inventory,
+        ppe_net_usd: b.ppe_net,
+        goodwill_intangibles_usd: b.goodwill_intangibles,
+        operating_lease_liability_usd: b.operating_lease_liability,
+        sbc_usd: b.sbc,
+        interest_expense_usd: b.interest_expense,
+        cogs_usd: b.cogs,
+        sga_usd: b.sga,
+        total_liabilities_usd: b.total_liabilities,
+        preferred_stock_usd: b.preferred_stock,
+        minority_interest_usd: b.minority_interest,
+        dividends_paid_usd: b.dividends_paid,
+        acquisitions_usd: b.acquisitions,
+        debt_repayment_usd: b.debt_repayment,
+        debt_issuance_usd: b.debt_issuance,
+        cash_change_usd: b.cash_change,
+        real_estate_gain_on_sale_usd: b.real_estate_gain_on_sale,
+        accession_no: if b.accession_no.is_empty() {
+            None
+        } else {
+            Some(b.accession_no)
+        },
+        fact_provenance_json: if b.fact_meta.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&b.fact_meta).ok()
+        },
+        currency: Some(primary_ccy.to_string()),
+        filed_date: if b.filed_date.is_empty() {
+            None
+        } else {
+            Some(b.filed_date)
+        },
+        first_filed_date,
+        updated_at: now,
+    }
 }
 
 /// Pure parser for SEC EDGAR XBRL `companyfacts` JSON.
@@ -684,106 +962,458 @@ pub fn parse_xbrl_company_facts_json(
         return Ok(Vec::new());
     }
     let facts = &parsed.taxonomies;
-
     let primary_ccy = detect_primary_currency(facts);
-    let ccy_slice = [primary_ccy.as_str()];
+
+    let mut earliest_filed: HashMap<(String, bool), String> = HashMap::new();
+    let latest_buckets = resolve_buckets_as_of(facts, &primary_ccy, None, &mut earliest_filed);
+
+    // Collect all FY end dates so non-calendar fiscal quarters derive strictly from
+    // elapsed days into the issuer's fiscal year (never from calendar `CYyyyyQq` frames).
+    let mut fy_anchor_dates: Vec<NaiveDate> = latest_buckets
+        .keys()
+        .filter(|(_, is_annual)| *is_annual)
+        .filter_map(|(end_str, _)| NaiveDate::parse_from_str(end_str, "%Y-%m-%d").ok())
+        .collect();
+    fy_anchor_dates.sort();
+    fy_anchor_dates.dedup();
+
+    let mut quarterly_keys: Vec<(String, String)> = Vec::new();
+    let mut annual_keys: Vec<(String, String)> = Vec::new();
+    for ((period_end, is_annual), b) in &latest_buckets {
+        let fp = if *is_annual {
+            "FY".to_string()
+        } else {
+            derive_fiscal_quarter_from_fy(period_end, &fy_anchor_dates).unwrap_or_else(|| {
+                if b.fiscal_period.is_empty() {
+                    "Q".to_string()
+                } else {
+                    b.fiscal_period.clone()
+                }
+            })
+        };
+        if *is_annual {
+            annual_keys.push((period_end.clone(), fp));
+        } else {
+            quarterly_keys.push((period_end.clone(), fp));
+        }
+    }
+    quarterly_keys.sort_by(|a, b| b.0.cmp(&a.0));
+    quarterly_keys.truncate(28); // 7 full years of quarterly history for PIT 5y TTM
+    annual_keys.sort_by(|a, b| b.0.cmp(&a.0));
+    annual_keys.truncate(9); // >=9 annual periods (>=2,900d) so Q1-Q3 issuers retain >=6 FY points
+
+    let mut retained_fps: HashMap<(String, bool), String> = HashMap::new();
+    for (pe, fp) in quarterly_keys {
+        retained_fps.insert((pe, false), fp);
+    }
+    for (pe, fp) in annual_keys {
+        retained_fps.insert((pe, true), fp);
+    }
+    if retained_fps.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let min_retained_end = retained_fps
+        .keys()
+        .map(|(pe, _)| pe.as_str())
+        .min()
+        .unwrap_or("9999-12-31");
+    let max_retained_end = retained_fps
+        .keys()
+        .map(|(pe, _)| pe.as_str())
+        .max()
+        .unwrap_or("0000-01-01");
+    let scan_min_end = NaiveDate::parse_from_str(min_retained_end, "%Y-%m-%d")
+        .map(|d| {
+            (d - chrono::Duration::days(365))
+                .format("%Y-%m-%d")
+                .to_string()
+        })
+        .unwrap_or_else(|_| min_retained_end.to_string());
+    let (cutoffs, has_multiple_filings) =
+        collect_cutoff_dates(facts, &scan_min_end, max_retained_end);
+
+    let now = Utc::now().timestamp();
+    let sym = symbol.to_uppercase();
+    let mut out: Vec<SecXbrlQuarterRecord> = Vec::new();
+
+    if !has_multiple_filings || cutoffs.is_empty() {
+        for ((period_end, is_annual), b) in latest_buckets {
+            let Some(fp) = retained_fps.get(&(period_end.clone(), is_annual)).cloned() else {
+                continue;
+            };
+            out.push(bucket_to_record(
+                &sym,
+                &primary_ccy,
+                now,
+                period_end,
+                is_annual,
+                fp,
+                b,
+                &earliest_filed,
+            ));
+        }
+    } else {
+        let mut versions_by_key: HashMap<(String, bool), Vec<SecXbrlQuarterRecord>> =
+            HashMap::new();
+        for cutoff in &cutoffs {
+            let mut scratch_earliest: HashMap<(String, bool), String> = HashMap::new();
+            let snap = resolve_buckets_as_of(
+                facts,
+                &primary_ccy,
+                Some(cutoff.as_str()),
+                &mut scratch_earliest,
+            );
+            for ((period_end, is_annual), b) in snap {
+                let Some(fp) = retained_fps.get(&(period_end.clone(), is_annual)).cloned() else {
+                    continue;
+                };
+                let versions = versions_by_key
+                    .entry((period_end.clone(), is_annual))
+                    .or_default();
+                if let Some(prev) = versions.last() {
+                    if cutoff.as_str() > prev.effective_filed_date.as_str()
+                        && has_material_financial_change(prev, &b)
+                    {
+                        let mut cand = bucket_to_record(
+                            &sym,
+                            &primary_ccy,
+                            now,
+                            period_end,
+                            is_annual,
+                            fp,
+                            b,
+                            &earliest_filed,
+                        );
+                        cand.effective_filed_date = cutoff.clone();
+                        versions.push(cand);
+                    }
+                } else {
+                    let mut cand = bucket_to_record(
+                        &sym,
+                        &primary_ccy,
+                        now,
+                        period_end,
+                        is_annual,
+                        fp,
+                        b,
+                        &earliest_filed,
+                    );
+                    let init_eff = cand
+                        .first_filed_date
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|f| !f.is_empty() && *f <= cutoff.as_str())
+                        .unwrap_or(cutoff.as_str())
+                        .to_string();
+                    cand.effective_filed_date = init_eff;
+                    versions.push(cand);
+                }
+            }
+        }
+        for ((period_end, is_annual), b) in latest_buckets {
+            let key = (period_end.clone(), is_annual);
+            if versions_by_key.contains_key(&key) {
+                continue;
+            }
+            if let Some(fp) = retained_fps.get(&key).cloned() {
+                versions_by_key
+                    .entry(key)
+                    .or_default()
+                    .push(bucket_to_record(
+                        &sym,
+                        &primary_ccy,
+                        now,
+                        period_end,
+                        is_annual,
+                        fp,
+                        b,
+                        &earliest_filed,
+                    ));
+            }
+        }
+        for versions in versions_by_key.into_values() {
+            out.extend(versions);
+        }
+    }
+
+    out.sort_by(|a, b| {
+        b.period_end
+            .cmp(&a.period_end)
+            .then_with(|| b.fiscal_period.cmp(&a.fiscal_period))
+            .then_with(|| b.effective_filed_date.cmp(&a.effective_filed_date))
+    });
+    Ok(out)
+}
+
+fn resolve_buckets_as_of(
+    facts: &[ConceptMap; 3],
+    primary_ccy: &str,
+    cutoff_filed: Option<&str>,
+    earliest_filed: &mut HashMap<(String, bool), String>,
+) -> HashMap<(String, bool), XbrlPeriodBucket> {
+    let ccy_slice = [primary_ccy];
     let eps_unit = format!("{primary_ccy}/shares");
     let eps_slice = [eps_unit.as_str()];
 
-    let mut earliest_filed: HashMap<(String, bool), String> = HashMap::new();
-    let rev_flows = collect_flow_points(facts, REVENUE_CONCEPTS, &ccy_slice, &mut earliest_filed);
-    let opinc_flows = collect_flow_points(facts, OPINC_CONCEPTS, &ccy_slice, &mut earliest_filed);
-    let ni_flows = collect_flow_points(facts, NET_INCOME_CONCEPTS, &ccy_slice, &mut earliest_filed);
-    let eps_flows = collect_flow_points(facts, EPS_CONCEPTS, &eps_slice, &mut earliest_filed);
+    let rev_flows = collect_flow_points(
+        facts,
+        REVENUE_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
+    let bank_nii_flows = collect_flow_points(
+        facts,
+        BANK_NII_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
+    let bank_nonint_flows = collect_flow_points(
+        facts,
+        BANK_NONINTEREST_INCOME_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
+    let opinc_flows = collect_flow_points(
+        facts,
+        OPINC_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
+    let ni_flows = collect_flow_points(
+        facts,
+        NET_INCOME_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
+    let eps_flows = collect_flow_points(
+        facts,
+        EPS_CONCEPTS,
+        &eps_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
     let shares_flows = collect_flow_points_inner(
         facts,
         DILUTED_SHARES_CONCEPTS,
         &["shares"],
         true,
-        &mut earliest_filed,
+        cutoff_filed,
+        earliest_filed,
     );
-    let tax_flows =
-        collect_flow_points(facts, TAX_EXPENSE_CONCEPTS, &ccy_slice, &mut earliest_filed);
+    let tax_flows = collect_flow_points(
+        facts,
+        TAX_EXPENSE_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
     let pretax_flows = collect_flow_points(
         facts,
         PRETAX_INCOME_CONCEPTS,
         &ccy_slice,
-        &mut earliest_filed,
+        cutoff_filed,
+        earliest_filed,
     );
-    let da_flows =
-        collect_flow_points(facts, DA_COMBINED_CONCEPTS, &ccy_slice, &mut earliest_filed);
+    let da_flows = collect_flow_points(
+        facts,
+        DA_COMBINED_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
     let da_dep_flows = collect_flow_points(
         facts,
         DA_DEP_COMPONENT_CONCEPTS,
         &ccy_slice,
-        &mut earliest_filed,
+        cutoff_filed,
+        earliest_filed,
     );
     let da_amort_flows = collect_flow_points(
         facts,
         DA_AMORT_COMPONENT_CONCEPTS,
         &ccy_slice,
-        &mut earliest_filed,
+        cutoff_filed,
+        earliest_filed,
     );
-    let ocf_flows = collect_flow_points(facts, OCF_CONCEPTS, &ccy_slice, &mut earliest_filed);
-    let capex_flows = collect_flow_points(facts, CAPEX_CONCEPTS, &ccy_slice, &mut earliest_filed);
-    let buyback_flows =
-        collect_flow_points(facts, BUYBACK_CONCEPTS, &ccy_slice, &mut earliest_filed);
+    let ocf_flows = collect_flow_points(
+        facts,
+        OCF_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
+    let capex_flows = collect_flow_points(
+        facts,
+        CAPEX_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
+    let cap_sw_flows = collect_flow_points(
+        facts,
+        CAP_SOFTWARE_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
+    let buyback_flows = collect_flow_points(
+        facts,
+        BUYBACK_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
     let repurchased_shares_flows = collect_flow_points(
         facts,
         REPURCHASED_SHARES_CONCEPTS,
         &["shares"],
-        &mut earliest_filed,
+        cutoff_filed,
+        earliest_filed,
     );
-    let sbc_flows = collect_flow_points(facts, SBC_CONCEPTS, &ccy_slice, &mut earliest_filed);
+    let sbc_flows = collect_flow_points(
+        facts,
+        SBC_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
     let interest_flows = collect_flow_points(
         facts,
         INTEREST_EXPENSE_CONCEPTS,
         &ccy_slice,
-        &mut earliest_filed,
+        cutoff_filed,
+        earliest_filed,
     );
     let dividends_flows = collect_flow_points(
         facts,
         DIVIDENDS_PAID_CONCEPTS,
         &ccy_slice,
-        &mut earliest_filed,
+        cutoff_filed,
+        earliest_filed,
     );
     let acquisitions_flows = collect_flow_points(
         facts,
         ACQUISITIONS_CONCEPTS,
         &ccy_slice,
-        &mut earliest_filed,
+        cutoff_filed,
+        earliest_filed,
     );
     let debt_repay_flows = collect_flow_points(
         facts,
         DEBT_REPAYMENT_CONCEPTS,
         &ccy_slice,
-        &mut earliest_filed,
+        cutoff_filed,
+        earliest_filed,
     );
     let debt_issue_flows = collect_flow_points(
         facts,
         DEBT_ISSUANCE_CONCEPTS,
         &ccy_slice,
-        &mut earliest_filed,
+        cutoff_filed,
+        earliest_filed,
     );
-    let cash_change_flows =
-        collect_flow_points(facts, CASH_CHANGE_CONCEPTS, &ccy_slice, &mut earliest_filed);
-    let cogs_flows = collect_flow_points(facts, COGS_CONCEPTS, &ccy_slice, &mut earliest_filed);
-    let sga_flows = collect_flow_points(facts, SGA_CONCEPTS, &ccy_slice, &mut earliest_filed);
+    let cash_change_flows = collect_flow_points(
+        facts,
+        CASH_CHANGE_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
+    let cogs_flows = collect_flow_points(
+        facts,
+        COGS_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
+    let sga_flows = collect_flow_points(
+        facts,
+        SGA_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
     let sga_sell_flows = collect_flow_points(
         facts,
         SGA_SELLING_COMPONENT_CONCEPTS,
         &ccy_slice,
-        &mut earliest_filed,
+        cutoff_filed,
+        earliest_filed,
     );
     let sga_ga_flows = collect_flow_points(
         facts,
         SGA_GA_COMPONENT_CONCEPTS,
         &ccy_slice,
-        &mut earliest_filed,
+        cutoff_filed,
+        earliest_filed,
+    );
+    let re_gain_loss_net_flows = collect_flow_points(
+        facts,
+        RE_GAIN_LOSS_NET_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
+    let re_gain_comp_flows = collect_flow_points(
+        facts,
+        RE_GAIN_COMPONENT_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
+    );
+    let re_loss_comp_flows = collect_flow_points(
+        facts,
+        RE_LOSS_COMPONENT_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+        earliest_filed,
     );
 
     // Resolve standalone quarters (including derived Q2/Q3/Q4 from YTD & FY) + FY
-    let rev_resolved = resolve_flow_series(&rev_flows, true, false);
+    let mut rev_resolved = resolve_flow_series(&rev_flows, true, false);
+    let bank_nii_resolved = resolve_flow_series(&bank_nii_flows, true, false);
+    let bank_nonint_resolved = resolve_flow_series(&bank_nonint_flows, true, false);
+    for (key, (fp_nii, rf_nii)) in bank_nii_resolved {
+        let existing_is_asc606_only = rev_resolved
+            .get(&key)
+            .is_some_and(|(_, existing)| is_asc606_contract_revenue_concept(&existing.concept));
+        if rev_resolved.contains_key(&key) && !existing_is_asc606_only {
+            continue;
+        }
+        if let Some((_, rf_nonint)) = bank_nonint_resolved.get(&key) {
+            let dominant = if filing_rank(&rf_nii.filed, &rf_nii.form, &rf_nii.accn)
+                >= filing_rank(&rf_nonint.filed, &rf_nonint.form, &rf_nonint.accn)
+            {
+                &rf_nii
+            } else {
+                rf_nonint
+            };
+            rev_resolved.insert(
+                key,
+                (
+                    fp_nii,
+                    ResolvedFlow {
+                        form: dominant.form.clone(),
+                        filed: dominant.filed.clone(),
+                        accn: dominant.accn.clone(),
+                        concept: format!("{}+{}", rf_nii.concept, rf_nonint.concept),
+                        val: rf_nii.val + rf_nonint.val,
+                        multi_class_ambiguous: rf_nii.multi_class_ambiguous
+                            || rf_nonint.multi_class_ambiguous,
+                    },
+                ),
+            );
+        } else if !existing_is_asc606_only {
+            rev_resolved.insert(key, (fp_nii, rf_nii));
+        }
+    }
+
     let opinc_resolved = resolve_flow_series(&opinc_flows, true, false);
     let ni_resolved = resolve_flow_series(&ni_flows, true, false);
     // Diluted EPS is non-additive across quarters; never derive Q4 EPS as FY - 9M YTD.
@@ -796,7 +1426,27 @@ pub fn parse_xbrl_company_facts_json(
     let da_amort_resolved = resolve_flow_series(&da_amort_flows, true, true);
     let da_resolved = merge_component_sum(da_combined_resolved, da_dep_resolved, da_amort_resolved);
     let ocf_resolved = resolve_flow_series(&ocf_flows, true, false);
-    let capex_resolved = resolve_flow_series(&capex_flows, true, true);
+    let mut capex_resolved = resolve_flow_series(&capex_flows, true, true);
+    let cap_sw_resolved = resolve_flow_series(&cap_sw_flows, true, true);
+    for (key, (_, base_rf)) in &mut capex_resolved {
+        if is_ppe_only_capex_concept(&base_rf.concept)
+            && let Some((_, sw_rf)) = cap_sw_resolved.get(key)
+            && sw_rf.val.is_finite()
+            && sw_rf.val > 0.0
+        {
+            base_rf.val += sw_rf.val;
+            base_rf.concept = format!("{},{}", base_rf.concept, sw_rf.concept);
+            if filing_rank(&sw_rf.filed, &sw_rf.form, &sw_rf.accn)
+                > filing_rank(&base_rf.filed, &base_rf.form, &base_rf.accn)
+            {
+                base_rf.form = sw_rf.form.clone();
+                base_rf.filed = sw_rf.filed.clone();
+                base_rf.accn = sw_rf.accn.clone();
+            }
+            base_rf.multi_class_ambiguous |= sw_rf.multi_class_ambiguous;
+        }
+    }
+
     let buyback_resolved = resolve_flow_series(&buyback_flows, true, true);
     let repurchased_shares_resolved = resolve_flow_series(&repurchased_shares_flows, true, true);
     let sbc_resolved = resolve_flow_series(&sbc_flows, true, true);
@@ -814,44 +1464,148 @@ pub fn parse_xbrl_company_facts_json(
     let sga_resolved =
         merge_component_sum(sga_combined_resolved, sga_sell_resolved, sga_ga_resolved);
 
+    let mut re_gain_on_sale_resolved = resolve_flow_series(&re_gain_loss_net_flows, true, false);
+    let re_gain_comp_resolved = resolve_flow_series(&re_gain_comp_flows, true, true);
+    let re_loss_comp_resolved = resolve_flow_series(&re_loss_comp_flows, true, true);
+    let mut comp_keys: Vec<(String, bool)> = re_gain_comp_resolved
+        .keys()
+        .chain(re_loss_comp_resolved.keys())
+        .cloned()
+        .collect();
+    comp_keys.sort();
+    comp_keys.dedup();
+    for key in comp_keys {
+        if re_gain_on_sale_resolved.contains_key(&key) {
+            continue;
+        }
+        match (
+            re_gain_comp_resolved.get(&key),
+            re_loss_comp_resolved.get(&key),
+        ) {
+            (Some((fp_g, rf_g)), Some((_, rf_l))) => {
+                let dominant = if filing_rank(&rf_g.filed, &rf_g.form, &rf_g.accn)
+                    >= filing_rank(&rf_l.filed, &rf_l.form, &rf_l.accn)
+                {
+                    rf_g
+                } else {
+                    rf_l
+                };
+                re_gain_on_sale_resolved.insert(
+                    key,
+                    (
+                        fp_g.clone(),
+                        ResolvedFlow {
+                            form: dominant.form.clone(),
+                            filed: dominant.filed.clone(),
+                            accn: dominant.accn.clone(),
+                            concept: format!("{}-{}", rf_g.concept, rf_l.concept),
+                            val: rf_g.val - rf_l.val,
+                            multi_class_ambiguous: rf_g.multi_class_ambiguous
+                                || rf_l.multi_class_ambiguous,
+                        },
+                    ),
+                );
+            }
+            (Some((fp_g, rf_g)), None) => {
+                re_gain_on_sale_resolved.insert(key, (fp_g.clone(), rf_g.clone()));
+            }
+            (None, Some((fp_l, rf_l))) => {
+                re_gain_on_sale_resolved.insert(
+                    key,
+                    (
+                        fp_l.clone(),
+                        ResolvedFlow {
+                            form: rf_l.form.clone(),
+                            filed: rf_l.filed.clone(),
+                            accn: rf_l.accn.clone(),
+                            concept: format!("-{}", rf_l.concept),
+                            val: -rf_l.val,
+                            multi_class_ambiguous: rf_l.multi_class_ambiguous,
+                        },
+                    ),
+                );
+            }
+            (None, None) => {}
+        }
+    }
+
     // Balance-sheet instant snapshots keyed by `end` date
-    let cash_combined = collect_instant_points(facts, CASH_COMBINED_CONCEPTS, &ccy_slice);
-    let cash_only = collect_instant_points(facts, CASH_ONLY_CONCEPTS, &ccy_slice);
-    let st_inv = collect_instant_points(facts, ST_INV_CONCEPTS, &ccy_slice);
-    let lt_debt_noncurrent = collect_instant_points(facts, LT_DEBT_NONCURRENT_CONCEPTS, &ccy_slice);
-    let lt_debt_inclusive = collect_instant_points(facts, LT_DEBT_INCLUSIVE_CONCEPTS, &ccy_slice);
-    let lt_debt_footnote = collect_instant_points(facts, LT_DEBT_FOOTNOTE_CONCEPTS, &ccy_slice);
-    let st_debt_combined = collect_instant_points(facts, ST_DEBT_COMBINED_CONCEPTS, &ccy_slice);
-    let st_debt_curr_lt = collect_instant_points(facts, ST_DEBT_CURR_LT_CONCEPTS, &ccy_slice);
-    let st_debt_borrow = collect_instant_points(facts, ST_DEBT_BORROWINGS_CONCEPTS, &ccy_slice);
+    let cash_combined =
+        collect_instant_points(facts, CASH_COMBINED_CONCEPTS, &ccy_slice, cutoff_filed);
+    let cash_only = collect_instant_points(facts, CASH_ONLY_CONCEPTS, &ccy_slice, cutoff_filed);
+    let st_inv = collect_instant_points(facts, ST_INV_CONCEPTS, &ccy_slice, cutoff_filed);
+    let lt_debt_noncurrent =
+        collect_instant_points(facts, LT_DEBT_NONCURRENT_CONCEPTS, &ccy_slice, cutoff_filed);
+    let lt_debt_inclusive =
+        collect_instant_points(facts, LT_DEBT_INCLUSIVE_CONCEPTS, &ccy_slice, cutoff_filed);
+    let lt_debt_footnote =
+        collect_instant_points(facts, LT_DEBT_FOOTNOTE_CONCEPTS, &ccy_slice, cutoff_filed);
+    let st_debt_combined =
+        collect_instant_points(facts, ST_DEBT_COMBINED_CONCEPTS, &ccy_slice, cutoff_filed);
+    let st_debt_curr_lt =
+        collect_instant_points(facts, ST_DEBT_CURR_LT_CONCEPTS, &ccy_slice, cutoff_filed);
+    let st_debt_borrow =
+        collect_instant_points(facts, ST_DEBT_BORROWINGS_CONCEPTS, &ccy_slice, cutoff_filed);
     let commercial_paper_inst =
-        collect_instant_points(facts, COMMERCIAL_PAPER_CONCEPTS, &ccy_slice);
-    let debt_maturity_1y = collect_instant_points(facts, DEBT_MATURITY_1Y_CONCEPTS, &ccy_slice);
-    let debt_fallback = collect_instant_points(facts, TOTAL_DEBT_FALLBACK_CONCEPTS, &ccy_slice);
-    let equity_inst = collect_instant_points(facts, EQUITY_CONCEPTS, &ccy_slice);
+        collect_instant_points(facts, COMMERCIAL_PAPER_CONCEPTS, &ccy_slice, cutoff_filed);
+    let debt_maturity_1y =
+        collect_instant_points(facts, DEBT_MATURITY_1Y_CONCEPTS, &ccy_slice, cutoff_filed);
+    let debt_fallback = collect_instant_points(
+        facts,
+        TOTAL_DEBT_FALLBACK_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+    );
+    let equity_inst = collect_instant_points(facts, EQUITY_CONCEPTS, &ccy_slice, cutoff_filed);
     let (basic_shares_by_end, basic_shares_by_accn) =
-        collect_basic_shares_instants(facts, BASIC_SHARES_INSTANT_CONCEPTS);
-    let total_assets_inst = collect_instant_points(facts, TOTAL_ASSETS_CONCEPTS, &ccy_slice);
-    let current_assets_inst = collect_instant_points(facts, CURRENT_ASSETS_CONCEPTS, &ccy_slice);
-    let current_liabilities_inst =
-        collect_instant_points(facts, CURRENT_LIABILITIES_CONCEPTS, &ccy_slice);
-    let ar_inst = collect_instant_points(facts, AR_CONCEPTS, &ccy_slice);
-    let inventory_inst = collect_instant_points(facts, INVENTORY_CONCEPTS, &ccy_slice);
-    let ppe_inst = collect_instant_points(facts, PPE_CONCEPTS, &ccy_slice);
-    let goodwill_inst = collect_instant_points(facts, GOODWILL_CONCEPTS, &ccy_slice);
-    let intangibles_inst = collect_instant_points(facts, INTANGIBLES_CONCEPTS, &ccy_slice);
-    let lease_liab_combined =
-        collect_instant_points(facts, OPERATING_LEASE_LIAB_COMBINED_CONCEPTS, &ccy_slice);
-    let lease_liab_noncurrent =
-        collect_instant_points(facts, OPERATING_LEASE_LIAB_NONCURRENT_CONCEPTS, &ccy_slice);
-    let lease_liab_current =
-        collect_instant_points(facts, OPERATING_LEASE_LIAB_CURRENT_CONCEPTS, &ccy_slice);
+        collect_basic_shares_instants(facts, BASIC_SHARES_INSTANT_CONCEPTS, cutoff_filed);
+    let total_assets_inst =
+        collect_instant_points(facts, TOTAL_ASSETS_CONCEPTS, &ccy_slice, cutoff_filed);
+    let current_assets_inst =
+        collect_instant_points(facts, CURRENT_ASSETS_CONCEPTS, &ccy_slice, cutoff_filed);
+    let current_liabilities_inst = collect_instant_points(
+        facts,
+        CURRENT_LIABILITIES_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+    );
+    let ar_inst = collect_instant_points(facts, AR_CONCEPTS, &ccy_slice, cutoff_filed);
+    let inventory_inst =
+        collect_instant_points(facts, INVENTORY_CONCEPTS, &ccy_slice, cutoff_filed);
+    let ppe_inst = collect_instant_points(facts, PPE_CONCEPTS, &ccy_slice, cutoff_filed);
+    let goodwill_inst = collect_instant_points(facts, GOODWILL_CONCEPTS, &ccy_slice, cutoff_filed);
+    let intangibles_inst =
+        collect_instant_points(facts, INTANGIBLES_CONCEPTS, &ccy_slice, cutoff_filed);
+    let lease_liab_combined = collect_instant_points(
+        facts,
+        OPERATING_LEASE_LIAB_COMBINED_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+    );
+    let lease_liab_noncurrent = collect_instant_points(
+        facts,
+        OPERATING_LEASE_LIAB_NONCURRENT_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+    );
+    let lease_liab_current = collect_instant_points(
+        facts,
+        OPERATING_LEASE_LIAB_CURRENT_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+    );
     let total_liabilities_inst =
-        collect_instant_points(facts, TOTAL_LIABILITIES_CONCEPTS, &ccy_slice);
-    let preferred_stock_inst = collect_instant_points(facts, PREFERRED_STOCK_CONCEPTS, &ccy_slice);
-    let minority_perm_inst = collect_instant_points(facts, MINORITY_PERMANENT_CONCEPTS, &ccy_slice);
-    let minority_redeem_inst =
-        collect_instant_points(facts, MINORITY_REDEEMABLE_CONCEPTS, &ccy_slice);
+        collect_instant_points(facts, TOTAL_LIABILITIES_CONCEPTS, &ccy_slice, cutoff_filed);
+    let preferred_stock_inst =
+        collect_instant_points(facts, PREFERRED_STOCK_CONCEPTS, &ccy_slice, cutoff_filed);
+    let minority_perm_inst =
+        collect_instant_points(facts, MINORITY_PERMANENT_CONCEPTS, &ccy_slice, cutoff_filed);
+    let minority_redeem_inst = collect_instant_points(
+        facts,
+        MINORITY_REDEEMABLE_CONCEPTS,
+        &ccy_slice,
+        cutoff_filed,
+    );
 
     // Key buckets by (period_end, is_annual) so at most one quarterly bucket exists per
     // period_end and filing-level `fp` differences can never split one quarter into two rows.
@@ -925,6 +1679,7 @@ pub fn parse_xbrl_company_facts_json(
     merge_series!(cash_change_resolved, cash_change);
     merge_series!(cogs_resolved, cogs);
     merge_series!(sga_resolved, sga);
+    merge_series!(re_gain_on_sale_resolved, real_estate_gain_on_sale);
 
     // Attach balance-sheet instant snapshots to every bucket matching `period_end`
     for ((end_str, is_annual), b) in &mut buckets {
@@ -1186,122 +1941,7 @@ pub fn parse_xbrl_company_facts_json(
         }
     }
 
-    // Collect all FY end dates so non-calendar fiscal quarters derive strictly from
-    // elapsed days into the issuer's fiscal year (never from calendar `CYyyyyQq` frames).
-    let mut fy_anchor_dates: Vec<NaiveDate> = buckets
-        .keys()
-        .filter(|(_, is_annual)| *is_annual)
-        .filter_map(|(end_str, _)| NaiveDate::parse_from_str(end_str, "%Y-%m-%d").ok())
-        .collect();
-    fy_anchor_dates.sort();
-    fy_anchor_dates.dedup();
-
-    let now = Utc::now().timestamp();
-    let sym = symbol.to_uppercase();
-    let mut quarterly: Vec<SecXbrlQuarterRecord> = Vec::new();
-    let mut annual: Vec<SecXbrlQuarterRecord> = Vec::new();
-
-    for ((period_end, is_annual), b) in buckets {
-        let fiscal_period = if is_annual {
-            "FY".to_string()
-        } else {
-            derive_fiscal_quarter_from_fy(&period_end, &fy_anchor_dates).unwrap_or_else(|| {
-                if b.fiscal_period.is_empty() {
-                    "Q".to_string()
-                } else {
-                    b.fiscal_period
-                }
-            })
-        };
-        let first_filed_date = earliest_filed
-            .get(&(period_end.clone(), is_annual))
-            .or_else(|| {
-                if !is_annual && fiscal_period == "Q4" {
-                    earliest_filed.get(&(period_end.clone(), true))
-                } else {
-                    None
-                }
-            })
-            .cloned()
-            .or_else(|| (!b.filed_date.is_empty()).then(|| b.filed_date.clone()));
-        let rec = SecXbrlQuarterRecord {
-            symbol: sym.clone(),
-            period_end,
-            fiscal_period: fiscal_period.clone(),
-            form: b.form,
-            revenue_usd: b.revenue,
-            eps_diluted: b.eps_diluted,
-            operating_income_usd: b.operating_income,
-            da_usd: b.da,
-            net_income_usd: b.net_income,
-            ocf_usd: b.ocf,
-            capex_usd: b.capex,
-            buybacks_usd: b.buybacks,
-            cash_st_inv_usd: b.cash_st_inv,
-            total_debt_usd: b.total_debt,
-            short_term_debt_usd: b.short_term_debt,
-            equity_usd: b.equity,
-            basic_shares: b.basic_shares,
-            diluted_shares: b.diluted_shares,
-            repurchased_shares: b.repurchased_shares,
-            commercial_paper_usd: b.commercial_paper,
-            tax_expense_usd: b.tax_expense,
-            pretax_income_usd: b.pretax_income,
-            total_assets_usd: b.total_assets,
-            current_assets_usd: b.current_assets,
-            current_liabilities_usd: b.current_liabilities,
-            accounts_receivable_usd: b.accounts_receivable,
-            inventory_usd: b.inventory,
-            ppe_net_usd: b.ppe_net,
-            goodwill_intangibles_usd: b.goodwill_intangibles,
-            operating_lease_liability_usd: b.operating_lease_liability,
-            sbc_usd: b.sbc,
-            interest_expense_usd: b.interest_expense,
-            cogs_usd: b.cogs,
-            sga_usd: b.sga,
-            total_liabilities_usd: b.total_liabilities,
-            preferred_stock_usd: b.preferred_stock,
-            minority_interest_usd: b.minority_interest,
-            dividends_paid_usd: b.dividends_paid,
-            acquisitions_usd: b.acquisitions,
-            debt_repayment_usd: b.debt_repayment,
-            debt_issuance_usd: b.debt_issuance,
-            cash_change_usd: b.cash_change,
-            accession_no: if b.accession_no.is_empty() {
-                None
-            } else {
-                Some(b.accession_no)
-            },
-            fact_provenance_json: if b.fact_meta.is_empty() {
-                None
-            } else {
-                serde_json::to_string(&b.fact_meta).ok()
-            },
-            currency: Some(primary_ccy.clone()),
-            filed_date: if b.filed_date.is_empty() {
-                None
-            } else {
-                Some(b.filed_date)
-            },
-            first_filed_date,
-            updated_at: now,
-        };
-        if fiscal_period == "FY" {
-            annual.push(rec);
-        } else {
-            quarterly.push(rec);
-        }
-    }
-
-    quarterly.sort_by(|a, b| b.period_end.cmp(&a.period_end));
-    quarterly.truncate(28); // 7 full years of quarterly history for PIT 5y TTM
-    annual.sort_by(|a, b| b.period_end.cmp(&a.period_end));
-    annual.truncate(9); // >=9 annual periods (>=2,900d) so Q1-Q3 issuers retain >=6 FY points
-
-    let mut combined = quarterly;
-    combined.extend(annual);
-    combined.sort_by(|a, b| b.period_end.cmp(&a.period_end));
-    Ok(combined)
+    buckets
 }
 
 /// Repairs SEC XBRL unit-scale omissions where share counts are tagged in millions or
@@ -1473,9 +2113,17 @@ fn collect_flow_points(
     facts: &[ConceptMap; 3],
     concepts: &[&str],
     unit_keys: &[&str],
+    cutoff_filed: Option<&str>,
     earliest_filed: &mut HashMap<(String, bool), String>,
 ) -> Vec<FlowPoint> {
-    collect_flow_points_inner(facts, concepts, unit_keys, false, earliest_filed)
+    collect_flow_points_inner(
+        facts,
+        concepts,
+        unit_keys,
+        false,
+        cutoff_filed,
+        earliest_filed,
+    )
 }
 
 fn collect_flow_points_inner(
@@ -1483,6 +2131,7 @@ fn collect_flow_points_inner(
     concepts: &[&str],
     unit_keys: &[&str],
     flag_multi_class: bool,
+    cutoff_filed: Option<&str>,
     earliest_filed: &mut HashMap<(String, bool), String>,
 ) -> Vec<FlowPoint> {
     struct FlowAggregate {
@@ -1506,6 +2155,9 @@ fn collect_flow_points_inner(
                 else {
                     continue;
                 };
+                if exceeds_cutoff(&pt.filed, cutoff_filed) {
+                    continue;
+                }
                 if pt.filed.len() == 10
                     && pt.filed.as_str() >= pt.end_str.as_str()
                     && NaiveDate::parse_from_str(&pt.filed, "%Y-%m-%d").is_ok()
@@ -1595,6 +2247,7 @@ fn collect_instant_points(
     facts: &[ConceptMap; 3],
     concepts: &[&str],
     unit_keys: &[&str],
+    cutoff_filed: Option<&str>,
 ) -> HashMap<String, InstantPoint> {
     // Pass 1: Latest (filed, is_amendment, accn) within each (concept, end_str).
     let mut per_concept: HashMap<(usize, String), InstantPoint> = HashMap::new();
@@ -1624,6 +2277,9 @@ fn collect_instant_points(
                     continue;
                 };
                 let filed = e.filed.clone().unwrap_or_default();
+                if exceeds_cutoff(&filed, cutoff_filed) {
+                    continue;
+                }
                 let pt = InstantPoint {
                     filed,
                     accn: e.accn.clone().unwrap_or_default(),
@@ -1674,6 +2330,7 @@ fn collect_instant_points(
 fn collect_basic_shares_instants(
     facts: &[ConceptMap; 3],
     concepts: &[&str],
+    cutoff_filed: Option<&str>,
 ) -> (HashMap<String, InstantPoint>, HashMap<String, InstantPoint>) {
     let mut per_concept: HashMap<(usize, String), (InstantPoint, f64, f64)> = HashMap::new();
     let mut by_accn: HashMap<String, (InstantPoint, String, f64, f64)> = HashMap::new();
@@ -1714,6 +2371,9 @@ fn collect_basic_shares_instants(
                     val,
                     multi_class_ambiguous: false,
                 };
+                if exceeds_cutoff(&pt.filed, cutoff_filed) {
+                    continue;
+                }
                 if taxonomy == "dei" && !pt.accn.is_empty() {
                     match by_accn.get_mut(&pt.accn) {
                         Some((cur, cur_end, min_val, max_val)) => {
@@ -2107,8 +2767,10 @@ mod tests {
     #[test]
     fn known_concepts_is_sorted_and_complete() {
         assert!(KNOWN_CONCEPTS.windows(2).all(|w| w[0] < w[1]));
-        let all_slices: [&[&str]; 54] = [
+        let all_slices: [&[&str]; 60] = [
             REVENUE_CONCEPTS,
+            BANK_NII_CONCEPTS,
+            BANK_NONINTEREST_INCOME_CONCEPTS,
             OPINC_CONCEPTS,
             NET_INCOME_CONCEPTS,
             EPS_CONCEPTS,
@@ -2121,6 +2783,7 @@ mod tests {
             DA_AMORT_COMPONENT_CONCEPTS,
             OCF_CONCEPTS,
             CAPEX_CONCEPTS,
+            CAP_SOFTWARE_CONCEPTS,
             BUYBACK_CONCEPTS,
             REPURCHASED_SHARES_CONCEPTS,
             CASH_COMBINED_CONCEPTS,
@@ -2162,6 +2825,9 @@ mod tests {
             PREFERRED_STOCK_CONCEPTS,
             MINORITY_PERMANENT_CONCEPTS,
             MINORITY_REDEEMABLE_CONCEPTS,
+            RE_GAIN_LOSS_NET_CONCEPTS,
+            RE_GAIN_COMPONENT_CONCEPTS,
+            RE_LOSS_COMPONENT_CONCEPTS,
         ];
         for slice in all_slices {
             for concept in slice {
@@ -2383,5 +3049,359 @@ mod tests {
         assert_eq!(q3.basic_shares, None);
         let prov = q3.fact_provenance_json.as_deref().unwrap();
         assert!(prov.contains("basic_shares_multi_class"), "{prov}");
+    }
+
+    #[test]
+    fn bank_gaap_revenue_extraction_and_gross_interest_guard() {
+        // 1. RevenuesNetOfInterestExpense wins over ASC 606 fee-only RevenueFromContractWithCustomerExcludingAssessedTax.
+        let bank_net_rev_json = r#"{
+          "facts": {
+            "us-gaap": {
+              "RevenuesNetOfInterestExpense": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 160000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "RevenueFromContractWithCustomerExcludingAssessedTax": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 42000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              }
+            }
+          }
+        }"#;
+        let rows = parse_xbrl_company_facts_json(bank_net_rev_json, "JPM").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].revenue_usd, Some(160_000_000_000.0));
+
+        // 2. When no top-level revenue tag exists, synthesize NII + NoninterestIncome.
+        let bank_synth_json = r#"{
+          "facts": {
+            "us-gaap": {
+              "InterestIncomeExpenseNet": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 90000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" },
+                  { "start": "2024-01-01", "end": "2024-12-31", "val": 85000000000.0, "accn": "0001-25-000001", "fp": "FY", "form": "10-K", "filed": "2025-02-15" }
+                ]}
+              },
+              "NoninterestIncome": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 70000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              }
+            }
+          }
+        }"#;
+        let synth = parse_xbrl_company_facts_json(bank_synth_json, "BAC").unwrap();
+        let fy25 = synth.iter().find(|r| r.period_end == "2025-12-31").unwrap();
+        let fy24 = synth.iter().find(|r| r.period_end == "2024-12-31").unwrap();
+        assert_eq!(fy25.revenue_usd, Some(160_000_000_000.0));
+        assert_eq!(fy24.revenue_usd, Some(85_000_000_000.0));
+
+        // 3. Gross InterestAndDividendIncomeOperating alone must NEVER be treated as revenue.
+        let gross_only_json = r#"{
+          "facts": {
+            "us-gaap": {
+              "InterestAndDividendIncomeOperating": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 120000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "NetIncomeLoss": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 25000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              }
+            }
+          }
+        }"#;
+        let gross = parse_xbrl_company_facts_json(gross_only_json, "GROSS").unwrap();
+        assert_eq!(gross[0].revenue_usd, None);
+
+        // 4. Bank with NII + NoninterestIncome + ASC 606 fee-only revenue (and no top-level
+        //    Revenues/RevenuesNetOfInterestExpense) must synthesize NII + NoninterestIncome.
+        let bank_asc606_override_json = r#"{
+          "facts": {
+            "us-gaap": {
+              "RevenueFromContractWithCustomerExcludingAssessedTax": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 35000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "InterestIncomeExpenseNet": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 90000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "NoninterestIncome": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 70000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              }
+            }
+          }
+        }"#;
+        let bank_override = parse_xbrl_company_facts_json(bank_asc606_override_json, "C").unwrap();
+        assert_eq!(bank_override[0].revenue_usd, Some(160_000_000_000.0));
+
+        // 5. Non-bank with ASC 606 revenue + InterestIncomeExpenseNet WITHOUT NoninterestIncome
+        //    preserves ASC 606 revenue.
+        let nonbank_asc606_json = r#"{
+          "facts": {
+            "us-gaap": {
+              "RevenueFromContractWithCustomerExcludingAssessedTax": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 50000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "InterestIncomeExpenseNet": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 1000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              }
+            }
+          }
+        }"#;
+        let nonbank = parse_xbrl_company_facts_json(nonbank_asc606_json, "NBK").unwrap();
+        assert_eq!(nonbank[0].revenue_usd, Some(50_000_000_000.0));
+    }
+
+    #[test]
+    fn reit_lease_revenue_da_and_gain_on_sale_adjusts_ffo() {
+        let reit_json = r#"{
+          "facts": {
+            "us-gaap": {
+              "OperatingLeaseLeaseIncome": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 5000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "OperatingIncomeLoss": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 1800000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "NetIncomeLoss": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 1000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "RealEstateDepreciationAndAmortization": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 1200000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "GainsLossesOnSalesOfInvestmentRealEstate": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 300000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "PaymentsOfDividendsCommonStock": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 1500000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "InterestExpense": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 400000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "LongTermDebtNoncurrent": {
+                "units": { "USD": [
+                  { "end": "2025-12-31", "val": 10000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "LongTermDebtCurrent": {
+                "units": { "USD": [
+                  { "end": "2025-12-31", "val": 1000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              }
+            }
+          }
+        }"#;
+        let rows = parse_xbrl_company_facts_json(reit_json, "O").unwrap();
+        assert_eq!(rows[0].revenue_usd, Some(5_000_000_000.0));
+        assert_eq!(rows[0].da_usd, Some(1_200_000_000.0));
+        assert_eq!(rows[0].real_estate_gain_on_sale_usd, Some(300_000_000.0));
+
+        // FFO = NI (1.0B) + D&A (1.2B) - GainOnSale (0.3B) = 1.9B.
+        let cap = crate::stats::compute_capital(crate::stats::CapitalInput {
+            rows: &rows,
+            issuer: crate::stats::IssuerClass::Reit,
+            cik: Some("0000726728"),
+            ..Default::default()
+        });
+        let sy = cap.shareholder_yield.as_value().unwrap();
+        assert_eq!(sy.reit_ffo_proxy_usd, Some(1_900_000_000.0));
+
+        // REIT refinancing_cliff also uses gain-adjusted FFO (1.9B, not 2.2B) as cash-flow denominator.
+        let cliff = crate::stats::compute_refinancing_cliff(crate::stats::ForensicsInput {
+            rows: &rows,
+            issuer: crate::stats::IssuerClass::Reit,
+            cik: Some("0000726728"),
+            benchmark_5y_treasury_pct: Some(5.0),
+            ig_oas_pct: Some(2.0),
+            ..Default::default()
+        });
+        let cliff_val = cliff.as_value().unwrap();
+        let expected_pct_fcf =
+            crate::stats::round2((cliff_val.incremental_interest_usd / 1_900_000_000.0) * 100.0);
+        assert_eq!(
+            cliff_val.incremental_interest_pct_fcf,
+            Some(expected_pct_fcf)
+        );
+
+        // Total `Revenues` takes precedence over `OperatingLeaseLeaseIncome` when both are present.
+        let reit_both_rev_json = r#"{
+          "facts": {
+            "us-gaap": {
+              "Revenues": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 5500000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "OperatingLeaseLeaseIncome": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 5000000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              }
+            }
+          }
+        }"#;
+        let both_rows = parse_xbrl_company_facts_json(reit_both_rev_json, "O2").unwrap();
+        assert_eq!(both_rows[0].revenue_usd, Some(5_500_000_000.0));
+
+        // Sign-normalized GainOnSaleOfProperties - LossOnSaleOfProperties when net tag absent.
+        let comp_json = r#"{
+          "facts": {
+            "us-gaap": {
+              "GainOnSaleOfProperties": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 50000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "LossOnSaleOfProperties": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": -80000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              }
+            }
+          }
+        }"#;
+        let comp_rows = parse_xbrl_company_facts_json(comp_json, "REIT2").unwrap();
+        assert_eq!(
+            comp_rows[0].real_estate_gain_on_sale_usd,
+            Some(-30_000_000.0)
+        );
+    }
+
+    #[test]
+    fn saas_capitalized_software_adds_only_to_ppe_only_capex() {
+        // 1. PPE-only tag (`PaymentsToAcquirePropertyPlantAndEquipment`) -> adds `PaymentsToDevelopSoftware`.
+        let ppe_only_json = r#"{
+          "facts": {
+            "us-gaap": {
+              "PaymentsToAcquirePropertyPlantAndEquipment": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 100000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "PaymentsToDevelopSoftware": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 40000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              }
+            }
+          }
+        }"#;
+        let ppe_rows = parse_xbrl_company_facts_json(ppe_only_json, "SAAS").unwrap();
+        assert_eq!(ppe_rows[0].capex_usd, Some(140_000_000.0));
+
+        // 2. Inclusive tag (`PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets`) -> NEVER double-counts.
+        let inclusive_json = r#"{
+          "facts": {
+            "us-gaap": {
+              "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 140000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "CapitalizedComputerSoftwareAdditions": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 40000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              }
+            }
+          }
+        }"#;
+        let inc_rows = parse_xbrl_company_facts_json(inclusive_json, "SAAS2").unwrap();
+        assert_eq!(inc_rows[0].capex_usd, Some(140_000_000.0));
+
+        // 3. AdditionsToPropertyPlantAndEquipment + CapitalizedComputerSoftwareAdditions -> adds.
+        let add_ppe_json = r#"{
+          "facts": {
+            "us-gaap": {
+              "AdditionsToPropertyPlantAndEquipment": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 80000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "CapitalizedComputerSoftwareAdditions": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 25000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              }
+            }
+          }
+        }"#;
+        let add_rows = parse_xbrl_company_facts_json(add_ppe_json, "SAAS3").unwrap();
+        assert_eq!(add_rows[0].capex_usd, Some(105_000_000.0));
+
+        // 4. ProductiveAssets (`PaymentsToAcquireProductiveAssets`) -> NEVER double-counts.
+        let prod_assets_json = r#"{
+          "facts": {
+            "us-gaap": {
+              "PaymentsToAcquireProductiveAssets": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 120000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              },
+              "PaymentsToDevelopSoftware": {
+                "units": { "USD": [
+                  { "start": "2025-01-01", "end": "2025-12-31", "val": 35000000.0, "accn": "0001-26-000001", "fp": "FY", "form": "10-K", "filed": "2026-02-15" }
+                ]}
+              }
+            }
+          }
+        }"#;
+        let prod_rows = parse_xbrl_company_facts_json(prod_assets_json, "SAAS4").unwrap();
+        assert_eq!(prod_rows[0].capex_usd, Some(120_000_000.0));
+    }
+
+    #[test]
+    fn bitemporal_parser_collapses_unchanged_comparatives_and_splits_material_restatement() {
+        let json = r#"{
+          "facts": {
+            "us-gaap": {
+              "NetIncomeLoss": {
+                "units": { "USD": [
+                  { "start": "2022-01-01", "end": "2022-12-31", "val": 100000000.0, "accn": "0001-23-000001", "fp": "FY", "form": "10-K", "filed": "2023-02-15" },
+                  { "start": "2022-01-01", "end": "2022-12-31", "val": 100000000.0, "accn": "0001-24-000001", "fp": "FY", "form": "10-K", "filed": "2024-02-15" },
+                  { "start": "2022-01-01", "end": "2022-12-31", "val": 50000000.0, "accn": "0001-25-000001", "fp": "FY", "form": "10-K/A", "filed": "2025-02-15" }
+                ]}
+              }
+            }
+          }
+        }"#;
+        let rows = parse_xbrl_company_facts_json(json, "BITEMP").unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "unchanged 2024 comparative must collapse onto 2023-02-15, while 2025-02-15 restatement emits v2: {rows:#?}"
+        );
+        assert_eq!(rows[0].effective_filed_date, "2025-02-15");
+        assert_eq!(rows[0].net_income_usd, Some(50_000_000.0));
+        assert_eq!(rows[1].effective_filed_date, "2023-02-15");
+        assert_eq!(rows[1].net_income_usd, Some(100_000_000.0));
     }
 }

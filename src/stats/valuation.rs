@@ -155,7 +155,8 @@ pub fn detect_share_class_alignment(
         return ShareClassAlignment::Aligned;
     }
 
-    let mut rows_sorted: Vec<&SecXbrlQuarterRecord> = xbrl_rows.iter().collect();
+    let canonical_xbrl = canonicalize_xbrl_rows(xbrl_rows);
+    let mut rows_sorted: Vec<&SecXbrlQuarterRecord> = canonical_xbrl.iter().collect();
     rows_sorted.sort_by(|a, b| {
         b.period_end
             .cmp(&a.period_end)
@@ -486,6 +487,10 @@ struct FactMetaFiled {
 }
 
 fn pit_filed_date(r: &SecXbrlQuarterRecord) -> Option<NaiveDate> {
+    let eff = r.effective_filed_date.trim();
+    if !eff.is_empty() {
+        return NaiveDate::parse_from_str(eff, "%Y-%m-%d").ok();
+    }
     r.first_filed_date
         .as_deref()
         .map(str::trim)
@@ -509,6 +514,12 @@ fn share_fact_filed_date(r: &SecXbrlQuarterRecord, field: &str) -> Option<NaiveD
     }
     r.filed_date
         .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let eff = r.effective_filed_date.trim();
+            (!eff.is_empty()).then_some(eff)
+        })
         .or(r.first_filed_date.as_deref())
         .and_then(|d| NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok())
 }
@@ -571,18 +582,18 @@ fn compute_pit_5y_valuation_percentiles_diagnosed(
         return Err(insufficient_pit_history_reason());
     }
 
-    let canonical = canonicalize_xbrl_rows(xbrl_rows);
-    if canonical.iter().any(has_xbrl_multi_class_share_ambiguity) {
+    if xbrl_rows.iter().any(has_xbrl_multi_class_share_ambiguity) {
         return Err(None);
     }
-    let canonical_with_filed: Vec<(NaiveDate, &SecXbrlQuarterRecord)> = canonical
+    let mut raw_with_filed: Vec<(NaiveDate, &SecXbrlQuarterRecord)> = xbrl_rows
         .iter()
         .filter_map(|r| pit_filed_date(r).map(|fd| (fd, r)))
         .collect();
-    if canonical_with_filed.is_empty() {
+    if raw_with_filed.is_empty() {
         return Err(None);
     }
-    let distinct_quarterly_anchors: std::collections::BTreeSet<&str> = canonical_with_filed
+    raw_with_filed.sort_by_key(|(fd, _)| *fd);
+    let distinct_quarterly_anchors: std::collections::BTreeSet<&str> = raw_with_filed
         .iter()
         .filter(|(_, r)| r.fiscal_period != "FY")
         .map(|(_, r)| r.period_end.as_str())
@@ -604,12 +615,23 @@ fn compute_pit_5y_valuation_percentiles_diagnosed(
     let mut ev_pos: Vec<f64> = Vec::new();
     let mut sample_points = 0_usize;
 
+    let mut cursor = 0_usize;
+    let mut pit_raw: Vec<SecXbrlQuarterRecord> = Vec::with_capacity(raw_with_filed.len());
+    let mut pit_canonical: Vec<SecXbrlQuarterRecord> = Vec::new();
+
     for (dt, px) in monthly.values().copied() {
-        let mut pit_all: Vec<&SecXbrlQuarterRecord> = canonical_with_filed
-            .iter()
-            .filter(|(fd, _)| *fd <= dt)
-            .map(|(_, r)| *r)
-            .collect();
+        let prev_cursor = cursor;
+        while cursor < raw_with_filed.len() && raw_with_filed[cursor].0 <= dt {
+            pit_raw.push(raw_with_filed[cursor].1.clone());
+            cursor += 1;
+        }
+        if cursor == 0 {
+            continue;
+        }
+        if cursor != prev_cursor {
+            pit_canonical = canonicalize_xbrl_rows(&pit_raw);
+        }
+        let mut pit_all: Vec<&SecXbrlQuarterRecord> = pit_canonical.iter().collect();
         if pit_all.is_empty() {
             continue;
         }
@@ -840,10 +862,12 @@ pub fn as_of_filed_xbrl(
     let Ok(cutoff) = NaiveDate::parse_from_str(as_of_date.trim(), "%Y-%m-%d") else {
         return Vec::new();
     };
-    rows.iter()
+    let filtered: Vec<SecXbrlQuarterRecord> = rows
+        .iter()
         .filter(|r| pit_filed_date(r).is_some_and(|filed| filed <= cutoff))
         .cloned()
-        .collect()
+        .collect();
+    canonicalize_xbrl_rows(&filtered)
 }
 
 /// Maps a valuation yield (`E/P`, `B/P`, `EBITDA/EV`) continuously in negated-yield space (`-y`)
@@ -1055,6 +1079,7 @@ pub fn compute_valuation_stats_with_history(
         };
     }
 
+    let raw_xbrl_rows = xbrl_rows;
     let canonical_xbrl = canonicalize_xbrl_rows(xbrl_rows);
     let xbrl_rows = canonical_xbrl.as_slice();
     let mut sources: Vec<String> = Vec::new();
@@ -1659,7 +1684,7 @@ pub fn compute_valuation_stats_with_history(
     {
         match compute_pit_5y_valuation_percentiles_diagnosed(
             daily_prices,
-            xbrl_rows,
+            raw_xbrl_rows,
             issuer_class,
             xbrl_earnings_yield_for_pit,
             xbrl_book_yield_for_pit,

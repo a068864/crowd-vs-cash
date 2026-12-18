@@ -301,11 +301,16 @@ fn compute_waterfall(
             });
             continue;
         }
-        let any = recs.iter().any(|r| field(r, key).is_some());
+        let requires_all = matches!(*key, "ocf" | "capex" | "sbc" | "cash_change");
+        let complete = if requires_all {
+            recs.iter().all(|r| field(r, key).is_some())
+        } else {
+            recs.iter().any(|r| field(r, key).is_some())
+        };
         let sum = recs.iter().filter_map(|r| field(r, key)).sum::<f64>();
         steps.push(WaterfallStep {
             label: (*label).to_string(),
-            usd: if any { Some(round2(sum)) } else { None },
+            usd: if complete { Some(round2(sum)) } else { None },
         });
     }
     let dominant = recs
@@ -552,9 +557,18 @@ fn compute_shareholder_yield(
 
     let (sbc_adjusted_fcf_ttm_usd, reit_ffo_proxy_usd, payout_coverage_basis, uncovered_payout) =
         if issuer == IssuerClass::Reit {
+            let re_gain_on_sale: f64 = recs
+                .iter()
+                .filter_map(|r| r.real_estate_gain_on_sale_usd.filter(|v| v.is_finite()))
+                .sum();
+            let da_abs = recs
+                .iter()
+                .map(|r| r.da_usd.filter(|v| v.is_finite()).map(f64::abs))
+                .sum::<Option<f64>>()
+                .filter(|v| v.is_finite());
             let ffo = sum_opt(|r| r.net_income_usd)
-                .zip(sum_opt(|r| r.da_usd))
-                .map(|(ni, da)| round2(ni + da));
+                .zip(da_abs)
+                .map(|(ni, da)| round2(ni + da - re_gain_on_sale));
             let uncovered =
                 cash_dividends > 0.0 && ffo.is_some_and(|v| v <= 0.0 || cash_dividends > v);
             (None, ffo, "reit_ffo_proxy".to_string(), uncovered)
@@ -597,18 +611,33 @@ fn compute_shareholder_yield(
         .map(|(m, delta_pct)| round2(-delta_pct + (cash_dividends / m) * 100.0));
 
     let prov = recs.last().copied().and_then(|r| {
-        provenance(
-            r,
-            &[
-                "ocf",
-                "capex",
-                "sbc",
-                "buybacks",
-                "dividends_paid",
-                "diluted_shares",
-            ],
-            cik,
-        )
+        if issuer == IssuerClass::Reit {
+            provenance(
+                r,
+                &[
+                    "net_income",
+                    "da",
+                    "real_estate_gain_on_sale",
+                    "buybacks",
+                    "dividends_paid",
+                    "diluted_shares",
+                ],
+                cik,
+            )
+        } else {
+            provenance(
+                r,
+                &[
+                    "ocf",
+                    "capex",
+                    "sbc",
+                    "buybacks",
+                    "dividends_paid",
+                    "diluted_shares",
+                ],
+                cik,
+            )
+        }
     });
 
     MetricValue::Computed {
@@ -810,6 +839,105 @@ mod tests {
             bank.shareholder_yield,
             MetricValue::NotApplicable { .. }
         ));
+    }
+
+    #[test]
+    fn waterfall_ttm_requires_all_quarters_for_recurring_items_and_allows_episodic_items() {
+        let mut r1 = row("2025-03-31", "Q1");
+        set(&mut r1, 400.0, 100.0);
+        r1.sbc_usd = Some(20.0);
+        r1.cash_change_usd = Some(10.0);
+        r1.acquisitions_usd = Some(75.0);
+
+        let mut r2 = row("2025-06-30", "Q2");
+        set(&mut r2, 410.0, 110.0);
+        r2.sbc_usd = Some(22.0);
+        r2.cash_change_usd = Some(15.0);
+        r2.debt_repayment_usd = Some(40.0);
+
+        let mut r3 = row("2025-09-30", "Q3");
+        set(&mut r3, 420.0, 120.0);
+        r3.sbc_usd = Some(24.0);
+        r3.cash_change_usd = Some(20.0);
+
+        // Q4 omits sbc_usd and cash_change_usd -> recurring 4Q totals must be None.
+        let mut r4 = row("2025-12-31", "Q4");
+        set(&mut r4, 430.0, 130.0);
+        r4.buybacks_usd = Some(150.0);
+        r4.dividends_paid_usd = Some(30.0);
+        r4.debt_issuance_usd = Some(90.0);
+
+        let stats = compute_capital(CapitalInput {
+            rows: &[r1, r2, r3, r4],
+            issuer: IssuerClass::GeneralCorporate,
+            cik: Some("0000000000"),
+            ..Default::default()
+        });
+        let wf = match &stats.waterfall_ttm {
+            MetricValue::Computed { value, .. } => value,
+            other => panic!("expected computed waterfall, got {other:?}"),
+        };
+        let step_usd = |label: &str| wf.iter().find(|s| s.label == label).and_then(|s| s.usd);
+        assert_eq!(
+            step_usd("stock_based_compensation"),
+            None,
+            "partial-quarter sbc must be None"
+        );
+        assert_eq!(
+            step_usd("net_cash_change"),
+            None,
+            "partial-quarter net_cash_change must be None"
+        );
+        assert_eq!(
+            step_usd("buybacks"),
+            Some(150.0),
+            "episodic buybacks must still sum"
+        );
+        assert_eq!(
+            step_usd("dividends_paid"),
+            Some(30.0),
+            "episodic dividends_paid must still sum"
+        );
+        assert_eq!(
+            step_usd("acquisitions"),
+            Some(75.0),
+            "episodic acquisitions must still sum"
+        );
+        assert_eq!(
+            step_usd("debt_repayment"),
+            Some(40.0),
+            "episodic debt_repayment must still sum"
+        );
+        assert_eq!(
+            step_usd("debt_issuance"),
+            Some(90.0),
+            "episodic debt_issuance must still sum"
+        );
+    }
+
+    #[test]
+    fn reit_ffo_proxy_normalizes_negative_da_with_abs() {
+        let mut neg_da = row("2025-12-31", "FY");
+        neg_da.net_income_usd = Some(100_000_000.0);
+        neg_da.da_usd = Some(-80_000_000.0);
+        neg_da.real_estate_gain_on_sale_usd = Some(20_000_000.0);
+
+        let mut pos_da = neg_da.clone();
+        pos_da.da_usd = Some(80_000_000.0);
+
+        for rec in [neg_da, pos_da] {
+            let stats = compute_capital(CapitalInput {
+                rows: &[rec],
+                issuer: IssuerClass::Reit,
+                cik: Some("0000726728"),
+                ..Default::default()
+            });
+            let sy = match &stats.shareholder_yield {
+                MetricValue::Computed { value, .. } => value,
+                other => panic!("expected computed shareholder_yield, got {other:?}"),
+            };
+            assert_eq!(sy.reit_ffo_proxy_usd, Some(160_000_000.0));
+        }
     }
 
     #[test]

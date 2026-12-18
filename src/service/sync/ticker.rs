@@ -4,8 +4,8 @@ use futures::stream::{self, StreamExt};
 use crate::db::cache::prune_expired_cache_conn;
 use crate::db::repo::{
     CompanyValuationRecord, EPS_SNAPSHOT_RETENTION_DAYS, RetailChatterRecord, TextEvidenceRecord,
-    TickerRecord, clear_wiki_history_tx, get_daily_metrics_conn, record_source_failure_conn,
-    record_source_success_conn, replace_equity_daily_prices_tx,
+    TickerMetadata, TickerRecord, clear_wiki_history_tx, get_daily_metrics_conn,
+    record_source_failure_conn, record_source_success_conn, replace_equity_daily_prices_tx,
     replace_insider_transactions_for_symbol_tx, replace_upcoming_earnings_records_tx,
     set_issuer_class_conn, upsert_analyst_recommendations_tx, upsert_cached_ticker_conn,
     upsert_company_valuation_with_mode_conn, upsert_earnings_records_tx,
@@ -188,10 +188,46 @@ impl CvcService {
         raw_symbol: &str,
         force_refresh: bool,
     ) -> Result<(TickerRecord, Vec<SourceErrorRecord>)> {
+        self.sync_single_ticker_with_watch(raw_symbol, force_refresh, false)
+            .await
+    }
+
+    /// Add/resolve a single ticker, optionally enrolling it in the watchlist, and sync all upstream sources.
+    pub async fn sync_single_ticker_with_watch(
+        &self,
+        raw_symbol: &str,
+        force_refresh: bool,
+        watch: bool,
+    ) -> Result<(TickerRecord, Vec<SourceErrorRecord>)> {
         let symbol = normalize_symbol(raw_symbol)?;
-        let mut ticker = match self.db.get_ticker(&symbol).await? {
-            Some(t) if t.cik.is_some() && t.wiki_slug.is_some() => t,
-            Some(_) | None => self.ensure_cached_ticker(&symbol).await?,
+        let mut ticker = if watch {
+            match self.db.get_ticker(&symbol).await? {
+                Some(t) if t.cik.is_some() && t.wiki_slug.is_some() => {
+                    if t.watched_at.is_some() {
+                        t
+                    } else {
+                        let watched_at_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                        self.db
+                            .watch_ticker(
+                                &TickerMetadata {
+                                    symbol: t.symbol.clone(),
+                                    name: t.name.clone(),
+                                    cik: t.cik.clone(),
+                                    wiki_slug: t.wiki_slug.clone(),
+                                    added_at: t.added_at,
+                                },
+                                &watched_at_utc,
+                            )
+                            .await?
+                    }
+                }
+                Some(_) | None => self.add_or_update_ticker(&symbol, None).await?,
+            }
+        } else {
+            match self.db.get_ticker(&symbol).await? {
+                Some(t) if t.cik.is_some() && t.wiki_slug.is_some() => t,
+                Some(_) | None => self.ensure_cached_ticker(&symbol).await?,
+            }
         };
         let mut errors = Vec::new();
         self.sync_ticker_sources(&mut ticker, force_refresh, &mut errors)

@@ -1481,9 +1481,15 @@ fn xbrl_same_period_prefers_the_newest_filing() {
       }
     }"#;
     let rows = edgar::parse_xbrl_company_facts_json(json, "REST").unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].revenue_usd, Some(1_100_000_000.0));
     assert_eq!(rows[0].form, "10-K/A");
+    assert_eq!(rows[0].effective_filed_date, "2026-03-01");
+    assert_eq!(rows[1].revenue_usd, Some(1_000_000_000.0));
+    assert_eq!(rows[1].effective_filed_date, "2026-02-01");
+    let canonical = crowd_vs_cash::stats::canonicalize_xbrl_rows(&rows);
+    assert_eq!(canonical.len(), 1);
+    assert_eq!(canonical[0].revenue_usd, Some(1_100_000_000.0));
 }
 
 #[test]
@@ -2518,10 +2524,17 @@ fn audit_xbrl_prevents_quarter_splitting_cross_concept_clobber_and_subconcept_sh
         .iter()
         .filter(|r| r.period_end == "2024-03-31" && r.fiscal_period != "FY")
         .collect();
-    assert_eq!(
-        q_rows.len(),
-        1,
+    assert!(
+        q_rows.iter().all(|r| r.fiscal_period == "Q1"),
         "10-K footnote 3M fact must not split 2024-03-31 into duplicate Q1/Q4 rows: {q_rows:#?}"
+    );
+    let canonical_q = crowd_vs_cash::stats::canonicalize_xbrl_rows(&rows);
+    assert_eq!(
+        canonical_q
+            .iter()
+            .filter(|r| r.period_end == "2024-03-31" && r.fiscal_period != "FY")
+            .count(),
+        1
     );
     let q = q_rows[0];
     assert_eq!(

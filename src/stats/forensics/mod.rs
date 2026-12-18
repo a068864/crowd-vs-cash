@@ -195,6 +195,14 @@ pub(crate) fn summarize_acute_sec_events_90d(
                 let shock = state.is_delinquent_active();
                 let note = state.annotation(&e.form);
                 (state, shock, note)
+            } else if e.event_kind
+                == crate::db::repo::SecAcuteEventKind::Item203DirectFinancialObligation
+            {
+                (
+                    super::regime::NtFilingState::None,
+                    e.obligation_distress_indicator == Some(true),
+                    None,
+                )
             } else {
                 (
                     super::regime::NtFilingState::None,
@@ -213,6 +221,14 @@ pub(crate) fn summarize_acute_sec_events_90d(
                 label: e.event_kind.human_label().to_string(),
                 nt_filing_state,
                 cure_annotation,
+                obligation_principal_usd: e.obligation_principal_usd,
+                obligation_distress_indicator: e.obligation_distress_indicator,
+                seller_name: e.seller_name.clone(),
+                seller_relationship: e.seller_relationship.clone(),
+                planned_shares: e.planned_shares,
+                planned_value_usd: e.planned_value_usd,
+                is_10b5_1: e.is_10b5_1,
+                approx_sale_date: e.approx_sale_date.clone(),
             }
         })
         .collect();
@@ -223,4 +239,44 @@ pub(crate) fn summarize_acute_sec_events_90d(
             .then_with(|| a.accession_no.cmp(&b.accession_no))
     });
     summaries
+}
+
+pub(crate) fn apply_material_debt_shock_to_acute_events(
+    events: &mut [AcuteSecEventSummary],
+    inputs: &super::EmpiricalFlagInputs<'_>,
+    t: &super::RegimeThresholds,
+) -> bool {
+    let mut changed = false;
+    for ev in events.iter_mut() {
+        if !ev.is_distress_shock
+            && super::regime::is_item_203_event_material_debt_shock(ev, inputs, t)
+        {
+            ev.is_distress_shock = true;
+            changed = true;
+        }
+    }
+    if changed {
+        events.sort_by(|a, b| {
+            b.filing_date
+                .cmp(&a.filing_date)
+                .then_with(|| b.is_distress_shock.cmp(&a.is_distress_shock))
+                .then_with(|| a.accession_no.cmp(&b.accession_no))
+        });
+    }
+    changed
+}
+
+pub(crate) fn apply_material_debt_shock_to_forensics(
+    forensics: &mut ForensicsStats,
+    inputs: &super::EmpiricalFlagInputs<'_>,
+    t: &super::RegimeThresholds,
+) {
+    if apply_material_debt_shock_to_acute_events(&mut forensics.acute_sec_events_90d, inputs, t) {
+        forensics.acute_sec_shocks_90d = forensics
+            .acute_sec_events_90d
+            .iter()
+            .filter(|e| e.is_distress_shock)
+            .cloned()
+            .collect();
+    }
 }

@@ -122,16 +122,34 @@ pub fn compute_refinancing_cliff(
         };
     }
 
+    let is_reit = input.issuer == IssuerClass::Reit;
+
     let q_attempt = if fq.len() == 4 {
         let ebit = sum_4q_field(&fq, |r| r.operating_income_usd);
+        let da = sum_4q_field(&fq, |r| r.da_usd.map(f64::abs));
+        let coverage_num = if is_reit {
+            ebit.zip(da).map(|(o, d)| o + d)
+        } else {
+            ebit
+        };
         let interest = sum_4q_field(&fq, |r| r.interest_expense_usd.map(f64::abs));
         let latest = fq.last().copied();
-        let fcf = ttm_fcf_from_quarters(&fq);
-        match (ebit, interest, latest) {
-            (Some(e), Some(i), Some(bs))
+        let cash_flow = if is_reit {
+            let re_gain_on_sale: f64 = fq
+                .iter()
+                .filter_map(|r| r.real_estate_gain_on_sale_usd.filter(|v| v.is_finite()))
+                .sum();
+            sum_4q_field(&fq, |r| r.net_income_usd)
+                .zip(da)
+                .map(|(ni, d)| ni + d - re_gain_on_sale)
+        } else {
+            ttm_fcf_from_quarters(&fq)
+        };
+        match (coverage_num, interest, latest) {
+            (Some(c), Some(i), Some(bs))
                 if let Some(debt) = bs.total_debt_usd.filter(|v| v.is_finite() && *v > 0.0) =>
             {
-                Some((e, i, fcf, debt, bs, PeriodBasis::Ttm4Q))
+                Some((c, i, cash_flow, debt, bs, PeriodBasis::Ttm4Q))
             }
             _ => None,
         }
@@ -139,12 +157,33 @@ pub fn compute_refinancing_cliff(
         None
     };
 
-    let (ebit_ttm, interest_ttm, fcf_ttm, total_debt, latest_bs, period_basis) =
+    let (coverage_num_ttm, interest_ttm, cash_flow_ttm, total_debt, latest_bs, period_basis) =
         if let Some(q) = q_attempt {
             q
         } else {
             let Some(latest) = fy(&fy_rows, 0) else {
-                return unavailable_fields(&["operating_income", "interest_expense", "total_debt"]);
+                let q_missing_only_da = is_reit
+                    && fq.len() == 4
+                    && sum_4q_field(&fq, |r| r.operating_income_usd).is_some()
+                    && sum_4q_field(&fq, |r| r.interest_expense_usd.map(f64::abs)).is_some()
+                    && fq
+                        .last()
+                        .and_then(|bs| bs.total_debt_usd)
+                        .is_some_and(|v| v.is_finite() && v > 0.0)
+                    && sum_4q_field(&fq, |r| r.da_usd.map(f64::abs)).is_none();
+                if q_missing_only_da {
+                    return unavailable_fields(&["operating_income", "da"]);
+                }
+                return if is_reit {
+                    unavailable_fields(&[
+                        "operating_income",
+                        "da",
+                        "interest_expense",
+                        "total_debt",
+                    ])
+                } else {
+                    unavailable_fields(&["operating_income", "interest_expense", "total_debt"])
+                };
             };
             let Some(total_debt) = latest.total_debt_usd.filter(|v| v.is_finite()) else {
                 return unavailable_fields(&["total_debt"]);
@@ -161,18 +200,37 @@ pub fn compute_refinancing_cliff(
             else {
                 return unavailable_fields(&["interest_expense"]);
             };
-            let Some(ebit) = latest.operating_income_usd.filter(|v| v.is_finite()) else {
-                return unavailable_fields(&["operating_income"]);
+            let (coverage_num, cash_flow) = if is_reit {
+                let (Some(ebit), Some(da)) = (
+                    latest.operating_income_usd.filter(|v| v.is_finite()),
+                    latest.da_usd.filter(|v| v.is_finite()).map(f64::abs),
+                ) else {
+                    return unavailable_fields(&["operating_income", "da"]);
+                };
+                let re_gain_on_sale = latest
+                    .real_estate_gain_on_sale_usd
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                let ffo_proxy = latest
+                    .net_income_usd
+                    .filter(|v| v.is_finite())
+                    .map(|ni| ni + da - re_gain_on_sale);
+                (ebit + da, ffo_proxy)
+            } else {
+                let Some(ebit) = latest.operating_income_usd.filter(|v| v.is_finite()) else {
+                    return unavailable_fields(&["operating_income"]);
+                };
+                let fcf = latest
+                    .ocf_usd
+                    .filter(|v| v.is_finite())
+                    .zip(latest.capex_usd.filter(|v| v.is_finite()).map(f64::abs))
+                    .map(|(o, c)| o - c);
+                (ebit, fcf)
             };
-            let fcf = latest
-                .ocf_usd
-                .filter(|v| v.is_finite())
-                .zip(latest.capex_usd.filter(|v| v.is_finite()).map(f64::abs))
-                .map(|(o, c)| o - c);
             (
-                ebit,
+                coverage_num,
                 interest,
-                fcf,
+                cash_flow,
                 total_debt,
                 latest,
                 PeriodBasis::LatestFy,
@@ -229,7 +287,7 @@ pub fn compute_refinancing_cliff(
     let near_term_debt = fixed_st_debt.clamp(0.0, total_debt);
     let near_term_share_pct = round2((near_term_debt / total_debt) * 100.0);
     let effective_rate_pct = (interest_ttm / avg_debt) * 100.0;
-    let trailing_cov_raw = ebit_ttm / interest_ttm;
+    let trailing_cov_raw = coverage_num_ttm / interest_ttm;
 
     let live_treasury = input.benchmark_5y_treasury_pct.filter(|v| v.is_finite());
     let prefer_hy = trailing_cov_raw < 4.0;
@@ -280,8 +338,8 @@ pub fn compute_refinancing_cliff(
     let repriced_rate_pct = effective_rate_pct.max(benchmark_refi_rate_pct);
     let incremental_interest = near_term_debt * ((repriced_rate_pct - effective_rate_pct) / 100.0);
     let pro_forma_interest = interest_ttm + incremental_interest;
-    let pro_forma_cov_raw = ebit_ttm / pro_forma_interest;
-    let incremental_pct_fcf = fcf_ttm
+    let pro_forma_cov_raw = coverage_num_ttm / pro_forma_interest;
+    let incremental_pct_fcf = cash_flow_ttm
         .filter(|f| f.is_finite() && *f > 0.0)
         .map(|f| round2((incremental_interest / f) * 100.0));
 
@@ -295,8 +353,9 @@ pub fn compute_refinancing_cliff(
         .filter(|v| v.is_finite() && *v > 0.0)
         .map(round2);
 
-    let negative_fcf_burden =
-        fcf_ttm.is_some_and(|f| f <= 0.0) && incremental_interest > 0.0 && pro_forma_cov_raw < 2.5;
+    let negative_fcf_burden = cash_flow_ttm.is_some_and(|f| f <= 0.0)
+        && incremental_interest > 0.0
+        && pro_forma_cov_raw < 2.5;
     let refinancing_cliff = !net_cash_balance_sheet
         && near_term_debt > 0.0
         && trailing_cov_raw >= 1.75
@@ -304,16 +363,31 @@ pub fn compute_refinancing_cliff(
             || incremental_pct_fcf.is_some_and(|pct| pct > 25.0)
             || negative_fcf_burden);
 
-    let prov = provenance(
-        latest_bs,
-        &[
-            "operating_income",
-            "interest_expense",
-            "total_debt",
-            "short_term_debt",
-        ],
-        input.cik,
-    );
+    let prov = if is_reit {
+        provenance(
+            latest_bs,
+            &[
+                "operating_income",
+                "da",
+                "real_estate_gain_on_sale",
+                "interest_expense",
+                "total_debt",
+                "short_term_debt",
+            ],
+            input.cik,
+        )
+    } else {
+        provenance(
+            latest_bs,
+            &[
+                "operating_income",
+                "interest_expense",
+                "total_debt",
+                "short_term_debt",
+            ],
+            input.cik,
+        )
+    };
 
     MetricValue::Computed {
         value: RefinancingCliffProfile {
