@@ -426,7 +426,17 @@ pub(crate) fn get_latest_eps_estimate_target_period_conn(
         SELECT target_period
         FROM eps_estimate_snapshots
         WHERE symbol = ?1
-        ORDER BY captured_date DESC, target_period ASC
+        ORDER BY captured_date DESC,
+                 CASE
+                     WHEN target_period GLOB '[0-9][0-9][0-9][0-9]Q1' THEN substr(target_period, 1, 4) || '-03-31'
+                     WHEN target_period GLOB '[0-9][0-9][0-9][0-9]Q2' THEN substr(target_period, 1, 4) || '-06-30'
+                     WHEN target_period GLOB '[0-9][0-9][0-9][0-9]Q3' THEN substr(target_period, 1, 4) || '-09-30'
+                     WHEN target_period GLOB '[0-9][0-9][0-9][0-9]Q4' THEN substr(target_period, 1, 4) || '-12-31'
+                     WHEN target_period GLOB 'FY[0-9][0-9][0-9][0-9]' THEN substr(target_period, 3, 4) || '-12-31'
+                     ELSE target_period
+                 END ASC,
+                 CASE WHEN target_period GLOB '[0-9][0-9][0-9][0-9]Q[1-4]' THEN 0 ELSE 1 END ASC,
+                 target_period ASC
         LIMIT 1
         ",
     )?
@@ -887,5 +897,130 @@ impl Db {
         let symbol = symbol.to_string();
         self.with_conn(move |conn| get_market_quote_conn(conn, &symbol))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn test_db() -> Db {
+        Db::open_in_memory().await.expect("in-memory db")
+    }
+
+    fn price_row(
+        symbol: &str,
+        trade_date: &str,
+        close: f64,
+        split_factor: f64,
+    ) -> EquityDailyPriceRecord {
+        EquityDailyPriceRecord {
+            symbol: symbol.to_string(),
+            trade_date: trade_date.to_string(),
+            close_usd: close,
+            adj_close_usd: Some(close),
+            split_factor,
+            source: "yahoo".to_string(),
+            updated_at: 1_766_000_000,
+        }
+    }
+
+    fn eps_row(
+        symbol: &str,
+        target_period: &str,
+        captured_date: &str,
+        eps: f64,
+    ) -> EpsEstimateSnapshotRecord {
+        EpsEstimateSnapshotRecord {
+            symbol: symbol.to_string(),
+            target_period: target_period.to_string(),
+            captured_date: captured_date.to_string(),
+            eps_estimate: eps,
+            revenue_est: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn replace_equity_daily_prices_tx_noops_on_empty_and_replaces_stale_history_on_refresh() {
+        let db = test_db().await;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO tickers (symbol, name, added_at) VALUES ('NVDA', 'NVIDIA', 1), ('AAPL', 'Apple', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed tickers");
+        let initial = vec![
+            price_row("NVDA", "2020-01-02", 240.0, 1.0),
+            price_row("NVDA", "2024-06-10", 121.0, 10.0),
+            price_row("AAPL", "2024-06-10", 195.0, 1.0),
+        ];
+        db.upsert_equity_daily_prices(&initial)
+            .await
+            .expect("seed prices");
+
+        // Transient empty response must not wipe cached history.
+        db.with_tx(|tx| replace_equity_daily_prices_tx(tx, "NVDA", &[]))
+            .await
+            .expect("empty replace should no-op");
+        let after_empty = db.get_equity_daily_prices("NVDA", 10).await.expect("read");
+        assert_eq!(after_empty.len(), 2);
+
+        // Non-empty refresh atomically replaces stale pre-split rows for NVDA without touching AAPL.
+        let refreshed = vec![price_row("NVDA", "2024-06-10", 121.0, 10.0)];
+        db.with_tx(move |tx| replace_equity_daily_prices_tx(tx, "NVDA", &refreshed))
+            .await
+            .expect("non-empty replace");
+        let nvda_after = db.get_equity_daily_prices("NVDA", 10).await.expect("read");
+        assert_eq!(nvda_after.len(), 1);
+        assert_eq!(nvda_after[0].trade_date, "2024-06-10");
+        let aapl_after = db.get_equity_daily_prices("AAPL", 10).await.expect("read");
+        assert_eq!(aapl_after.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn latest_eps_target_period_sorts_mixed_quarter_and_date_formats_chronologically() {
+        let db = test_db().await;
+        // Raw ASCII sort would put "2027-06-30" ('-' = 45) ahead of "2027Q1" ('Q' = 81).
+        db.upsert_eps_estimate_snapshots(&[
+            eps_row("NVDA", "2027-06-30", "2026-12-18", 1.15),
+            eps_row("NVDA", "2027Q1", "2026-12-18", 1.05),
+            eps_row("NVDA", "2027Q4", "2026-12-18", 1.35),
+        ])
+        .await
+        .expect("seed mixed periods");
+        let chosen = db
+            .with_conn(|conn| get_latest_eps_estimate_target_period_conn(conn, "NVDA"))
+            .await
+            .expect("query");
+        assert_eq!(chosen.as_deref(), Some("2027Q1"));
+
+        // Earlier fallback date still wins over a later quarter.
+        db.upsert_eps_estimate_snapshots(&[
+            eps_row("MSFT", "2027-02-15", "2026-12-18", 3.10),
+            eps_row("MSFT", "2027Q2", "2026-12-18", 3.40),
+        ])
+        .await
+        .expect("seed msft");
+        let msft_chosen = db
+            .with_conn(|conn| get_latest_eps_estimate_target_period_conn(conn, "MSFT"))
+            .await
+            .expect("query");
+        assert_eq!(msft_chosen.as_deref(), Some("2027-02-15"));
+
+        // On an exact quarter-end date tie, prefer structured YYYYQn over raw YYYY-MM-DD.
+        db.upsert_eps_estimate_snapshots(&[
+            eps_row("AAPL", "2027-03-31", "2026-12-18", 2.00),
+            eps_row("AAPL", "2027Q1", "2026-12-18", 2.05),
+        ])
+        .await
+        .expect("seed aapl");
+        let aapl_chosen = db
+            .with_conn(|conn| get_latest_eps_estimate_target_period_conn(conn, "AAPL"))
+            .await
+            .expect("query");
+        assert_eq!(aapl_chosen.as_deref(), Some("2027Q1"));
     }
 }
