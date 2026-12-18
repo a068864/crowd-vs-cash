@@ -1013,7 +1013,7 @@ pub fn classify_fred_level_band(series_id: &str, value: f64) -> Option<&'static 
 }
 
 /// Deterministic falsification boundary anchors for the core macro series emitted in MCP payloads,
-/// matching [`classify_fred_level_band`] cutoffs.
+/// matching [`classify_fred_level_band`] cutoffs (stress-side thresholds).
 #[must_use]
 pub fn fred_level_band_anchors(series_id: &str) -> Option<&'static str> {
     match series_id {
@@ -1024,6 +1024,55 @@ pub fn fred_level_band_anchors(series_id: &str) -> Option<&'static str> {
         "NFCI" => Some("NFCI>0.50"),
         "T10Y3M" => Some("T10Y3M<0.0"),
         "VIXCLS" => Some("VIXCLS>20.0"),
+        _ => None,
+    }
+}
+
+/// State- and direction-aware falsification boundary anchor for a core macro series given its
+/// current observation `value`. Always returns an unbreached boundary matching
+/// [`classify_fred_level_band`]: the stress-trigger cutoff when calm, or the normalization /
+/// disconfirmation cutoff when the stress/inversion trigger is already active.
+#[must_use]
+pub fn fred_level_band_anchor_for_value(series_id: &str, value: f64) -> Option<&'static str> {
+    if !value.is_finite() {
+        return None;
+    }
+    match series_id {
+        "SAHMREALTIME" => Some(if value >= 0.50 {
+            "SAHMREALTIME<0.50"
+        } else {
+            "SAHMREALTIME>=0.50"
+        }),
+        "ICSA" => Some(if value > 300_000.0 {
+            "ICSA<=300000"
+        } else {
+            "ICSA>300000"
+        }),
+        "CCSA" => Some(if value > 2_000_000.0 {
+            "CCSA<=2000000"
+        } else {
+            "CCSA>2000000"
+        }),
+        "BAMLH0A0HYM2" => Some(if value > 5.0 {
+            "BAMLH0A0HYM2<=5.0"
+        } else {
+            "BAMLH0A0HYM2>5.0"
+        }),
+        "NFCI" => Some(if value > 0.50 {
+            "NFCI<=0.50"
+        } else {
+            "NFCI>0.50"
+        }),
+        "T10Y3M" => Some(if value < 0.0 {
+            "T10Y3M>=0.0"
+        } else {
+            "T10Y3M<0.0"
+        }),
+        "VIXCLS" => Some(if value > 20.0 {
+            "VIXCLS<=20.0"
+        } else {
+            "VIXCLS>20.0"
+        }),
         _ => None,
     }
 }

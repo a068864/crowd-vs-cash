@@ -98,8 +98,8 @@ pub use macro_metrics::{
     build_upcoming_macro_catalysts, classify_fred_level_band, compute_copper_gold_metric,
     compute_hy_ig_spread_series, compute_macro_diagnostics, compute_macro_historical_diff,
     compute_net_liquidity_series, compute_sofr_iorb_spread_series, compute_vix_vix3m_ratio_series,
-    compute_yield_curve_states, fomc_decision_date_for_month, fred_level_band_anchors,
-    is_fomc_meeting_past, is_us_federal_holiday,
+    compute_yield_curve_states, fomc_decision_date_for_month, fred_level_band_anchor_for_value,
+    fred_level_band_anchors, is_fomc_meeting_past, is_us_federal_holiday,
 };
 pub(crate) use macro_metrics::{
     MARKET_PRICING_UNAVAILABLE_SUMMARY, select_diagnostic_recession_market,
@@ -133,9 +133,9 @@ pub use regime::{
     ForensicGateAssessment, NtFilingState, RegimeThresholds, assess_debt_obligation_materiality,
     beneish_hypergrowth_suppression, classify_crowd, classify_nt_filing_state, classify_regime,
     classify_valuation, classify_valuation_with_forensics, evaluate_beneish_counterfactual,
-    evaluate_forensic_gate, has_cheap_valuation_anchor, is_icfr_or_enforcement_keyword,
-    is_restatement_disclosure_keyword, is_severe_filing_distress_keyword,
-    sloan_hypergrowth_suppression, wc_hypergrowth_suppression,
+    evaluate_forensic_gate, has_cheap_valuation_anchor, is_cash_generative_compounder,
+    is_icfr_or_enforcement_keyword, is_restatement_disclosure_keyword,
+    is_severe_filing_distress_keyword, sloan_hypergrowth_suppression, wc_hypergrowth_suppression,
 };
 pub use retail_chatter::{RetailChatterStats, compute_retail_chatter_stats};
 pub(crate) use valuation::ttm_xbrl_sum;

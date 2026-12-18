@@ -728,7 +728,7 @@ impl CvcMcpServer {
             .read_cached_macro_regime(MacroRegimeOptions {
                 force_refresh: false,
                 diff,
-                section: service_section,
+                section: None,
                 compact: false,
             })
             .await
@@ -1038,12 +1038,13 @@ mod tests {
                 "uncovered_payout: excluded".into(),
                 "refinancing_cliff: excluded".into(),
             ],
+            quarantined_metrics: Vec::new(),
             allowed_verdicts: vec!["Value Trap".into()],
             mandatory_disclosures: Vec::new(),
             falsification_anchors: vec![
-                "forensic_gate_active=true".into(),
-                "ins_regime=heavy_selling".into(),
-                "sbc_adj_fcf_ttm_usd<=0".into(),
+                "forensic_gate_active=false".into(),
+                "ins_regime=net_buying".into(),
+                "sbc_adj_fcf_ttm_usd>0".into(),
                 "refinancing_tier=stressed".into(),
             ],
             valuation: Some(McpValuation {
@@ -1123,6 +1124,9 @@ mod tests {
                 hy_oas_bps: Some(350.0),
                 st_debt_pct_total_debt: Some(35.0),
                 operating_lease_pct_debt: Some(42.0),
+                ttm_period_end: Some("2026-09-30".into()),
+                ttm_period_basis: Some("ttm_4q".into()),
+                fy_period_end: Some("2025-12-31".into()),
                 xbrl_edgar_url: Some("https://www.sec.gov/Archives/edgar/data/123456/xbrl.htm".into()),
                 acute_events_90d: (0..8)
                     .map(|i| McpAcuteEvent {
@@ -1149,7 +1153,7 @@ mod tests {
                 ins_10b5_1_sells_90d_usd: Some(1_000_000.0),
                 ins_ex_fin_sells_90d_usd: None,
                 ins_net_90d_usd: Some(-5_000_000.0),
-                ins_regime: "heavy_selling".into(),
+                ins_regime: Some("clustered_selling".into()),
                 ins_latest_accession: None,
                 ins_latest_edgar_url: None,
                 ins_notable: (0..6)
@@ -1640,6 +1644,35 @@ mod tests {
         assert_eq!(odds.contracts[0].contract_id, "active-pm");
         assert!(projected.expired_or_stale_contracts.len() >= 4);
 
+        assert!(
+            projected
+                .falsification_anchors
+                .contains(&"SAHMREALTIME<0.50".to_string()),
+            "breached SAHMREALTIME=0.52 must emit normalization anchor <0.50: {:?}",
+            projected.falsification_anchors
+        );
+        assert!(
+            projected
+                .falsification_anchors
+                .contains(&"T10Y3M>=0.0".to_string()),
+            "inverted T10Y3M=-0.25 must emit un-inversion anchor >=0.0: {:?}",
+            projected.falsification_anchors
+        );
+        assert!(
+            !projected
+                .falsification_anchors
+                .contains(&"SAHMREALTIME>=0.50".to_string()),
+            "must not emit tautological already-breached SAHMREALTIME>=0.50: {:?}",
+            projected.falsification_anchors
+        );
+        assert!(
+            !projected
+                .falsification_anchors
+                .contains(&"T10Y3M<0.0".to_string()),
+            "must not emit tautological already-breached T10Y3M<0.0: {:?}",
+            projected.falsification_anchors
+        );
+
         let orig_caps = projected.cap_reasons.clone();
         let orig_cot_caveats = projected.cot_structural_caveats.clone();
         let orig_degraded = projected.degraded_feeds.clone();
@@ -2128,6 +2161,18 @@ mod tests {
             serde_json::from_str(&all_res.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(all_json["forensics"]["sbc_pct_fcf"], 120.0);
         assert_eq!(all_json["positioning"]["ins_net_90d_usd"], 300_000.0);
+        assert_eq!(
+            val_json["falsification_anchors"],
+            all_json["falsification_anchors"]
+        );
+        assert_eq!(
+            all_json["falsification_anchors"],
+            json!([
+                "forensic_gate_active=false",
+                "ins_regime=net_buying",
+                "sbc_adj_fcf_ttm_usd>0"
+            ])
+        );
 
         // Edge case: pb >= 1.0 omits pb_discount_to_book_pct; fcf <= 0 omits sbc_pct_fcf.
         db.upsert_cached_ticker(&TickerMetadata {
@@ -2424,6 +2469,689 @@ mod tests {
         assert!(
             verdicts.contains(&"Crowded Popularity Risk"),
             "Rich stock with active forensic gate must allow Crowded Popularity Risk: {verdicts:?}"
+        );
+    }
+
+    #[test]
+    fn contested_compounder_verdict_matrix_never_forces_value_trap_singleton() {
+        use super::dossier::resolve_allowed_verdicts;
+        use crate::stats::{ContrarianRegime, CrowdState, ValuationState};
+
+        // Cash-generative contested compounders must NOT collapse into ["Value Trap"] singleton.
+        for regime in [
+            Some(ContrarianRegime::ContestedCompounder),
+            Some(ContrarianRegime::CrowdedContestedCompounder),
+        ] {
+            for crowd in [CrowdState::Baseline, CrowdState::Elevated] {
+                let gated = resolve_allowed_verdicts(
+                    true,
+                    ValuationState::Cheap,
+                    crowd,
+                    regime,
+                    true,
+                    true,
+                );
+                assert_eq!(
+                    gated,
+                    vec![
+                        "Avoid / Wait",
+                        "Consensus Aligned — No Edge",
+                        "Value Trap",
+                    ],
+                    "gated {regime:?} / {crowd:?} must allow defensive alternatives alongside Value Trap"
+                );
+                let soft = resolve_allowed_verdicts(
+                    false,
+                    ValuationState::Cheap,
+                    crowd,
+                    regime,
+                    true,
+                    true,
+                );
+                assert_eq!(
+                    soft,
+                    vec![
+                        "Avoid / Wait",
+                        "Consensus Aligned — No Edge",
+                        "Value Trap",
+                    ],
+                    "soft-disconfirmed {regime:?} / {crowd:?} must allow defensive alternatives and block Contrarian Undervalued Divergence"
+                );
+            }
+        }
+
+        // Non-compounder / cash-impaired cheap traps still enforce mandatory ["Value Trap"].
+        assert_eq!(
+            resolve_allowed_verdicts(
+                true,
+                ValuationState::Cheap,
+                CrowdState::Baseline,
+                Some(ContrarianRegime::ValueTrap),
+                true,
+                false,
+            ),
+            vec!["Value Trap"]
+        );
+        assert_eq!(
+            resolve_allowed_verdicts(
+                true,
+                ValuationState::Cheap,
+                CrowdState::Elevated,
+                Some(ContrarianRegime::CrowdedValueTrap),
+                true,
+                false,
+            ),
+            vec!["Value Trap"]
+        );
+
+        // Neutral + cheap anchor + active gate: compounder avoids forced Value Trap; non-compounder allows Value Trap + Avoid/Wait.
+        assert_eq!(
+            resolve_allowed_verdicts(
+                true,
+                ValuationState::Neutral,
+                CrowdState::Baseline,
+                Some(ContrarianRegime::FundamentalDeterioration),
+                true,
+                true,
+            ),
+            vec!["Avoid / Wait", "Consensus Aligned — No Edge", "Value Trap"]
+        );
+        assert_eq!(
+            resolve_allowed_verdicts(
+                true,
+                ValuationState::Neutral,
+                CrowdState::Baseline,
+                Some(ContrarianRegime::FundamentalDeterioration),
+                true,
+                false,
+            ),
+            vec!["Value Trap", "Avoid / Wait"]
+        );
+
+        // Unobservable never allows Contrarian Undervalued Divergence or Value Trap.
+        let unobs = resolve_allowed_verdicts(
+            false,
+            ValuationState::Unobservable,
+            CrowdState::Unconfirmed,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(unobs, vec!["Consensus Aligned — No Edge", "Avoid / Wait"]);
+
+        // Stressed refinancing + negative post-SBC FCF + active gate + clustered selling emits 100% unbreached normalization anchors.
+        use super::dossier::build_dossier_falsification_anchors;
+        use crate::stats::{InsiderRegime, RefinancingTier};
+        let stressed_anchors = build_dossier_falsification_anchors(
+            true,
+            ValuationState::Cheap,
+            Some(ContrarianRegime::ValueTrap),
+            true,
+            InsiderRegime::ClusteredSelling,
+            Some(-10.0),
+            Some(RefinancingTier::Stressed),
+        );
+        assert_eq!(
+            stressed_anchors,
+            vec![
+                "forensic_gate_active=false",
+                "ins_regime=net_buying",
+                "sbc_adj_fcf_ttm_usd>0",
+                "refinancing_tier=comfortable",
+            ]
+        );
+        // Clean constructive issuer emits stress-side trigger anchors.
+        let clean_anchors = build_dossier_falsification_anchors(
+            false,
+            ValuationState::Cheap,
+            Some(ContrarianRegime::ContrarianNeglect),
+            true,
+            InsiderRegime::NetBuying,
+            Some(500.0),
+            Some(RefinancingTier::Comfortable),
+        );
+        assert_eq!(
+            clean_anchors,
+            vec![
+                "forensic_gate_active=true",
+                "ins_regime=clustered_selling",
+                "sbc_adj_fcf_ttm_usd<=0",
+                "refinancing_tier=stressed",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn contested_compounder_end_to_end_and_state_aware_section_invariant_anchors() {
+        use crate::db::repo::{
+            CompanyValuationRecord, FilingTextDiffRecord, InsiderSyncMetaRecord, InsiderTxRecord,
+            MarketQuoteRecord, SecXbrlQuarterRecord, TickerMetadata,
+        };
+
+        let db = Db::open_in_memory().await.unwrap();
+        let config = AppConfig {
+            finnhub_api_key: Some("test-fh".into()),
+            ..AppConfig::default()
+        };
+        let svc = CvcService::from_parts(
+            config,
+            db.clone(),
+            SourceClients::new(&AppConfig::default()).unwrap(),
+        );
+        let now = Utc::now();
+        let today = now.date_naive();
+        let now_ts = now.timestamp();
+        let recent_trade = (today - chrono::Duration::days(3))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        db.upsert_cached_ticker(&TickerMetadata {
+            symbol: "MOAT".into(),
+            name: "Compounder Co".into(),
+            cik: Some("0000555555".into()),
+            wiki_slug: None,
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+
+        // 5 intact annual FY rows with ~25% ROIC and positive post-SBC FCF -> cash-generative compounder.
+        let fy_rows: Vec<SecXbrlQuarterRecord> = (2021..=2025)
+            .map(|yr| SecXbrlQuarterRecord {
+                symbol: "MOAT".into(),
+                period_end: format!("{yr}-12-31"),
+                fiscal_period: "FY".into(),
+                form: "10-K".into(),
+                accession_no: Some(format!("0000555555-{}-000001", yr % 100)),
+                filed_date: Some(format!("{}-02-20", yr + 1)),
+                revenue_usd: Some(2_000_000_000.0),
+                operating_income_usd: Some(500_000_000.0),
+                da_usd: Some(50_000_000.0),
+                net_income_usd: Some(400_000_000.0),
+                ocf_usd: Some(450_000_000.0),
+                capex_usd: Some(50_000_000.0),
+                sbc_usd: Some(30_000_000.0),
+                total_assets_usd: Some(2_500_000_000.0),
+                total_debt_usd: Some(400_000_000.0),
+                cash_st_inv_usd: Some(300_000_000.0),
+                equity_usd: Some(1_600_000_000.0),
+                diluted_shares: Some(100_000_000.0),
+                interest_expense_usd: Some(15_000_000.0),
+                currency: Some("USD".into()),
+                updated_at: now_ts,
+                ..Default::default()
+            })
+            .collect();
+        db.upsert_sec_xbrl_quarters(&fy_rows).await.unwrap();
+
+        // Trigger hard forensic gate via severe filing distress keyword while cash compounding stays intact.
+        db.upsert_filing_text_diffs(&[FilingTextDiffRecord {
+            symbol: "MOAT".into(),
+            form: "10-K".into(),
+            period_key: "FY2025".into(),
+            item_code: "risk_factors".into(),
+            accession_no: "0000555555-26-000001".into(),
+            prev_accession: Some("0000555555-25-000001".into()),
+            filing_date: "2026-02-20".into(),
+            added_paragraphs: 2,
+            removed_paragraphs: 0,
+            jaccard_churn: Some(0.22),
+            risk_keywords: Some("material weakness".into()),
+            excerpt: Some("Disclosed a material weakness in internal controls.".into()),
+            extraction_confidence: "full".into(),
+            provenance_json: "{}".into(),
+            updated_at: now_ts,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+
+        db.upsert_market_quote(&MarketQuoteRecord {
+            symbol: "MOAT".into(),
+            source: "finnhub".into(),
+            price: 20.0,
+            change: None,
+            change_pct: None,
+            high: None,
+            low: None,
+            open: None,
+            prev_close: None,
+            quote_ts: Some(now_ts),
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        // Cheap valuation: Market Cap $2B vs NI $400M -> P/E = 5x, FCF yield = 20%.
+        db.upsert_company_valuation(&CompanyValuationRecord {
+            symbol: "MOAT".into(),
+            source: "finnhub".into(),
+            currency: Some("USD".into()),
+            finnhub_industry: Some("Software".into()),
+            market_cap_usd: Some(2_000_000_000.0),
+            shares_outstanding: Some(100_000_000.0),
+            pe_ttm: Some(5.0),
+            forward_pe: Some(5.5),
+            pb_annual: Some(1.25),
+            equity_p_fcf_ttm: Some(5.0),
+            ev_to_ebitda_ttm: Some(4.2),
+            operating_margin_ttm_pct: Some(25.0),
+            week_52_high: Some(30.0),
+            week_52_low: Some(18.0),
+            series_json: None,
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+
+        // Clustered discretionary selling by 2 insiders -> ins_regime == "clustered_selling".
+        let make_sell = |line_idx: i64, name: &str| InsiderTxRecord {
+            accession_no: format!("0005-26-00000{line_idx}"),
+            line_idx,
+            symbol: "MOAT".into(),
+            filing_date: recent_trade.clone(),
+            trade_date: recent_trade.clone(),
+            insider_name: name.into(),
+            insider_title: "Officer".into(),
+            tx_code: "S".into(),
+            shares: 10_000.0,
+            price: 20.0,
+            usd_value: 200_000.0,
+            is_10b5_1: false,
+            is_corporate_insider: true,
+            is_ten_pct_owner: false,
+            ownership_type: "D".into(),
+            nature_of_ownership: None,
+            post_tx_shares: Some(50_000.0),
+            rpt_owner_cik: Some(format!("00010{line_idx}")),
+            is_amendment: false,
+            pre_tx_shares: Some(60_000.0),
+            is_plan_flagged: false,
+            is_footnote_10b5_1: false,
+            is_tax_withholding: false,
+            ..Default::default()
+        };
+        db.replace_insider_transactions_for_symbol(
+            "MOAT",
+            &(today - chrono::Duration::days(90))
+                .format("%Y-%m-%d")
+                .to_string(),
+            &[
+                make_sell(0, "ALICE SMITH"),
+                make_sell(1, "BOB JONES"),
+                make_sell(2, "ALICE SMITH"),
+            ],
+        )
+        .await
+        .unwrap();
+        db.upsert_insider_sync_meta(&InsiderSyncMetaRecord {
+            symbol: "MOAT".into(),
+            skipped_non_issuer_filings: 0,
+            truncated_by_fetch_cap: false,
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+
+        let all_res = invoke_get_dossier_for_test(svc.clone(), "MOAT", Some("all"), Some(true)).await;
+        assert_eq!(all_res.is_error, Some(false));
+        let all_val: Value =
+            serde_json::from_str(&all_res.content[0].as_text().unwrap().text).unwrap();
+
+        assert_eq!(all_val["forensics"]["forensic_gate_active"], true);
+        assert_eq!(all_val["valuation_state"], "cheap");
+        assert_eq!(all_val["contrarian_regime"], "contested_compounder");
+        assert_eq!(
+            all_val["allowed_verdicts"],
+            json!(["Avoid / Wait", "Consensus Aligned — No Edge", "Value Trap"])
+        );
+        assert_eq!(all_val["positioning"]["ins_regime"], "clustered_selling");
+
+        // State-aware falsification_anchors: no already-true tautologies, valid enum literals.
+        let anchors: Vec<&str> = all_val["falsification_anchors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(anchors.contains(&"forensic_gate_active=false"), "{anchors:?}");
+        assert!(anchors.contains(&"ins_regime=net_buying"), "{anchors:?}");
+        assert!(anchors.contains(&"sbc_adj_fcf_ttm_usd<=0"), "{anchors:?}");
+        assert!(anchors.contains(&"refinancing_tier=stressed"), "{anchors:?}");
+        assert!(!anchors.contains(&"forensic_gate_active=true"), "{anchors:?}");
+        assert!(!anchors.contains(&"ins_regime=clustered_selling"), "{anchors:?}");
+        assert!(!anchors.contains(&"ins_regime=heavy_selling"), "{anchors:?}");
+
+        // Section invariance: valuation-only view must emit the exact same falsification_anchors & allowed_verdicts.
+        let val_only =
+            invoke_get_dossier_for_test(svc, "MOAT", Some("valuation"), Some(true)).await;
+        assert_eq!(val_only.is_error, Some(false));
+        let val_only_json: Value =
+            serde_json::from_str(&val_only.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(
+            val_only_json["falsification_anchors"],
+            all_val["falsification_anchors"]
+        );
+        assert_eq!(
+            val_only_json["allowed_verdicts"],
+            all_val["allowed_verdicts"]
+        );
+    }
+
+    #[tokio::test]
+    async fn quarantined_vendor_multiples_excluded_from_not_applicable_and_separate_fy_ttm_vintage() {
+        use crate::db::repo::{
+            CompanyValuationRecord, MarketQuoteRecord, SecXbrlQuarterRecord, TickerMetadata,
+        };
+
+        let db = Db::open_in_memory().await.unwrap();
+        let config = AppConfig {
+            finnhub_api_key: Some("test-fh".into()),
+            ..AppConfig::default()
+        };
+        let svc = CvcService::from_parts(
+            config,
+            db.clone(),
+            SourceClients::new(&AppConfig::default()).unwrap(),
+        );
+        let now_ts = Utc::now().timestamp();
+
+        db.upsert_cached_ticker(&TickerMetadata {
+            symbol: "VINT".into(),
+            name: "Vintage Corp".into(),
+            cik: Some("0000666666".into()),
+            wiki_slug: None,
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+
+        // Two FY rows (2024, 2025) + 4 quarterly rows through 2026-09-30 so TTM is 2026-09-30 (ttm_4q)
+        // while Piotroski/Sloan/Beneish/ROIC run on FY 2025-12-31.
+        let make_row = |period_end: &str, fp: &str, form: &str, acc: &str, mult: f64| {
+            SecXbrlQuarterRecord {
+                symbol: "VINT".into(),
+                period_end: period_end.into(),
+                fiscal_period: fp.into(),
+                form: form.into(),
+                accession_no: Some(acc.into()),
+                filed_date: Some(period_end.into()),
+                revenue_usd: Some(250_000_000.0 * mult),
+                operating_income_usd: Some(60_000_000.0 * mult),
+                net_income_usd: Some(50_000_000.0 * mult),
+                ocf_usd: Some(65_000_000.0 * mult),
+                capex_usd: Some(10_000_000.0 * mult),
+                sbc_usd: Some(5_000_000.0 * mult),
+                total_assets_usd: Some(1_000_000_000.0),
+                current_assets_usd: Some(400_000_000.0),
+                current_liabilities_usd: Some(200_000_000.0),
+                total_debt_usd: Some(150_000_000.0),
+                cash_st_inv_usd: Some(250_000_000.0),
+                equity_usd: Some(650_000_000.0),
+                diluted_shares: Some(50_000_000.0),
+                currency: Some("USD".into()),
+                fact_provenance_json: Some(format!(
+                    r#"{{"ocf":{{"concept":"us-gaap:NetCashProvidedByUsedInOperatingActivities","accession_no":"{acc}","form":"{form}","filed":"{period_end}"}}}}"#
+                )),
+                updated_at: now_ts,
+                ..Default::default()
+            }
+        };
+        db.upsert_sec_xbrl_quarters(&[
+            make_row("2024-12-31", "FY", "10-K", "0000666666-25-000001", 4.0),
+            make_row("2025-12-31", "FY", "10-K", "0000666666-26-000001", 4.0),
+            make_row("2025-12-31", "Q4", "10-K", "0000666666-26-000001", 1.0),
+            make_row("2026-03-31", "Q1", "10-Q", "0000666666-26-000002", 1.0),
+            make_row("2026-06-30", "Q2", "10-Q", "0000666666-26-000003", 1.0),
+            make_row("2026-09-30", "Q3", "10-Q", "0000666666-26-000004", 1.0),
+        ])
+        .await
+        .unwrap();
+        db.upsert_market_quote(&MarketQuoteRecord {
+            symbol: "VINT".into(),
+            source: "finnhub".into(),
+            price: 40.0,
+            change: None,
+            change_pct: None,
+            high: None,
+            low: None,
+            open: None,
+            prev_close: Some(40.0),
+            quote_ts: Some(now_ts),
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        // >3x share-class divergence on vendor 52w range (quote=$40 vs vendor 52w=$300..$400)
+        // quarantines forward_pe & week_52_range as vendor data-quality issues, NOT economic N/A.
+        db.upsert_company_valuation(&CompanyValuationRecord {
+            symbol: "VINT".into(),
+            source: "finnhub".into(),
+            currency: Some("USD".into()),
+            finnhub_industry: Some("Technology".into()),
+            market_cap_usd: Some(2_000_000_000.0),
+            shares_outstanding: Some(50_000_000.0),
+            pe_ttm: Some(10.0),
+            forward_pe: Some(9.5),
+            pb_annual: Some(3.1),
+            equity_p_fcf_ttm: Some(9.0),
+            ev_to_ebitda_ttm: Some(8.0),
+            operating_margin_ttm_pct: Some(24.0),
+            week_52_high: Some(400.0),
+            week_52_low: Some(300.0),
+            series_json: None,
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+
+        let res = invoke_get_dossier_for_test(svc.clone(), "VINT", Some("all"), Some(true)).await;
+        assert_eq!(res.is_error, Some(false));
+        let val: Value = serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
+
+        assert!(val["valuation"].get("forward_pe_x").is_none());
+        let na: Vec<&str> = val
+            .get("not_applicable")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        assert!(
+            !na.iter().any(|s| s.starts_with("forward_pe") || s.starts_with("week_52_range")),
+            "quarantined vendor multiples must not appear in not_applicable: {na:?}"
+        );
+        let quarantined: Vec<&str> = val["quarantined_metrics"]
+            .as_array()
+            .expect("quarantined_metrics populated")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            quarantined.iter().any(|s| s.starts_with("forward_pe:")),
+            "quarantined forward_pe must appear in quarantined_metrics: {quarantined:?}"
+        );
+        let disclosures: Vec<&str> = val["mandatory_disclosures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            disclosures
+                .iter()
+                .any(|d| d.starts_with("quarantined_metrics=") && d.contains("forward_pe")),
+            "mandatory_disclosures must surface quarantined_metrics: {disclosures:?}"
+        );
+
+        // Separate TTM vs FY vintage on McpForensics.
+        assert_eq!(val["forensics"]["ttm_period_end"], "2026-09-30");
+        assert_eq!(val["forensics"]["ttm_period_basis"], "ttm_4q");
+        assert_eq!(val["forensics"]["fy_period_end"], "2025-12-31");
+
+        // Missing insiders (ticker without CIK) must omit ins_regime rather than emitting "quiet"
+        // and omit bogus ins_regime falsification_anchors.
+        db.upsert_cached_ticker(&TickerMetadata {
+            symbol: "NOCIK".into(),
+            name: "No CIK Trust".into(),
+            cik: None,
+            wiki_slug: None,
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+        let nocik_res = invoke_get_dossier_for_test(svc, "NOCIK", Some("all"), Some(true)).await;
+        assert_eq!(nocik_res.is_error, Some(false));
+        let nocik_val: Value =
+            serde_json::from_str(&nocik_res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(nocik_val["positioning"]["ins_status"], "missing");
+        assert!(
+            nocik_val["positioning"].get("ins_regime").is_none(),
+            "missing insiders must omit ins_regime: {}",
+            nocik_val["positioning"]
+        );
+        let nocik_anchors: Vec<&str> = nocik_val["falsification_anchors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            !nocik_anchors.iter().any(|a| a.starts_with("ins_regime=")),
+            "missing insiders must not emit ins_regime anchor: {nocik_anchors:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn macro_treasury_daily_projected_and_anchors_state_aware_and_section_invariant() {
+        use crate::db::repo::MacroSeriesObservationRecord;
+        use crate::stats::fred_level_band_anchor_for_value;
+
+        // 1. Exhaustive calm vs breached directionality for all 7 core macro anchor series.
+        for (id, calm, calm_exp, breached, breached_exp) in [
+            ("SAHMREALTIME", 0.30, "SAHMREALTIME>=0.50", 0.50, "SAHMREALTIME<0.50"),
+            ("ICSA", 220_000.0, "ICSA>300000", 310_000.0, "ICSA<=300000"),
+            ("CCSA", 1_900_000.0, "CCSA>2000000", 2_050_000.0, "CCSA<=2000000"),
+            ("BAMLH0A0HYM2", 3.2, "BAMLH0A0HYM2>5.0", 5.6, "BAMLH0A0HYM2<=5.0"),
+            ("NFCI", -0.2, "NFCI>0.50", 0.65, "NFCI<=0.50"),
+            ("T10Y3M", 0.35, "T10Y3M<0.0", -0.20, "T10Y3M>=0.0"),
+            ("VIXCLS", 16.0, "VIXCLS>20.0", 26.5, "VIXCLS<=20.0"),
+        ] {
+            assert_eq!(fred_level_band_anchor_for_value(id, calm), Some(calm_exp));
+            assert_eq!(
+                fred_level_band_anchor_for_value(id, breached),
+                Some(breached_exp)
+            );
+            assert_eq!(fred_level_band_anchor_for_value(id, f64::NAN), None);
+        }
+
+        // 2. End-to-end get_macro_regime: treasury_daily projection + section-invariant anchors.
+        let db = Db::open_in_memory().await.unwrap();
+        let svc = CvcService::from_parts(
+            AppConfig::default(),
+            db.clone(),
+            SourceClients::new(&AppConfig::default()).unwrap(),
+        );
+        let now = Utc::now();
+        let obs_date = now.date_naive().format("%Y-%m-%d").to_string();
+        let now_ts = now.timestamp();
+        db.upsert_macro_series_observations(&[
+            MacroSeriesObservationRecord {
+                series_id: "SAHMREALTIME".into(),
+                observation_date: obs_date.clone(),
+                value: 0.55,
+                fetched_at: now_ts,
+            },
+            MacroSeriesObservationRecord {
+                series_id: "T10Y3M".into(),
+                observation_date: obs_date.clone(),
+                value: -0.30,
+                fetched_at: now_ts,
+            },
+            MacroSeriesObservationRecord {
+                series_id: "VIXCLS".into(),
+                observation_date: obs_date.clone(),
+                value: 16.0,
+                fetched_at: now_ts,
+            },
+            MacroSeriesObservationRecord {
+                series_id: "TREASURY_DAILY_TGA".into(),
+                observation_date: obs_date.clone(),
+                value: 750.0,
+                fetched_at: now_ts,
+            },
+            MacroSeriesObservationRecord {
+                series_id: "TREASURY_PUBLIC_DEBT".into(),
+                observation_date: obs_date,
+                value: 36_100.0,
+                fetched_at: now_ts,
+            },
+        ])
+        .await
+        .unwrap();
+
+        let summary_res =
+            invoke_get_macro_regime_for_test(svc.clone(), Some("summary"), None, Some(true)).await;
+        assert_eq!(summary_res.is_error, Some(false));
+        let summary: Value =
+            serde_json::from_str(&summary_res.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(summary["plumbing_summary"]["tga_cadence"], "daily");
+        let sum_ids: Vec<&str> = summary["fred_series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["series_id"].as_str())
+            .collect();
+        assert!(sum_ids.contains(&"TREASURY_DAILY_TGA"), "{sum_ids:?}");
+        assert!(!sum_ids.contains(&"TREASURY_PUBLIC_DEBT"), "{sum_ids:?}");
+        let tga_row = summary["fred_series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["series_id"] == "TREASURY_DAILY_TGA")
+            .unwrap();
+        assert!(
+            tga_row.get("fred_url").is_none(),
+            "Treasury Fiscal Data rows must not emit fake FRED URLs"
+        );
+        assert_eq!(
+            summary["falsification_anchors"],
+            json!(["T10Y3M>=0.0", "VIXCLS>20.0", "SAHMREALTIME<0.50"])
+        );
+
+        let all_res =
+            invoke_get_macro_regime_for_test(svc.clone(), Some("all"), None, Some(true)).await;
+        let all_val: Value =
+            serde_json::from_str(&all_res.content[0].as_text().unwrap().text).unwrap();
+        let all_ids: Vec<&str> = all_val["fred_series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["series_id"].as_str())
+            .collect();
+        assert!(all_ids.contains(&"TREASURY_DAILY_TGA"), "{all_ids:?}");
+        assert!(all_ids.contains(&"TREASURY_PUBLIC_DEBT"), "{all_ids:?}");
+
+        let fred_res =
+            invoke_get_macro_regime_for_test(svc.clone(), Some("fred"), None, Some(true)).await;
+        let fred_val: Value =
+            serde_json::from_str(&fred_res.content[0].as_text().unwrap().text).unwrap();
+        let fred_ids: Vec<&str> = fred_val["fred_series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["series_id"].as_str())
+            .collect();
+        assert!(fred_ids.contains(&"TREASURY_DAILY_TGA"), "{fred_ids:?}");
+        assert!(fred_ids.contains(&"TREASURY_PUBLIC_DEBT"), "{fred_ids:?}");
+        assert_eq!(fred_val["view_filtered"], true);
+
+        // Section invariance: section="cot" omits fred_series but keeps identical falsification_anchors!
+        let cot_res = invoke_get_macro_regime_for_test(svc, Some("cot"), None, Some(true)).await;
+        let cot_val: Value =
+            serde_json::from_str(&cot_res.content[0].as_text().unwrap().text).unwrap();
+        assert!(cot_val.get("fred_series").is_none());
+        assert_eq!(cot_val["view_filtered"], true);
+        assert_eq!(
+            cot_val["falsification_anchors"],
+            summary["falsification_anchors"]
         );
     }
 }

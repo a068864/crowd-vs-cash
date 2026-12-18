@@ -1414,7 +1414,8 @@ pub fn assess_debt_obligation_materiality(
     }
 }
 
-fn is_cash_generative_compounder(forensics: Option<&ForensicsStats>) -> bool {
+#[must_use]
+pub fn is_cash_generative_compounder(forensics: Option<&ForensicsStats>) -> bool {
     let Some(f) = forensics else {
         return false;
     };

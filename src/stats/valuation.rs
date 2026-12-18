@@ -254,6 +254,23 @@ pub struct SuppressedMetric {
     pub reason: String,
 }
 
+impl SuppressedMetric {
+    /// Returns `true` when this entry reflects a vendor data-quality quarantine or
+    /// missing-input data limitation (e.g., >3x share-class price divergence, consensus
+    /// mismatch, or unavailable XBRL inputs) rather than a structural/domain `NotApplicable`
+    /// exclusion.
+    #[must_use]
+    pub fn is_data_quality_quarantine(&self) -> bool {
+        let r = self.reason.to_ascii_lowercase();
+        matches!(self.metric.as_str(), "forward_pe" | "week_52_range")
+            || r.contains("quarantined")
+            || r.contains("share-class")
+            || r.contains("share class")
+            || r.contains("contradicts live quarterly eps consensus")
+            || r.contains("unavailable")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(

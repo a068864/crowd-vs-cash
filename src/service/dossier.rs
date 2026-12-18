@@ -285,7 +285,12 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
         archetype_tags.push("saas_high_sbc".to_string());
     }
 
-    let mut suppressed_metrics = valuation.suppressed_multiples.clone();
+    let mut suppressed_metrics: Vec<SuppressedMetric> = valuation
+        .suppressed_multiples
+        .iter()
+        .filter(|m| !m.is_data_quality_quarantine())
+        .cloned()
+        .collect();
     push_if_not_applicable(
         &mut suppressed_metrics,
         "forensics.sbc_fcf",

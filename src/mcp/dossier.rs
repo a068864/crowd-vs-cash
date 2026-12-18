@@ -6,9 +6,10 @@ use serde_json::{Value, json};
 use crate::db::repo::{InsiderTxRecord, edgar_filing_index_url, prediction_market_url};
 use crate::service::{DegradedSource, TickerDossier, UntrustedTextBlock};
 use crate::stats::{
-    AcuteSecEventSummary, CrowdState, EmpiricalFlagInputs, ForensicTrigger, IssuerClass,
-    MetricValue, NtFilingState, RegimeThresholds, ValuationState, classify_crowd,
-    classify_valuation_with_forensics, has_cheap_valuation_anchor, round2,
+    AcuteSecEventSummary, ContrarianRegime, CrowdState, EmpiricalFlagInputs, ForensicTrigger,
+    InsiderRegime, IssuerClass, MetricValue, NtFilingState, RefinancingTier, RegimeThresholds,
+    ValuationState, classify_crowd, classify_valuation_with_forensics, has_cheap_valuation_anchor,
+    is_cash_generative_compounder, round2,
 };
 
 use super::{
@@ -48,6 +49,8 @@ pub(super) struct McpTickerDossier {
     pub(super) crowd_state: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) not_applicable: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) quarantined_metrics: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) allowed_verdicts: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -216,6 +219,12 @@ pub(super) struct McpForensics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) operating_lease_pct_debt: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ttm_period_end: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ttm_period_basis: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) fy_period_end: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) xbrl_edgar_url: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) acute_events_90d: Vec<McpAcuteEvent>,
@@ -259,7 +268,8 @@ pub(super) struct McpPositioning {
     pub(super) ins_ex_fin_sells_90d_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) ins_net_90d_usd: Option<f64>,
-    pub(super) ins_regime: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ins_regime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) ins_latest_accession: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -379,6 +389,7 @@ pub(super) fn empty_uncached_dossier(symbol: String, as_of_utc: String) -> McpTi
         valuation_state: None,
         crowd_state: None,
         not_applicable: Vec::new(),
+        quarantined_metrics: Vec::new(),
         allowed_verdicts: Vec::new(),
         mandatory_disclosures: vec![
             "confidence_cap=low".to_string(),
@@ -407,6 +418,177 @@ fn metric_provenance_url<T>(mv: &MetricValue<T>) -> Option<String> {
         } if !p.edgar_url.is_empty() => Some(p.edgar_url.clone()),
         _ => None,
     }
+}
+
+fn metric_provenance_period_end<T>(mv: &MetricValue<T>) -> Option<String> {
+    match mv {
+        MetricValue::Computed {
+            provenance: Some(p),
+            ..
+        } if !p.period_end.is_empty() => Some(p.period_end.clone()),
+        _ => None,
+    }
+}
+
+pub(super) fn resolve_allowed_verdicts(
+    forensic_gate_active: bool,
+    valuation_state: ValuationState,
+    crowd_state: CrowdState,
+    contrarian_regime: Option<ContrarianRegime>,
+    has_cheap_anchor: bool,
+    is_compounder: bool,
+) -> Vec<String> {
+    let is_contested_compounder = matches!(
+        contrarian_regime,
+        Some(ContrarianRegime::ContestedCompounder | ContrarianRegime::CrowdedContestedCompounder)
+    ) || is_compounder;
+
+    if forensic_gate_active {
+        match valuation_state {
+            ValuationState::Cheap => {
+                if is_contested_compounder {
+                    vec![
+                        "Avoid / Wait".to_string(),
+                        "Consensus Aligned — No Edge".to_string(),
+                        "Value Trap".to_string(),
+                    ]
+                } else {
+                    vec!["Value Trap".to_string()]
+                }
+            }
+            ValuationState::Rich => {
+                if crowd_state == CrowdState::Elevated {
+                    vec!["Crowded Popularity Risk".to_string()]
+                } else {
+                    vec![
+                        "Crowded Popularity Risk".to_string(),
+                        "Avoid / Wait".to_string(),
+                    ]
+                }
+            }
+            ValuationState::Neutral => {
+                if has_cheap_anchor {
+                    if is_contested_compounder {
+                        vec![
+                            "Avoid / Wait".to_string(),
+                            "Consensus Aligned — No Edge".to_string(),
+                            "Value Trap".to_string(),
+                        ]
+                    } else {
+                        vec!["Value Trap".to_string(), "Avoid / Wait".to_string()]
+                    }
+                } else {
+                    vec!["Avoid / Wait".to_string()]
+                }
+            }
+            ValuationState::Unobservable => vec![
+                "Avoid / Wait".to_string(),
+                "Consensus Aligned — No Edge".to_string(),
+            ],
+        }
+    } else {
+        match valuation_state {
+            ValuationState::Rich => vec![
+                "Crowded Popularity Risk".to_string(),
+                "Consensus Aligned — No Edge".to_string(),
+                "Avoid / Wait".to_string(),
+            ],
+            ValuationState::Cheap => match contrarian_regime {
+                Some(
+                    ContrarianRegime::ContestedCompounder
+                    | ContrarianRegime::CrowdedContestedCompounder,
+                ) => vec![
+                    "Avoid / Wait".to_string(),
+                    "Consensus Aligned — No Edge".to_string(),
+                    "Value Trap".to_string(),
+                ],
+                Some(ContrarianRegime::ValueTrap | ContrarianRegime::CrowdedValueTrap) => vec![
+                    "Value Trap".to_string(),
+                    "Avoid / Wait".to_string(),
+                    "Consensus Aligned — No Edge".to_string(),
+                ],
+                _ => vec![
+                    "Contrarian Undervalued Divergence".to_string(),
+                    "Consensus Aligned — No Edge".to_string(),
+                    "Avoid / Wait".to_string(),
+                    "Crowded Popularity Risk".to_string(),
+                    "Value Trap".to_string(),
+                ],
+            },
+            ValuationState::Neutral => vec![
+                "Consensus Aligned — No Edge".to_string(),
+                "Avoid / Wait".to_string(),
+                "Contrarian Undervalued Divergence".to_string(),
+                "Crowded Popularity Risk".to_string(),
+                "Value Trap".to_string(),
+            ],
+            ValuationState::Unobservable => vec![
+                "Consensus Aligned — No Edge".to_string(),
+                "Avoid / Wait".to_string(),
+            ],
+        }
+    }
+}
+
+pub(super) fn build_dossier_falsification_anchors(
+    forensic_gate_active: bool,
+    valuation_state: ValuationState,
+    contrarian_regime: Option<ContrarianRegime>,
+    ins_available: bool,
+    ins_regime: InsiderRegime,
+    sbc_adj_fcf_ttm_usd: Option<f64>,
+    refinancing_tier: Option<RefinancingTier>,
+) -> Vec<String> {
+    let is_defensive_prior = forensic_gate_active
+        || valuation_state == ValuationState::Rich
+        || matches!(
+            contrarian_regime,
+            Some(
+                ContrarianRegime::ValueTrap
+                    | ContrarianRegime::CrowdedValueTrap
+                    | ContrarianRegime::ContestedCompounder
+                    | ContrarianRegime::CrowdedContestedCompounder
+                    | ContrarianRegime::CrowdedRichDivergence
+                    | ContrarianRegime::RichMultipleDivergence
+                    | ContrarianRegime::FundamentalDeterioration
+            )
+        );
+
+    let mut anchors = Vec::with_capacity(4);
+    if forensic_gate_active {
+        anchors.push("forensic_gate_active=false".to_string());
+    } else {
+        anchors.push("forensic_gate_active=true".to_string());
+    }
+    if ins_available {
+        let ins_anchor = match ins_regime {
+            InsiderRegime::ClusteredSelling => "ins_regime=net_buying",
+            InsiderRegime::NetBuying => "ins_regime=clustered_selling",
+            InsiderRegime::Quiet | InsiderRegime::Mixed => {
+                if is_defensive_prior {
+                    "ins_regime=net_buying"
+                } else {
+                    "ins_regime=clustered_selling"
+                }
+            }
+        };
+        anchors.push(ins_anchor.to_string());
+    }
+    if let Some(fcf) = sbc_adj_fcf_ttm_usd.filter(|v| v.is_finite()) {
+        if fcf <= 0.0 {
+            anchors.push("sbc_adj_fcf_ttm_usd>0".to_string());
+        } else {
+            anchors.push("sbc_adj_fcf_ttm_usd<=0".to_string());
+        }
+    }
+    if let Some(tier) = refinancing_tier {
+        if tier == RefinancingTier::Stressed {
+            anchors.push("refinancing_tier=comfortable".to_string());
+        } else {
+            anchors.push("refinancing_tier=stressed".to_string());
+        }
+    }
+    anchors
 }
 
 pub(super) fn project_acute_event(e: AcuteSecEventSummary) -> McpAcuteEvent {
@@ -479,14 +661,28 @@ pub(super) fn project_mcp_dossier(
 
     let mut not_applicable_set = BTreeSet::new();
     let mut not_applicable = Vec::new();
+    let mut quarantined_set = BTreeSet::new();
+    let mut quarantined_metrics = Vec::new();
     for sm in &dossier
         .fundamental_context
         .forensic_summary
         .suppressed_metrics
     {
         let entry = format!("{}: {}", sm.metric, sm.reason);
-        if not_applicable_set.insert(entry.clone()) {
+        if sm.is_data_quality_quarantine() {
+            if quarantined_set.insert(entry.clone()) {
+                quarantined_metrics.push(entry);
+            }
+        } else if not_applicable_set.insert(entry.clone()) {
             not_applicable.push(entry);
+        }
+    }
+    for sm in &dossier.market_context.valuation.suppressed_multiples {
+        if sm.is_data_quality_quarantine() {
+            let entry = format!("{}: {}", sm.metric, sm.reason);
+            if quarantined_set.insert(entry.clone()) {
+                quarantined_metrics.push(entry);
+            }
         }
     }
 
@@ -644,7 +840,23 @@ pub(super) fn project_mcp_dossier(
         let refi = f_ctx.capital.refinancing.as_value();
         let cliff = f_ctx.forensics.refinancing_cliff.as_value();
         let xbrl_edgar_url = metric_provenance_url(&f_ctx.forensics.sbc_fcf)
-            .or_else(|| metric_provenance_url(&f_ctx.forensics.dilution));
+            .or_else(|| metric_provenance_url(&f_ctx.forensics.dilution))
+            .or_else(|| metric_provenance_url(&f_ctx.forensics.piotroski))
+            .or_else(|| metric_provenance_url(&f_ctx.forensics.beneish))
+            .or_else(|| metric_provenance_url(&f_ctx.forensics.sloan_accruals))
+            .or_else(|| metric_provenance_url(&f_ctx.forensics.roic))
+            .or_else(|| metric_provenance_url(&f_ctx.forensics.working_capital_divergence))
+            .or_else(|| metric_provenance_url(&f_ctx.forensics.refinancing_cliff))
+            .or_else(|| metric_provenance_url(&f_ctx.capital.shareholder_yield))
+            .or_else(|| metric_provenance_url(&f_ctx.capital.refinancing));
+        let ttm_period_end = metric_provenance_period_end(&f_ctx.forensics.sbc_fcf);
+        let ttm_period_basis = sbc.map(|s| enum_snake(&s.period_basis));
+        let fy_period_end = pio
+            .and_then(|p| (!p.latest_period_end.is_empty()).then(|| p.latest_period_end.clone()))
+            .or_else(|| metric_provenance_period_end(&f_ctx.forensics.beneish))
+            .or_else(|| metric_provenance_period_end(&f_ctx.forensics.sloan_accruals))
+            .or_else(|| metric_provenance_period_end(&f_ctx.forensics.roic))
+            .or_else(|| metric_provenance_period_end(&f_ctx.forensics.dilution));
 
         McpForensics {
             forensic_gate_active: f_ctx.forensic_summary.forensic_gate_active,
@@ -687,6 +899,9 @@ pub(super) fn project_mcp_dossier(
                 .map(|pct| round1(pct * 100.0)),
             st_debt_pct_total_debt: cliff.map(|c| c.near_term_debt_share_pct),
             operating_lease_pct_debt: f_ctx.forensic_summary.operating_lease_pct_debt,
+            ttm_period_end,
+            ttm_period_basis,
+            fy_period_end,
             xbrl_edgar_url,
             acute_events_90d: f_ctx
                 .forensics
@@ -780,7 +995,7 @@ pub(super) fn project_mcp_dossier(
                         - dossier.insiders.other_sells.total_usd,
                 )
             }),
-            ins_regime: enum_snake(&dossier.insiders.signal_regime),
+            ins_regime: ins_available.then(|| enum_snake(&dossier.insiders.signal_regime)),
             ins_latest_accession: dossier.insiders.latest_accession_no.clone(),
             ins_latest_edgar_url: dossier.insiders.latest_edgar_url.clone(),
             ins_notable: pick_notable_insiders(txs, cik.as_deref(), 3),
@@ -945,63 +1160,34 @@ pub(super) fn project_mcp_dossier(
             )
         });
     let has_cheap_anchor = has_cheap_valuation_anchor(val, &RegimeThresholds::DEFAULT);
+    let regime_enum = dossier
+        .divergence_context
+        .contrarian_regime
+        .as_ref()
+        .and_then(|r| r.regime);
+    let is_compounder = is_cash_generative_compounder(Some(&f_ctx.forensics));
 
-    let allowed_verdicts = if f_ctx.forensic_summary.forensic_gate_active {
-        match valuation_state {
-            ValuationState::Cheap => vec!["Value Trap".to_string()],
-            ValuationState::Rich => {
-                if crowd_state == CrowdState::Elevated {
-                    vec!["Crowded Popularity Risk".to_string()]
-                } else {
-                    vec![
-                        "Crowded Popularity Risk".to_string(),
-                        "Avoid / Wait".to_string(),
-                    ]
-                }
-            }
-            ValuationState::Neutral => {
-                if has_cheap_anchor {
-                    vec!["Value Trap".to_string()]
-                } else {
-                    vec!["Avoid / Wait".to_string()]
-                }
-            }
-            ValuationState::Unobservable => vec![
-                "Avoid / Wait".to_string(),
-                "Consensus Aligned — No Edge".to_string(),
-            ],
-        }
-    } else {
-        match valuation_state {
-            ValuationState::Rich => vec![
-                "Crowded Popularity Risk".to_string(),
-                "Consensus Aligned — No Edge".to_string(),
-                "Avoid / Wait".to_string(),
-            ],
-            _ => vec![
-                "Contrarian Undervalued Divergence".to_string(),
-                "Crowded Popularity Risk".to_string(),
-                "Consensus Aligned — No Edge".to_string(),
-                "Value Trap".to_string(),
-            ],
-        }
-    };
-    let mut falsification_anchors = vec![
-        "forensic_gate_active=true".to_string(),
-        "ins_regime=heavy_selling".to_string(),
-    ];
-    if forensics
-        .as_ref()
-        .is_some_and(|f| f.sbc_adj_fcf_ttm_usd.is_some())
-    {
-        falsification_anchors.push("sbc_adj_fcf_ttm_usd<=0".to_string());
-    }
-    if forensics
-        .as_ref()
-        .is_some_and(|f| f.refinancing_tier.is_some())
-    {
-        falsification_anchors.push("refinancing_tier=stressed".to_string());
-    }
+    let allowed_verdicts = resolve_allowed_verdicts(
+        f_ctx.forensic_summary.forensic_gate_active,
+        valuation_state,
+        crowd_state,
+        regime_enum,
+        has_cheap_anchor,
+        is_compounder,
+    );
+    let falsification_anchors = build_dossier_falsification_anchors(
+        f_ctx.forensic_summary.forensic_gate_active,
+        valuation_state,
+        regime_enum,
+        dossier.insiders.status != crate::stats::MetricStatus::Missing,
+        dossier.insiders.signal_regime,
+        f_ctx
+            .forensics
+            .sbc_fcf
+            .as_value()
+            .map(|s| s.sbc_adjusted_fcf_ttm_usd),
+        f_ctx.capital.refinancing.as_value().map(|r| r.tier),
+    );
 
     let mut payload = McpTickerDossier {
         symbol: dossier.symbol,
@@ -1019,13 +1205,11 @@ pub(super) fn project_mcp_dossier(
         cap_reasons: dossier.data_completeness.cap_reasons,
         enhancers_inactive,
         empirical_flags: dossier.empirical_flags,
-        contrarian_regime: dossier
-            .divergence_context
-            .contrarian_regime
-            .and_then(|r| r.regime.map(|reg| enum_snake(&reg))),
+        contrarian_regime: regime_enum.map(|reg| enum_snake(&reg)),
         valuation_state: Some(valuation_state.as_str().to_string()),
         crowd_state: Some(crowd_state.as_str().to_string()),
         not_applicable,
+        quarantined_metrics,
         allowed_verdicts,
         mandatory_disclosures: Vec::new(),
         falsification_anchors,
@@ -1075,6 +1259,17 @@ pub(super) fn sync_dossier_disclosures(payload: &mut McpTickerDossier) {
             .collect();
         if !keys.is_empty() {
             items.push(format!("not_applicable={}", keys.join(",")));
+        }
+    }
+    if !payload.quarantined_metrics.is_empty() {
+        let keys: Vec<&str> = payload
+            .quarantined_metrics
+            .iter()
+            .filter_map(|s| s.split(':').next().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !keys.is_empty() {
+            items.push(format!("quarantined_metrics={}", keys.join(",")));
         }
     }
     push_truncated_disclosure(&mut items, payload.truncated, &payload.truncated_fields);

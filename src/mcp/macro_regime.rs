@@ -7,7 +7,7 @@ use crate::db::repo::{fred_series_url, prediction_market_url};
 use crate::service::{MacroRegimeReport, MacroSection, UNTRUSTED_TEXT_BOUNDARY};
 use crate::stats::{
     MacroCatalystDate, MacroHistoricalDiff, MacroRegimeSynthesis, SahmLaborDecomposition,
-    fred_level_band_anchors, is_fomc_meeting_past, round1,
+    fred_level_band_anchor_for_value, is_fomc_meeting_past, round1,
 };
 
 use super::{
@@ -211,6 +211,7 @@ pub(super) fn project_mcp_macro(
         "CCSA",
         "VIXCLS",
         "DERIVED_NET_LIQUIDITY",
+        "TREASURY_DAILY_TGA",
     ];
 
     let want_fred = is_all || is_summary || section == Some(MacroSection::Fred);
@@ -258,10 +259,24 @@ pub(super) fn project_mcp_macro(
         }
     });
 
+    let mut anchor_seen = BTreeSet::new();
+    let mut falsification_anchors = Vec::new();
+    for row in &report.fred_macro {
+        if let Some(a) = fred_level_band_anchor_for_value(&row.series_id, row.latest_value)
+            && anchor_seen.insert(a)
+        {
+            falsification_anchors.push(a.to_string());
+        }
+        if falsification_anchors.len() >= 6 {
+            break;
+        }
+    }
+
     let fred_series: Vec<McpFredRow> = if want_fred {
         report
             .fred_macro
             .into_iter()
+            .chain(report.treasury_daily)
             .filter(|s| !is_summary || KEY_SUMMARY_SERIES.contains(&s.series_id.as_str()))
             .map(|s| {
                 let fred_url = fred_series_url(&s.series_id);
@@ -327,130 +342,127 @@ pub(super) fn project_mcp_macro(
     let mut expired_set: BTreeSet<String> = diag_expired.iter().cloned().collect();
     let mut expired_or_stale_contracts = diag_expired;
 
-    let odds = if want_odds {
-        let fed_limit = if is_summary { 4 } else { 12 };
-        let cv_limit = if is_summary { 4 } else { 12 };
-        let contract_limit = if is_summary { 4 } else { 12 };
+    let fed_limit = if is_summary { 4 } else { 12 };
+    let cv_limit = if is_summary { 4 } else { 12 };
+    let contract_limit = if is_summary { 4 } else { 12 };
 
-        let mut active_contracts = Vec::new();
-        for m in report
-            .polymarket_macro
-            .into_iter()
-            .chain(report.kalshi_macro)
+    let mut active_contracts = Vec::new();
+    for m in report
+        .polymarket_macro
+        .into_iter()
+        .chain(report.kalshi_macro)
+    {
+        if let Some(today) = as_of_date
+            && is_date_expired(m.end_date.as_deref(), today)
         {
-            if let Some(today) = as_of_date
-                && is_date_expired(m.end_date.as_deref(), today)
-            {
-                let msg = format!(
-                    "expired contract '{}' ({}, end_date {} < as_of {})",
-                    m.title,
-                    m.external_id,
-                    m.end_date
-                        .as_deref()
-                        .and_then(|d| d.get(..10))
-                        .unwrap_or(""),
-                    today
-                );
-                if expired_set.insert(msg.clone()) {
-                    expired_or_stale_contracts.push(msg);
-                }
-                continue;
+            let msg = format!(
+                "expired contract '{}' ({}, end_date {} < as_of {})",
+                m.title,
+                m.external_id,
+                m.end_date
+                    .as_deref()
+                    .and_then(|d| d.get(..10))
+                    .unwrap_or(""),
+                today
+            );
+            if expired_set.insert(msg.clone()) {
+                expired_or_stale_contracts.push(msg);
             }
-            if active_contracts.len() < contract_limit {
-                let url = prediction_market_url(&m.venue, &m.external_id, m.url.as_deref());
-                active_contracts.push(McpMacroContractId {
-                    venue: crate::cli_format::display_venue(&m.venue).to_string(),
-                    contract_id: m.external_id,
-                    title: m.title,
-                    yes_prob_pct: m.yes_prob.map(|p| round1(p * 100.0)),
-                    end_date: m
-                        .end_date
-                        .as_deref()
-                        .and_then(|d| d.get(..10))
-                        .map(String::from),
-                    url,
-                });
-            }
+            continue;
         }
-
-        let mut active_fed_path = Vec::new();
-        for m in report.implied_fed_path {
-            if let Some(today) = as_of_date
-                && is_fomc_meeting_past(&m.meeting, today)
-            {
-                let msg = format!(
-                    "expired implied_fed_path meeting '{}' (before {today})",
-                    m.meeting
-                );
-                if !expired_or_stale_contracts
-                    .iter()
-                    .any(|e| e.contains(&m.meeting))
-                    && expired_set.insert(msg.clone())
-                {
-                    expired_or_stale_contracts.push(msg);
-                }
-                continue;
-            }
-            if active_fed_path.len() < fed_limit {
-                active_fed_path.push(McpFedPathRow {
-                    meeting: m.meeting,
-                    cut_pct: m.cut_prob_pct,
-                    hold_pct: m.hold_prob_pct,
-                    hike_pct: m.hike_prob_pct,
-                });
-            }
+        if want_odds && active_contracts.len() < contract_limit {
+            let url = prediction_market_url(&m.venue, &m.external_id, m.url.as_deref());
+            active_contracts.push(McpMacroContractId {
+                venue: crate::cli_format::display_venue(&m.venue).to_string(),
+                contract_id: m.external_id,
+                title: m.title,
+                yes_prob_pct: m.yes_prob.map(|p| round1(p * 100.0)),
+                end_date: m
+                    .end_date
+                    .as_deref()
+                    .and_then(|d| d.get(..10))
+                    .map(String::from),
+                url,
+            });
         }
+    }
 
-        let mut active_cross_venue = Vec::new();
-        for m in report.cross_venue_markets {
-            if let Some(today) = as_of_date
-                && is_date_expired(m.end_date.as_deref(), today)
+    let mut active_fed_path = Vec::new();
+    for m in report.implied_fed_path {
+        if let Some(today) = as_of_date
+            && is_fomc_meeting_past(&m.meeting, today)
+        {
+            let msg = format!(
+                "expired implied_fed_path meeting '{}' (before {today})",
+                m.meeting
+            );
+            if !expired_or_stale_contracts
+                .iter()
+                .any(|e| e.contains(&m.meeting))
+                && expired_set.insert(msg.clone())
             {
-                let msg = format!(
-                    "expired cross-venue contract '{}' (end_date {} < as_of {today})",
-                    m.title,
-                    m.end_date
-                        .as_deref()
-                        .and_then(|d| d.get(..10))
-                        .unwrap_or(""),
-                );
-                if expired_set.insert(msg.clone()) {
-                    expired_or_stale_contracts.push(msg);
-                }
-                continue;
+                expired_or_stale_contracts.push(msg);
             }
-            if active_cross_venue.len() < cv_limit {
-                let venue_count = u8::try_from(m.venues.len()).unwrap_or(u8::MAX);
-                active_cross_venue.push(McpCrossVenueRow {
-                    category: m.category,
-                    title: m.title,
-                    consensus_prob_pct: m.consensus_prob_pct,
-                    venue_count,
-                    spread_pp: m.spread_pp,
-                    end_date: m
-                        .end_date
-                        .as_deref()
-                        .and_then(|d| d.get(..10))
-                        .map(String::from),
-                    urls: m.urls,
-                });
-            }
+            continue;
         }
+        if want_odds && active_fed_path.len() < fed_limit {
+            active_fed_path.push(McpFedPathRow {
+                meeting: m.meeting,
+                cut_pct: m.cut_prob_pct,
+                hold_pct: m.hold_prob_pct,
+                hike_pct: m.hike_prob_pct,
+            });
+        }
+    }
 
-        if active_fed_path.is_empty()
+    let mut active_cross_venue = Vec::new();
+    for m in report.cross_venue_markets {
+        if let Some(today) = as_of_date
+            && is_date_expired(m.end_date.as_deref(), today)
+        {
+            let msg = format!(
+                "expired cross-venue contract '{}' (end_date {} < as_of {today})",
+                m.title,
+                m.end_date
+                    .as_deref()
+                    .and_then(|d| d.get(..10))
+                    .unwrap_or(""),
+            );
+            if expired_set.insert(msg.clone()) {
+                expired_or_stale_contracts.push(msg);
+            }
+            continue;
+        }
+        if want_odds && active_cross_venue.len() < cv_limit {
+            let venue_count = u8::try_from(m.venues.len()).unwrap_or(u8::MAX);
+            active_cross_venue.push(McpCrossVenueRow {
+                category: m.category,
+                title: m.title,
+                consensus_prob_pct: m.consensus_prob_pct,
+                venue_count,
+                spread_pp: m.spread_pp,
+                end_date: m
+                    .end_date
+                    .as_deref()
+                    .and_then(|d| d.get(..10))
+                    .map(String::from),
+                urls: m.urls,
+            });
+        }
+    }
+
+    let odds = if !want_odds
+        || (active_fed_path.is_empty()
             && active_cross_venue.is_empty()
-            && active_contracts.is_empty()
-        {
-            None
-        } else {
-            Some(McpMacroOdds {
-                implied_fed_path: active_fed_path,
-                cross_venue_markets: active_cross_venue,
-                contracts: active_contracts,
-            })
-        }
-    } else {
+            && active_contracts.is_empty())
+    {
         None
+    } else {
+        Some(McpMacroOdds {
+            implied_fed_path: active_fed_path,
+            cross_venue_markets: active_cross_venue,
+            contracts: active_contracts,
+        })
     };
 
     let mut macro_headlines = if want_news {
@@ -462,13 +474,19 @@ pub(super) fn project_mcp_macro(
         macro_headlines.truncate(5);
     }
 
-    let copper_gold = report.copper_gold.map(|cg| McpCopperGoldSummary {
-        stance: cg.stance,
-        positioning_spread_pp: cg.positioning_spread_pp,
-        copper_net_pct_oi: cg.copper_net_pct_oi,
-        gold_net_pct_oi: cg.gold_net_pct_oi,
-    });
-    let news_velocity_status = report.macro_news_velocity.map(|nv| enum_snake(&nv.status));
+    let copper_gold = want_cot
+        .then(|| {
+            report.copper_gold.map(|cg| McpCopperGoldSummary {
+                stance: cg.stance,
+                positioning_spread_pp: cg.positioning_spread_pp,
+                copper_net_pct_oi: cg.copper_net_pct_oi,
+                gold_net_pct_oi: cg.gold_net_pct_oi,
+            })
+        })
+        .flatten();
+    let news_velocity_status = want_news
+        .then(|| report.macro_news_velocity.map(|nv| enum_snake(&nv.status)))
+        .flatten();
 
     let labor_status = labor_decomposition
         .as_ref()
@@ -484,18 +502,12 @@ pub(super) fn project_mcp_macro(
             "Mixed Mid-Range".to_string(),
         ],
     };
-    let mut anchor_seen = BTreeSet::new();
-    let mut falsification_anchors = Vec::new();
-    for row in &fred_series {
-        if let Some(a) = fred_level_band_anchors(&row.series_id)
-            && anchor_seen.insert(a)
-        {
-            falsification_anchors.push(a.to_string());
-        }
-        if falsification_anchors.len() >= 6 {
-            break;
-        }
-    }
+
+    let upcoming_catalysts = if section == Some(MacroSection::Flags) {
+        Vec::new()
+    } else {
+        report.upcoming_catalysts.into_iter().take(4).collect()
+    };
 
     let mut payload = McpMacroRegime {
         as_of_utc: report.as_of_utc,
@@ -507,7 +519,7 @@ pub(super) fn project_mcp_macro(
         missing_core_series: report.data_completeness.missing_core_series,
         stale_series: report.data_completeness.stale_series,
         degraded_feeds: report.data_completeness.degraded_feeds,
-        view_filtered: report.data_completeness.view_filtered || is_summary,
+        view_filtered: report.data_completeness.view_filtered || is_summary || section.is_some(),
         allowed_verdicts,
         mandatory_disclosures: Vec::new(),
         falsification_anchors,
@@ -522,7 +534,7 @@ pub(super) fn project_mcp_macro(
         fred_series,
         cot_positioning,
         odds,
-        upcoming_catalysts: report.upcoming_catalysts.into_iter().take(4).collect(),
+        upcoming_catalysts,
         historical_diff: report.historical_diff,
         truncated: false,
         truncated_fields: Vec::new(),
