@@ -816,10 +816,16 @@ pub(super) fn render_sec_fundamentals_and_forensics(
                 .null_reason(fc.issuer_class)
                 .map(|r| format!("Piotroski F {}", r.short_label())),
         };
+        let sloan_suppressed = fc
+            .forensic_summary
+            .suppressed_metrics
+            .iter()
+            .any(|s| s.metric == "forensics.sloan_accruals");
         let sloan_leg = match &f.sloan_accruals {
             MetricValue::Computed { value: v, .. } => {
                 let p = v.period_label.as_deref().unwrap_or("FY");
-                Some(format!("Sloan accruals {:.1}% ({p})", v.ratio_pct))
+                let note = if sloan_suppressed { "; suppressed" } else { "" };
+                Some(format!("Sloan accruals {:.1}% ({p}{note})", v.ratio_pct))
             }
             other => other
                 .null_reason(fc.issuer_class)
@@ -830,14 +836,25 @@ pub(super) fn render_sec_fundamentals_and_forensics(
             .suppressed_metrics
             .iter()
             .any(|s| s.metric == "forensics.beneish");
+        let beneish_manip_downgraded = fc
+            .forensic_summary
+            .suppressed_metrics
+            .iter()
+            .any(|s| s.metric == "forensics.beneish_manipulation_window");
         let beneish_leg = match &f.beneish {
             MetricValue::Computed { value: v, .. } => match v.m_score {
                 Some(m) => {
                     let amended = if v.restated_inputs { " [amended]" } else { "" };
-                    let sgi_note = match (beneish_sgi_suppressed, v.m_score_ex_hypergrowth) {
-                        (true, Some(m_ex)) => format!("; ex-SGI {m_ex:.2}, suppressed"),
-                        (true, None) => "; SGI-suppressed".to_string(),
-                        (false, _) => String::new(),
+                    let sgi_note = match (
+                        beneish_sgi_suppressed,
+                        beneish_manip_downgraded,
+                        v.m_score_ex_hypergrowth,
+                    ) {
+                        (true, _, Some(m_ex)) => format!("; ex-SGI {m_ex:.2}, suppressed"),
+                        (true, _, None) => "; SGI-suppressed".to_string(),
+                        (false, true, Some(m_ex)) => format!("; ex-SGI {m_ex:.2}, grey zone"),
+                        (false, true, None) => "; ex-SGI grey zone".to_string(),
+                        (false, false, _) => String::new(),
                     };
                     Some(format!("Beneish M {m:.2} (FY YoY{sgi_note}){amended}"))
                 }
@@ -855,26 +872,33 @@ pub(super) fn render_sec_fundamentals_and_forensics(
         };
         let acct = join_present(&[pio_leg, sloan_leg, beneish_leg]);
         if !acct.is_empty() {
-            let acct_tone = if matches!(
-                &f.sloan_accruals,
-                MetricValue::Computed { value: v, .. } if v.band == AccrualBand::High
-            ) || (!beneish_sgi_suppressed
+            let acct_tone = if (!sloan_suppressed
                 && matches!(
-                    &f.beneish,
-                    MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::ManipulationWindow
-                )) {
+                    &f.sloan_accruals,
+                    MetricValue::Computed { value: v, .. } if v.band == AccrualBand::High
+                ))
+                || (!beneish_sgi_suppressed
+                    && !beneish_manip_downgraded
+                    && matches!(
+                        &f.beneish,
+                        MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::ManipulationWindow
+                    ))
+            {
                 Tone::Danger
             } else if matches!(
                 &f.piotroski,
                 MetricValue::Computed { value: v, .. } if v.is_weak
-            ) || matches!(
-                &f.sloan_accruals,
-                MetricValue::Computed { value: v, .. } if v.band == AccrualBand::Elevated
-            ) || (!beneish_sgi_suppressed
+            ) || (!sloan_suppressed
                 && matches!(
-                    &f.beneish,
-                    MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::GreyZone
+                    &f.sloan_accruals,
+                    MetricValue::Computed { value: v, .. } if v.band == AccrualBand::Elevated
                 ))
+                || (!beneish_sgi_suppressed
+                    && (beneish_manip_downgraded
+                        || matches!(
+                            &f.beneish,
+                            MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::GreyZone
+                        )))
             {
                 Tone::Warning
             } else {

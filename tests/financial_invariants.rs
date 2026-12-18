@@ -3086,3 +3086,312 @@ fn prop_guard_percentile_feasibility() {
         "N=8 mid-rank ceiling (93.75%) must not be marked feasible for 95th-percentile threshold"
     );
 }
+
+#[test]
+fn stage2_hypergrowth_compounder_vs_accrual_stuffed_mirage_end_to_end() {
+    use crowd_vs_cash::stats::{ForensicTrigger, RegimeThresholds, evaluate_forensic_gate};
+
+    // Build 5 annual XBRL rows for an asset-light hypergrowth compounder:
+    // ROIC > 100%, SGI = 2.0 (> 1.8), OCF/NI = 0.78 (> 0.70), positive post-SBC FCF,
+    // high Sloan ratio (>= 10%) from tiny lagged Avg_Assets, AR stretch ~19.4% / +10d DSO
+    // with expanding gross margin (GMI < 1.0), and net cash accumulation dragging raw Rev/TA.
+    let make_rows = |fy25_ocf: f64,
+                     fy25_sbc: f64,
+                     fy25_ar: f64,
+                     fy25_ca: f64,
+                     fy25_cogs: f64|
+     -> Vec<SecXbrlQuarterRecord> {
+        let mut r21 = blank_xbrl_row("2021-12-31", "FY", "2022-02-20");
+        r21.revenue_usd = Some(15_000.0);
+        r21.cogs_usd = Some(5_400.0);
+        r21.operating_income_usd = Some(7_500.0);
+        r21.net_income_usd = Some(6_500.0);
+        r21.ocf_usd = Some(6_800.0);
+        r21.capex_usd = Some(600.0);
+        r21.sbc_usd = Some(800.0);
+        r21.equity_usd = Some(12_000.0);
+        r21.total_debt_usd = Some(3_000.0);
+        r21.cash_st_inv_usd = Some(11_000.0);
+        r21.total_assets_usd = Some(20_000.0);
+        r21.current_assets_usd = Some(14_000.0);
+        r21.current_liabilities_usd = Some(3_000.0);
+        r21.total_liabilities_usd = Some(8_000.0);
+        r21.ppe_net_usd = Some(3_000.0);
+        r21.da_usd = Some(500.0);
+        r21.sga_usd = Some(1_600.0);
+        r21.accounts_receivable_usd = Some(2_000.0);
+        r21.diluted_shares = Some(1_000.0);
+
+        let mut r22 = r21.clone();
+        r22.period_end = "2022-12-31".into();
+        r22.filed_date = Some("2023-02-20".into());
+        r22.revenue_usd = Some(22_000.0);
+        r22.cogs_usd = Some(7_700.0);
+        r22.operating_income_usd = Some(11_500.0);
+        r22.net_income_usd = Some(10_000.0);
+        r22.ocf_usd = Some(10_200.0);
+        r22.equity_usd = Some(17_000.0);
+        r22.cash_st_inv_usd = Some(15_000.0);
+        r22.total_assets_usd = Some(26_000.0);
+        r22.current_assets_usd = Some(19_000.0);
+        r22.ppe_net_usd = Some(3_500.0);
+        r22.da_usd = Some(600.0);
+        r22.sga_usd = Some(2_200.0);
+        r22.accounts_receivable_usd = Some(3_000.0);
+
+        let mut r23 = r22.clone();
+        r23.period_end = "2023-12-31".into();
+        r23.filed_date = Some("2024-02-20".into());
+        r23.revenue_usd = Some(36_000.0);
+        r23.cogs_usd = Some(11_880.0);
+        r23.operating_income_usd = Some(20_000.0);
+        r23.net_income_usd = Some(18_000.0);
+        r23.ocf_usd = Some(17_500.0);
+        r23.equity_usd = Some(25_000.0);
+        r23.cash_st_inv_usd = Some(20_000.0);
+        r23.total_assets_usd = Some(36_000.0);
+        r23.current_assets_usd = Some(27_000.0);
+        r23.ppe_net_usd = Some(4_500.0);
+        r23.da_usd = Some(800.0);
+        r23.sga_usd = Some(3_300.0);
+        r23.accounts_receivable_usd = Some(4_800.0);
+
+        let mut r24 = r23.clone();
+        r24.period_end = "2024-12-31".into();
+        r24.filed_date = Some("2025-02-20".into());
+        r24.revenue_usd = Some(65_000.0);
+        r24.cogs_usd = Some(19_500.0); // GM = 70%
+        r24.operating_income_usd = Some(39_000.0);
+        r24.net_income_usd = Some(35_000.0);
+        r24.ocf_usd = Some(34_000.0);
+        r24.capex_usd = Some(1_500.0);
+        r24.sbc_usd = Some(2_500.0);
+        r24.equity_usd = Some(42_000.0);
+        r24.total_debt_usd = Some(4_000.0);
+        r24.cash_st_inv_usd = Some(30_000.0); // net cash = 26B; op_assets ~ 35.3B -> turnover 1.84x
+        r24.total_assets_usd = Some(60_000.0); // raw Rev/TA = 1.083x
+        r24.current_assets_usd = Some(47_000.0);
+        r24.current_liabilities_usd = Some(10_000.0);
+        r24.total_liabilities_usd = Some(18_000.0);
+        r24.ppe_net_usd = Some(7_000.0);
+        r24.da_usd = Some(1_200.0);
+        r24.sga_usd = Some(5_300.0);
+        r24.accounts_receivable_usd = Some(9_500.0); // DSO = 53.35d
+
+        let mut r25 = r24.clone();
+        r25.period_end = "2025-12-31".into();
+        r25.filed_date = Some("2026-02-20".into());
+        r25.revenue_usd = Some(130_000.0); // SGI = 2.00 (+100% YoY)
+        r25.cogs_usd = Some(fy25_cogs);
+        r25.operating_income_usd = Some(86_000.0);
+        r25.net_income_usd = Some(80_000.0);
+        r25.ocf_usd = Some(fy25_ocf);
+        r25.capex_usd = Some(3_000.0);
+        r25.sbc_usd = Some(fy25_sbc);
+        r25.equity_usd = Some(110_000.0);
+        r25.total_debt_usd = Some(4_000.0);
+        r25.cash_st_inv_usd = Some(86_000.0); // massive net cash buildup (+56B) -> raw Rev/TA drops 1.083x -> 0.963x
+        r25.total_assets_usd = Some(135_000.0); // op_assets ~ 55.6B -> op turnover improves 1.84x -> 2.34x!
+        r25.current_assets_usd = Some(fy25_ca);
+        r25.current_liabilities_usd = Some(16_000.0);
+        r25.total_liabilities_usd = Some(25_000.0);
+        r25.ppe_net_usd = Some(11_000.0);
+        r25.da_usd = Some(2_000.0);
+        r25.sga_usd = Some(9_000.0);
+        r25.accounts_receivable_usd = Some(fy25_ar);
+        r25.diluted_shares = Some(990.0); // slight share shrinkage
+
+        vec![r21, r22, r23, r24, r25]
+    };
+
+    // (a) Cash-generative asset-light hypergrowth compounder:
+    //     OCF = 62.4B (OCF/NI = 0.78), SBC = 4B (post-SBC FCF = 55.4B > 0),
+    //     AR = 22.69B (+19.42% stretch, +10.36d DSO), GM = 74% (expanding, GMI < 1.0),
+    //     Sloan = (80B - 62.4B) / 97.5B = 18.05% (>= 10% raw!).
+    let compounder_rows = make_rows(62_400.0, 4_000.0, 22_690.0, 110_500.0, 33_800.0);
+    let compounder_for = compute_forensics(ForensicsInput {
+        rows: &compounder_rows,
+        issuer: IssuerClass::GeneralCorporate,
+        ..Default::default()
+    });
+    let roic_med = compounder_for
+        .roic
+        .as_value()
+        .and_then(|r| r.roic_5y_median_pct)
+        .expect("roic 5y median");
+    assert!(
+        roic_med > 100.0,
+        "compounder fixture must have ROIC > 100%, got {roic_med}"
+    );
+    let sloan = compounder_for
+        .sloan_accruals
+        .as_value()
+        .expect("sloan computed");
+    assert!(
+        sloan.ratio >= 0.10,
+        "raw Sloan ratio must exceed 10% via denominator compression, got {}",
+        sloan.ratio
+    );
+    let pio = compounder_for
+        .piotroski
+        .as_value()
+        .expect("piotroski computed");
+    assert_eq!(
+        pio.components.turnover_improving,
+        Some(true),
+        "net-cash buildup must not penalize Piotroski operating asset turnover: {pio:?}"
+    );
+    let ben = compounder_for
+        .beneish
+        .as_value()
+        .expect("beneish computed");
+    assert!(
+        ben.components.sgi.expect("sgi") > 1.8
+            && ben.m_score.expect("raw m") > -1.49
+            && ben.m_score_ex_hypergrowth.expect("ex m") <= -1.78,
+        "compounder raw Beneish must exceed -1.49 while counterfactual clears -1.78: {ben:?}"
+    );
+
+    let quote = MarketQuoteRecord {
+        symbol: "CMPD".into(),
+        source: "finnhub".into(),
+        price: 1_250.0, // MCap = 1,237.5B -> FCF yield = 59.4B / 1237.5B = 4.80% >= 3.0%
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(1_797_000_000),
+        updated_at: 1_797_000_000,
+    };
+    let val = compute_valuation_stats(Some(&quote), None, &compounder_rows);
+    assert!(
+        val.fcf_yield_pct.is_some_and(|y| y >= 3.0),
+        "compounder FCF yield must be >= 3.0%, got {:?}",
+        val.fcf_yield_pct
+    );
+
+    let comp_inputs = EmpiricalFlagInputs {
+        valuation: Some(&val),
+        forensics: Some(&compounder_for),
+        ..Default::default()
+    };
+    let comp_gate = evaluate_forensic_gate(&comp_inputs, &RegimeThresholds::DEFAULT);
+    let comp_flags = evaluate_empirical_flags(&comp_inputs);
+    assert!(
+        !comp_gate.active && comp_gate.triggers.is_empty(),
+        "cash-generative asset-light hypergrowth compounder must pass Stage-2 forensic gate cleanly: {comp_gate:?}"
+    );
+    assert!(
+        !comp_flags.contains(&"sloan_accruals_high".to_string())
+            && !comp_flags.contains(&"beneish_m_manipulation_window".to_string())
+            && !comp_flags.contains(&"ar_outpacing_revenue".to_string()),
+        "compounder empirical flags must suppress false hypergrowth traps: {comp_flags:?}"
+    );
+
+    // (b1) True accrual-stuffed hypergrowth mirage: SGI > 1.8 with OCF <= 0.
+    let mirage_neg_ocf_rows = make_rows(-5_000.0, 4_000.0, 22_690.0, 110_500.0, 33_800.0);
+    let mirage_neg_ocf_for = compute_forensics(ForensicsInput {
+        rows: &mirage_neg_ocf_rows,
+        issuer: IssuerClass::GeneralCorporate,
+        ..Default::default()
+    });
+    let g_b1 = evaluate_forensic_gate(
+        &EmpiricalFlagInputs {
+            valuation: Some(&val),
+            forensics: Some(&mirage_neg_ocf_for),
+            ..Default::default()
+        },
+        &RegimeThresholds::DEFAULT,
+    );
+    assert!(
+        g_b1.active
+            && g_b1.triggers.contains(&ForensicTrigger::SloanAccrualsHigh)
+            && g_b1
+                .triggers
+                .contains(&ForensicTrigger::BeneishMManipulationWindow)
+            && g_b1.triggers.contains(&ForensicTrigger::ArOutpacingRevenue)
+            && g_b1
+                .triggers
+                .contains(&ForensicTrigger::UnprofitableCashBurn),
+        "hypergrowth mirage with OCF <= 0 must fire all accounting & cash-burn hard gates: {g_b1:?}"
+    );
+
+    // (b2) Hypergrowth mirage where SBC turns positive FCF negative (sbc_adj_fcf <= 0).
+    let mirage_sbc_rows = make_rows(62_400.0, 60_000.0, 22_690.0, 110_500.0, 33_800.0);
+    let mirage_sbc_for = compute_forensics(ForensicsInput {
+        rows: &mirage_sbc_rows,
+        issuer: IssuerClass::GeneralCorporate,
+        ..Default::default()
+    });
+    let g_b2 = evaluate_forensic_gate(
+        &EmpiricalFlagInputs {
+            valuation: Some(&val),
+            forensics: Some(&mirage_sbc_for),
+            ..Default::default()
+        },
+        &RegimeThresholds::DEFAULT,
+    );
+    assert!(
+        g_b2.active
+            && g_b2.triggers.contains(&ForensicTrigger::SloanAccrualsHigh)
+            && g_b2
+                .triggers
+                .contains(&ForensicTrigger::BeneishMManipulationWindow)
+            && g_b2
+                .triggers
+                .contains(&ForensicTrigger::SbcTurnsPositiveFcfNegative),
+        "hypergrowth mirage with sbc_adj_fcf <= 0 must keep all hard gates active: {g_b2:?}"
+    );
+
+    // (b3) Channel-stuffing mirage: SGI > 1.8 + positive FCF, but bloated DSRI (> 1.46).
+    let mirage_dsri_rows = make_rows(62_400.0, 4_000.0, 30_000.0, 110_500.0, 33_800.0);
+    let mirage_dsri_for = compute_forensics(ForensicsInput {
+        rows: &mirage_dsri_rows,
+        issuer: IssuerClass::GeneralCorporate,
+        ..Default::default()
+    });
+    let g_b3 = evaluate_forensic_gate(
+        &EmpiricalFlagInputs {
+            valuation: Some(&val),
+            forensics: Some(&mirage_dsri_for),
+            ..Default::default()
+        },
+        &RegimeThresholds::DEFAULT,
+    );
+    assert!(
+        g_b3.active
+            && g_b3.triggers.contains(&ForensicTrigger::SloanAccrualsHigh)
+            && g_b3
+                .triggers
+                .contains(&ForensicTrigger::BeneishMManipulationWindow)
+            && g_b3.triggers.contains(&ForensicTrigger::ArOutpacingRevenue),
+        "bloated DSRI (> 1.46) mirage must keep Sloan, Beneish, and AR hard gates active: {g_b3:?}"
+    );
+
+    // (b4) Soft-asset bloat mirage: SGI > 1.8 + positive FCF, but bloated AQI (> 1.25).
+    let mirage_aqi_rows = make_rows(62_400.0, 4_000.0, 22_690.0, 80_000.0, 33_800.0);
+    let mirage_aqi_for = compute_forensics(ForensicsInput {
+        rows: &mirage_aqi_rows,
+        issuer: IssuerClass::GeneralCorporate,
+        ..Default::default()
+    });
+    let g_b4 = evaluate_forensic_gate(
+        &EmpiricalFlagInputs {
+            valuation: Some(&val),
+            forensics: Some(&mirage_aqi_for),
+            ..Default::default()
+        },
+        &RegimeThresholds::DEFAULT,
+    );
+    assert!(
+        g_b4.active
+            && g_b4.triggers.contains(&ForensicTrigger::SloanAccrualsHigh)
+            && g_b4
+                .triggers
+                .contains(&ForensicTrigger::BeneishMManipulationWindow)
+            && g_b4.triggers.contains(&ForensicTrigger::ArOutpacingRevenue),
+        "bloated AQI (> 1.25) mirage must keep Sloan, Beneish, and AR hard gates active: {g_b4:?}"
+    );
+}

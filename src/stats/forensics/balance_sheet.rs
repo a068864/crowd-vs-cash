@@ -43,6 +43,32 @@ fn piotroski_leverage_pair(
     }
 }
 
+/// Piotroski F_ΔTURN basis: strips idle net excess cash `(cash - debt - 2% rev).max(0)` from
+/// Total Assets consistently on both years when cash and debt are reported and operating assets
+/// remain above 10% of Total Assets, preventing net-cash accumulation from penalizing turnover.
+fn piotroski_turnover_pair(
+    t: &SecXbrlQuarterRecord,
+    p: &SecXbrlQuarterRecord,
+) -> Option<(f64, f64)> {
+    let rev_t = t.revenue_usd.filter(|v| v.is_finite())?;
+    let rev_p = p.revenue_usd.filter(|v| v.is_finite())?;
+    let ta_t = t.total_assets_usd.filter(|v| v.is_finite() && *v > 1.0)?;
+    let ta_p = p.total_assets_usd.filter(|v| v.is_finite() && *v > 1.0)?;
+    let op_assets = |r: &SecXbrlQuarterRecord, rev: f64, ta: f64| -> Option<f64> {
+        let cash = r.cash_st_inv_usd.filter(|v| v.is_finite() && *v >= 0.0)?;
+        let debt = r.total_debt_usd.filter(|v| v.is_finite() && *v >= 0.0)?;
+        let operating_cash = 0.02 * rev.max(0.0);
+        let net_excess_cash = (cash - debt - operating_cash).max(0.0);
+        let op = ta - net_excess_cash;
+        (op.is_finite() && op > 1.0 && op > 0.10 * ta).then_some(op)
+    };
+    let (denom_t, denom_p) = match (op_assets(t, rev_t, ta_t), op_assets(p, rev_p, ta_p)) {
+        (Some(ot), Some(op)) => (ot, op),
+        _ => (ta_t, ta_p),
+    };
+    Some((rev_t / denom_t, rev_p / denom_p))
+}
+
 pub(crate) fn compute_piotroski(
     fy_rows: &[&SecXbrlQuarterRecord],
     issuer: IssuerClass,
@@ -97,10 +123,6 @@ pub(crate) fn compute_piotroski(
         }
         _ => None,
     };
-    let turnover = |r: &SecXbrlQuarterRecord| match (r.revenue_usd, r.total_assets_usd) {
-        (Some(rev), Some(ta)) if rev.is_finite() && ta.is_finite() && ta > 1.0 => Some(rev / ta),
-        _ => None,
-    };
     let cmp_up = |a: Option<f64>, b: Option<f64>| {
         a.zip(b)
             .filter(|(a, b)| a.is_finite() && b.is_finite())
@@ -131,7 +153,9 @@ pub(crate) fn compute_piotroski(
             .map(|(lt, lp)| lt < lp || (lt == 0.0 && lp == 0.0)),
         liquidity_improving: cmp_up(current_ratio(t), current_ratio(p)),
         margin_improving: cmp_up(gross_margin(t), gross_margin(p)),
-        turnover_improving: cmp_up(turnover(t), turnover(p)),
+        turnover_improving: piotroski_turnover_pair(t, p)
+            .filter(|(a, b)| a.is_finite() && b.is_finite())
+            .map(|(a, b)| a > b),
         no_dilution,
     };
     let available = [

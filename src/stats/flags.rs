@@ -638,26 +638,38 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
     }
 
     if let Some(f) = inputs.forensics {
-        if let MetricValue::Computed { value: ref v, .. } = f.sloan_accruals {
-            if v.ratio >= 0.10 {
+        let t = &super::regime::RegimeThresholds::DEFAULT;
+        if let MetricValue::Computed { value: ref v, .. } = f.sloan_accruals
+            && v.ratio.is_finite()
+            && v.ratio >= t.sloan_elevated_min_ratio
+            && super::regime::sloan_hypergrowth_suppression(f, inputs.valuation, t).is_none()
+        {
+            if v.ratio >= t.sloan_high_min_ratio {
                 push(EmpiricalFlag::SloanAccrualsHigh);
-            } else if v.ratio >= 0.05 {
+            } else {
                 push(EmpiricalFlag::SloanAccrualsElevated);
             }
         }
         if let MetricValue::Computed { value: ref v, .. } = f.beneish
-            && let Some(m) = v.m_score
-            && super::regime::beneish_hypergrowth_suppression(
-                f,
-                inputs.valuation,
-                &super::regime::RegimeThresholds::DEFAULT,
-            )
-            .is_none()
+            && let Some(m) = v.m_score.filter(|x| x.is_finite())
         {
-            if m > -1.49 {
-                push(EmpiricalFlag::BeneishMManipulationWindow);
-            } else if m > -1.78 {
-                push(EmpiricalFlag::BeneishMGreyZone);
+            match super::regime::evaluate_beneish_counterfactual(f, inputs.valuation, t) {
+                super::regime::BeneishCounterfactualOutcome::Suppressed { .. } => {}
+                super::regime::BeneishCounterfactualOutcome::DowngradedToGreyZone { .. } => {
+                    push(EmpiricalFlag::BeneishMGreyZone);
+                }
+                super::regime::BeneishCounterfactualOutcome::RetainedManipulationWindow {
+                    ..
+                } => {
+                    push(EmpiricalFlag::BeneishMManipulationWindow);
+                }
+                super::regime::BeneishCounterfactualOutcome::Ineligible => {
+                    if m > t.beneish_manipulation_gt {
+                        push(EmpiricalFlag::BeneishMManipulationWindow);
+                    } else if m > t.beneish_grey_gt {
+                        push(EmpiricalFlag::BeneishMGreyZone);
+                    }
+                }
             }
         }
         if let MetricValue::Computed { value: ref v, .. } = f.piotroski
@@ -676,13 +688,19 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
             push(EmpiricalFlag::ChronicDilution);
         }
         if let MetricValue::Computed { value: ref v, .. } = f.working_capital_divergence {
-            let t = &super::RegimeThresholds::DEFAULT;
             if super::forensics::is_ar_wc_divergent_vals(
                 v.ar_stretch_pct,
                 v.delta_dso_days,
                 t.wc_divergence_min_pp,
                 t.wc_divergence_min_days,
-            ) {
+            ) && super::regime::wc_hypergrowth_suppression(
+                f,
+                inputs.valuation,
+                "Receivables",
+                v.ar_stretch_pct,
+            )
+            .is_none()
+            {
                 push(EmpiricalFlag::ArOutpacingRevenue);
             }
             if super::forensics::is_inv_wc_divergent_vals(
@@ -690,7 +708,10 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
                 v.delta_dio_days,
                 t.wc_divergence_min_pp,
                 t.wc_divergence_min_days,
-            ) {
+            ) && !v.inventory_stretch_vs_revenue_pct.is_some_and(|inv| {
+                super::regime::wc_hypergrowth_suppression(f, inputs.valuation, "Inventory", inv)
+                    .is_some()
+            }) {
                 push(EmpiricalFlag::InventoryOutpacingRevenue);
             }
         }

@@ -14,6 +14,15 @@ use super::types::{
     BeneishComponents, BeneishProfile, DilutionProfile, SbcFcfProfile, SloanProfile,
 };
 
+pub(crate) const BENEISH_HYPERGROWTH_SGI_MIN: f64 = 1.50;
+pub(crate) const BENEISH_HYPERGROWTH_SGI_BASELINE: f64 = 1.25;
+pub(crate) const BENEISH_HYPERGROWTH_OCF_TO_NI_MIN: f64 = 0.70;
+pub(crate) const BENEISH_HYPERGROWTH_TATA_CAP: f64 = 0.02;
+pub(crate) const BENEISH_CLEAN_DSRI_MAX: f64 = 1.46;
+pub(crate) const BENEISH_CLEAN_GMI_MAX: f64 = 1.19;
+pub(crate) const BENEISH_CLEAN_AQI_MAX: f64 = 1.25;
+pub(crate) const BENEISH_CLEAN_DEPI_MAX: f64 = 1.07;
+
 pub(crate) fn compute_sbc_fcf(
     fy_rows: &[&SecXbrlQuarterRecord],
     fq: &[&SecXbrlQuarterRecord],
@@ -574,7 +583,47 @@ pub(crate) fn compute_beneish(
         _ => (None, 0.892),
     };
     let m_score_ex_hypergrowth = match (m_score, components.sgi) {
-        (Some(m), Some(sgi)) if sgi >= 1.50 => Some(round4(m - sgi_coeff * (sgi - 1.25).max(0.0))),
+        (Some(m), Some(sgi)) if sgi >= BENEISH_HYPERGROWTH_SGI_MIN => {
+            let sgi_adj = sgi_coeff * (sgi - BENEISH_HYPERGROWTH_SGI_BASELINE).max(0.0);
+            let non_growth_clean = components.dsri.is_none_or(|x| x <= BENEISH_CLEAN_DSRI_MAX)
+                && components.gmi.is_none_or(|x| x <= BENEISH_CLEAN_GMI_MAX)
+                && components.aqi.is_none_or(|x| x <= BENEISH_CLEAN_AQI_MAX)
+                && components.depi.is_none_or(|x| x <= BENEISH_CLEAN_DEPI_MAX);
+            let high_cash_conv = match (t.net_income_usd, t.ocf_usd) {
+                (Some(ni), Some(ocf))
+                    if ni.is_finite() && ocf.is_finite() && ni > 0.0 && ocf > 0.0 =>
+                {
+                    ocf / ni >= BENEISH_HYPERGROWTH_OCF_TO_NI_MIN
+                }
+                _ => false,
+            };
+            let fy_sbc_adj_fcf_pos = match (t.ocf_usd, t.capex_usd, t.sbc_usd) {
+                (Some(ocf), Some(capex), Some(sbc))
+                    if ocf.is_finite() && capex.is_finite() && sbc.is_finite() =>
+                {
+                    ocf - capex.abs() - sbc > 0.0
+                }
+                _ => false,
+            };
+            let is_eight_var = components.sgai.is_some()
+                && components.lvgi.is_some()
+                && components.tata.is_some();
+            // On asset-light high-SGI compounders, working-capital scaling inflates TATA = (NI - OCF)/TA
+            // via tiny lagged TA; ablate only excess TATA above benign 0.02 when cash conversion and
+            // post-SBC FCF confirm earnings are cash-backed and non-growth indices remain clean.
+            let tata_adj = if is_eight_var
+                && non_growth_clean
+                && high_cash_conv
+                && fy_sbc_adj_fcf_pos
+            {
+                components.tata.map_or(0.0, |tata| {
+                    4.679 * (tata - BENEISH_HYPERGROWTH_TATA_CAP).max(0.0)
+                })
+            } else {
+                0.0
+            };
+            Some(round4(m - sgi_adj - tata_adj))
+        }
         _ => None,
     };
     let zone = match m_score {

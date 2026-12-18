@@ -632,3 +632,165 @@ fn beneish_uses_m5_when_sgai_missing_and_returns_missing_xbrl_when_depi_missing(
             if missing_inputs.contains(&"SGI".to_string())
     ));
 }
+
+#[test]
+fn piotroski_turnover_strips_net_cash_drag_while_preserving_operating_and_debt_bloat() {
+    let base_pair = || {
+        let mut p = rec("2024-12-31", "FY");
+        let mut t = rec("2025-12-31", "FY");
+        for r in [&mut p, &mut t] {
+            set(r, |r| {
+                r.net_income_usd = Some(20_000.0);
+                r.ocf_usd = Some(25_000.0);
+                r.cogs_usd = Some(15_000.0);
+                r.current_assets_usd = Some(30_000.0);
+                r.current_liabilities_usd = Some(10_000.0);
+                r.total_liabilities_usd = Some(15_000.0);
+                r.diluted_shares = Some(1_000.0);
+            });
+        }
+        (p, t)
+    };
+
+    // 1. Net-cash compounder: revenue doubles (60B -> 120B), operating assets rise 40B -> 70B
+    //    (operating turnover improves 1.50x -> 1.71x), while net cash surges 15B -> 90B so raw
+    //    Rev/TA falls 1.09x -> 0.75x. Operating-asset turnover must recognize the improvement.
+    let (mut p_nc, mut t_nc) = base_pair();
+    p_nc.revenue_usd = Some(60_000.0);
+    p_nc.cash_st_inv_usd = Some(25_000.0);
+    p_nc.total_debt_usd = Some(10_000.0);
+    p_nc.total_assets_usd = Some(55_000.0);
+    t_nc.revenue_usd = Some(120_000.0);
+    t_nc.cash_st_inv_usd = Some(100_000.0);
+    t_nc.total_debt_usd = Some(10_000.0);
+    t_nc.total_assets_usd = Some(160_000.0);
+    let pio_nc = compute_piotroski(&[&p_nc, &t_nc], IssuerClass::GeneralCorporate, &[], None)
+        .as_value()
+        .expect("piotroski net cash")
+        .clone();
+    assert_eq!(
+        pio_nc.components.turnover_improving,
+        Some(true),
+        "net-cash accumulation must not penalize improving operating asset turnover: {pio_nc:?}"
+    );
+
+    // 2. Genuine operating asset bloat on a net-cash issuer still fails turnover_improving.
+    let mut t_bloat = t_nc;
+    t_bloat.revenue_usd = Some(70_000.0);
+    t_bloat.total_assets_usd = Some(170_000.0); // op_assets ~ 81.4B -> turnover 0.86x < 1.50x
+    let pio_bloat = compute_piotroski(&[&p_nc, &t_bloat], IssuerClass::GeneralCorporate, &[], None)
+        .as_value()
+        .expect("piotroski operating bloat")
+        .clone();
+    assert_eq!(
+        pio_bloat.components.turnover_improving,
+        Some(false),
+        "deteriorating operating asset turnover must remain false even with net cash: {pio_bloat:?}"
+    );
+
+    // 3. Debt-financed cash hoard (net debt: debt > cash) strips $0 and penalizes asset bloat.
+    let (mut p_debt, mut t_debt) = base_pair();
+    p_debt.revenue_usd = Some(100_000.0);
+    p_debt.cash_st_inv_usd = Some(20_000.0);
+    p_debt.total_debt_usd = Some(50_000.0);
+    p_debt.total_assets_usd = Some(150_000.0);
+    t_debt.revenue_usd = Some(100_000.0);
+    t_debt.cash_st_inv_usd = Some(170_000.0);
+    t_debt.total_debt_usd = Some(200_000.0);
+    t_debt.total_assets_usd = Some(300_000.0);
+    let pio_debt = compute_piotroski(&[&p_debt, &t_debt], IssuerClass::GeneralCorporate, &[], None)
+        .as_value()
+        .expect("piotroski debt-funded cash")
+        .clone();
+    assert_eq!(
+        pio_debt.components.turnover_improving,
+        Some(false),
+        "debt-financed cash buildup must not receive net-cash turnover relief: {pio_debt:?}"
+    );
+}
+
+#[test]
+fn beneish_counterfactual_ablates_hypergrowth_tata_only_when_cash_backed_and_clean() {
+    let mut p = rec("2024-12-31", "FY");
+    set(&mut p, |r| {
+        r.revenue_usd = Some(60_000.0);
+        r.cogs_usd = Some(18_000.0); // GM 70%
+        r.sga_usd = Some(6_000.0);
+        r.net_income_usd = Some(30_000.0);
+        r.ocf_usd = Some(28_000.0);
+        r.capex_usd = Some(2_000.0);
+        r.sbc_usd = Some(3_000.0);
+        r.accounts_receivable_usd = Some(8_000.0);
+        r.current_assets_usd = Some(45_000.0);
+        r.ppe_net_usd = Some(10_000.0);
+        r.da_usd = Some(2_000.0);
+        r.total_assets_usd = Some(65_000.0);
+        r.total_liabilities_usd = Some(22_000.0);
+    });
+
+    // High-SGI (2.0x) asset-light compounder with 80% OCF/NI cash conversion and positive post-SBC FCF,
+    // whose tiny asset base produces high TATA = (80B - 64B) / 110B = 0.1455.
+    let mut t = rec("2025-12-31", "FY");
+    set(&mut t, |r| {
+        r.revenue_usd = Some(120_000.0); // SGI = 2.0
+        r.cogs_usd = Some(30_000.0); // GM 75% (GMI < 1.0)
+        r.sga_usd = Some(10_000.0);
+        r.net_income_usd = Some(80_000.0);
+        r.ocf_usd = Some(64_000.0); // OCF/NI = 0.80 >= 0.70
+        r.capex_usd = Some(4_000.0);
+        r.sbc_usd = Some(5_000.0); // post-SBC FCF = 55B > 0
+        r.accounts_receivable_usd = Some(18_000.0); // DSRI = 1.125 <= 1.46
+        r.current_assets_usd = Some(80_000.0);
+        r.ppe_net_usd = Some(15_000.0);
+        r.da_usd = Some(3_000.0);
+        r.total_assets_usd = Some(110_000.0);
+        r.total_liabilities_usd = Some(35_000.0);
+    });
+
+    let clean = compute_beneish(&[&p, &t], IssuerClass::GeneralCorporate, None)
+        .as_value()
+        .expect("clean hypergrowth beneish")
+        .clone();
+    let m_raw = clean.m_score.expect("m_score");
+    let sgi = clean.components.sgi.expect("sgi");
+    let tata = clean.components.tata.expect("tata");
+    let sgi_only_ex = round4(m_raw - 0.892 * (sgi - 1.25));
+    let expected_ex = round4(m_raw - 0.892 * (sgi - 1.25) - 4.679 * (tata - 0.02));
+    assert_eq!(
+        clean.m_score_ex_hypergrowth,
+        Some(expected_ex),
+        "cash-backed hypergrowth compounder must ablate excess TATA above 0.02 in counterfactual"
+    );
+    assert!(
+        expected_ex < sgi_only_ex && expected_ex <= -1.78,
+        "TATA counterfactual ({expected_ex}) must sit below SGI-only ({sgi_only_ex}) and clear -1.78"
+    );
+
+    // Weak cash conversion (OCF/NI = 0.40 < 0.70) must NOT receive TATA ablation.
+    let mut t_weak_ocf = t.clone();
+    t_weak_ocf.ocf_usd = Some(32_000.0);
+    let weak = compute_beneish(&[&p, &t_weak_ocf], IssuerClass::GeneralCorporate, None)
+        .as_value()
+        .expect("weak cash conversion beneish")
+        .clone();
+    let weak_m = weak.m_score.expect("weak m_score");
+    assert_eq!(
+        weak.m_score_ex_hypergrowth,
+        Some(round4(weak_m - 0.892 * (sgi - 1.25))),
+        "weak OCF/NI (0.40 < 0.70) must not receive TATA counterfactual ablation"
+    );
+
+    // Dirty DSRI (> 1.46) must NOT receive TATA ablation even with strong cash conversion.
+    let mut t_dirty_dsri = t;
+    t_dirty_dsri.accounts_receivable_usd = Some(26_000.0); // DSRI = 1.625 > 1.46
+    let dirty = compute_beneish(&[&p, &t_dirty_dsri], IssuerClass::GeneralCorporate, None)
+        .as_value()
+        .expect("dirty dsri beneish")
+        .clone();
+    let dirty_m = dirty.m_score.expect("dirty m_score");
+    assert_eq!(
+        dirty.m_score_ex_hypergrowth,
+        Some(round4(dirty_m - 0.892 * (sgi - 1.25))),
+        "dirty DSRI (> 1.46) must block TATA counterfactual ablation"
+    );
+}

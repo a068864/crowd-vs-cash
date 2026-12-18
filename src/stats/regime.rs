@@ -21,7 +21,11 @@ use super::flags::{
     is_exercise_financed_selling, is_high_sbc_burn, is_optional_date_fresh, is_piotroski_weak,
     is_wiki_spiking, is_wiki_suppressed, selling_window_stale,
 };
-use super::forensics::ForensicsStats;
+use super::forensics::{
+    BENEISH_CLEAN_AQI_MAX, BENEISH_CLEAN_DEPI_MAX, BENEISH_CLEAN_DSRI_MAX, BENEISH_CLEAN_GMI_MAX,
+    BENEISH_HYPERGROWTH_OCF_TO_NI_MIN, BENEISH_HYPERGROWTH_SGI_BASELINE,
+    BENEISH_HYPERGROWTH_SGI_MIN, BENEISH_HYPERGROWTH_TATA_CAP, BeneishComponents, ForensicsStats,
+};
 use super::valuation::{PeSuppressionReason, SuppressedMetric, ValuationStats};
 use super::{DilutionBand, MetricStatus, MetricValue, RefinancingTier};
 
@@ -648,6 +652,127 @@ pub fn classify_nt_filing_state(
     }
 }
 
+const HYPERGROWTH_FCF_YIELD_MIN_PCT: f64 = 3.0;
+const HYPERGROWTH_ROIC_MIN_PCT: f64 = 30.0;
+const WC_HYPERGROWTH_MAX_STRETCH_PCT: f64 = 46.0;
+const WC_HYPERGROWTH_GMI_MAX: f64 = 1.00;
+
+fn beneish_non_growth_indices_clean(c: &BeneishComponents) -> bool {
+    !finite(c.dsri).is_some_and(|x| x > BENEISH_CLEAN_DSRI_MAX)
+        && !finite(c.gmi).is_some_and(|x| x > BENEISH_CLEAN_GMI_MAX)
+        && !finite(c.aqi).is_some_and(|x| x > BENEISH_CLEAN_AQI_MAX)
+        && !finite(c.depi).is_some_and(|x| x > BENEISH_CLEAN_DEPI_MAX)
+}
+
+fn sloan_cash_conversion(forensics: &ForensicsStats) -> Option<f64> {
+    let s = forensics.sloan_accruals.as_value()?;
+    let ni = finite_pos(Some(s.net_income_usd))?;
+    let ocf = finite(Some(s.ocf_usd))?;
+    Some(ocf / ni)
+}
+
+/// Typed outcome of hypergrowth counterfactual evaluation for Beneish M-Score.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BeneishCounterfactualOutcome {
+    /// Hypergrowth counterfactual does not apply (SGI < 1.50, weak/missing FCF or cash conversion,
+    /// or elevated non-growth distortion indices DSRI/GMI/AQI/DEPI).
+    Ineligible,
+    /// Counterfactual score `<= beneish_grey_gt` (-1.78): Beneish fully suppressed.
+    Suppressed { m_ex: f64, reason: String },
+    /// Counterfactual score in `(beneish_grey_gt, beneish_manipulation_gt]` (`(-1.78, -1.49]`):
+    /// evaluated as soft `BeneishMGreyZone` instead of falling back to raw `m > -1.49`.
+    DowngradedToGreyZone { m_ex: f64, reason: String },
+    /// Counterfactual score remains `> beneish_manipulation_gt` (-1.49): hard gate stays active.
+    RetainedManipulationWindow { m_ex: f64 },
+}
+
+/// Evaluates hypergrowth SGI (+ cash-backed TATA) counterfactual for Beneish M-Score.
+/// Prevents grey-zone counterfactuals (`-1.78 < m_ex <= -1.49`) from falling back to raw `m > -1.49`
+/// and removes excess working-capital TATA distortion when `OCF / NI >= 0.70`, `sbc_adjusted_fcf > 0`,
+/// `fcf_yield_pct >= 3.0`, and non-growth distortion indices (`DSRI`, `GMI`, `AQI`, `DEPI`) are clean.
+#[must_use]
+pub fn evaluate_beneish_counterfactual(
+    forensics: &ForensicsStats,
+    valuation: Option<&ValuationStats>,
+    t: &RegimeThresholds,
+) -> BeneishCounterfactualOutcome {
+    let Some(ben) = forensics.beneish.as_value() else {
+        return BeneishCounterfactualOutcome::Ineligible;
+    };
+    let Some(m) = finite(ben.m_score) else {
+        return BeneishCounterfactualOutcome::Ineligible;
+    };
+    if m <= t.beneish_grey_gt {
+        return BeneishCounterfactualOutcome::Ineligible;
+    }
+    let Some(sgi) = finite(ben.components.sgi) else {
+        return BeneishCounterfactualOutcome::Ineligible;
+    };
+    if sgi < BENEISH_HYPERGROWTH_SGI_MIN {
+        return BeneishCounterfactualOutcome::Ineligible;
+    }
+    let Some(sbc_fcf) = forensics.sbc_fcf.as_value() else {
+        return BeneishCounterfactualOutcome::Ineligible;
+    };
+    if !sbc_fcf.sbc_adjusted_fcf_ttm_usd.is_finite() || sbc_fcf.sbc_adjusted_fcf_ttm_usd <= 0.0 {
+        return BeneishCounterfactualOutcome::Ineligible;
+    }
+    let Some(fcf_yield) = valuation.and_then(|v| finite(v.fcf_yield_pct)) else {
+        return BeneishCounterfactualOutcome::Ineligible;
+    };
+    if fcf_yield < HYPERGROWTH_FCF_YIELD_MIN_PCT {
+        return BeneishCounterfactualOutcome::Ineligible;
+    }
+    let c = &ben.components;
+    if !beneish_non_growth_indices_clean(c) {
+        return BeneishCounterfactualOutcome::Ineligible;
+    }
+    // When Sloan cash-flow inputs are available, weak or negative OCF/NI blocks counterfactual relief.
+    let ocf_to_ni = sloan_cash_conversion(forensics);
+    if forensics.sloan_accruals.as_value().is_some()
+        && !ocf_to_ni.is_some_and(|r| r >= BENEISH_HYPERGROWTH_OCF_TO_NI_MIN)
+    {
+        return BeneishCounterfactualOutcome::Ineligible;
+    }
+    let is_eight_var =
+        finite(c.sgai).is_some() && finite(c.lvgi).is_some() && finite(c.tata).is_some();
+    let sgi_coeff = if is_eight_var { 0.892 } else { 0.717 };
+    let sgi_adj = sgi_coeff * (sgi - BENEISH_HYPERGROWTH_SGI_BASELINE).max(0.0);
+    let tata_adj =
+        if is_eight_var && ocf_to_ni.is_some_and(|r| r >= BENEISH_HYPERGROWTH_OCF_TO_NI_MIN) {
+            finite(c.tata).map_or(0.0, |tata| {
+                4.679 * (tata - BENEISH_HYPERGROWTH_TATA_CAP).max(0.0)
+            })
+        } else {
+            0.0
+        };
+    let m_ex = super::round4(m - sgi_adj - tata_adj);
+    let tata_note = if tata_adj > 0.0 {
+        " and cash-backed TATA scaling"
+    } else {
+        ""
+    };
+    if m_ex <= t.beneish_grey_gt {
+        BeneishCounterfactualOutcome::Suppressed {
+            m_ex,
+            reason: format!(
+                "Beneish M-score ({m:.2}) suppressed: hypergrowth SGI ({sgi:.2}x){tata_note} counterfactual m_score_ex_hypergrowth={m_ex:.2} <= {cut:.2} with positive SBC-adjusted FCF and clean DSRI/GMI/AQI/DEPI",
+                cut = t.beneish_grey_gt
+            ),
+        }
+    } else if m_ex <= t.beneish_manipulation_gt {
+        BeneishCounterfactualOutcome::DowngradedToGreyZone {
+            m_ex,
+            reason: format!(
+                "Beneish M-score ({m:.2}) downgraded to grey zone: hypergrowth SGI ({sgi:.2}x){tata_note} counterfactual m_score_ex_hypergrowth={m_ex:.2} <= {cut:.2} with positive SBC-adjusted FCF and clean DSRI/GMI/AQI/DEPI",
+                cut = t.beneish_manipulation_gt
+            ),
+        }
+    } else {
+        BeneishCounterfactualOutcome::RetainedManipulationWindow { m_ex }
+    }
+}
+
 /// Counterfactual hypergrowth SGI ablation for Beneish M-Score.
 /// When `SGI >= 1.50`, TTM SBC-adjusted FCF is positive with `fcf_yield_pct >= 3.0`,
 /// growth-neutral `m_score_ex_hypergrowth <= -1.78`, and core non-growth distortion indices
@@ -658,13 +783,28 @@ pub fn beneish_hypergrowth_suppression(
     valuation: Option<&ValuationStats>,
     t: &RegimeThresholds,
 ) -> Option<(f64, String)> {
-    let ben = forensics.beneish.as_value()?;
-    let m = finite(ben.m_score)?;
-    if m <= t.beneish_grey_gt {
+    match evaluate_beneish_counterfactual(forensics, valuation, t) {
+        BeneishCounterfactualOutcome::Suppressed { m_ex, reason } => Some((m_ex, reason)),
+        _ => None,
+    }
+}
+
+/// Counterfactual denominator-compression suppression for Sloan accruals on asset-light
+/// hypergrowth compounders (`ROIC >= 30%`, `SGI >= 1.50`) whose earnings remain cash-backed
+/// (`OCF / NI >= 0.70`, positive SBC-adjusted FCF, `fcf_yield_pct >= 3.0`) with clean non-growth
+/// Beneish distortion indices (`DSRI`, `GMI`, `AQI`, `DEPI`).
+#[must_use]
+pub fn sloan_hypergrowth_suppression(
+    forensics: &ForensicsStats,
+    valuation: Option<&ValuationStats>,
+    t: &RegimeThresholds,
+) -> Option<String> {
+    let sloan = forensics.sloan_accruals.as_value()?;
+    if !sloan.ratio.is_finite() || sloan.ratio < t.sloan_elevated_min_ratio {
         return None;
     }
-    let sgi = finite(ben.components.sgi)?;
-    if sgi < 1.50 {
+    let ocf_to_ni = sloan_cash_conversion(forensics)?;
+    if ocf_to_ni < BENEISH_HYPERGROWTH_OCF_TO_NI_MIN {
         return None;
     }
     let sbc_fcf = forensics.sbc_fcf.as_value()?;
@@ -672,33 +812,69 @@ pub fn beneish_hypergrowth_suppression(
         return None;
     }
     let fcf_yield = valuation.and_then(|v| finite(v.fcf_yield_pct))?;
-    if fcf_yield < 3.0 {
+    if fcf_yield < HYPERGROWTH_FCF_YIELD_MIN_PCT {
         return None;
     }
-    let c = &ben.components;
-    if finite(c.dsri).is_some_and(|x| x > 1.46)
-        || finite(c.gmi).is_some_and(|x| x > 1.19)
-        || finite(c.aqi).is_some_and(|x| x > 1.25)
-        || finite(c.depi).is_some_and(|x| x > 1.07)
-    {
+    let roic_med = forensics
+        .roic
+        .as_value()
+        .and_then(|r| finite(r.roic_5y_median_pct))?;
+    if roic_med < HYPERGROWTH_ROIC_MIN_PCT {
         return None;
     }
-    let sgi_coeff =
-        if finite(c.sgai).is_some() && finite(c.lvgi).is_some() && finite(c.tata).is_some() {
-            0.892
-        } else {
-            0.717
-        };
-    let m_ex = super::round4(m - sgi_coeff * (sgi - 1.25).max(0.0));
-    if m_ex > t.beneish_grey_gt {
+    let ben = forensics.beneish.as_value()?;
+    let sgi = finite(ben.components.sgi)?;
+    if sgi < BENEISH_HYPERGROWTH_SGI_MIN || !beneish_non_growth_indices_clean(&ben.components) {
         return None;
     }
-    Some((
-        m_ex,
-        format!(
-            "Beneish M-score ({m:.2}) suppressed: hypergrowth SGI ({sgi:.2}x) counterfactual m_score_ex_hypergrowth={m_ex:.2} <= {cut:.2} with positive SBC-adjusted FCF and clean DSRI/GMI/AQI/DEPI",
-            cut = t.beneish_grey_gt
-        ),
+    Some(format!(
+        "Sloan accruals ({:.1}%) suppressed: asset-light hypergrowth denominator compression (ROIC {:.1}%, SGI {:.2}x) with {:.0}% OCF/NI cash conversion, positive SBC-adjusted FCF, and {:.1}% FCF yield",
+        sloan.ratio_pct,
+        roic_med,
+        sgi,
+        ocf_to_ni * 100.0,
+        fcf_yield
+    ))
+}
+
+/// Suppresses `ArOutpacingRevenue` / `InventoryOutpacingRevenue` during steep revenue acceleration
+/// (`SGI >= 1.50`) when gross margins are flat/expanding (`GMI <= 1.00`), cash conversion is high
+/// (`OCF / NI >= 0.70`), post-SBC FCF is positive with `fcf_yield_pct >= 3.0`, stretch stays
+/// bounded (`<= 46.0%`), and non-growth Beneish indices (`DSRI`, `AQI`, `DEPI`) are clean.
+#[must_use]
+pub fn wc_hypergrowth_suppression(
+    forensics: &ForensicsStats,
+    valuation: Option<&ValuationStats>,
+    label: &str,
+    stretch_pct: f64,
+) -> Option<String> {
+    if !stretch_pct.is_finite() || stretch_pct > WC_HYPERGROWTH_MAX_STRETCH_PCT {
+        return None;
+    }
+    let ocf_to_ni = sloan_cash_conversion(forensics)?;
+    if ocf_to_ni < BENEISH_HYPERGROWTH_OCF_TO_NI_MIN {
+        return None;
+    }
+    let sbc_fcf = forensics.sbc_fcf.as_value()?;
+    if !sbc_fcf.sbc_adjusted_fcf_ttm_usd.is_finite() || sbc_fcf.sbc_adjusted_fcf_ttm_usd <= 0.0 {
+        return None;
+    }
+    let fcf_yield = valuation.and_then(|v| finite(v.fcf_yield_pct))?;
+    if fcf_yield < HYPERGROWTH_FCF_YIELD_MIN_PCT {
+        return None;
+    }
+    let ben = forensics.beneish.as_value()?;
+    let sgi = finite(ben.components.sgi)?;
+    if sgi < BENEISH_HYPERGROWTH_SGI_MIN {
+        return None;
+    }
+    let gmi = finite(ben.components.gmi)?;
+    if gmi > WC_HYPERGROWTH_GMI_MAX || !beneish_non_growth_indices_clean(&ben.components) {
+        return None;
+    }
+    Some(format!(
+        "{label} stretch (+{stretch_pct:.1}%) suppressed: hypergrowth scaling (SGI {sgi:.2}x) with flat/expanding gross margin (GMI {gmi:.2}), {:.0}% OCF/NI cash conversion, positive SBC-adjusted FCF, and {fcf_yield:.1}% FCF yield",
+        ocf_to_ni * 100.0
     ))
 }
 
@@ -723,10 +899,15 @@ pub fn evaluate_forensic_gate(
         if let MetricValue::Computed { value: ref v, .. } = f.sloan_accruals {
             has_computed_forensics = true;
             // Negative Sloan accruals (OCF > Net Income) are healthy cash conversion, never bloat.
-            if v.ratio.is_finite() {
-                if v.ratio >= t.sloan_high_min_ratio {
+            if v.ratio.is_finite() && v.ratio >= t.sloan_elevated_min_ratio {
+                if let Some(reason) = sloan_hypergrowth_suppression(f, inputs.valuation, t) {
+                    suppressed_metrics.push(SuppressedMetric {
+                        metric: "forensics.sloan_accruals".to_string(),
+                        reason,
+                    });
+                } else if v.ratio >= t.sloan_high_min_ratio {
                     push(ForensicTrigger::SloanAccrualsHigh);
-                } else if v.ratio >= t.sloan_elevated_min_ratio {
+                } else {
                     push(ForensicTrigger::SloanAccrualsElevated);
                 }
             }
@@ -735,15 +916,32 @@ pub fn evaluate_forensic_gate(
             && let Some(m) = finite(v.m_score)
         {
             has_computed_forensics = true;
-            if let Some((_, reason)) = beneish_hypergrowth_suppression(f, inputs.valuation, t) {
-                suppressed_metrics.push(SuppressedMetric {
-                    metric: "forensics.beneish".to_string(),
-                    reason,
-                });
-            } else if m > t.beneish_manipulation_gt {
-                push(ForensicTrigger::BeneishMManipulationWindow);
-            } else if m > t.beneish_grey_gt {
-                push(ForensicTrigger::BeneishMGreyZone);
+            match evaluate_beneish_counterfactual(f, inputs.valuation, t) {
+                BeneishCounterfactualOutcome::Suppressed { reason, .. } => {
+                    suppressed_metrics.push(SuppressedMetric {
+                        metric: "forensics.beneish".to_string(),
+                        reason,
+                    });
+                }
+                BeneishCounterfactualOutcome::DowngradedToGreyZone { reason, .. } => {
+                    push(ForensicTrigger::BeneishMGreyZone);
+                    if m > t.beneish_manipulation_gt {
+                        suppressed_metrics.push(SuppressedMetric {
+                            metric: "forensics.beneish_manipulation_window".to_string(),
+                            reason,
+                        });
+                    }
+                }
+                BeneishCounterfactualOutcome::RetainedManipulationWindow { .. } => {
+                    push(ForensicTrigger::BeneishMManipulationWindow);
+                }
+                BeneishCounterfactualOutcome::Ineligible => {
+                    if m > t.beneish_manipulation_gt {
+                        push(ForensicTrigger::BeneishMManipulationWindow);
+                    } else if m > t.beneish_grey_gt {
+                        push(ForensicTrigger::BeneishMGreyZone);
+                    }
+                }
             }
         }
         if let MetricValue::Computed { value: ref v, .. } = f.piotroski {
@@ -780,7 +978,16 @@ pub fn evaluate_forensic_gate(
                 t.wc_divergence_min_pp,
                 t.wc_divergence_min_days,
             ) {
-                push(ForensicTrigger::ArOutpacingRevenue);
+                if let Some(reason) =
+                    wc_hypergrowth_suppression(f, inputs.valuation, "Receivables", v.ar_stretch_pct)
+                {
+                    suppressed_metrics.push(SuppressedMetric {
+                        metric: "forensics.working_capital_divergence.ar".to_string(),
+                        reason,
+                    });
+                } else {
+                    push(ForensicTrigger::ArOutpacingRevenue);
+                }
             }
             if super::forensics::is_inv_wc_divergent_vals(
                 v.inventory_stretch_vs_revenue_pct,
@@ -788,7 +995,17 @@ pub fn evaluate_forensic_gate(
                 t.wc_divergence_min_pp,
                 t.wc_divergence_min_days,
             ) {
-                push(ForensicTrigger::InventoryOutpacingRevenue);
+                if let Some(inv_stretch) = v.inventory_stretch_vs_revenue_pct
+                    && let Some(reason) =
+                        wc_hypergrowth_suppression(f, inputs.valuation, "Inventory", inv_stretch)
+                {
+                    suppressed_metrics.push(SuppressedMetric {
+                        metric: "forensics.working_capital_divergence.inventory".to_string(),
+                        reason,
+                    });
+                } else {
+                    push(ForensicTrigger::InventoryOutpacingRevenue);
+                }
             }
         }
         if let MetricValue::Computed { value: ref v, .. } = f.refinancing_cliff
@@ -3397,6 +3614,310 @@ mod tests {
                 grace_days: 5,
             },
             "Form-prefixed timely 10-Q must cure NT 10-Q"
+        );
+    }
+
+    #[test]
+    fn stage2_beneish_grey_zone_counterfactual_never_falls_back_to_raw_manipulation_window() {
+        let mut val = empty_valuation();
+        val.fcf_yield_pct = Some(4.5);
+
+        let mut nvda_grey = clean_forensics(-0.02, 145.0e9, 141.047e9);
+        nvda_grey.beneish = MetricValue::computed(
+            BeneishProfile {
+                components: BeneishComponents {
+                    dsri: Some(1.19),
+                    gmi: Some(0.96),
+                    aqi: Some(1.00),
+                    sgi: Some(1.6547),
+                    depi: Some(1.00),
+                    sgai: Some(0.90),
+                    lvgi: Some(0.95),
+                    tata: Some(0.02),
+                },
+                m_score: Some(-1.1589),
+                m_score_ex_hypergrowth: Some(-1.5199),
+                missing_components: Vec::new(),
+                restated_inputs: false,
+                zone: BeneishZone::ManipulationWindow,
+                null_reason: None,
+            },
+            None,
+        );
+
+        let outcome = evaluate_beneish_counterfactual(
+            &nvda_grey,
+            Some(&val),
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            matches!(
+                outcome,
+                BeneishCounterfactualOutcome::DowngradedToGreyZone { m_ex, .. }
+                    if (m_ex - (-1.5199)).abs() < 1e-3
+            ),
+            "grey-zone counterfactual (-1.5199) must return DowngradedToGreyZone, got {outcome:?}"
+        );
+
+        let inputs = EmpiricalFlagInputs {
+            valuation: Some(&val),
+            forensics: Some(&nvda_grey),
+            ..Default::default()
+        };
+        let gate = evaluate_forensic_gate(&inputs, &RegimeThresholds::DEFAULT);
+        let flags = super::super::evaluate_empirical_flags(&inputs);
+        assert!(
+            !gate.active
+                && !gate
+                    .triggers
+                    .contains(&ForensicTrigger::BeneishMManipulationWindow)
+                && gate.triggers.contains(&ForensicTrigger::BeneishMGreyZone),
+            "grey-zone counterfactual must emit soft BeneishMGreyZone (not hard gate): {gate:?}"
+        );
+        assert!(
+            gate.suppressed_metrics
+                .iter()
+                .any(|s| s.metric == "forensics.beneish_manipulation_window"),
+            "downgrade from raw manipulation window must be recorded in suppressed_metrics: {:?}",
+            gate.suppressed_metrics
+        );
+        assert!(
+            flags.contains(&"beneish_m_grey_zone".to_string())
+                && !flags.contains(&"beneish_m_manipulation_window".to_string()),
+            "empirical flags must mirror grey-zone downgrade: {flags:?}"
+        );
+
+        // High cash-backed TATA (0.14 with OCF/NI >= 0.70) ablates excess TATA and suppresses completely.
+        let mut with_tata = nvda_grey.clone();
+        if let MetricValue::Computed { ref mut value, .. } = with_tata.beneish {
+            value.components.tata = Some(0.14);
+        }
+        let gate_tata = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                valuation: Some(&val),
+                forensics: Some(&with_tata),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            !gate_tata.active && gate_tata.triggers.is_empty(),
+            "cash-backed hypergrowth TATA ablation must clear Beneish triggers: {gate_tata:?}"
+        );
+
+        // Weak cash conversion (OCF/NI = 0.50 < 0.70) blocks counterfactual relief -> hard gate fires.
+        let mut mirage_weak_ocf = with_tata;
+        if let MetricValue::Computed { ref mut value, .. } = mirage_weak_ocf.sloan_accruals {
+            value.net_income_usd = 1_000.0;
+            value.ocf_usd = 500.0;
+            value.ratio = 0.04;
+        }
+        let gate_mirage = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                valuation: Some(&val),
+                forensics: Some(&mirage_weak_ocf),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            gate_mirage.active
+                && gate_mirage
+                    .triggers
+                    .contains(&ForensicTrigger::BeneishMManipulationWindow),
+            "weak OCF/NI (0.50 < 0.70) must block counterfactual relief and trigger hard gate: {gate_mirage:?}"
+        );
+    }
+
+    #[test]
+    fn stage2_sloan_and_wc_hypergrowth_gating_boundaries() {
+        let mut val = empty_valuation();
+        val.fcf_yield_pct = Some(4.5);
+
+        let mut compounder = clean_forensics(0.2527, 145.0e9, 141.047e9);
+        compounder.sloan_accruals = MetricValue::computed(
+            SloanProfile {
+                ratio: 0.2527,
+                net_income_usd: 100.0e9,
+                ocf_usd: 78.0e9, // OCF/NI = 0.78 >= 0.70
+                avg_total_assets_usd: 87.06e9,
+                ratio_pct: 25.27,
+                band: AccrualBand::High,
+                period_label: Some("TTM".into()),
+            },
+            None,
+        );
+        compounder.roic = MetricValue::computed(
+            RoicProfile {
+                annual: vec![
+                    ("2022-12-31".into(), 95.0),
+                    ("2023-12-31".into(), 115.0),
+                    ("2024-12-31".into(), 120.35),
+                    ("2025-12-31".into(), 132.0),
+                ],
+                roic_5y_median_pct: Some(120.35),
+                roiic_3y_pct: Some(150.0),
+                roiic_5y_pct: Some(140.0),
+                note: String::new(),
+                is_compounding_moat: true,
+            },
+            None,
+        );
+        compounder.beneish = MetricValue::computed(
+            BeneishProfile {
+                components: BeneishComponents {
+                    dsri: Some(1.19),
+                    gmi: Some(0.96), // expanding gross margin
+                    aqi: Some(1.00),
+                    sgi: Some(2.03), // +103% YoY
+                    depi: Some(1.00),
+                    sgai: Some(0.85),
+                    lvgi: Some(0.90),
+                    tata: Some(0.14),
+                },
+                m_score: Some(-1.1589),
+                m_score_ex_hypergrowth: Some(-2.40),
+                missing_components: Vec::new(),
+                restated_inputs: false,
+                zone: BeneishZone::ManipulationWindow,
+                null_reason: None,
+            },
+            None,
+        );
+        compounder.working_capital_divergence = MetricValue::computed(
+            WorkingCapitalDivergenceProfile {
+                ar_stretch_pct: 19.42,
+                inventory_stretch_vs_revenue_pct: Some(18.0),
+                inventory_stretch_vs_cogs_pct: Some(20.0),
+                delta_dso_days: Some(10.38),
+                delta_dio_days: Some(7.5),
+                is_divergent: true,
+                period_basis: Some("Q3'26 YoY".into()),
+            },
+            None,
+        );
+
+        let inputs = EmpiricalFlagInputs {
+            valuation: Some(&val),
+            forensics: Some(&compounder),
+            ..Default::default()
+        };
+        let gate = evaluate_forensic_gate(&inputs, &RegimeThresholds::DEFAULT);
+        let flags = super::super::evaluate_empirical_flags(&inputs);
+        assert!(
+            !gate.active && gate.triggers.is_empty(),
+            "asset-light cash-backed hypergrowth compounder must clear Sloan, Beneish, and WC hard gates: {gate:?}"
+        );
+        assert!(
+            gate.suppressed_metrics
+                .iter()
+                .any(|s| s.metric == "forensics.sloan_accruals")
+                && gate
+                    .suppressed_metrics
+                    .iter()
+                    .any(|s| s.metric == "forensics.working_capital_divergence.ar")
+                && gate
+                    .suppressed_metrics
+                    .iter()
+                    .any(|s| s.metric == "forensics.working_capital_divergence.inventory"),
+            "all suppressed metrics must be explicitly audited: {:?}",
+            gate.suppressed_metrics
+        );
+        assert!(
+            !flags.contains(&"sloan_accruals_high".to_string())
+                && !flags.contains(&"ar_outpacing_revenue".to_string())
+                && !flags.contains(&"inventory_outpacing_revenue".to_string()),
+            "empirical flags must mirror Sloan and WC suppression: {flags:?}"
+        );
+
+        // Negative control 1: OCF/NI = 0.69 (< 0.70) trips SloanAccrualsHigh and ArOutpacingRevenue.
+        let mut low_conv = compounder.clone();
+        if let MetricValue::Computed { ref mut value, .. } = low_conv.sloan_accruals {
+            value.ocf_usd = 69.0e9;
+        }
+        let g_low_conv = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                valuation: Some(&val),
+                forensics: Some(&low_conv),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            g_low_conv.active
+                && g_low_conv
+                    .triggers
+                    .contains(&ForensicTrigger::SloanAccrualsHigh)
+                && g_low_conv
+                    .triggers
+                    .contains(&ForensicTrigger::ArOutpacingRevenue),
+            "OCF/NI = 0.69 must fire SloanAccrualsHigh and ArOutpacingRevenue: {g_low_conv:?}"
+        );
+
+        // Negative control 2: Margin compression (GMI = 1.05 > 1.00) fires WC triggers (channel-stuffing/demand-cliff).
+        let mut margin_drop = compounder.clone();
+        if let MetricValue::Computed { ref mut value, .. } = margin_drop.beneish {
+            value.components.gmi = Some(1.05);
+        }
+        let g_margin = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                valuation: Some(&val),
+                forensics: Some(&margin_drop),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            g_margin.active
+                && g_margin
+                    .triggers
+                    .contains(&ForensicTrigger::ArOutpacingRevenue)
+                && g_margin
+                    .triggers
+                    .contains(&ForensicTrigger::InventoryOutpacingRevenue),
+            "gross margin deterioration (GMI = 1.05) must keep AR/Inventory hard gates active: {g_margin:?}"
+        );
+
+        // Negative control 3: Non-asset-light ROIC (29.9% < 30%) keeps SloanAccrualsHigh active.
+        let mut low_roic = compounder.clone();
+        if let MetricValue::Computed { ref mut value, .. } = low_roic.roic {
+            value.roic_5y_median_pct = Some(29.9);
+        }
+        let g_roic = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                valuation: Some(&val),
+                forensics: Some(&low_roic),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            g_roic.active
+                && g_roic
+                    .triggers
+                    .contains(&ForensicTrigger::SloanAccrualsHigh),
+            "ROIC < 30% must keep SloanAccrualsHigh active: {g_roic:?}"
+        );
+
+        // Negative control 4: Extreme AR stretch (47.0% > 46.0%) keeps ArOutpacingRevenue active.
+        let mut extreme_ar = compounder;
+        if let MetricValue::Computed { ref mut value, .. } = extreme_ar.working_capital_divergence {
+            value.ar_stretch_pct = 47.0;
+        }
+        let g_extreme_ar = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                valuation: Some(&val),
+                forensics: Some(&extreme_ar),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            g_extreme_ar.active
+                && g_extreme_ar
+                    .triggers
+                    .contains(&ForensicTrigger::ArOutpacingRevenue),
+            "AR stretch > 46% must never be suppressed: {g_extreme_ar:?}"
         );
     }
 }
