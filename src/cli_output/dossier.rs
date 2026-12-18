@@ -46,12 +46,17 @@ pub(crate) fn render_dossier_with_freshness(
         &d.data_completeness.cap_reasons,
         theme,
     );
-    if let Some(f) = freshness.filter(|f| f.exists && f.is_stale && f.cache_age_hours.is_some()) {
-        let age = f.cache_age_hours.unwrap_or(0.0);
-        let msg = format!(
-            "Cache status: STALE (cached data {age:.1}h old exceeds TTL) — run cvc analyze {} --refresh.",
-            d.symbol
-        );
+    if let Some(f) = freshness.filter(|f| f.exists && f.is_stale) {
+        let msg = match f.cache_age_hours.filter(|a| a.is_finite()) {
+            Some(age) => format!(
+                "Cache status: STALE (cached data {age:.1}h old exceeds TTL) — run cvc analyze {} --refresh.",
+                d.symbol
+            ),
+            None => format!(
+                "Cache status: STALE (cached data missing timestamps) — run cvc analyze {} --refresh.",
+                d.symbol
+            ),
+        };
         append_wrapped_text(&mut out, "", "  ", &msg, theme, Tone::Warning);
     }
     let _ = writeln!(out, "{}", theme.divider(theme.max_width().min(78)));
@@ -253,6 +258,12 @@ pub(crate) fn render_dossier_with_freshness(
                     }
                 } else if v.forward_pe_display.as_deref() == Some(">200x") {
                     theme.muted(&fmt_pe_outlier_cap(v.forward_earnings_yield_pct))
+                } else if v
+                    .suppressed_multiples
+                    .iter()
+                    .any(|s| s.metric == "forward_pe" && s.is_data_quality_quarantine())
+                {
+                    theme.warning("quarantined (vendor mismatch)")
                 } else {
                     String::new()
                 },
@@ -916,18 +927,31 @@ pub(super) fn render_sec_fundamentals_and_forensics(
         )
     );
     if !wc_suppressed {
+        let ar_suppressed = fc
+            .forensic_summary
+            .suppressed_metrics
+            .iter()
+            .any(|s| s.metric == "forensics.working_capital_divergence.ar");
+        let inv_suppressed = fc
+            .forensic_summary
+            .suppressed_metrics
+            .iter()
+            .any(|s| s.metric == "forensics.working_capital_divergence.inventory");
         let wc_leg = match &f.working_capital_divergence {
             MetricValue::Computed { value: v, .. } => {
                 let basis = v.period_basis.as_deref().unwrap_or("FY YoY");
-                let ar_str = match v.delta_dso_days {
-                    Some(d) => format!("AR {:+.1}% ({d:+.1}d DSO)", v.ar_stretch_pct),
-                    None => format!("AR {:+.1}% stretch", v.ar_stretch_pct),
+                let ar_note = if ar_suppressed { "; suppressed" } else { "" };
+                let ar_str = match v.delta_dso_days.filter(|d| d.is_finite()) {
+                    Some(d) => format!("AR {:+.1}% ({d:+.1}d DSO{ar_note})", v.ar_stretch_pct),
+                    None => format!("AR {:+.1}% stretch{ar_note}", v.ar_stretch_pct),
                 };
+                let inv_note = if inv_suppressed { "; suppressed" } else { "" };
                 let inv_str = v
                     .inventory_stretch_vs_revenue_pct
-                    .map(|g| match v.delta_dio_days {
-                        Some(d) => format!("Inv {g:+.1}% ({d:+.1}d DIO)"),
-                        None => format!("Inv {g:+.1}% stretch"),
+                    .filter(|g| g.is_finite())
+                    .map(|g| match v.delta_dio_days.filter(|d| d.is_finite()) {
+                        Some(d) => format!("Inv {g:+.1}% ({d:+.1}d DIO{inv_note})"),
+                        None => format!("Inv {g:+.1}% stretch{inv_note}"),
                     });
                 let legs = join_present(&[Some(ar_str), inv_str]);
                 Some(format!("{legs} ({basis})"))
@@ -938,8 +962,10 @@ pub(super) fn render_sec_fundamentals_and_forensics(
         };
         let exp_leg = match &fc.expectations {
             MetricValue::Computed { value: v, .. } => match v.expectations_gap_pp {
-                Some(gap_pp) => Some(format!("Implied-realized {gap_pp:+.1} pp (5y)")),
-                None => Some(format!(
+                Some(gap_pp) if gap_pp.is_finite() => {
+                    Some(format!("Implied-realized {gap_pp:+.1} pp (5y)"))
+                }
+                _ => Some(format!(
                     "Implied-realized {}",
                     v.gap_null_reason
                         .as_ref()
@@ -952,13 +978,25 @@ pub(super) fn render_sec_fundamentals_and_forensics(
         };
         let wc_row = join_present(&[wc_leg, exp_leg]);
         if !wc_row.is_empty() {
-            let wc_tone = if matches!(
-                &f.working_capital_divergence,
-                MetricValue::Computed { value: v, .. } if v.is_divergent
-            ) {
-                Tone::Warning
-            } else {
-                Tone::Plain
+            let wc_tone = match &f.working_capital_divergence {
+                MetricValue::Computed { value: v, .. } if v.is_divergent => {
+                    let ar_active = !ar_suppressed
+                        && fc
+                            .forensic_summary
+                            .forensic_triggers
+                            .contains(&crate::stats::ForensicTrigger::ArOutpacingRevenue);
+                    let inv_active = !inv_suppressed
+                        && fc
+                            .forensic_summary
+                            .forensic_triggers
+                            .contains(&crate::stats::ForensicTrigger::InventoryOutpacingRevenue);
+                    if (ar_suppressed || inv_suppressed) && !ar_active && !inv_active {
+                        Tone::Plain
+                    } else {
+                        Tone::Warning
+                    }
+                }
+                _ => Tone::Plain,
             };
             kv_tone(out, "  ", "Working capital", &wc_row, wc_tone, theme);
         }
@@ -1006,6 +1044,21 @@ pub(super) fn render_sec_fundamentals_and_forensics(
             None => format!("{} ({}) · {}", shock.form, shock.filing_date, shock.label),
         };
         kv_tone(out, "  ", "Acute SEC shock", &detail, Tone::Danger, theme);
+    }
+    if fc
+        .forensic_summary
+        .forensic_triggers
+        .contains(&crate::stats::ForensicTrigger::MaterialDebtShock)
+    {
+        for ev in fc
+            .forensics
+            .acute_sec_events_90d
+            .iter()
+            .filter(|e| !e.is_distress_shock && e.item_code.as_deref() == Some("2.03"))
+        {
+            let detail = format!("{} ({}) · {}", ev.form, ev.filing_date, ev.label);
+            kv_tone(out, "  ", "Acute SEC debt", &detail, Tone::Danger, theme);
+        }
     }
     for ev in fc
         .forensics
@@ -1065,19 +1118,33 @@ pub(super) fn render_filing_text_diffs_section(
         .iter()
         .filter(|d| d.form == primary.form && d.accession_no == primary.accession_no)
         .collect();
-    let material: Vec<&crate::service::FilingTextDiffSummary> = group
+    let is_substantive_material = |d: &&crate::service::FilingTextDiffSummary| {
+        d.is_material
+            && (d.added_paragraphs > 0
+                || d.removed_paragraphs > 0
+                || d.has_risk_keywords
+                || d.modal_hardening_count > 0
+                || d.extraction_confidence == "truncated_head")
+    };
+    let mut material: Vec<&crate::service::FilingTextDiffSummary> =
+        group.iter().copied().filter(is_substantive_material).collect();
+    let suppressed_count = group.len().saturating_sub(material.len());
+    // Surface material cross-form distress warnings (e.g. 8-K, DEF 14A, or prior 10-K)
+    // so a clean newer 10-Q never hides active forensic-gate disclosures.
+    let cross_form_warnings: Vec<&crate::service::FilingTextDiffSummary> = diffs
         .iter()
-        .copied()
         .filter(|d| {
-            d.is_material
-                && (d.added_paragraphs > 0
-                    || d.removed_paragraphs > 0
-                    || d.has_risk_keywords
-                    || d.modal_hardening_count > 0
-                    || d.extraction_confidence == "truncated_head")
+            !(d.form == primary.form && d.accession_no == primary.accession_no)
+                && d.is_material
+                && (d.has_risk_keywords || d.form == "8-K")
         })
         .collect();
-    let suppressed_count = group.len().saturating_sub(material.len());
+    material.extend(cross_form_warnings);
+    material.sort_by(|a, b| {
+        b.has_risk_keywords
+            .cmp(&a.has_risk_keywords)
+            .then_with(|| b.filing_date.cmp(&a.filing_date))
+    });
 
     let title = match primary.form.as_str() {
         "10-Q" => "10-Q TEXT DIFFS",
@@ -2535,6 +2602,156 @@ mod tests {
         assert!(
             !out.contains("Acute SEC shock"),
             "Cured NT 10-Q without restatement must NOT emit Acute SEC shock line: {out}"
+        );
+    }
+
+    #[test]
+    fn cli_dossier_parity_suppressed_wc_and_cross_form_filing_diffs() {
+        use crate::service::{FilingTextDiffSummary, ForensicSummary};
+        use crate::stats::{
+            CapitalStats, ForensicsStats, MetricValue, Provenance, SuppressedMetric,
+            WorkingCapitalDivergenceProfile,
+        };
+
+        let sec = SecFundamentalsStats {
+            status: MetricStatus::Ok,
+            reason: None,
+            as_of: Some("2026-09-30".into()),
+            latest_quarterly_revenue_usd: Some(40_000_000_000.0),
+            latest_quarterly_eps_diluted_usd: Some(1.5),
+            yoy_revenue_growth_pct: Some(120.0),
+            recent_periods: None,
+            latest_period_basis_label: Some("Q3".into()),
+            latest_fiscal_period: Some("Q3".into()),
+            latest_form_type: Some("10-Q".into()),
+            latest_filed_date: Some("2026-11-20".into()),
+            eps_diluted_null_reason: None,
+        };
+        let fc = FundamentalContext {
+            issuer_class: IssuerClass::GeneralCorporate,
+            forensics: ForensicsStats {
+                issuer_class: IssuerClass::GeneralCorporate,
+                sbc_fcf: MetricValue::unavailable(&["ocf"]),
+                dilution: MetricValue::unavailable(&["diluted_shares"]),
+                sloan_accruals: MetricValue::unavailable(&["current_assets"]),
+                piotroski: MetricValue::unavailable(&["net_income"]),
+                beneish: MetricValue::unavailable(&["revenue"]),
+                working_capital_divergence: MetricValue::Computed {
+                    value: WorkingCapitalDivergenceProfile {
+                        ar_stretch_pct: 30.0,
+                        inventory_stretch_vs_revenue_pct: None,
+                        inventory_stretch_vs_cogs_pct: None,
+                        delta_dso_days: Some(6.5),
+                        delta_dio_days: None,
+                        period_basis: Some("FY YoY".into()),
+                        is_divergent: true,
+                    },
+                    provenance: Some(Provenance {
+                        accession_no: "0001-26-000001".into(),
+                        form: "10-K".into(),
+                        filed_date: "2026-02-20".into(),
+                        period_end: "2025-12-31".into(),
+                        xbrl_tags: vec![],
+                        edgar_url: String::new(),
+                    }),
+                },
+                roic: MetricValue::unavailable(&["operating_income"]),
+                refinancing_cliff: MetricValue::unavailable(&["short_term_debt"]),
+                balance_sheet_delta: MetricValue::unavailable(&["total_debt"]),
+                acute_sec_shocks_90d: Vec::new(),
+                acute_sec_events_90d: Vec::new(),
+            },
+            expectations: MetricValue::unavailable(&["market_cap"]),
+            capital: CapitalStats {
+                issuer_class: IssuerClass::GeneralCorporate,
+                waterfall_ttm: MetricValue::unavailable(&["ocf"]),
+                waterfall_period_basis: None,
+                buyback_efficiency: MetricValue::unavailable(&["buybacks"]),
+                shareholder_yield: MetricValue::unavailable(&["ocf"]),
+                refinancing: MetricValue::unavailable(&["total_debt"]),
+            },
+            filing_text_diffs: vec![],
+            forensic_summary: ForensicSummary {
+                suppressed_metrics: vec![SuppressedMetric {
+                    metric: "forensics.working_capital_divergence.ar".into(),
+                    reason: "hypergrowth AR scaling".into(),
+                }],
+                ..Default::default()
+            },
+        };
+        let mut wc_out = String::new();
+        render_sec_fundamentals_and_forensics(&mut wc_out, &sec, &fc, &Theme::plain());
+        assert!(
+            wc_out.contains("; suppressed"),
+            "CLI must annotate hypergrowth-suppressed WC leg: {wc_out}"
+        );
+
+        // Cross-form distress warning on 10-K must surface even when a newer 10-Q has 0 material diffs.
+        let diffs = vec![
+            FilingTextDiffSummary {
+                form: "10-Q".into(),
+                period_key: "2026-11-10".into(),
+                item_code: "risk_factors".into(),
+                filing_date: "2026-11-10".into(),
+                accession_no: "0001-26-000004".into(),
+                prev_accession: Some("0001-26-000003".into()),
+                added_paragraphs: 0,
+                removed_paragraphs: 0,
+                jaccard_churn: Some(0.01),
+                risk_keywords: None,
+                excerpt: None,
+                extraction_confidence: "full".into(),
+                has_risk_keywords: false,
+                is_high_churn: false,
+                edgar_url: None,
+                modal_hardening_count: 0,
+                priority_score: 0.0,
+                thesis_drift_excerpt: None,
+                redline_tokens: vec![],
+                redline_truncated: false,
+                period_end: Some("2026-09-30".into()),
+                prev_filing_date: Some("2026-08-10".into()),
+                diff_baseline: Some("10-Q vs prior".into()),
+                is_material: false,
+                suppressed_reason: None,
+                raw_added_paragraphs: Some(0),
+                raw_removed_paragraphs: Some(0),
+            },
+            FilingTextDiffSummary {
+                form: "10-K".into(),
+                period_key: "FY2025".into(),
+                item_code: "risk_factors".into(),
+                filing_date: "2026-02-20".into(),
+                accession_no: "0001-26-000001".into(),
+                prev_accession: Some("0001-25-000001".into()),
+                added_paragraphs: 2,
+                removed_paragraphs: 0,
+                jaccard_churn: Some(0.18),
+                risk_keywords: Some("material weakness".into()),
+                excerpt: Some("Material weakness identified.".into()),
+                extraction_confidence: "full".into(),
+                has_risk_keywords: true,
+                is_high_churn: false,
+                edgar_url: None,
+                modal_hardening_count: 1,
+                priority_score: 10.0,
+                thesis_drift_excerpt: Some("Material weakness identified.".into()),
+                redline_tokens: vec![],
+                redline_truncated: false,
+                period_end: Some("2025-12-31".into()),
+                prev_filing_date: Some("2025-02-20".into()),
+                diff_baseline: Some("10-K vs prior".into()),
+                is_material: true,
+                suppressed_reason: None,
+                raw_added_paragraphs: Some(2),
+                raw_removed_paragraphs: Some(0),
+            },
+        ];
+        let mut diff_out = String::new();
+        render_filing_text_diffs_section(&mut diff_out, &diffs, &Theme::plain());
+        assert!(
+            diff_out.contains("10-K Risk factors") && diff_out.contains("Material weakness"),
+            "CLI must surface cross-form 10-K distress warning alongside clean newer 10-Q: {diff_out}"
         );
     }
 }

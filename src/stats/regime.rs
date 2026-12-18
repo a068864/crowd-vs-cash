@@ -668,7 +668,8 @@ fn sloan_cash_conversion(forensics: &ForensicsStats) -> Option<f64> {
     let s = forensics.sloan_accruals.as_value()?;
     let ni = finite_pos(Some(s.net_income_usd))?;
     let ocf = finite(Some(s.ocf_usd))?;
-    Some(ocf / ni)
+    let ratio = ocf / ni;
+    ratio.is_finite().then_some(ratio)
 }
 
 /// Typed outcome of hypergrowth counterfactual evaluation for Beneish M-Score.
@@ -1347,15 +1348,14 @@ pub fn assess_debt_obligation_materiality(
         let best = [min_mc_ta, ev_denom]
             .into_iter()
             .flatten()
-            .max_by(|(d1, _), (d2, _)| {
-                let r1 = principal / *d1;
-                let r2 = principal / *d2;
-                r1.total_cmp(&r2)
-            });
+            .filter_map(|(denom, basis)| {
+                let ratio = principal / denom;
+                ratio.is_finite().then_some((denom, basis, ratio))
+            })
+            .max_by(|(_, _, r1), (_, _, r2)| r1.total_cmp(r2));
 
         return match best {
-            Some((denominator_usd, denominator_basis)) => {
-                let ratio = principal / denominator_usd;
+            Some((denominator_usd, denominator_basis, ratio)) => {
                 if ratio >= t.material_debt_principal_ratio_min {
                     DebtObligationMateriality::MaterialByParsedPrincipal {
                         principal_usd: principal,
@@ -1402,7 +1402,11 @@ pub fn assess_debt_obligation_materiality(
     match (xbrl_debt, ev_usd) {
         (Some(debt), Some(ev)) => {
             let debt_to_ev = debt / ev;
-            if debt_to_ev >= t.material_debt_to_ev_min {
+            if !debt_to_ev.is_finite() {
+                DebtObligationMateriality::DataUnavailable {
+                    reason: "8-K Item 2.03 unparsed distress obligation materiality unverified: non-finite XBRL gross_debt/EV ratio".to_string(),
+                }
+            } else if debt_to_ev >= t.material_debt_to_ev_min {
                 DebtObligationMateriality::MaterialByBalanceSheetDebtToEv { debt_to_ev }
             } else {
                 DebtObligationMateriality::Immaterial

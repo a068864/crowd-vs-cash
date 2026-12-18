@@ -224,12 +224,14 @@ pub(super) fn project_mcp_macro(
             .fred_macro
             .iter()
             .find(|s| s.series_id == "RRPONTSYD")
+            .filter(|s| s.latest_value.is_finite())
             .map(|s| s.latest_value < 100.0);
         let net_liquidity_4w_band = report
             .fred_macro
             .iter()
             .find(|s| s.series_id == "DERIVED_NET_LIQUIDITY")
             .and_then(|s| s.change_4w)
+            .filter(|d| d.is_finite())
             .map(|d| {
                 if d <= -150.0 {
                     "draining"
@@ -259,15 +261,29 @@ pub(super) fn project_mcp_macro(
         }
     });
 
+    let layoff_confirmed = report
+        .macro_diagnostics
+        .as_ref()
+        .is_some_and(|d| d.labor_decomposition.status == "sahm_active_layoff_confirmed");
     let mut anchor_seen = BTreeSet::new();
     let mut falsification_anchors = Vec::new();
     for row in &report.fred_macro {
-        if let Some(a) = fred_level_band_anchor_for_value(&row.series_id, row.latest_value)
+        let anchor = if layoff_confirmed
+            && row.series_id == "ICSA"
+            && row.latest_value.is_finite()
+            && row.latest_value >= 275_000.0
+            && row.latest_value <= 300_000.0
+        {
+            Some("ICSA<275000")
+        } else {
+            fred_level_band_anchor_for_value(&row.series_id, row.latest_value)
+        };
+        if let Some(a) = anchor
             && anchor_seen.insert(a)
         {
             falsification_anchors.push(a.to_string());
         }
-        if falsification_anchors.len() >= 6 {
+        if falsification_anchors.len() >= 7 {
             break;
         }
     }
@@ -311,8 +327,14 @@ pub(super) fn project_mcp_macro(
             .collect();
         if is_summary {
             rows.sort_by(|a, b| {
-                let da = a.pctl_52w.map_or(0.0, |p| (p - 50.0).abs());
-                let db = b.pctl_52w.map_or(0.0, |p| (p - 50.0).abs());
+                let da = a
+                    .pctl_52w
+                    .filter(|p| p.is_finite())
+                    .map_or(0.0, |p| (p - 50.0).abs());
+                let db = b
+                    .pctl_52w
+                    .filter(|p| p.is_finite())
+                    .map_or(0.0, |p| (p - 50.0).abs());
                 db.total_cmp(&da)
             });
             rows.truncate(5);
@@ -584,7 +606,9 @@ fn sync_macro_disclosures(payload: &mut McpMacroRegime) {
 }
 
 fn is_extreme_fred_row(row: &McpFredRow) -> bool {
-    let pctl_extreme = row.pctl_52w.is_some_and(|p| !(10.0 < p && p < 90.0));
+    let pctl_extreme = row
+        .pctl_52w
+        .is_some_and(|p| p.is_finite() && (p <= 10.0 || p >= 90.0));
     let band_extreme = row.level_band.as_deref().is_some_and(|b| {
         matches!(
             b,

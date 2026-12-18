@@ -645,22 +645,31 @@ fn fmt_opt_pct(value: Option<f64>) -> String {
 
 fn fmt_pct(value: f64) -> String {
     if value.is_finite() {
-        format!("{value:.1}%")
+        let v = if value == 0.0 { 0.0 } else { value };
+        format!("{v:.1}%")
     } else {
         MISSING.to_string()
     }
 }
 
 fn fmt_opt_signed_pct(value: Option<f64>) -> String {
-    value
-        .filter(|v| v.is_finite())
-        .map_or_else(|| MISSING.to_string(), |v| format!("{v:+.1}%"))
+    value.filter(|v| v.is_finite()).map_or_else(
+        || MISSING.to_string(),
+        |v| {
+            let v = if v == 0.0 { 0.0 } else { v };
+            format!("{v:+.1}%")
+        },
+    )
 }
 
 fn fmt_opt_pp(value: Option<f64>) -> String {
-    value
-        .filter(|v| v.is_finite())
-        .map_or_else(|| MISSING.to_string(), |v| format!("{v:+.1} pp"))
+    value.filter(|v| v.is_finite()).map_or_else(
+        || MISSING.to_string(),
+        |v| {
+            let v = if v == 0.0 { 0.0 } else { v };
+            format!("{v:+.1} pp")
+        },
+    )
 }
 
 fn fmt_signed_i64(value: i64) -> String {
@@ -707,7 +716,8 @@ fn fmt_opt_ratio(value: Option<f64>) -> String {
 
 fn fmt_ratio(value: f64) -> String {
     if value.is_finite() {
-        format!("{value:.2}x")
+        let v = if value == 0.0 { 0.0 } else { value };
+        format!("{v:.2}x")
     } else {
         MISSING.to_string()
     }
@@ -717,6 +727,7 @@ fn fmt_opt_usd(value: Option<f64>) -> String {
     value.filter(|v| v.is_finite()).map_or_else(
         || MISSING.to_string(),
         |v| {
+            let v = if v == 0.0 { 0.0 } else { v };
             if v < 0.0 {
                 format!("-${:.2}", v.abs())
             } else {
@@ -730,6 +741,7 @@ fn fmt_opt_signed_usd(value: Option<f64>) -> String {
     value.filter(|v| v.is_finite()).map_or_else(
         || MISSING.to_string(),
         |v| {
+            let v = if v == 0.0 { 0.0 } else { v };
             if v < 0.0 {
                 format!("-${:.2}", v.abs())
             } else {

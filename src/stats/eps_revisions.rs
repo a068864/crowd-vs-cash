@@ -4,8 +4,9 @@ use chrono::{Duration, NaiveDate};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::db::repo::EpsEstimateSnapshotRecord;
+use crate::db::repo::{EpsEstimateSnapshotRecord, EquityDailyPriceRecord};
 
+use super::forensics::{build_split_factor_map, split_factor_for_date};
 use super::{EPS_REVISION_MIN_SPAN_DAYS, MetricStatus, ShareClassAlignment, round2, round4};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -69,6 +70,25 @@ pub fn compute_eps_revision_stats_with_alignment(
     target_period: Option<&str>,
     alignment: ShareClassAlignment,
     quote_price_usd: Option<f64>,
+) -> EpsRevisionStats {
+    compute_eps_revision_stats_with_splits(
+        snapshots,
+        target_period,
+        alignment,
+        quote_price_usd,
+        &[],
+    )
+}
+
+/// Computes longitudinal consensus EPS revision velocity while quarantining share-class
+/// mismatches and normalizing prior snapshots across intervening stock splits.
+#[must_use]
+pub fn compute_eps_revision_stats_with_splits(
+    snapshots: &[EpsEstimateSnapshotRecord],
+    target_period: Option<&str>,
+    alignment: ShareClassAlignment,
+    quote_price_usd: Option<f64>,
+    daily_prices: &[EquityDailyPriceRecord],
 ) -> EpsRevisionStats {
     let resolved_period: Option<String> = target_period
         .map(str::trim)
@@ -134,20 +154,27 @@ pub fn compute_eps_revision_stats_with_alignment(
     let span_days =
         usize::try_from((latest_date - earliest_date).num_days().max(0)).unwrap_or(usize::MAX);
 
-    let find_prior = |days_ago: i64| -> Option<&EpsEstimateSnapshotRecord> {
+    let find_prior = |days_ago: i64| -> Option<(NaiveDate, &EpsEstimateSnapshotRecord)> {
         let target = latest_date - Duration::days(days_ago);
         deduped
             .iter()
             .filter_map(|(d, s)| {
                 let diff = (*d - target).num_days().abs();
                 if diff <= 7 && *d < latest_date {
-                    Some((diff, *s))
+                    Some((diff, *d, *s))
                 } else {
                     None
                 }
             })
-            .min_by_key(|(diff, _)| *diff)
-            .map(|(_, s)| s)
+            .min_by_key(|(diff, _, _)| *diff)
+            .map(|(_, d, s)| (d, s))
+    };
+
+    let split_map = build_split_factor_map(daily_prices);
+    let latest_sf = if split_map.is_empty() {
+        1.0
+    } else {
+        split_factor_for_date(&split_map, latest_date)
     };
 
     let is_fy = latest
@@ -160,19 +187,40 @@ pub fn compute_eps_revision_stats_with_alignment(
     let price = quote_price_usd.filter(|p| p.is_finite() && *p > 0.0);
 
     let mut near_zero_guard = false;
-    let calc_rev = |prior: Option<&EpsEstimateSnapshotRecord>, guard: &mut bool| -> Option<f64> {
-        let p = prior?.eps_estimate;
-        let curr = latest.eps_estimate;
-        let below_floor = match price {
-            Some(px) => p.abs() / px < floor,
-            None => p.abs() < fallback_abs_floor,
+    let calc_rev =
+        |prior: Option<(NaiveDate, &EpsEstimateSnapshotRecord)>, guard: &mut bool| -> Option<f64> {
+            let (prior_date, prior_rec) = prior?;
+            let raw_p = prior_rec.eps_estimate;
+            let p = if split_map.is_empty() {
+                raw_p
+            } else {
+                let prior_sf = split_factor_for_date(&split_map, prior_date);
+                if latest_sf.is_finite()
+                    && prior_sf.is_finite()
+                    && latest_sf > 0.0
+                    && prior_sf > 0.0
+                {
+                    raw_p * (latest_sf / prior_sf)
+                } else {
+                    raw_p
+                }
+            };
+            let curr = latest.eps_estimate;
+            let below_floor = match price {
+                Some(px) => p.abs() / px < floor,
+                None => p.abs() < fallback_abs_floor,
+            };
+            if !p.is_finite() || curr * p <= 0.0 || p.abs() < 0.02 || below_floor {
+                *guard = true;
+                return None;
+            }
+            let pct = ((curr - p) / p.abs()) * 100.0;
+            if !pct.is_finite() {
+                *guard = true;
+                return None;
+            }
+            Some(round2(pct))
         };
-        if !p.is_finite() || curr * p <= 0.0 || p.abs() < 0.02 || below_floor {
-            *guard = true;
-            return None;
-        }
-        Some(round2(((curr - p) / p.abs()) * 100.0))
-    };
 
     let rev_30d_pct = calc_rev(find_prior(30), &mut near_zero_guard);
     let rev_90d_pct = calc_rev(find_prior(90), &mut near_zero_guard);
@@ -339,5 +387,43 @@ mod tests {
             Some(10.0),
         );
         assert_eq!(zero_curr.rev_30d_pct, None);
+    }
+
+    #[test]
+    fn eps_revisions_normalizes_prior_snapshot_across_intervening_stock_split() {
+        // 10-for-1 forward split between 2026-11-04 (pre-split EPS $10.00, split_factor=10.0)
+        // and 2026-12-04 (post-split EPS $1.10, split_factor=1.0) -> true revision is +10.0%, not -89.0%.
+        let prices = vec![
+            EquityDailyPriceRecord {
+                symbol: "TEST".into(),
+                trade_date: "2026-11-04".into(),
+                close_usd: 100.0,
+                adj_close_usd: Some(100.0),
+                split_factor: 10.0,
+                source: "yahoo".into(),
+                updated_at: 0,
+            },
+            EquityDailyPriceRecord {
+                symbol: "TEST".into(),
+                trade_date: "2026-12-04".into(),
+                close_usd: 110.0,
+                adj_close_usd: Some(110.0),
+                split_factor: 1.0,
+                source: "yahoo".into(),
+                updated_at: 0,
+            },
+        ];
+        let stats = compute_eps_revision_stats_with_splits(
+            &[
+                snap("2027Q1", "2026-11-04", 10.00),
+                snap("2027Q1", "2026-12-04", 1.10),
+            ],
+            Some("2027Q1"),
+            ShareClassAlignment::Aligned,
+            Some(110.0),
+            &prices,
+        );
+        assert_eq!(stats.rev_30d_pct, Some(10.0));
+        assert_eq!(stats.status, MetricStatus::Ok);
     }
 }

@@ -1852,3 +1852,182 @@ async fn v8_to_v9_migration_adds_repurchased_cp_and_distress_columns() {
     drop(db);
     let _ = std::fs::remove_file(&db_path);
 }
+
+#[tokio::test]
+async fn stage4_filing_diffs_10k_retention_eps_target_period_deactivate_and_sync_health() {
+    let db = common::db().await;
+    let now = Utc::now().timestamp();
+    db.upsert_cached_ticker(&TickerMetadata {
+        symbol: "CPI".into(),
+        name: "CPI Card Group".into(),
+        cik: Some("0001641614".into()),
+        wiki_slug: None,
+        added_at: now,
+    })
+    .await
+    .unwrap();
+
+    // 1. Filing text diffs: 10-K (6 sections) + 3x 10-Q (15 sections) + DEF 14A (5 sections) = 26 rows.
+    // Even with limit = 16, form-balanced ranking must retain the latest 10-K instead of evicting it.
+    let mut diffs = Vec::new();
+    for item in [
+        "risk_factors",
+        "mda",
+        "legal_proceedings",
+        "controls",
+        "critical_estimates",
+        "business",
+    ] {
+        diffs.push(FilingTextDiffRecord {
+            symbol: "CPI".into(),
+            form: "10-K".into(),
+            period_key: "FY2025".into(),
+            item_code: item.into(),
+            accession_no: "0001641614-26-000001".into(),
+            prev_accession: Some("0001641614-25-000001".into()),
+            filing_date: "2026-02-20".into(),
+            added_paragraphs: 2,
+            removed_paragraphs: 1,
+            jaccard_churn: Some(0.15),
+            risk_keywords: Some("material weakness".into()),
+            excerpt: Some("Material weakness disclosed.".into()),
+            extraction_confidence: "full".into(),
+            provenance_json: "{}".into(),
+            updated_at: now,
+            ..Default::default()
+        });
+    }
+    for (q_idx, q_date) in [
+        (1, "2026-05-10"),
+        (2, "2026-08-10"),
+        (3, "2026-11-10"),
+    ] {
+        for item in ["risk_factors", "mda", "legal_proceedings", "controls", "other"] {
+            diffs.push(FilingTextDiffRecord {
+                symbol: "CPI".into(),
+                form: "10-Q".into(),
+                period_key: q_date.into(),
+                item_code: item.into(),
+                accession_no: format!("0001641614-26-00001{q_idx}"),
+                prev_accession: Some(format!("0001641614-25-00001{q_idx}")),
+                filing_date: q_date.into(),
+                added_paragraphs: 1,
+                removed_paragraphs: 0,
+                jaccard_churn: Some(0.05),
+                extraction_confidence: "full".into(),
+                provenance_json: "{}".into(),
+                updated_at: now,
+                ..Default::default()
+            });
+        }
+    }
+    for item in ["exec_comp", "auditor", "governance", "related_party", "shareholder"] {
+        diffs.push(FilingTextDiffRecord {
+            symbol: "CPI".into(),
+            form: "DEF 14A".into(),
+            period_key: "2026-04-15".into(),
+            item_code: item.into(),
+            accession_no: "0001641614-26-000005".into(),
+            prev_accession: Some("0001641614-25-000005".into()),
+            filing_date: "2026-04-15".into(),
+            added_paragraphs: 1,
+            removed_paragraphs: 0,
+            jaccard_churn: Some(0.04),
+            extraction_confidence: "full".into(),
+            provenance_json: "{}".into(),
+            updated_at: now,
+            ..Default::default()
+        });
+    }
+    db.upsert_filing_text_diffs(&diffs).await.unwrap();
+    let listed_16 = db.list_filing_text_diffs("CPI", 16).await.unwrap();
+    assert!(
+        listed_16.iter().any(|r| r.form == "10-K"),
+        "form-balanced diff query must retain latest 10-K even at limit=16"
+    );
+    let listed_32 = db.list_filing_text_diffs("CPI", 32).await.unwrap();
+    assert_eq!(
+        listed_32.iter().filter(|r| r.form == "10-K").count(),
+        6,
+        "all 6 latest 10-K sections must be returned at limit=32"
+    );
+
+    // 2. EPS target_period fallback must pick nearest upcoming quarter (2027Q1 < 2027Q2).
+    db.upsert_eps_estimate_snapshots(&[
+        EpsEstimateSnapshotRecord {
+            symbol: "CPI".into(),
+            target_period: "2027Q1".into(),
+            captured_date: "2026-12-10".into(),
+            eps_estimate: 1.25,
+            revenue_est: None,
+        },
+        EpsEstimateSnapshotRecord {
+            symbol: "CPI".into(),
+            target_period: "2027Q2".into(),
+            captured_date: "2026-12-10".into(),
+            eps_estimate: 1.40,
+            revenue_est: None,
+        },
+    ])
+    .await
+    .unwrap();
+
+    // 3. deactivate_event_link must return the deactivated record with active == false.
+    let link = db
+        .upsert_event_link(
+            "CPI",
+            "polymarket",
+            "pm-cpi-1",
+            "Will CPI Card grow?",
+            "bullish",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(link.active);
+    let deactivated = db
+        .deactivate_event_link("CPI", "pm-cpi-1")
+        .await
+        .unwrap()
+        .expect("deactivated link returned");
+    assert!(!deactivated.active);
+
+    // 4. sync_health: newer ticker success overrides older __MARKET__ failure, and __MACRO__:CPI
+    //    never collides with ticker symbol CPI.
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO source_sync_health (scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail)
+             VALUES ('__MARKET__', 'finra', NULL, '2026-12-10T10:00:00Z', 'timeout', 'market fail')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO source_sync_health (scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail)
+             VALUES ('CPI', 'finra', '2026-12-10T11:00:00Z', NULL, NULL, NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO source_sync_health (scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail)
+             VALUES ('__MACRO__:CPI', 'fred', NULL, '2026-12-10T11:00:00Z', 'timeout', 'macro cpi fail')",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let svc = common::svc_with_config(AppConfig::default(), db.clone());
+    let (dossier, _, _) = svc
+        .read_cached_ticker_dossier("CPI")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dossier.market_context.eps_revisions.target_period.as_deref(),
+        Some("2027Q1"),
+        "EPS target_period fallback must pick nearest upcoming quarter 2027Q1"
+    );
+    assert!(
+        dossier.degraded_sources.is_empty(),
+        "newer ticker success and __MACRO__:CPI scope must not degrade CPI dossier: {:?}",
+        dossier.degraded_sources
+    );
+}

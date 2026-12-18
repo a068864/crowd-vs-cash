@@ -521,10 +521,10 @@ pub struct InsiderTxRecord {
 impl InsiderTxRecord {
     #[must_use]
     pub fn effective_tx_class(&self) -> Form4TxClass {
-        if self.tx_code.eq_ignore_ascii_case("F") || self.is_tax_withholding {
+        let code = self.tx_code.trim().to_ascii_uppercase();
+        if code == "F" || self.is_tax_withholding {
             return Form4TxClass::TaxWithholding;
         }
-        let code = self.tx_code.trim().to_ascii_uppercase();
         match code.as_str() {
             "P" | "S" => {
                 if self.tx_class == Form4TxClass::DerivativeOrGrantMechanic {

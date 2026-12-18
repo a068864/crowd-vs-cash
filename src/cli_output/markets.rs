@@ -217,7 +217,7 @@ pub(super) fn render_prediction_markets(
             let thin = tbl
                 .cell(row, "thin_or_context_only")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or(true);
             let thin_badge = if thin {
                 format!(" · {}", theme.warning("[THIN / CONTEXT ONLY]"))
             } else {

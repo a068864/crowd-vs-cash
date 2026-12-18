@@ -295,7 +295,12 @@ pub fn compute_implied_fed_path_as_of(
             && let Some(end_d) = DateTime::parse_from_rfc3339(end_date)
                 .ok()
                 .map(|dt| dt.naive_utc().date())
-                .or_else(|| NaiveDate::parse_from_str(end_date.trim(), "%Y-%m-%d").ok())
+                .or_else(|| {
+                    end_date
+                        .trim()
+                        .get(..10)
+                        .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+                })
             && end_d < today
         {
             continue;
@@ -1319,5 +1324,29 @@ mod tests {
         assert_eq!(path.len(), 1);
         assert_eq!(path[0].cut_prob_pct, 50.0);
         assert_eq!(path[0].hold_prob_pct, 50.0);
+    }
+
+    #[test]
+    fn implied_fed_path_filters_non_rfc3339_expired_end_date() {
+        let as_of = Some(NaiveDate::from_ymd_opt(2026, 4, 1).unwrap());
+        let candidates = vec![
+            mk_candidate(
+                "polymarket",
+                "pm-exp-cut",
+                "Fed cuts rates in March 2026?",
+                0.70,
+                Some(100_000.0),
+                Some("2026-03-18 18:00:00"),
+            ),
+            mk_candidate(
+                "polymarket",
+                "pm-exp-hold",
+                "Fed no change in March 2026?",
+                0.30,
+                Some(100_000.0),
+                Some("2026-03-18 18:00:00"),
+            ),
+        ];
+        assert!(compute_implied_fed_path_as_of(&candidates, as_of).is_empty());
     }
 }

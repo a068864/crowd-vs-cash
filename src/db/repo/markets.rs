@@ -399,16 +399,10 @@ impl Db {
         self.with_conn(move |conn| {
             let record = conn
                 .prepare_cached(
-                    "SELECT id, symbol, venue, external_id, title, relation, link_basis, url, active FROM ticker_event_links WHERE symbol = ?1 AND external_id = ?2 AND active = 1",
+                    "UPDATE ticker_event_links SET active = 0 WHERE symbol = ?1 AND external_id = ?2 AND active = 1 RETURNING id, symbol, venue, external_id, title, relation, link_basis, url, active",
                 )?
                 .query_row(params![symbol, external_id], row_to_event_link)
                 .optional()?;
-            if record.is_some() {
-                conn.prepare_cached(
-                    "UPDATE ticker_event_links SET active = 0 WHERE symbol = ?1 AND external_id = ?2 AND active = 1",
-                )?
-                .execute(params![symbol, external_id])?;
-            }
             Ok(record)
         })
         .await

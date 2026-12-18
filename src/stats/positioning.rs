@@ -461,7 +461,7 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
         r.finra_short_ratio.is_some()
             || (r.finra_short_vol.is_some() && r.finra_total_vol.is_some())
     });
-    let raw_valid: Vec<(chrono::NaiveDate, &DailyMetricRow, f64)> = rows
+    let mut raw_valid: Vec<(chrono::NaiveDate, &DailyMetricRow, f64)> = rows
         .iter()
         .filter_map(|r| {
             let date = chrono::NaiveDate::parse_from_str(r.trade_date.as_str(), "%Y-%m-%d").ok()?;
@@ -486,6 +486,7 @@ pub fn compute_finra_short_stats(rows: &[DailyMetricRow]) -> FinraShortStats {
             Some((date, r, ratio))
         })
         .collect();
+    raw_valid.sort_by_key(|(d, _, _)| *d);
     let valid_rows: Vec<(&DailyMetricRow, f64)> = match raw_valid.last().map(|(d, _, _)| *d) {
         Some(latest_date) => {
             let cutoff = latest_date - chrono::Duration::days(89);
@@ -1689,5 +1690,30 @@ mod tests {
         let stats_mixed = compute_insider_stats(&mixed, true, 30);
         assert_eq!(stats_mixed.net_30d_usd, Some(-19_750_000.0));
         assert_eq!(stats_mixed.discretionary_net_30d_usd, Some(250_000.0));
+    }
+
+    #[test]
+    fn finra_short_stats_handles_unsorted_input_rows() {
+        let base = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let mut rows: Vec<DailyMetricRow> = (0..25)
+            .map(|i| DailyMetricRow {
+                symbol: "TEST".into(),
+                trade_date: (base + chrono::Duration::days(i))
+                    .format("%Y-%m-%d")
+                    .to_string(),
+                wiki_views: None,
+                finra_short_vol: Some(400.0 + i as f64 * 10.0),
+                finra_total_vol: Some(1000.0),
+                finra_short_ratio: Some(0.40 + i as f64 * 0.01),
+                updated_at: 0,
+            })
+            .collect();
+        let expected_as_of = rows.last().unwrap().trade_date.clone();
+        rows.reverse();
+        let stats = compute_finra_short_stats(&rows);
+        assert_eq!(stats.status, MetricStatus::Ok);
+        assert_eq!(stats.as_of.as_deref(), Some(expected_as_of.as_str()));
+        assert_eq!(stats.sample_days, 25);
+        assert_eq!(stats.latest_short_pct, Some(64.0));
     }
 }

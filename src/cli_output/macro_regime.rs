@@ -39,13 +39,13 @@ pub(crate) fn render_macro_with_options(
     let _ = writeln!(out, "{}", theme.divider(theme.max_width().min(108)));
 
     // Regime & Divergence Synthesis Banner (always shown right below Data status)
-    if !r.synthesis.banner_lines.is_empty()
-        || !r.synthesis.extreme_flags.is_empty()
-        || !r.synthesis.divergence_flags.is_empty()
-    {
+    let show_flag_lists = compact || section == Some(MacroSection::Flags);
+    let has_flag_lists =
+        !r.synthesis.extreme_flags.is_empty() || !r.synthesis.divergence_flags.is_empty();
+    if !r.synthesis.banner_lines.is_empty() || (show_flag_lists && has_flag_lists) {
         let _ = writeln!(out, "\n{}", theme.header("REGIME & DIVERGENCE BANNER"));
         append_macro_banner(&mut out, &r.synthesis.banner_lines, theme);
-        if compact || section == Some(MacroSection::Flags) {
+        if show_flag_lists {
             if !r.synthesis.extreme_flags.is_empty() {
                 let _ = writeln!(
                     out,
@@ -190,12 +190,33 @@ pub(crate) fn render_macro_with_options(
 
     if show_odds {
         let _ = writeln!(out, "\n{}", theme.header("PREDICTION MARKETS"));
-        if !r.implied_fed_path.is_empty() {
+        let as_of_date = r
+            .as_of_utc
+            .get(..10)
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+        let is_expired_end = |end_date: Option<&str>| -> bool {
+            let Some(today) = as_of_date else {
+                return false;
+            };
+            end_date
+                .and_then(|raw| raw.trim().get(..10))
+                .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .is_some_and(|d| d < today)
+        };
+        let active_fed_path: Vec<_> = r
+            .implied_fed_path
+            .iter()
+            .filter(|m| {
+                !as_of_date
+                    .is_some_and(|today| crate::stats::is_fomc_meeting_past(&m.meeting, today))
+            })
+            .collect();
+        if !active_fed_path.is_empty() {
             let _ = writeln!(out, "  {}", theme.symbol("Implied Fed Path (normalized)"));
-            for m in &r.implied_fed_path {
-                let cut_s = format!("{:.1}%", m.cut_prob_pct);
-                let hold_s = format!("{:.1}%", m.hold_prob_pct);
-                let hike_s = format!("{:.1}%", m.hike_prob_pct);
+            for m in active_fed_path {
+                let cut_s = fmt_pct(m.cut_prob_pct);
+                let hold_s = fmt_pct(m.hold_prob_pct);
+                let hike_s = fmt_pct(m.hike_prob_pct);
                 let _ = writeln!(
                     out,
                     "    {}   Cut {} · Hold {} · Hike {} ({})",
@@ -228,11 +249,22 @@ pub(crate) fn render_macro_with_options(
                 );
             }
         }
-        if !r.cross_venue_markets.is_empty() {
+        let active_cross_venue: Vec<_> = r
+            .cross_venue_markets
+            .iter()
+            .filter(|m| !is_expired_end(m.end_date.as_deref()))
+            .collect();
+        let active_raw_markets: Vec<_> = r
+            .polymarket_macro
+            .iter()
+            .chain(&r.kalshi_macro)
+            .filter(|m| !is_expired_end(m.end_date.as_deref()))
+            .collect();
+        if !active_cross_venue.is_empty() {
             for (category, _) in MACRO_MARKET_CATEGORIES {
-                let markets: Vec<_> = r
-                    .cross_venue_markets
+                let markets: Vec<_> = active_cross_venue
                     .iter()
+                    .copied()
                     .filter(|m| m.category == *category)
                     .collect();
                 if markets.is_empty() {
@@ -328,7 +360,7 @@ pub(crate) fn render_macro_with_options(
                     }
                 }
             }
-        } else if r.polymarket_macro.is_empty() && r.kalshi_macro.is_empty() {
+        } else if active_raw_markets.is_empty() {
             let _ = writeln!(
                 out,
                 "  {}",
@@ -336,10 +368,9 @@ pub(crate) fn render_macro_with_options(
             );
         } else {
             for (category, _) in MACRO_MARKET_CATEGORIES {
-                let markets: Vec<_> = r
-                    .polymarket_macro
+                let markets: Vec<_> = active_raw_markets
                     .iter()
-                    .chain(&r.kalshi_macro)
+                    .copied()
                     .filter(|m| m.matched_query.as_deref() == Some(*category))
                     .collect();
                 if markets.is_empty() {
@@ -392,10 +423,10 @@ pub(crate) fn render_macro_with_options(
             // and OK status with no caveats, say it once in the header instead
             // of repeating `Report date: … · OK` under every row.
             let first = &r.cftc_macro_cot[0];
-            let uniform = r
-                .cftc_macro_cot
-                .iter()
-                .all(|c| c.status == MetricStatus::Ok && c.as_of == first.as_of);
+            let uniform = first.as_of.is_some()
+                && r.cftc_macro_cot
+                    .iter()
+                    .all(|c| c.status == MetricStatus::Ok && c.as_of == first.as_of);
             let header_meta = if uniform {
                 format!(
                     " · As of {} [OK]",
@@ -1162,15 +1193,26 @@ mod tests {
                     "Growth vs. Fear: Copper +11.1% OI vs. Gold +44.4% OI (spread -33.3 pp; fear favored)".into(),
                 ],
             },
-            implied_fed_path: vec![ImpliedFedMeetingPath {
-                meeting: "Jun 2026".into(),
-                cut_prob_pct: 65.0,
-                hold_prob_pct: 30.0,
-                hike_prob_pct: 5.0,
-                contract_count: 3,
-                venues: vec!["polymarket".into()],
-                dominant_outcome: FedDominantOutcome::Cut,
-            }],
+            implied_fed_path: vec![
+                ImpliedFedMeetingPath {
+                    meeting: "Jun 2026".into(),
+                    cut_prob_pct: 99.0,
+                    hold_prob_pct: 1.0,
+                    hike_prob_pct: 0.0,
+                    contract_count: 2,
+                    venues: vec!["polymarket".into()],
+                    dominant_outcome: FedDominantOutcome::Cut,
+                },
+                ImpliedFedMeetingPath {
+                    meeting: "Jun 2027".into(),
+                    cut_prob_pct: 65.0,
+                    hold_prob_pct: 30.0,
+                    hike_prob_pct: 5.0,
+                    contract_count: 3,
+                    venues: vec!["polymarket".into()],
+                    dominant_outcome: FedDominantOutcome::Cut,
+                },
+            ],
             cross_venue_markets: vec![CrossVenueMacroMarket {
                 category: "Recession".into(),
                 title: "US Recession in 2026?".into(),
@@ -1293,7 +1335,8 @@ mod tests {
         );
         assert!(full.contains("REGIME & DIVERGENCE BANNER"));
         assert!(full.contains("HISTORICAL DIFF · trailing 7d"));
-        assert!(full.contains("Jun 2026   Cut 65.0% · Hold 30.0% · Hike 5.0% (3 contracts)"));
+        assert!(full.contains("Jun 2027   Cut 65.0% · Hold 30.0% · Hike 5.0% (3 contracts)"));
+        assert!(!full.contains("Jun 2026"));
         assert!(full.contains("venue spread 4.5 pp"));
         assert!(full.contains("+61,257"));
         assert!(full.contains("-10,000"));

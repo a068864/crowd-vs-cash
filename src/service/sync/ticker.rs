@@ -5,10 +5,11 @@ use crate::db::cache::prune_expired_cache_conn;
 use crate::db::repo::{
     CompanyValuationRecord, EPS_SNAPSHOT_RETENTION_DAYS, RetailChatterRecord, TextEvidenceRecord,
     TickerRecord, clear_wiki_history_tx, get_daily_metrics_conn, record_source_failure_conn,
-    record_source_success_conn, replace_insider_transactions_for_symbol_tx,
-    replace_upcoming_earnings_records_tx, set_issuer_class_conn, upsert_analyst_recommendations_tx,
-    upsert_cached_ticker_conn, upsert_company_valuation_with_mode_conn, upsert_earnings_records_tx,
-    upsert_eps_estimate_snapshots_tx, upsert_equity_daily_prices_tx, upsert_insider_sync_meta_conn,
+    record_source_success_conn, replace_equity_daily_prices_tx,
+    replace_insider_transactions_for_symbol_tx, replace_upcoming_earnings_records_tx,
+    set_issuer_class_conn, upsert_analyst_recommendations_tx, upsert_cached_ticker_conn,
+    upsert_company_valuation_with_mode_conn, upsert_earnings_records_tx,
+    upsert_eps_estimate_snapshots_tx, upsert_insider_sync_meta_conn,
     upsert_market_quote_conn, upsert_sec_acute_events_tx, upsert_text_evidence_tx,
     upsert_wiki_views_tx,
 };
@@ -488,9 +489,10 @@ impl CvcService {
         }
         match yahoo_px_res {
             Ok(px_rows) if !px_rows.is_empty() => {
+                let sym = ticker.symbol.clone();
                 if let Err(e) = self
                     .db
-                    .with_tx(move |tx| upsert_equity_daily_prices_tx(tx, &px_rows))
+                    .with_tx(move |tx| replace_equity_daily_prices_tx(tx, &sym, &px_rows))
                     .await
                 {
                     tracing::warn!(symbol = %ticker.symbol, error = %e, "failed persisting daily price history");

@@ -20,10 +20,9 @@ use crate::db::repo::{
     get_prediction_snapshots_for_links_conn, get_previous_snapshot_conn,
     get_retail_chatter_daily_conn, get_retail_chatter_sync_dates_conn, get_sec_xbrl_quarters_conn,
     get_snapshot_on_or_before_conn, get_ticker_conn, get_wiki_spike_audit_conn,
-    list_all_active_market_titles_conn, list_degraded_sources_conn,
-    list_degraded_sources_for_all_symbols_conn, list_event_links_conn, list_filing_text_diffs_conn,
-    list_sec_acute_events_conn, list_watched_tickers_conn, query_text_evidence_conn,
-    upsert_snapshot_conn,
+    list_all_active_market_titles_conn, list_degraded_sources_conn, list_event_links_conn,
+    list_filing_text_diffs_conn, list_sec_acute_events_conn, list_watched_tickers_conn,
+    query_text_evidence_conn, upsert_snapshot_conn,
 };
 use crate::error::{CvcError, Result, SourceErrorRecord};
 use crate::sources::{clean_snippet, headline_matches_ticker};
@@ -37,7 +36,7 @@ use crate::stats::{
     SnapshotDiffReport, SnapshotDiffStatus, SuppressedMetric, TriageBucket, ValuationStats,
     WikiStats, apply_insider_sync_meta, apply_wiki_spike_filter, classify_contrarian_regime,
     compute_analyst_rating_stats, compute_capital, compute_earnings_stats_with_alignment,
-    compute_eps_revision_stats_with_alignment, compute_expectations_with_cagr_outcome,
+    compute_eps_revision_stats_with_splits, compute_expectations_with_cagr_outcome,
     compute_finra_short_stats, compute_forensics, compute_insider_stats,
     compute_news_velocity_stats, compute_prediction_markets_stats, compute_quote_stats,
     compute_retail_chatter_stats, compute_sec_fundamentals_stats,
@@ -861,7 +860,7 @@ impl CvcService {
             .db
             .with_conn(move |conn| {
                 let (curr, prev) = load_ticker_diff_records_conn(conn, &sym_q, baseline)?;
-                let diff_rows = list_filing_text_diffs_conn(conn, &sym_q, 16)?;
+                let diff_rows = list_filing_text_diffs_conn(conn, &sym_q, 32)?;
                 Ok((curr, prev, diff_rows))
             })
             .await?;
@@ -895,7 +894,7 @@ impl CvcService {
                     .unwrap_or_default();
                 let (hy_oas_pct, ig_oas_pct, benchmark_5y_treasury_pct) =
                     latest_refinancing_rates_conn(conn, &spread_since)?;
-                let diff_rows = list_filing_text_diffs_conn(conn, &ticker.symbol, 16)?;
+                let diff_rows = list_filing_text_diffs_conn(conn, &ticker.symbol, 32)?;
                 let acute_events =
                     list_sec_acute_events_conn(conn, &ticker.symbol, &acute_since, 200)?;
                 Ok(Some((
@@ -998,7 +997,7 @@ impl CvcService {
                             Some((c, p)) => (Some(c), p),
                             None => (None, None),
                         };
-                        let diff_rows = list_filing_text_diffs_conn(conn, &t.symbol, 16)?;
+                        let diff_rows = list_filing_text_diffs_conn(conn, &t.symbol, 32)?;
                         out.push((t.symbol, curr, prev, diff_rows));
                     }
                 } else {
@@ -1008,7 +1007,7 @@ impl CvcService {
                         }
                         let (curr, prev) =
                             load_ticker_diff_records_conn(conn, &t.symbol, baseline)?;
-                        let diff_rows = list_filing_text_diffs_conn(conn, &t.symbol, 16)?;
+                        let diff_rows = list_filing_text_diffs_conn(conn, &t.symbol, 32)?;
                         out.push((t.symbol, curr, prev, diff_rows));
                     }
                 }
@@ -1080,9 +1079,9 @@ impl CvcService {
                     .filter(|t| !t.symbol.starts_with("__"))
                     .collect();
                 let shared = load_shared_ticker_state_conn(conn, &since_date, &spread_since)?;
-                let degraded_all = list_degraded_sources_for_all_symbols_conn(conn)?;
                 let mut per_ticker = Vec::with_capacity(tickers.len());
                 for t in tickers {
+                    let degraded_sources = list_degraded_sources_conn(conn, Some(&t.symbol))?;
                     let inputs = load_ticker_inputs_conn(
                         conn,
                         &t,
@@ -1095,24 +1094,15 @@ impl CvcService {
                         false,
                         Some(&earnings_as_of),
                     )?;
-                    per_ticker.push((t, inputs));
+                    per_ticker.push((t, degraded_sources, inputs));
                 }
-                Ok((shared, degraded_all, per_ticker))
+                Ok((shared, per_ticker))
             })
             .await?;
 
-        let (shared, degraded_all, per_ticker) = loaded;
-        let mut market_degraded: Vec<DegradedSource> = Vec::new();
-        let mut by_symbol_degraded: BTreeMap<String, Vec<DegradedSource>> = BTreeMap::new();
-        for (scope, item) in degraded_all {
-            if scope == "__MARKET__" {
-                market_degraded.push(item);
-            } else {
-                by_symbol_degraded.entry(scope).or_default().push(item);
-            }
-        }
+        let (shared, per_ticker) = loaded;
         let mut rows = Vec::with_capacity(per_ticker.len());
-        for (t, inputs) in per_ticker {
+        for (t, degraded_sources, inputs) in per_ticker {
             let linked_market_rows = inputs
                 .links
                 .iter()
@@ -1121,17 +1111,6 @@ impl CvcService {
                     build_cached_link_stats_from_snaps(link, snaps, now_ts)
                 })
                 .collect();
-            let mut degraded_sources: Vec<DegradedSource> =
-                by_symbol_degraded.remove(&t.symbol).unwrap_or_default();
-            for m in &market_degraded {
-                if !degraded_sources
-                    .iter()
-                    .any(|d| d.source_name == m.source_name)
-                {
-                    degraded_sources.push(m.clone());
-                }
-            }
-            degraded_sources.sort_by(|a, b| a.source_name.cmp(&b.source_name));
             let (st, _) = assemble_ticker_state(
                 &t,
                 inputs,
@@ -2410,7 +2389,7 @@ fn load_ticker_inputs_conn(
         Vec::new()
     };
     // Filing diffs are a cheap local read; triage needs them in scan and dossier alike.
-    let diff_rows = list_filing_text_diffs_conn(conn, &ticker.symbol, 16)?;
+    let diff_rows = list_filing_text_diffs_conn(conn, &ticker.symbol, 32)?;
     Ok(TickerDbInputs {
         daily,
         wiki_audit,
@@ -2484,11 +2463,12 @@ fn assemble_ticker_state(
         inputs.quote_rec.as_ref().map(|q| q.price),
         inputs.val_cache.as_ref(),
     );
-    let eps_revisions = compute_eps_revision_stats_with_alignment(
+    let eps_revisions = compute_eps_revision_stats_with_splits(
         &inputs.eps_snaps,
         inputs.target_period.as_deref(),
         per_share_alignment,
         inputs.quote_rec.as_ref().map(|q| q.price),
+        &inputs.daily_prices,
     );
     let sec_fundamentals = compute_sec_fundamentals_stats(&inputs.q_rows);
     let valuation = compute_valuation_stats_with_history(

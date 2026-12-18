@@ -85,14 +85,34 @@ pub(crate) fn list_filing_text_diffs_conn(
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare_cached(
         r"
+        WITH ranked AS (
+            SELECT symbol, form, period_key, item_code, accession_no, prev_accession,
+                   filing_date, added_paragraphs, removed_paragraphs, jaccard_churn,
+                   risk_keywords, excerpt, extraction_confidence, provenance_json,
+                   modal_hardening_count, priority_score, thesis_drift_excerpt, updated_at,
+                   DENSE_RANK() OVER (
+                       PARTITION BY form
+                       ORDER BY filing_date DESC, accession_no DESC
+                   ) AS form_rank
+            FROM edgar_filing_text_diffs
+            WHERE symbol = ?1
+        ),
+        selected AS (
+            SELECT symbol, form, period_key, item_code, accession_no, prev_accession,
+                   filing_date, added_paragraphs, removed_paragraphs, jaccard_churn,
+                   risk_keywords, excerpt, extraction_confidence, provenance_json,
+                   modal_hardening_count, priority_score, thesis_drift_excerpt, updated_at
+            FROM ranked
+            ORDER BY CASE WHEN form_rank = 1 THEN 0 ELSE 1 END,
+                     filing_date DESC, priority_score DESC, form ASC, item_code ASC
+            LIMIT ?2
+        )
         SELECT symbol, form, period_key, item_code, accession_no, prev_accession,
                filing_date, added_paragraphs, removed_paragraphs, jaccard_churn,
                risk_keywords, excerpt, extraction_confidence, provenance_json,
                modal_hardening_count, priority_score, thesis_drift_excerpt, updated_at
-        FROM edgar_filing_text_diffs
-        WHERE symbol = ?1
+        FROM selected
         ORDER BY filing_date DESC, priority_score DESC, form ASC, item_code ASC
-        LIMIT ?2
         ",
     )?;
     let rows = stmt

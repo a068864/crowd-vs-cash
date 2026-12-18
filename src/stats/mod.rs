@@ -43,6 +43,7 @@ pub use diff::{
 };
 pub use eps_revisions::{
     EpsRevisionStats, compute_eps_revision_stats, compute_eps_revision_stats_with_alignment,
+    compute_eps_revision_stats_with_splits,
 };
 pub use expectations::{
     ExpectationsStats, ImpliedGrowthCell, compute_expectations,
@@ -242,6 +243,11 @@ pub struct CompactTable {
 impl CompactTable {
     #[must_use]
     pub fn new(columns: &[&str], rows: Vec<Vec<Value>>) -> Self {
+        debug_assert!(
+            rows.iter().all(|r| r.len() == columns.len()),
+            "CompactTable row width mismatch (expected {} columns)",
+            columns.len()
+        );
         Self {
             columns: columns.iter().map(|s| (*s).to_string()).collect(),
             rows,

@@ -540,10 +540,11 @@ impl CvcService {
                     cftc::MACRO_COT_CONTRACTS
                         .iter()
                         .map(|(code, name)| async move {
+                            let scope = format!("__MACRO__:{code}");
                             let (legacy, detailed) = tokio::join!(
                                 self.run_source_task(
                                     "cftc_cot",
-                                    code,
+                                    &scope,
                                     SourceClass::Core,
                                     cftc::fetch_cftc_cot(
                                         &self.clients,
@@ -554,7 +555,7 @@ impl CvcService {
                                 ),
                                 self.run_source_task(
                                     "cftc_detailed",
-                                    code,
+                                    &scope,
                                     SourceClass::Core,
                                     cftc::fetch_cftc_detailed_cot(
                                         &self.clients,
@@ -571,10 +572,11 @@ impl CvcService {
             },
             async {
                 join_all(fred::MACRO_FRED_SERIES.iter().map(|spec| async move {
+                    let scope = format!("__MACRO__:{}", spec.id);
                     let res = self
                         .run_source_task(
                             "fred",
-                            spec.id,
+                            &scope,
                             SourceClass::Core,
                             self.fetch_macro_fred_spec(spec, force_refresh),
                         )
@@ -585,23 +587,24 @@ impl CvcService {
             },
             self.run_source_task(
                 "treasury",
-                "tga",
+                "__MACRO__:tga",
                 SourceClass::Core,
                 treasury::fetch_daily_tga(&self.clients, &self.db, force_refresh),
             ),
             self.run_source_task(
                 "treasury",
-                "debt",
+                "__MACRO__:debt",
                 SourceClass::Core,
                 treasury::fetch_daily_public_debt(&self.clients, &self.db, force_refresh),
             ),
             async {
                 join_all(fred::FRED_MACRO_RELEASES.iter().map(
                     |(release_id, event, _)| async move {
+                        let scope = format!("__MACRO__:{event}");
                         let res = self
                             .run_source_task(
                                 "fred",
-                                event,
+                                &scope,
                                 SourceClass::Core,
                                 fred::fetch_fred_next_release_date(
                                     &self.clients,

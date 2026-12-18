@@ -426,7 +426,7 @@ pub(crate) fn get_latest_eps_estimate_target_period_conn(
         SELECT target_period
         FROM eps_estimate_snapshots
         WHERE symbol = ?1
-        ORDER BY captured_date DESC, target_period DESC
+        ORDER BY captured_date DESC, target_period ASC
         LIMIT 1
         ",
     )?
@@ -666,6 +666,19 @@ pub(crate) fn get_market_quote_conn(
         })
     })
     .optional()
+}
+
+pub(crate) fn replace_equity_daily_prices_tx(
+    tx: &Transaction<'_>,
+    symbol: &str,
+    rows: &[EquityDailyPriceRecord],
+) -> rusqlite::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    tx.prepare_cached("DELETE FROM equity_daily_prices WHERE symbol = ?1")?
+        .execute(params![symbol])?;
+    upsert_equity_daily_prices_tx(tx, rows)
 }
 
 pub(crate) fn upsert_equity_daily_prices_tx(

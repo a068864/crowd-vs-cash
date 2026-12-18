@@ -745,6 +745,11 @@ fn is_negated_or_remediated_match(
     }
 
     const NEGATED_PRE_PHRASES: &[&str] = &[
+        "no substantial doubt",
+        "no doubt about",
+        "does not raise",
+        "do not raise",
+        "did not raise",
         "not raise",
         "not raised",
         "not create",

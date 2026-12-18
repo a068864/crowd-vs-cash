@@ -3154,4 +3154,741 @@ mod tests {
             summary["falsification_anchors"]
         );
     }
+
+    #[tokio::test]
+    async fn nvda_archetype_hypergrowth_compounder_end_to_end_mcp_and_anchor_invariants() {
+        use crate::db::repo::{
+            CompanyValuationRecord, InsiderSyncMetaRecord, InsiderTxRecord, MarketQuoteRecord,
+            SecAcuteEventKind, SecAcuteEventRecord, SecXbrlQuarterRecord, TextEvidenceRecord,
+            TickerMetadata,
+        };
+        use crate::stats::{
+            FilingText, QUARTERLY_REPORT_SECTIONS, compute_filing_text_diffs_with_annual_baseline,
+        };
+
+        let db = Db::open_in_memory().await.unwrap();
+        let config = AppConfig {
+            finnhub_api_key: Some("test-fh".into()),
+            ..AppConfig::default()
+        };
+        let svc = CvcService::from_parts(
+            config,
+            db.clone(),
+            SourceClients::new(&AppConfig::default()).unwrap(),
+        );
+        let now = Utc::now();
+        let today = now.date_naive();
+        let now_ts = now.timestamp();
+        let recent_trade = (today - chrono::Duration::days(3))
+            .format("%Y-%m-%d")
+            .to_string();
+        let nt_date = (today - chrono::Duration::days(20))
+            .format("%Y-%m-%d")
+            .to_string();
+        let cure_date = (today - chrono::Duration::days(17))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        db.upsert_cached_ticker(&TickerMetadata {
+            symbol: "NVDAX".into(),
+            name: "Hypergrowth Semi Corp".into(),
+            cik: Some("0001045810".into()),
+            wiki_slug: None,
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+
+        // 5 annual FY rows + recent quarterly rows:
+        // ROIC > 100%, rev_yoy > 100%, sbc_adj_fcf_ttm_usd > 0, fcf_yield >= 4.5%, net cash < 0.
+        let fy_rows = vec![
+            SecXbrlQuarterRecord {
+                symbol: "NVDAX".into(),
+                period_end: "2021-12-31".into(),
+                fiscal_period: "FY".into(),
+                form: "10-K".into(),
+                accession_no: Some("0001045810-22-000001".into()),
+                filed_date: Some("2022-02-25".into()),
+                revenue_usd: Some(27_000_000_000.0),
+                cogs_usd: Some(9_400_000_000.0),
+                sga_usd: Some(2_200_000_000.0),
+                operating_income_usd: Some(10_000_000_000.0),
+                da_usd: Some(1_100_000_000.0),
+                net_income_usd: Some(9_700_000_000.0),
+                ocf_usd: Some(9_100_000_000.0),
+                capex_usd: Some(1_000_000_000.0),
+                sbc_usd: Some(2_000_000_000.0),
+                total_assets_usd: Some(44_000_000_000.0),
+                current_assets_usd: Some(28_000_000_000.0),
+                current_liabilities_usd: Some(4_300_000_000.0),
+                accounts_receivable_usd: Some(4_600_000_000.0),
+                inventory_usd: Some(2_600_000_000.0),
+                ppe_net_usd: Some(2_800_000_000.0),
+                total_debt_usd: Some(11_000_000_000.0),
+                cash_st_inv_usd: Some(21_000_000_000.0),
+                equity_usd: Some(26_600_000_000.0),
+                diluted_shares: Some(25_000_000_000.0),
+                interest_expense_usd: Some(240_000_000.0),
+                currency: Some("USD".into()),
+                updated_at: now_ts,
+                ..Default::default()
+            },
+            SecXbrlQuarterRecord {
+                symbol: "NVDAX".into(),
+                period_end: "2022-12-31".into(),
+                fiscal_period: "FY".into(),
+                form: "10-K".into(),
+                accession_no: Some("0001045810-23-000001".into()),
+                filed_date: Some("2023-02-24".into()),
+                revenue_usd: Some(27_000_000_000.0),
+                cogs_usd: Some(9_500_000_000.0),
+                sga_usd: Some(2_400_000_000.0),
+                operating_income_usd: Some(10_500_000_000.0),
+                da_usd: Some(1_500_000_000.0),
+                net_income_usd: Some(9_000_000_000.0),
+                ocf_usd: Some(9_500_000_000.0),
+                capex_usd: Some(1_800_000_000.0),
+                sbc_usd: Some(2_700_000_000.0),
+                total_assets_usd: Some(41_000_000_000.0),
+                current_assets_usd: Some(23_000_000_000.0),
+                current_liabilities_usd: Some(6_500_000_000.0),
+                accounts_receivable_usd: Some(3_800_000_000.0),
+                inventory_usd: Some(5_100_000_000.0),
+                ppe_net_usd: Some(3_800_000_000.0),
+                total_debt_usd: Some(11_000_000_000.0),
+                cash_st_inv_usd: Some(13_300_000_000.0),
+                equity_usd: Some(22_100_000_000.0),
+                diluted_shares: Some(24_900_000_000.0),
+                interest_expense_usd: Some(260_000_000.0),
+                currency: Some("USD".into()),
+                updated_at: now_ts,
+                ..Default::default()
+            },
+            SecXbrlQuarterRecord {
+                symbol: "NVDAX".into(),
+                period_end: "2023-12-31".into(),
+                fiscal_period: "FY".into(),
+                form: "10-K".into(),
+                accession_no: Some("0001045810-24-000001".into()),
+                filed_date: Some("2024-02-21".into()),
+                revenue_usd: Some(61_000_000_000.0),
+                cogs_usd: Some(16_600_000_000.0),
+                sga_usd: Some(2_650_000_000.0),
+                operating_income_usd: Some(33_000_000_000.0),
+                da_usd: Some(1_500_000_000.0),
+                net_income_usd: Some(29_800_000_000.0),
+                ocf_usd: Some(28_100_000_000.0),
+                capex_usd: Some(1_100_000_000.0),
+                sbc_usd: Some(3_500_000_000.0),
+                total_assets_usd: Some(65_700_000_000.0),
+                current_assets_usd: Some(44_300_000_000.0),
+                current_liabilities_usd: Some(10_600_000_000.0),
+                accounts_receivable_usd: Some(10_000_000_000.0),
+                inventory_usd: Some(5_300_000_000.0),
+                ppe_net_usd: Some(3_900_000_000.0),
+                total_debt_usd: Some(9_700_000_000.0),
+                cash_st_inv_usd: Some(26_000_000_000.0),
+                equity_usd: Some(43_000_000_000.0),
+                diluted_shares: Some(24_900_000_000.0),
+                interest_expense_usd: Some(257_000_000.0),
+                currency: Some("USD".into()),
+                updated_at: now_ts,
+                ..Default::default()
+            },
+            SecXbrlQuarterRecord {
+                symbol: "NVDAX".into(),
+                period_end: "2024-12-31".into(),
+                fiscal_period: "FY".into(),
+                form: "10-K".into(),
+                accession_no: Some("0001045810-25-000001".into()),
+                filed_date: Some("2025-02-26".into()),
+                revenue_usd: Some(130_500_000_000.0),
+                cogs_usd: Some(32_600_000_000.0),
+                sga_usd: Some(3_500_000_000.0),
+                operating_income_usd: Some(81_500_000_000.0),
+                da_usd: Some(1_860_000_000.0),
+                net_income_usd: Some(72_900_000_000.0),
+                ocf_usd: Some(75_000_000_000.0),
+                capex_usd: Some(3_200_000_000.0),
+                sbc_usd: Some(4_700_000_000.0),
+                total_assets_usd: Some(111_600_000_000.0),
+                current_assets_usd: Some(80_100_000_000.0),
+                current_liabilities_usd: Some(18_000_000_000.0),
+                accounts_receivable_usd: Some(23_100_000_000.0),
+                inventory_usd: Some(10_100_000_000.0),
+                ppe_net_usd: Some(6_300_000_000.0),
+                total_debt_usd: Some(8_500_000_000.0),
+                cash_st_inv_usd: Some(43_200_000_000.0),
+                equity_usd: Some(79_300_000_000.0),
+                diluted_shares: Some(24_800_000_000.0),
+                interest_expense_usd: Some(247_000_000.0),
+                currency: Some("USD".into()),
+                updated_at: now_ts,
+                ..Default::default()
+            },
+            SecXbrlQuarterRecord {
+                symbol: "NVDAX".into(),
+                period_end: "2025-12-31".into(),
+                fiscal_period: "FY".into(),
+                form: "10-K".into(),
+                accession_no: Some("0001045810-26-000001".into()),
+                filed_date: Some("2026-02-25".into()),
+                revenue_usd: Some(275_000_000_000.0),
+                cogs_usd: Some(68_000_000_000.0),
+                sga_usd: Some(5_000_000_000.0),
+                operating_income_usd: Some(175_000_000_000.0),
+                da_usd: Some(2_850_000_000.0),
+                net_income_usd: Some(152_000_000_000.0),
+                ocf_usd: Some(160_000_000_000.0),
+                capex_usd: Some(5_000_000_000.0),
+                sbc_usd: Some(6_000_000_000.0),
+                total_assets_usd: Some(195_000_000_000.0),
+                current_assets_usd: Some(145_000_000_000.0),
+                current_liabilities_usd: Some(28_000_000_000.0),
+                accounts_receivable_usd: Some(42_000_000_000.0),
+                inventory_usd: Some(18_000_000_000.0),
+                ppe_net_usd: Some(9_500_000_000.0),
+                total_debt_usd: Some(8_500_000_000.0),
+                cash_st_inv_usd: Some(88_500_000_000.0),
+                equity_usd: Some(135_000_000_000.0),
+                diluted_shares: Some(24_600_000_000.0),
+                interest_expense_usd: Some(240_000_000.0),
+                currency: Some("USD".into()),
+                updated_at: now_ts,
+                ..Default::default()
+            },
+        ];
+        // Quarterly series spanning Q3 2025 -> Q3 2026 so rev_yoy_pct > 100% and TTM is fresh.
+        let make_q = |period_end: &str, fp: &str, form: &str, acc: &str, filed: &str, rev: f64| {
+            SecXbrlQuarterRecord {
+                symbol: "NVDAX".into(),
+                period_end: period_end.into(),
+                fiscal_period: fp.into(),
+                form: form.into(),
+                accession_no: Some(acc.into()),
+                filed_date: Some(filed.into()),
+                revenue_usd: Some(rev),
+                operating_income_usd: Some(rev * 0.62),
+                da_usd: Some(650_000_000.0),
+                net_income_usd: Some(rev * 0.54),
+                ocf_usd: Some(rev * 0.56),
+                capex_usd: Some(1_300_000_000.0),
+                sbc_usd: Some(1_500_000_000.0),
+                total_assets_usd: Some(210_000_000_000.0),
+                current_assets_usd: Some(155_000_000_000.0),
+                current_liabilities_usd: Some(30_000_000_000.0),
+                total_debt_usd: Some(8_500_000_000.0),
+                cash_st_inv_usd: Some(95_000_000_000.0),
+                equity_usd: Some(148_000_000_000.0),
+                diluted_shares: Some(24_500_000_000.0),
+                interest_expense_usd: Some(60_000_000.0),
+                currency: Some("USD".into()),
+                updated_at: now_ts,
+                ..Default::default()
+            }
+        };
+        let mut all_xbrl = fy_rows;
+        all_xbrl.extend([
+            make_q("2025-09-30", "Q3", "10-Q", "0001045810-25-000013", "2025-11-20", 40_000_000_000.0),
+            make_q("2025-12-31", "Q4", "10-K", "0001045810-26-000001", "2026-02-25", 55_000_000_000.0),
+            make_q("2026-03-31", "Q1", "10-Q", "0001045810-26-000002", "2026-05-20", 65_000_000_000.0),
+            make_q("2026-06-30", "Q2", "10-Q", "0001045810-26-000003", "2026-08-20", 75_000_000_000.0),
+            make_q("2026-09-30", "Q3", "10-Q", "0001045810-26-000004", &cure_date, 90_000_000_000.0),
+        ]);
+        db.upsert_sec_xbrl_quarters(&all_xbrl).await.unwrap();
+
+        // Real stub-to-full 10-Q Item 1A refresh paired with prior 10-K baseline,
+        // containing modal/hypothetical, counterparty, and negated distress prose.
+        let prior_10k = FilingText {
+            accession_no: "0001045810-26-000001".into(),
+            filing_date: "2026-02-25".into(),
+            report_date: Some("2025-12-31".into()),
+            lines: vec![
+                "Item 1A. Risk Factors".into(),
+                "Demand for accelerated computing platforms depends on enterprise data center capital budgets and timely foundry execution across our supply chain.".into(),
+                "Export licensing rules and semiconductor trade restrictions in certain international jurisdictions could affect product shipments and gross margins.".into(),
+                "Rapid product transitions between GPU architectures require sustained research investments and ecosystem software adoption across cloud developers.".into(),
+                "Concentration of revenue among large hyperscale cloud service providers can create quarterly ordering variability and capacity planning complexity.".into(),
+                "Complex advanced packaging capacity and high-bandwidth memory availability depend on specialized foundry and assembly partners operating at high utilization.".into(),
+                "Competition from custom application-specific integrated circuits and rival accelerator platforms could pressure pricing and gross margins over time.".into(),
+                "Global macroeconomic conditions, power grid constraints, and data center construction timelines could delay customer deployments of next-generation racks.".into(),
+                "Intellectual property protection, cybersecurity resilience, and retention of specialized silicon engineering talent remain critical to execution.".into(),
+                "Item 1B. Unresolved Staff Comments".into(),
+            ],
+        };
+        let stub_10q = FilingText {
+            accession_no: "0001045810-26-000003".into(),
+            filing_date: "2026-08-20".into(),
+            report_date: Some("2026-06-30".into()),
+            lines: vec![
+                "Item 1A. Risk Factors".into(),
+                "There have been no material changes from the risk factors previously disclosed in our Annual Report on Form 10-K.".into(),
+                "Item 2. Unregistered Sales of Equity Securities".into(),
+            ],
+        };
+        let refreshed_10q = FilingText {
+            accession_no: "0001045810-26-000004".into(),
+            filing_date: cure_date.clone(),
+            report_date: Some("2026-09-30".into()),
+            lines: vec![
+                "Item 1A. Risk Factors".into(),
+                "Demand for accelerated computing platforms depends on enterprise data center capital budgets and timely foundry execution across our supply chain.".into(),
+                "Export licensing rules and semiconductor trade restrictions in certain international jurisdictions could affect product shipments and gross margins.".into(),
+                "Rapid product transitions between GPU architectures require sustained research investments and ecosystem software adoption across cloud developers.".into(),
+                "Concentration of revenue among large hyperscale cloud service providers can create quarterly ordering variability and capacity planning complexity.".into(),
+                "Complex advanced packaging capacity and high-bandwidth memory availability depend on specialized foundry and assembly partners operating at high utilization.".into(),
+                "Competition from custom application-specific integrated circuits and rival accelerator platforms could pressure pricing and gross margins over time.".into(),
+                "Global macroeconomic conditions, power grid constraints, and data center construction timelines could delay customer deployments of next-generation racks.".into(),
+                "Intellectual property protection, cybersecurity resilience, and retention of specialized silicon engineering talent remain critical to execution.".into(),
+                "If any third-party foundry supplier or cloud customer were to experience bankruptcy or credit default, our delivery schedules could be adversely affected.".into(),
+                "We have not identified any material weakness in our internal control over financial reporting, and there is no substantial doubt about our ability to continue as a going concern.".into(),
+                "Item 2. Unregistered Sales of Equity Securities".into(),
+            ],
+        };
+        let diffs = compute_filing_text_diffs_with_annual_baseline(
+            "NVDAX",
+            "10-Q",
+            QUARTERLY_REPORT_SECTIONS,
+            &refreshed_10q,
+            Some(&stub_10q),
+            Some(&prior_10k),
+        );
+        assert!(!diffs.is_empty(), "expected 10-Q Item 1A diff row");
+        db.upsert_filing_text_diffs(&diffs).await.unwrap();
+
+        // Cured-timely NT 10-Q (filed 20d ago, cured 3d later within 5d Rule 12b-25 grace window).
+        db.upsert_sec_acute_events(&[SecAcuteEventRecord {
+            symbol: "NVDAX".into(),
+            accession_no: "0001045810-26-000099".into(),
+            form: "NT 10-Q".into(),
+            item_code: None,
+            filing_date: nt_date,
+            event_kind: SecAcuteEventKind::LateFilingNt10q,
+            updated_at: now_ts,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+        db.upsert_text_evidence(&[TextEvidenceRecord {
+            id: "nvdax-10q-cure".into(),
+            symbol: "NVDAX".into(),
+            source: "sec_filing".into(),
+            published_at: now_ts - 17 * 86_400,
+            title_or_text: format!("10-Q filed {cure_date}"),
+            url: None,
+        }])
+        .await
+        .unwrap();
+
+        // Market quote = $120, Market Cap = $2.94T, TTM FCF = ~$154.4B -> FCF yield ~5.25% >= 4.5%.
+        // Vendor 52w range = $600..$900 (>3x quote) -> share-class mismatch quarantines forward_pe!
+        db.upsert_market_quote(&MarketQuoteRecord {
+            symbol: "NVDAX".into(),
+            source: "finnhub".into(),
+            price: 120.0,
+            change: Some(2.0),
+            change_pct: Some(1.7),
+            high: Some(122.0),
+            low: Some(118.0),
+            open: Some(119.0),
+            prev_close: Some(118.0),
+            quote_ts: Some(now_ts),
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+        db.upsert_company_valuation(&CompanyValuationRecord {
+            symbol: "NVDAX".into(),
+            source: "finnhub".into(),
+            currency: Some("USD".into()),
+            finnhub_industry: Some("Semiconductors".into()),
+            market_cap_usd: Some(2_940_000_000_000.0),
+            shares_outstanding: Some(24_500_000_000.0),
+            pe_ttm: Some(19.0),
+            forward_pe: Some(16.5),
+            pb_annual: Some(19.8),
+            equity_p_fcf_ttm: Some(19.0),
+            ev_to_ebitda_ttm: Some(16.0),
+            operating_margin_ttm_pct: Some(62.0),
+            week_52_high: Some(900.0),
+            week_52_low: Some(600.0),
+            series_json: None,
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+
+        // Discretionary insider buying (constructive signal).
+        db.replace_insider_transactions_for_symbol(
+            "NVDAX",
+            &(today - chrono::Duration::days(90))
+                .format("%Y-%m-%d")
+                .to_string(),
+            &[InsiderTxRecord {
+                accession_no: "0001045810-26-000050".into(),
+                line_idx: 0,
+                symbol: "NVDAX".into(),
+                filing_date: recent_trade.clone(),
+                trade_date: recent_trade,
+                insider_name: "JENSEN EXEC".into(),
+                insider_title: "Chief Executive Officer".into(),
+                tx_code: "P".into(),
+                shares: 10_000.0,
+                price: 120.0,
+                usd_value: 1_200_000.0,
+                is_10b5_1: false,
+                is_corporate_insider: true,
+                is_ten_pct_owner: false,
+                ownership_type: "D".into(),
+                post_tx_shares: Some(500_000.0),
+                pre_tx_shares: Some(490_000.0),
+                rpt_owner_cik: Some("000111".into()),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        db.upsert_insider_sync_meta(&InsiderSyncMetaRecord {
+            symbol: "NVDAX".into(),
+            skipped_non_issuer_filings: 0,
+            truncated_by_fetch_cap: false,
+            updated_at: now_ts,
+        })
+        .await
+        .unwrap();
+
+        let res = invoke_get_dossier_for_test(svc.clone(), "NVDAX", Some("all"), Some(true)).await;
+        assert_eq!(res.is_error, Some(false));
+        let payload: Value =
+            serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
+
+        // Confirm archetype metrics.
+        assert!(
+            payload["forensics"]["roic_5y_median_pct"]
+                .as_f64()
+                .is_some_and(|r| r > 100.0),
+            "expected ROIC > 100%, got {}",
+            payload["forensics"]["roic_5y_median_pct"]
+        );
+        assert!(
+            payload["valuation"]["rev_yoy_pct"]
+                .as_f64()
+                .is_some_and(|g| g > 100.0),
+            "expected rev_yoy > 100%, got {}",
+            payload["valuation"]["rev_yoy_pct"]
+        );
+        assert!(
+            payload["forensics"]["sbc_adj_fcf_ttm_usd"]
+                .as_f64()
+                .is_some_and(|f| f > 0.0),
+            "expected positive post-SBC FCF: {}",
+            payload["forensics"]["sbc_adj_fcf_ttm_usd"]
+        );
+        assert!(
+            payload["valuation"]["fcf_yield_ttm_pct"]
+                .as_f64()
+                .is_some_and(|y| y >= 4.5),
+            "expected FCF yield >= 4.5%, got {}",
+            payload["valuation"]["fcf_yield_ttm_pct"]
+        );
+        assert!(
+            payload["valuation"]["net_debt_mrq_usd"]
+                .as_f64()
+                .is_some_and(|nd| nd < 0.0),
+            "expected net cash (net_debt < 0), got {}",
+            payload["valuation"]["net_debt_mrq_usd"]
+        );
+
+        // 1. Modal/counterparty/negated Item 1A prose + stub-to-full 10-Q restatement + cured_timely NT 10-Q
+        //    must NOT trigger SevereFilingDistressKeywords, FilingRiskChurn, or FilingDelinquency.
+        let triggers: Vec<&str> = payload["forensics"]
+            .get("forensic_triggers")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        assert!(
+            !triggers.contains(&"filing_diff_distress_keywords"),
+            "modal/counterparty/negated Item 1A must not trip SevereFilingDistressKeywords: {triggers:?}"
+        );
+        assert!(
+            !triggers.contains(&"filing_high_risk_churn"),
+            "stub-to-full 10-Q paired with 10-K must not trip synthetic FilingRiskChurn: {triggers:?}"
+        );
+        assert!(
+            !triggers.contains(&"filing_delinquency"),
+            "cured_timely NT 10-Q must not trip FilingDelinquency: {triggers:?}"
+        );
+        assert!(
+            triggers.is_empty(),
+            "clean hypergrowth NVDA-archetype should have zero forensic triggers: {triggers:?}"
+        );
+        assert_eq!(
+            payload["forensics"]["forensic_gate_active"], false,
+            "unexpected forensic gate triggers: {triggers:?}, forensics={}",
+            payload["forensics"]
+        );
+
+        // 2. High-conversion cash-generative hypergrowth must NOT lock into ["Value Trap"].
+        let verdicts: Vec<&str> = payload["allowed_verdicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_ne!(
+            verdicts,
+            vec!["Value Trap"],
+            "hypergrowth compounder must not lock into [\"Value Trap\"]: {verdicts:?}"
+        );
+        assert!(
+            verdicts.contains(&"Contrarian Undervalued Divergence"),
+            "clean cash-generative hypergrowth should retain constructive verdicts: {verdicts:?}"
+        );
+
+        // 3. Constructive falsification_anchors must never contain an already-breached condition.
+        let anchors: Vec<&str> = payload["falsification_anchors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(anchors.contains(&"forensic_gate_active=true"), "{anchors:?}");
+        assert!(anchors.contains(&"ins_regime=clustered_selling"), "{anchors:?}");
+        assert!(anchors.contains(&"sbc_adj_fcf_ttm_usd<=0"), "{anchors:?}");
+        assert!(anchors.contains(&"refinancing_tier=stressed"), "{anchors:?}");
+        assert!(!anchors.contains(&"forensic_gate_active=false"), "{anchors:?}");
+        assert!(!anchors.contains(&"ins_regime=net_buying"), "{anchors:?}");
+        assert!(!anchors.contains(&"sbc_adj_fcf_ttm_usd>0"), "{anchors:?}");
+        assert!(!anchors.contains(&"refinancing_tier=comfortable"), "{anchors:?}");
+
+        // 4. Quarantined vendor forward_pe must live in quarantined_metrics, NEVER in not_applicable.
+        assert!(payload["valuation"].get("forward_pe_x").is_none());
+        let quarantined: Vec<&str> = payload["quarantined_metrics"]
+            .as_array()
+            .expect("quarantined_metrics populated")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            quarantined.iter().any(|s| s.starts_with("forward_pe:")),
+            "vendor-mismatched forward_pe must appear in quarantined_metrics: {quarantined:?}"
+        );
+        let na: Vec<&str> = payload
+            .get("not_applicable")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        assert!(
+            !na.iter().any(|s| s.starts_with("forward_pe")),
+            "quarantined forward_pe must NEVER appear in domain not_applicable: {na:?}"
+        );
+
+        // CLI-vs-MCP parity check on the exact same dossier.
+        let (dossier, _, _) = svc
+            .read_cached_ticker_dossier("NVDAX")
+            .await
+            .unwrap()
+            .unwrap();
+        let cli_rendered = crate::cli_output::render_dossier_with_freshness(
+            &dossier,
+            false,
+            None,
+            &crate::cli_style::Theme::plain(),
+        );
+        assert!(
+            cli_rendered.contains("quarantined (vendor mismatch)"),
+            "CLI must surface quarantined forward_pe rather than Missing: {cli_rendered}"
+        );
+        assert!(
+            cli_rendered.contains("SEC filing status") && cli_rendered.contains("NT 10-Q cured"),
+            "CLI must render cured_timely NT 10-Q under SEC filing status: {cli_rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn macro_all_seven_anchors_active_vs_inactive_and_tga_surface() {
+        use crate::db::repo::MacroSeriesObservationRecord;
+
+        let seed_macro = |sahm: f64, hy: f64, vix: f64, t10y3m: f64, nfci: f64, icsa: f64, ccsa: f64| async move {
+            let db = Db::open_in_memory().await.unwrap();
+            let svc = CvcService::from_parts(
+                AppConfig::default(),
+                db.clone(),
+                SourceClients::new(&AppConfig::default()).unwrap(),
+            );
+            let now = Utc::now();
+            let obs_date = now.date_naive().format("%Y-%m-%d").to_string();
+            let prior_date = (now.date_naive() - chrono::Duration::days(28))
+                .format("%Y-%m-%d")
+                .to_string();
+            let now_ts = now.timestamp();
+            let rows = vec![
+                MacroSeriesObservationRecord {
+                    series_id: "BAMLH0A0HYM2".into(),
+                    observation_date: obs_date.clone(),
+                    value: hy,
+                    fetched_at: now_ts,
+                },
+                MacroSeriesObservationRecord {
+                    series_id: "T10Y3M".into(),
+                    observation_date: obs_date.clone(),
+                    value: t10y3m,
+                    fetched_at: now_ts,
+                },
+                MacroSeriesObservationRecord {
+                    series_id: "NFCI".into(),
+                    observation_date: obs_date.clone(),
+                    value: nfci,
+                    fetched_at: now_ts,
+                },
+                MacroSeriesObservationRecord {
+                    series_id: "VIXCLS".into(),
+                    observation_date: obs_date.clone(),
+                    value: vix,
+                    fetched_at: now_ts,
+                },
+                MacroSeriesObservationRecord {
+                    series_id: "ICSA".into(),
+                    observation_date: prior_date.clone(),
+                    value: 215_000.0,
+                    fetched_at: now_ts,
+                },
+                MacroSeriesObservationRecord {
+                    series_id: "ICSA".into(),
+                    observation_date: obs_date.clone(),
+                    value: icsa,
+                    fetched_at: now_ts,
+                },
+                MacroSeriesObservationRecord {
+                    series_id: "CCSA".into(),
+                    observation_date: prior_date,
+                    value: 1_800_000.0,
+                    fetched_at: now_ts,
+                },
+                MacroSeriesObservationRecord {
+                    series_id: "CCSA".into(),
+                    observation_date: obs_date.clone(),
+                    value: ccsa,
+                    fetched_at: now_ts,
+                },
+                MacroSeriesObservationRecord {
+                    series_id: "SAHMREALTIME".into(),
+                    observation_date: obs_date.clone(),
+                    value: sahm,
+                    fetched_at: now_ts,
+                },
+                MacroSeriesObservationRecord {
+                    series_id: "TREASURY_DAILY_TGA".into(),
+                    observation_date: obs_date,
+                    value: 812.5,
+                    fetched_at: now_ts,
+                },
+            ];
+            db.upsert_macro_series_observations(&rows).await.unwrap();
+            let res =
+                invoke_get_macro_regime_for_test(svc, Some("summary"), None, Some(true)).await;
+            assert_eq!(res.is_error, Some(false));
+            serde_json::from_str::<Value>(&res.content[0].as_text().unwrap().text).unwrap()
+        };
+
+        // Active / breached stress state across all 7 anchored FRED series + TREASURY_DAILY_TGA.
+        let active = seed_macro(0.60, 5.8, 28.0, -0.40, 0.70, 285_000.0, 2_100_000.0).await;
+        let active_anchors: Vec<&str> = active["falsification_anchors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            active_anchors.len(),
+            7,
+            "all 7 core FRED series including SAHMREALTIME must appear: {active_anchors:?}"
+        );
+        for expected in [
+            "SAHMREALTIME<0.50",
+            "BAMLH0A0HYM2<=5.0",
+            "VIXCLS<=20.0",
+            "T10Y3M>=0.0",
+            "NFCI<=0.50",
+            "ICSA<275000",
+            "CCSA<=2000000",
+        ] {
+            assert!(
+                active_anchors.contains(&expected),
+                "missing normalization anchor {expected} in {active_anchors:?}"
+            );
+        }
+        for tautological in [
+            "SAHMREALTIME>=0.50",
+            "BAMLH0A0HYM2>5.0",
+            "VIXCLS>20.0",
+            "T10Y3M<0.0",
+            "NFCI>0.50",
+            "ICSA>300000",
+            "CCSA>2000000",
+        ] {
+            assert!(
+                !active_anchors.contains(&tautological),
+                "already-breached tautological anchor {tautological} leaked: {active_anchors:?}"
+            );
+        }
+        assert!(
+            active["fred_series"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["series_id"] == "TREASURY_DAILY_TGA"),
+            "TREASURY_DAILY_TGA must surface in fred_series"
+        );
+        assert_eq!(active["plumbing_summary"]["tga_cadence"], "daily");
+
+        // Inactive / calm state across all 7 anchored FRED series + TREASURY_DAILY_TGA.
+        let calm = seed_macro(0.25, 3.1, 15.0, 0.45, -0.35, 215_000.0, 1_800_000.0).await;
+        let calm_anchors: Vec<&str> = calm["falsification_anchors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            calm_anchors.len(),
+            7,
+            "all 7 core FRED series including SAHMREALTIME must appear: {calm_anchors:?}"
+        );
+        for expected in [
+            "SAHMREALTIME>=0.50",
+            "BAMLH0A0HYM2>5.0",
+            "VIXCLS>20.0",
+            "T10Y3M<0.0",
+            "NFCI>0.50",
+            "ICSA>300000",
+            "CCSA>2000000",
+        ] {
+            assert!(
+                calm_anchors.contains(&expected),
+                "missing stress-trigger anchor {expected} in {calm_anchors:?}"
+            );
+        }
+        for tautological in [
+            "SAHMREALTIME<0.50",
+            "BAMLH0A0HYM2<=5.0",
+            "VIXCLS<=20.0",
+            "T10Y3M>=0.0",
+            "NFCI<=0.50",
+            "ICSA<=300000",
+            "CCSA<=2000000",
+        ] {
+            assert!(
+                !calm_anchors.contains(&tautological),
+                "already-breached tautological anchor {tautological} leaked: {calm_anchors:?}"
+            );
+        }
+        assert!(
+            calm["fred_series"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["series_id"] == "TREASURY_DAILY_TGA")
+        );
+    }
 }

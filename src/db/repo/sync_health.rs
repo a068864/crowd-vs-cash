@@ -76,11 +76,20 @@ pub(crate) fn list_degraded_sources_conn(
     match scope {
         Some(sc) => {
             let mut stmt = conn.prepare_cached(
-                "SELECT source_name, last_good_sync_utc, failure_kind
-                 FROM source_sync_health
-                 WHERE failure_kind IS NOT NULL
-                   AND (scope = ?1 OR scope = '__MARKET__')
-                 ORDER BY CASE WHEN scope = ?1 THEN 0 ELSE 1 END, last_failure_utc DESC, source_name ASC",
+                "WITH ranked AS (
+                     SELECT source_name, last_good_sync_utc, failure_kind,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY source_name
+                                ORDER BY COALESCE(last_failure_utc, last_good_sync_utc, '') DESC,
+                                         CASE WHEN scope = ?1 THEN 0 ELSE 1 END
+                            ) AS rn
+                     FROM source_sync_health
+                     WHERE scope = ?1 OR scope = '__MARKET__'
+                 )
+                 SELECT source_name, last_good_sync_utc, failure_kind
+                 FROM ranked
+                 WHERE rn = 1 AND failure_kind IS NOT NULL
+                 ORDER BY source_name ASC",
             )?;
             let q = stmt.query(params![sc])?;
             collect_deduped_degraded(q)
@@ -105,37 +114,9 @@ pub(crate) fn list_macro_degraded_sources_conn(
         "SELECT source_name, last_good_sync_utc, failure_kind
          FROM source_sync_health
          WHERE failure_kind IS NOT NULL
-           AND (scope = '__MACRO__' OR source_name IN ('fred', 'treasury', 'cftc_cot', 'cftc_detailed'))
+           AND (scope = '__MACRO__' OR scope LIKE '__MACRO__:%' OR source_name IN ('fred', 'treasury', 'cftc_cot', 'cftc_detailed'))
          ORDER BY last_failure_utc DESC, source_name ASC",
     )?;
     let q = stmt.query([])?;
     collect_deduped_degraded(q)
-}
-
-pub(crate) fn list_degraded_sources_for_all_symbols_conn(
-    conn: &Connection,
-) -> rusqlite::Result<Vec<(String, DegradedSource)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT scope, source_name, last_good_sync_utc, failure_kind
-         FROM source_sync_health
-         WHERE failure_kind IS NOT NULL
-         ORDER BY scope ASC, source_name ASC",
-    )?;
-    let mut q = stmt.query([])?;
-    let mut out = Vec::new();
-    while let Some(r) = q.next()? {
-        let scope: String = r.get(0)?;
-        let source_name: String = r.get(1)?;
-        let last_good_sync_utc: Option<String> = r.get(2)?;
-        let kind_raw: String = r.get(3)?;
-        out.push((
-            scope,
-            DegradedSource {
-                source_name,
-                last_good_sync_utc,
-                failure_kind: SourceFailureKind::from_str_code(&kind_raw),
-            },
-        ));
-    }
-    Ok(out)
 }

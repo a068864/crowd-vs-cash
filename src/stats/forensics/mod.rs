@@ -42,7 +42,7 @@ pub use helpers::{
 pub(crate) use helpers::{
     build_split_factor_map, consecutive_fy_pair, fy, is_unadjusted_split_jump,
     normalized_basic_shares, normalized_diluted_shares, opt, provenance, quarterly_rows,
-    split_adjusted_shares, unavailable_fields,
+    split_adjusted_shares, split_factor_for_date, unavailable_fields,
 };
 pub use refinancing::{RefinancingCliffProfile, RefinancingRateBasis, compute_refinancing_cliff};
 pub use types::{

@@ -457,7 +457,12 @@ pub(super) fn resolve_allowed_verdicts(
                 }
             }
             ValuationState::Rich => {
-                if crowd_state == CrowdState::Elevated {
+                let strict_crowded = match contrarian_regime {
+                    Some(ContrarianRegime::CrowdedRichDivergence) => true,
+                    Some(_) => false,
+                    None => crowd_state == CrowdState::Elevated,
+                };
+                if strict_crowded {
                     vec!["Crowded Popularity Risk".to_string()]
                 } else {
                     vec![
@@ -756,7 +761,8 @@ pub(super) fn project_mcp_dossier(
             (Some(ev), Some(ebit))
                 if ev.is_finite() && ebit.is_finite() && ev > 0.0 && ebit > 0.0 =>
             {
-                Some(round2(ev / ebit))
+                let ratio = round2(ev / ebit);
+                ratio.is_finite().then_some(ratio)
             }
             _ => None,
         }
@@ -795,7 +801,8 @@ pub(super) fn project_mcp_dossier(
         ev_ebit_ttm_x,
         ev_to_mcap_x: match (val.enterprise_value_usd, val.market_cap_usd) {
             (Some(ev), Some(mc)) if ev.is_finite() && mc.is_finite() && ev > 0.0 && mc > 0.0 => {
-                Some(round2(ev / mc))
+                let ratio = round2(ev / mc);
+                ratio.is_finite().then_some(ratio)
             }
             _ => None,
         },
@@ -871,8 +878,12 @@ pub(super) fn project_mcp_dossier(
             sbc_pct_rev: sbc.map(|s| s.sbc_pct_revenue),
             sbc_pct_ocf: sbc.and_then(|s| s.sbc_pct_ocf),
             sbc_pct_fcf: sbc.and_then(|s| {
-                (s.fcf_ttm_usd.is_finite() && s.fcf_ttm_usd > 0.0 && s.sbc_ttm_usd.is_finite())
-                    .then(|| round2((s.sbc_ttm_usd / s.fcf_ttm_usd) * 100.0))
+                if s.fcf_ttm_usd.is_finite() && s.fcf_ttm_usd > 0.0 && s.sbc_ttm_usd.is_finite() {
+                    let pct = round2((s.sbc_ttm_usd / s.fcf_ttm_usd) * 100.0);
+                    pct.is_finite().then_some(pct)
+                } else {
+                    None
+                }
             }),
             share_cagr_5y_pct: dil.and_then(|d| d.diluted_share_cagr_5y_pct),
             net_share_chg_5y_pct: dil.and_then(|d| d.net_share_change_5y_pct),
