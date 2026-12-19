@@ -111,10 +111,16 @@ pub enum SecAcuteEventKind {
     Item101MaterialAgreement,
     #[serde(rename = "item_1_02_termination_agreement")]
     Item102TerminationAgreement,
+    #[serde(rename = "item_1_03_bankruptcy_receivership")]
+    Item103BankruptcyReceivership,
+    #[serde(rename = "item_1_05_cybersecurity_incident")]
+    Item105CybersecurityIncident,
     #[serde(rename = "item_2_03_direct_financial_obligation")]
     Item203DirectFinancialObligation,
     #[serde(rename = "item_2_04_triggering_event_acceleration")]
     Item204TriggeringEventAcceleration,
+    #[serde(rename = "item_2_06_material_impairments")]
+    Item206MaterialImpairments,
     #[serde(rename = "item_4_01_auditor_change")]
     Item401AuditorChange,
     #[serde(rename = "item_4_02_non_reliance_restatement")]
@@ -140,8 +146,11 @@ impl SecAcuteEventKind {
         match self {
             Self::Item101MaterialAgreement => "item_1_01_material_agreement",
             Self::Item102TerminationAgreement => "item_1_02_termination_agreement",
+            Self::Item103BankruptcyReceivership => "item_1_03_bankruptcy_receivership",
+            Self::Item105CybersecurityIncident => "item_1_05_cybersecurity_incident",
             Self::Item203DirectFinancialObligation => "item_2_03_direct_financial_obligation",
             Self::Item204TriggeringEventAcceleration => "item_2_04_triggering_event_acceleration",
+            Self::Item206MaterialImpairments => "item_2_06_material_impairments",
             Self::Item401AuditorChange => "item_4_01_auditor_change",
             Self::Item402NonRelianceRestatement => "item_4_02_non_reliance_restatement",
             Self::Item502OfficerDirectorChange => "item_5_02_officer_director_change",
@@ -158,10 +167,13 @@ impl SecAcuteEventKind {
         match raw.trim() {
             "item_1_01_material_agreement" => Some(Self::Item101MaterialAgreement),
             "item_1_02_termination_agreement" => Some(Self::Item102TerminationAgreement),
+            "item_1_03_bankruptcy_receivership" => Some(Self::Item103BankruptcyReceivership),
+            "item_1_05_cybersecurity_incident" => Some(Self::Item105CybersecurityIncident),
             "item_2_03_direct_financial_obligation" => Some(Self::Item203DirectFinancialObligation),
             "item_2_04_triggering_event_acceleration" => {
                 Some(Self::Item204TriggeringEventAcceleration)
             }
+            "item_2_06_material_impairments" => Some(Self::Item206MaterialImpairments),
             "item_4_01_auditor_change" => Some(Self::Item401AuditorChange),
             "item_4_02_non_reliance_restatement" => Some(Self::Item402NonRelianceRestatement),
             "item_5_02_officer_director_change" => Some(Self::Item502OfficerDirectorChange),
@@ -178,7 +190,8 @@ impl SecAcuteEventKind {
     pub const fn is_distress_shock(self) -> bool {
         matches!(
             self,
-            Self::Item401AuditorChange
+            Self::Item103BankruptcyReceivership
+                | Self::Item401AuditorChange
                 | Self::Item402NonRelianceRestatement
                 | Self::Item204TriggeringEventAcceleration
                 | Self::LateFilingNt10k
@@ -191,12 +204,15 @@ impl SecAcuteEventKind {
         match self {
             Self::Item101MaterialAgreement => "8-K Item 1.01 Material Definitive Agreement",
             Self::Item102TerminationAgreement => "8-K Item 1.02 Termination of Material Agreement",
+            Self::Item103BankruptcyReceivership => "8-K Item 1.03 Bankruptcy or Receivership",
+            Self::Item105CybersecurityIncident => "8-K Item 1.05 Material Cybersecurity Incident",
             Self::Item203DirectFinancialObligation => {
                 "8-K Item 2.03 Direct Financial Obligation / Off-Balance Sheet"
             }
             Self::Item204TriggeringEventAcceleration => {
                 "8-K Item 2.04 Triggering Events / Acceleration of Obligation"
             }
+            Self::Item206MaterialImpairments => "8-K Item 2.06 Material Impairments",
             Self::Item401AuditorChange => "8-K Item 4.01 Auditor Change",
             Self::Item402NonRelianceRestatement => {
                 "8-K Item 4.02 Non-Reliance on Financial Statements / Restatement"
@@ -748,8 +764,11 @@ mod tests {
         let all = [
             SecAcuteEventKind::Item101MaterialAgreement,
             SecAcuteEventKind::Item102TerminationAgreement,
+            SecAcuteEventKind::Item103BankruptcyReceivership,
+            SecAcuteEventKind::Item105CybersecurityIncident,
             SecAcuteEventKind::Item203DirectFinancialObligation,
             SecAcuteEventKind::Item204TriggeringEventAcceleration,
+            SecAcuteEventKind::Item206MaterialImpairments,
             SecAcuteEventKind::Item401AuditorChange,
             SecAcuteEventKind::Item402NonRelianceRestatement,
             SecAcuteEventKind::Item502OfficerDirectorChange,
@@ -766,5 +785,8 @@ mod tests {
             assert_eq!(round, kind);
             assert_eq!(SecAcuteEventKind::from_db_str(kind.as_str()), Some(kind));
         }
+        assert!(SecAcuteEventKind::Item103BankruptcyReceivership.is_distress_shock());
+        assert!(!SecAcuteEventKind::Item105CybersecurityIncident.is_distress_shock());
+        assert!(!SecAcuteEventKind::Item206MaterialImpairments.is_distress_shock());
     }
 }

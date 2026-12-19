@@ -40,8 +40,11 @@ pub(super) const DOSSIER_WIRE_LITERALS: &[&str] = &[
     "interim_only",
     "material_agreement",
     "agreement_termination",
+    "bankruptcy",
+    "cyber_incident",
     "debt_obligation",
     "debt_acceleration",
+    "material_impairment",
     "auditor_change",
     "restatement",
     "exec_change",
@@ -53,6 +56,8 @@ pub(super) const DOSSIER_WIRE_LITERALS: &[&str] = &[
     "unknown_uncached",
     "uncached_sync_required",
     "ticker_not_cached",
+    "cache_missing",
+    "cache_stale",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -285,6 +290,8 @@ pub(super) struct McpForensics {
     pub(super) fy_period_end: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) acute_events_90d: Vec<McpAcuteEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) acute_events_total_90d: Option<usize>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -480,8 +487,11 @@ const fn short_acute_event_kind(kind: crate::db::repo::SecAcuteEventKind) -> &'s
     match kind {
         SecAcuteEventKind::Item101MaterialAgreement => "material_agreement",
         SecAcuteEventKind::Item102TerminationAgreement => "agreement_termination",
+        SecAcuteEventKind::Item103BankruptcyReceivership => "bankruptcy",
+        SecAcuteEventKind::Item105CybersecurityIncident => "cyber_incident",
         SecAcuteEventKind::Item203DirectFinancialObligation => "debt_obligation",
         SecAcuteEventKind::Item204TriggeringEventAcceleration => "debt_acceleration",
+        SecAcuteEventKind::Item206MaterialImpairments => "material_impairment",
         SecAcuteEventKind::Item401AuditorChange => "auditor_change",
         SecAcuteEventKind::Item402NonRelianceRestatement => "restatement",
         SecAcuteEventKind::Item502OfficerDirectorChange => "exec_change",
@@ -1099,14 +1109,20 @@ fn project_mcp_forensics(dossier: &TickerDossier) -> McpForensics {
         xbrl_filed_date,
         period_basis,
         fy_period_end,
-        acute_events_90d: f_ctx
-            .forensics
-            .acute_sec_events_90d
-            .iter()
-            .take(5)
-            .cloned()
-            .map(project_acute_event)
-            .collect(),
+        acute_events_90d: {
+            let mut sorted: Vec<_> = f_ctx.forensics.acute_sec_events_90d.iter().collect();
+            sorted.sort_by_key(|e| !e.is_distress_shock);
+            sorted
+                .into_iter()
+                .take(5)
+                .cloned()
+                .map(project_acute_event)
+                .collect()
+        },
+        acute_events_total_90d: {
+            let total = f_ctx.forensics.acute_sec_events_90d.len();
+            (total > 5).then_some(total)
+        },
     }
 }
 

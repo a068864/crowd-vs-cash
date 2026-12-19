@@ -1363,7 +1363,7 @@ async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() 
         .await
         .unwrap();
 
-    assert_eq!(ver, 10, "Db::open must migrate to latest schema v10");
+    assert_eq!(ver, 11, "Db::open must migrate to latest schema v11");
     assert_eq!(
         txs,
         vec![
@@ -1514,7 +1514,7 @@ async fn v2_database_migrates_to_v3_and_upgrades_filing_diff_index() {
         .await
         .unwrap();
 
-    assert_eq!(ver, 10, "Db::open must migrate to latest schema v10");
+    assert_eq!(ver, 11, "Db::open must migrate to latest schema v11");
     assert!(
         diff_plan.contains("idx_filing_diffs_symbol_date"),
         "{diff_plan}"
@@ -1575,7 +1575,7 @@ async fn migration_0003_to_0004_preserves_valid_watchlist_and_excludes_ghosts_an
         .await
         .unwrap();
 
-    assert_eq!(ver, 10, "Db::open must migrate to latest schema v10");
+    assert_eq!(ver, 11, "Db::open must migrate to latest schema v11");
     assert!(
         has_idx,
         "idx_tickers_watched_at must exist after v4 migration"
@@ -1807,7 +1807,7 @@ async fn v8_to_v9_migration_adds_repurchased_cp_and_distress_columns() {
         .with_conn(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0)))
         .await
         .unwrap();
-    assert_eq!(v, 10);
+    assert_eq!(v, 11);
 
     let qs = db.get_sec_xbrl_quarters("MIG9", 10).await.unwrap();
     assert_eq!(qs.len(), 1);
@@ -2095,7 +2095,7 @@ async fn v9_to_v10_migration_rebuilds_sec_xbrl_quarters_bitemporal_pk() {
         })
         .await
         .unwrap();
-    assert_eq!(ver, 10);
+    assert_eq!(ver, 11);
     assert!(is_strict, "rebuilt sec_xbrl_quarters must remain STRICT");
 
     let rows = db.get_sec_xbrl_quarters("BITEMP", 10).await.unwrap();
@@ -2186,4 +2186,93 @@ async fn issuer_class_reads_legacy_labels_safely_and_rejects_invalid_writes() {
         .await
         .unwrap();
     assert_eq!(fallback, Some(IssuerClass::GeneralCorporate));
+}
+
+#[tokio::test]
+async fn sec_acute_events_persists_items_103_105_206_after_migration_0011() {
+    use crowd_vs_cash::db::repo::{SecAcuteEventKind, SecAcuteEventRecord, TickerMetadata};
+
+    let db = Db::open_in_memory().await.unwrap();
+    let (is_strict, has_idx): (bool, bool) = db
+        .with_conn(|c| {
+            let sql: String = c.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sec_acute_events'",
+                [],
+                |r| r.get(0),
+            )?;
+            let idx_count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_sec_acute_events_symbol_date'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((sql.trim_end().ends_with(") STRICT"), idx_count == 1))
+        })
+        .await
+        .unwrap();
+    assert!(is_strict, "rebuilt sec_acute_events must remain STRICT");
+    assert!(
+        has_idx,
+        "idx_sec_acute_events_symbol_date must be recreated by migration 0011"
+    );
+
+    db.upsert_cached_ticker(&TickerMetadata {
+        symbol: "MIG11".into(),
+        name: "Mig11 Corp".into(),
+        cik: Some("0000123456".into()),
+        wiki_slug: None,
+        added_at: 1,
+    })
+    .await
+    .unwrap();
+
+    let rows = vec![
+        SecAcuteEventRecord {
+            symbol: "MIG11".into(),
+            accession_no: "0001-26-000103".into(),
+            event_kind: SecAcuteEventKind::Item103BankruptcyReceivership,
+            form: "8-K".into(),
+            item_code: Some("1.03".into()),
+            filing_date: "2026-12-03".into(),
+            updated_at: 1,
+            ..Default::default()
+        },
+        SecAcuteEventRecord {
+            symbol: "MIG11".into(),
+            accession_no: "0001-26-000105".into(),
+            event_kind: SecAcuteEventKind::Item105CybersecurityIncident,
+            form: "8-K".into(),
+            item_code: Some("1.05".into()),
+            filing_date: "2026-12-02".into(),
+            updated_at: 1,
+            ..Default::default()
+        },
+        SecAcuteEventRecord {
+            symbol: "MIG11".into(),
+            accession_no: "0001-26-000206".into(),
+            event_kind: SecAcuteEventKind::Item206MaterialImpairments,
+            form: "8-K".into(),
+            item_code: Some("2.06".into()),
+            filing_date: "2026-12-01".into(),
+            updated_at: 1,
+            ..Default::default()
+        },
+    ];
+    db.upsert_sec_acute_events(&rows).await.unwrap();
+    let got = db
+        .list_sec_acute_events("MIG11", "2026-01-01", 10)
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 3);
+    assert_eq!(
+        got[0].event_kind,
+        SecAcuteEventKind::Item103BankruptcyReceivership
+    );
+    assert_eq!(
+        got[1].event_kind,
+        SecAcuteEventKind::Item105CybersecurityIncident
+    );
+    assert_eq!(
+        got[2].event_kind,
+        SecAcuteEventKind::Item206MaterialImpairments
+    );
 }

@@ -484,11 +484,21 @@ pub fn is_icfr_or_enforcement_keyword(kw: &str) -> bool {
     )
 }
 
+const fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Orthogonal SEC Rule 12b-25 late-filing lifecycle state for an `NT 10-Q` or `NT 10-K` notice.
+///
+/// A matching subsequent periodic report (`10-Q` / `10-K` with `filing_date >= nt_filing_date`)
+/// always transitions `DelinquentActive` to `CuredTimely` (`filing_date <= deadline`) or
+/// `CuredLate` (`filing_date > deadline`). Active restatement / non-reliance risk is carried and
+/// gated independently via `has_restatement = true` rather than leaving a filed report marked
+/// `DelinquentActive`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 #[schemars(
-    description = "Orthogonal SEC Rule 12b-25 filing lifecycle state: none, delinquent_active, cured_timely, or cured_late."
+    description = "Orthogonal SEC Rule 12b-25 filing lifecycle state: none, delinquent_active, cured_timely, or cured_late (restatement risk carried independently via has_restatement)."
 )]
 pub enum NtFilingState {
     #[default]
@@ -503,11 +513,15 @@ pub enum NtFilingState {
         filed_form: String,
         filed_date: String,
         grace_days: i64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        has_restatement: bool,
     },
     CuredLate {
         filed_form: String,
         filed_date: String,
         grace_days: i64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        has_restatement: bool,
     },
 }
 
@@ -518,30 +532,67 @@ impl NtFilingState {
         matches!(self, Self::None)
     }
 
-    /// Returns `true` when periodic filing delinquency or restatement blocks cure and keeps
-    /// `AcuteAccountingOrDistressShock` active.
+    /// Returns `true` only while the delayed periodic filing is still missing.
     #[must_use]
     pub const fn is_delinquent_active(&self) -> bool {
         matches!(self, Self::DelinquentActive { .. })
     }
 
-    /// Returns `true` when the delayed periodic filing has landed without restatement.
+    /// Returns `true` once the delayed periodic filing has landed (regardless of `has_restatement`).
     #[must_use]
     pub const fn is_cured(&self) -> bool {
         matches!(self, Self::CuredTimely { .. } | Self::CuredLate { .. })
+    }
+
+    /// Returns `true` when active restatement / non-reliance risk accompanies this notice.
+    #[must_use]
+    pub const fn has_restatement(&self) -> bool {
+        matches!(
+            self,
+            Self::DelinquentActive {
+                has_restatement: true,
+                ..
+            } | Self::CuredTimely {
+                has_restatement: true,
+                ..
+            } | Self::CuredLate {
+                has_restatement: true,
+                ..
+            }
+        )
     }
 
     /// Optional human-readable lifecycle status line for CLI and JSON surfaces.
     #[must_use]
     pub fn annotation(&self, nt_form: &str) -> Option<String> {
         match self {
-            Self::CuredTimely { filed_date, .. } => Some(format!("{nt_form} cured {filed_date}")),
+            Self::CuredTimely {
+                filed_date,
+                has_restatement: false,
+                ..
+            } => Some(format!("{nt_form} cured {filed_date}")),
+            Self::CuredTimely {
+                filed_date,
+                has_restatement: true,
+                ..
+            } => Some(format!(
+                "{nt_form} cured {filed_date} (restatement / non-reliance active)"
+            )),
             Self::CuredLate {
                 filed_date,
                 grace_days,
+                has_restatement: false,
                 ..
             } => Some(format!(
                 "{nt_form} cured late {filed_date} (past {grace_days}d Rule 12b-25 window)"
+            )),
+            Self::CuredLate {
+                filed_date,
+                grace_days,
+                has_restatement: true,
+                ..
+            } => Some(format!(
+                "{nt_form} cured late {filed_date} (past {grace_days}d Rule 12b-25 window; restatement / non-reliance active)"
             )),
             Self::DelinquentActive {
                 has_restatement: true,
@@ -566,9 +617,11 @@ impl NtFilingState {
 /// subsequent periodic filings (`10-Q` / `10-K` with `filing_date >= nt_filing_date`) and Rule
 /// 12b-25 grace days (5d for `10-Q`, 15d for `10-K`, rolled past weekends/US federal holidays).
 ///
-/// Only a missing periodic filing or an active restatement keeps `DelinquentActive`; unresolved
-/// ICFR (`material weakness`) or enforcement (`subpoena`) disclosures persist on their own flag
-/// once the delayed periodic filing lands cleanly without restatement.
+/// Only a missing periodic filing keeps `DelinquentActive`. A matching periodic filing on or after
+/// `nt_filing_date` always transitions to `CuredTimely` (`filed_date <= deadline`) or `CuredLate`
+/// (`filed_date > deadline`), while active restatement / non-reliance risk is carried and gated
+/// independently via `has_restatement = true`. Unresolved ICFR (`material weakness`) or
+/// enforcement (`subpoena`) disclosures likewise persist on their own flag.
 #[must_use]
 pub fn classify_nt_filing_state(
     event_kind: SecAcuteEventKind,
@@ -601,13 +654,6 @@ pub fn classify_nt_filing_state(
     }
     let deadline_str = deadline.format("%Y-%m-%d").to_string();
 
-    if has_restatement {
-        return NtFilingState::DelinquentActive {
-            deadline: Some(deadline_str),
-            has_restatement: true,
-        };
-    }
-
     let earliest_subsequent = periodic_filings
         .iter()
         .filter_map(|p| {
@@ -624,7 +670,7 @@ pub fn classify_nt_filing_state(
     let Some((filed_date_parsed, filed_form_norm, filed_date_str)) = earliest_subsequent else {
         return NtFilingState::DelinquentActive {
             deadline: Some(deadline_str),
-            has_restatement: false,
+            has_restatement,
         };
     };
     let filed_form = if filed_form_norm.is_empty() {
@@ -637,12 +683,14 @@ pub fn classify_nt_filing_state(
             filed_form,
             filed_date: filed_date_str.to_string(),
             grace_days,
+            has_restatement,
         }
     } else {
         NtFilingState::CuredLate {
             filed_form,
             filed_date: filed_date_str.to_string(),
             grace_days,
+            has_restatement,
         }
     }
 }
@@ -1119,6 +1167,7 @@ pub fn evaluate_forensic_gate(
             .iter()
             .any(|k| is_restatement_disclosure_keyword(k));
     let mut has_uncured_nt_shock = false;
+    let mut has_restatement_nt_shock = false;
 
     if let Some(periodic) = inputs.periodic_filings {
         let mut nt_events: Vec<(SecAcuteEventKind, String, String)> = Vec::new();
@@ -1139,30 +1188,39 @@ pub fn evaluate_forensic_gate(
         for (kind, form, filing_date) in nt_events {
             let state =
                 classify_nt_filing_state(kind, &filing_date, periodic, has_restatement_disclosure);
+            if state.has_restatement() {
+                has_restatement_nt_shock = true;
+            }
             match state {
                 NtFilingState::CuredTimely {
                     filed_form,
                     filed_date,
+                    has_restatement,
                     ..
                 } => {
-                    suppressed_metrics.push(super::valuation::SuppressedMetric {
-                        metric: "nt_late_filing_cured".to_string(),
-                        reason: format!(
-                            "{form} ({filing_date}) cured by timely {filed_form} filed {filed_date}"
-                        ),
-                    });
+                    if !has_restatement {
+                        suppressed_metrics.push(super::valuation::SuppressedMetric {
+                            metric: "nt_late_filing_cured".to_string(),
+                            reason: format!(
+                                "{form} ({filing_date}) cured by timely {filed_form} filed {filed_date}"
+                            ),
+                        });
+                    }
                 }
                 NtFilingState::CuredLate {
                     filed_form,
                     filed_date,
                     grace_days,
+                    has_restatement,
                 } => {
-                    suppressed_metrics.push(super::valuation::SuppressedMetric {
-                        metric: "nt_late_filing_cured".to_string(),
-                        reason: format!(
-                            "{form} ({filing_date}) cured late by {filed_form} filed {filed_date} (past {grace_days}d Rule 12b-25 window)"
-                        ),
-                    });
+                    if !has_restatement {
+                        suppressed_metrics.push(super::valuation::SuppressedMetric {
+                            metric: "nt_late_filing_cured".to_string(),
+                            reason: format!(
+                                "{form} ({filing_date}) cured late by {filed_form} filed {filed_date} (past {grace_days}d Rule 12b-25 window)"
+                            ),
+                        });
+                    }
                 }
                 NtFilingState::DelinquentActive { .. } => {
                     has_uncured_nt_shock = true;
@@ -1181,7 +1239,13 @@ pub fn evaluate_forensic_gate(
                 has_uncured_nt_shock = true;
             }
             for ev in &f.acute_sec_events_90d {
-                if is_nt_event(ev.event_kind) && ev.nt_filing_state.is_cured() {
+                if is_nt_event(ev.event_kind) && ev.nt_filing_state.has_restatement() {
+                    has_restatement_nt_shock = true;
+                }
+                if is_nt_event(ev.event_kind)
+                    && ev.nt_filing_state.is_cured()
+                    && !ev.nt_filing_state.has_restatement()
+                {
                     cured_nt_keys.insert((ev.form.clone(), ev.filing_date.clone()));
                     if let Some(note) = ev
                         .cure_annotation
@@ -1209,7 +1273,7 @@ pub fn evaluate_forensic_gate(
         }
     }
 
-    if has_non_nt_distress_shock || has_uncured_nt_shock {
+    if has_non_nt_distress_shock || has_uncured_nt_shock || has_restatement_nt_shock {
         push(ForensicTrigger::AcuteAccountingOrDistressShock);
     }
 
@@ -2827,6 +2891,16 @@ mod tests {
             false,
         );
         assert_eq!(
+            state_timely,
+            NtFilingState::CuredTimely {
+                filed_form: "10-Q".into(),
+                filed_date: "2026-12-09".into(),
+                grace_days: 5,
+                has_restatement: false,
+            },
+            "Filing on exact Rule 12b-25 deadline (filing_date == deadline) without restatement must cure timely"
+        );
+        assert_eq!(
             state_timely.annotation("NT 10-Q").as_deref(),
             Some("NT 10-Q cured 2026-12-09"),
             "Annotation must document cured timely filing"
@@ -2837,9 +2911,23 @@ mod tests {
             &timely_periodic,
             true,
         );
-        assert!(
-            state_restated.is_delinquent_active(),
-            "Active restatement must keep NT filing in DelinquentActive: {state_restated:?}"
+        assert_eq!(
+            state_restated,
+            NtFilingState::CuredTimely {
+                filed_form: "10-Q".into(),
+                filed_date: "2026-12-09".into(),
+                grace_days: 5,
+                has_restatement: true,
+            },
+            "Filing on exact deadline with active restatement must cure delinquency while preserving has_restatement=true"
+        );
+        assert!(!state_restated.is_delinquent_active());
+        assert!(state_restated.is_cured());
+        assert!(state_restated.has_restatement());
+        assert_eq!(
+            state_restated.annotation("NT 10-Q").as_deref(),
+            Some("NT 10-Q cured 2026-12-09 (restatement / non-reliance active)"),
+            "Annotation must record timely cure alongside active restatement"
         );
     }
 
@@ -3076,6 +3164,7 @@ mod tests {
                 filed_form: "10-Q".into(),
                 filed_date: "2026-12-15".into(),
                 grace_days: 5,
+                has_restatement: false,
             },
             "Filing after Rule 12b-25 deadline without restatement must classify CuredLate"
         );
@@ -3121,7 +3210,15 @@ mod tests {
             restate_gate
                 .triggers
                 .contains(&ForensicTrigger::AcuteAccountingOrDistressShock),
-            "Restatement disclosure in 10-Q diff must block NT cure: {restate_gate:?}"
+            "Restatement disclosure in 10-Q diff must keep AcuteAccountingOrDistressShock active: {restate_gate:?}"
+        );
+        assert!(
+            !restate_gate
+                .suppressed_metrics
+                .iter()
+                .any(|s| s.metric == "nt_late_filing_cured"),
+            "Restatement disclosure must not emit nt_late_filing_cured suppression: {:?}",
+            restate_gate.suppressed_metrics
         );
 
         let clawback_diffs = vec![FilingDiffGateInput {
@@ -3650,8 +3747,88 @@ mod tests {
                 filed_form: "10-Q".into(),
                 filed_date: "2026-12-08".into(),
                 grace_days: 5,
+                has_restatement: false,
             },
             "Form-prefixed timely 10-Q must cure NT 10-Q"
+        );
+    }
+
+    #[test]
+    fn nt_10q_cured_on_deadline_with_restatement_keeps_independent_shock() {
+        let nt_events = vec![crate::db::repo::SecAcuteEventRecord {
+            symbol: "TEST".into(),
+            accession_no: "0001234567-26-000101".into(),
+            form: "NT 10-Q".into(),
+            item_code: None,
+            event_kind: SecAcuteEventKind::LateFilingNt10q,
+            filing_date: "2026-12-04".into(),
+            acceptance_datetime: None,
+            updated_at: 0,
+            ..Default::default()
+        }];
+        let timely_periodic = vec![super::super::forensics::PeriodicFilingRef {
+            form: "10-Q".into(),
+            filing_date: "2026-12-09".into(),
+        }];
+        let as_of = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let summaries = super::super::forensics::summarize_acute_sec_events_90d(
+            &nt_events,
+            as_of,
+            Some("0001234567"),
+            &timely_periodic,
+            true,
+        );
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(
+            summaries[0].nt_filing_state,
+            NtFilingState::CuredTimely {
+                filed_form: "10-Q".into(),
+                filed_date: "2026-12-09".into(),
+                grace_days: 5,
+                has_restatement: true,
+            }
+        );
+        assert!(!summaries[0].nt_filing_state.is_delinquent_active());
+        assert!(summaries[0].nt_filing_state.is_cured());
+        assert!(summaries[0].nt_filing_state.has_restatement());
+        assert!(
+            summaries[0].is_distress_shock,
+            "is_distress_shock must stay true while has_restatement=true even after timely cure"
+        );
+        let serialized = serde_json::to_value(&summaries[0].nt_filing_state).unwrap();
+        assert_eq!(serialized["state"], "cured_timely");
+        assert_eq!(serialized["has_restatement"], true);
+
+        let clean_for = clean_forensics(-0.02, 100.0, 80.0);
+        let restate_diffs = vec![FilingDiffGateInput {
+            form: "10-Q",
+            item_code: "mda",
+            is_material: true,
+            jaccard_churn: Some(0.15),
+            risk_keywords: Some("restatement"),
+        }];
+        let gate = evaluate_forensic_gate(
+            &EmpiricalFlagInputs {
+                forensics: Some(&clean_for),
+                acute_events: Some(&nt_events),
+                periodic_filings: Some(&timely_periodic),
+                filing_diffs: Some(&restate_diffs),
+                as_of: Some("2026-12-12"),
+                ..Default::default()
+            },
+            &RegimeThresholds::DEFAULT,
+        );
+        assert!(
+            gate.triggers
+                .contains(&ForensicTrigger::AcuteAccountingOrDistressShock),
+            "Active restatement must keep AcuteAccountingOrDistressShock active after timely 10-Q cure"
+        );
+        assert!(
+            !gate
+                .suppressed_metrics
+                .iter()
+                .any(|s| s.metric == "nt_late_filing_cured"),
+            "Restatement-active NT cure must not emit nt_late_filing_cured suppression"
         );
     }
 

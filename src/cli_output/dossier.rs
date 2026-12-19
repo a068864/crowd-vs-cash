@@ -1094,7 +1094,7 @@ fn append_debt_and_acute_events_rows(out: &mut String, fc: &FundamentalContext, 
         .forensics
         .acute_sec_events_90d
         .iter()
-        .filter(|e| e.nt_filing_state.is_cured())
+        .filter(|e| e.nt_filing_state.is_cured() && !e.is_distress_shock)
     {
         match &ev.nt_filing_state {
             crate::stats::NtFilingState::CuredTimely { filed_date, .. } => {
@@ -2592,6 +2592,7 @@ mod tests {
                         filed_form: "10-Q".to_string(),
                         filed_date: "2026-12-09".to_string(),
                         grace_days: 5,
+                        has_restatement: false,
                     },
                     cure_annotation: Some("NT 10-Q cured 2026-12-09".to_string()),
                     details: Default::default(),

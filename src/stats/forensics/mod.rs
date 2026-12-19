@@ -196,7 +196,7 @@ pub(crate) fn summarize_acute_sec_events_90d(
                     periodic_refs,
                     has_restatement_90d,
                 );
-                let shock = state.is_delinquent_active();
+                let shock = state.is_delinquent_active() || state.has_restatement();
                 let note = state.annotation(&e.form);
                 (state, shock, note)
             } else if e.event_kind

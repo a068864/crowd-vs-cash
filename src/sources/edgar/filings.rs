@@ -61,8 +61,11 @@ pub(super) fn extract_acute_events_from_entries(
                 let kind = match code {
                     "1.01" => Some(SecAcuteEventKind::Item101MaterialAgreement),
                     "1.02" => Some(SecAcuteEventKind::Item102TerminationAgreement),
+                    "1.03" => Some(SecAcuteEventKind::Item103BankruptcyReceivership),
+                    "1.05" => Some(SecAcuteEventKind::Item105CybersecurityIncident),
                     "2.03" => Some(SecAcuteEventKind::Item203DirectFinancialObligation),
                     "2.04" => Some(SecAcuteEventKind::Item204TriggeringEventAcceleration),
+                    "2.06" => Some(SecAcuteEventKind::Item206MaterialImpairments),
                     "4.01" => Some(SecAcuteEventKind::Item401AuditorChange),
                     "4.02" => Some(SecAcuteEventKind::Item402NonRelianceRestatement),
                     "5.02" => Some(SecAcuteEventKind::Item502OfficerDirectorChange),
@@ -382,28 +385,7 @@ fn html_to_lines_inner(html: &str, skip_tables: bool) -> Vec<String> {
             continue;
         }
 
-        if matches!(
-            full_tag,
-            "</p>"
-                | "</P>"
-                | "</div>"
-                | "</DIV>"
-                | "</tr>"
-                | "</TR>"
-                | "</li>"
-                | "</LI>"
-                | "</h1>"
-                | "</H1>"
-                | "</h2>"
-                | "</H2>"
-                | "</h3>"
-                | "</H3>"
-                | "<br>"
-                | "<br/>"
-                | "<br />"
-                | "<BR>"
-                | "<BR/>"
-        ) {
+        if is_block_break_tag(full_tag) {
             flush_line(&mut lines, &mut cur_line, &mut pending_space);
         } else if !cur_line.is_empty() {
             pending_space = true;
@@ -415,6 +397,29 @@ fn html_to_lines_inner(html: &str, skip_tables: bool) -> Vec<String> {
     }
     flush_line(&mut lines, &mut cur_line, &mut pending_space);
     lines
+}
+
+fn is_block_break_tag(full_tag: &str) -> bool {
+    let inner = full_tag
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .map(str::trim)
+        .unwrap_or("");
+    if let Some(after_slash) = inner.strip_prefix('/') {
+        let name = after_slash
+            .trim_start()
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        return ["p", "div", "tr", "li", "h1", "h2", "h3"]
+            .iter()
+            .any(|t| name.eq_ignore_ascii_case(t));
+    }
+    let name = inner
+        .split(|c: char| c.is_ascii_whitespace() || c == '/')
+        .next()
+        .unwrap_or("");
+    name.eq_ignore_ascii_case("br")
 }
 
 fn push_clean_segment(
@@ -758,11 +763,16 @@ fn extract_max_principal_usd(lines: &[String]) -> Option<f64> {
             while unit_end < bytes.len() && bytes[unit_end].is_ascii_alphabetic() {
                 unit_end += 1;
             }
-            let mult = match &low[unit_start..unit_end] {
+            let unit = &low[unit_start..unit_end];
+            let attached_unit = unit_start == cursor && bytes.get(unit_end) != Some(&b'-');
+            let mult = match unit {
                 "trillion" => 1_000_000_000_000.0,
                 "billion" | "bn" => 1_000_000_000.0,
+                "b" if attached_unit => 1_000_000_000.0,
                 "million" | "mm" | "mn" => 1_000_000.0,
+                "m" if attached_unit => 1_000_000.0,
                 "thousand" => 1_000.0,
+                "k" if attached_unit => 1_000.0,
                 _ => 1.0,
             };
             let end_byte = if mult > 1.0 { unit_end } else { cursor };
@@ -1187,6 +1197,40 @@ Approved a $20 million executive equity retention grant.
             None,
             "8-K without Item 2.03 must return None"
         );
+
+        let compact_m = "Item 2.03 Creation of a Direct Financial Obligation.\nEntered into a $500M revolving credit facility.";
+        assert_eq!(
+            parse_item_203_obligation_principal_usd(compact_m),
+            Some(500_000_000.0)
+        );
+        let compact_b = "Item 2.03 Creation of a Direct Financial Obligation.\nIssued $1.5B of senior notes.";
+        assert_eq!(
+            parse_item_203_obligation_principal_usd(compact_b),
+            Some(1_500_000_000.0)
+        );
+        let compact_k = "Item 2.03 Creation of a Direct Financial Obligation.\nAssumed a $250K equipment loan.";
+        assert_eq!(
+            parse_item_203_obligation_principal_usd(compact_k),
+            Some(250_000.0)
+        );
+        let non_suffix_word = "Item 2.03 Creation of a Direct Financial Obligation.\nAssumed a $500 mortgage fee.";
+        assert_eq!(
+            parse_item_203_obligation_principal_usd(non_suffix_word),
+            None,
+            "full-token match must not treat 'mortgage' as 'm'"
+        );
+        let tranche_b = "Item 2.03 Creation of a Direct Financial Obligation.\nEntered into a $500,000,000 B-1 term loan facility.";
+        assert_eq!(
+            parse_item_203_obligation_principal_usd(tranche_b),
+            Some(500_000_000.0),
+            "spaced 'B-1' tranche label must not scale by 1e9"
+        );
+        let series_b = "Item 2.03 Creation of a Direct Financial Obligation.\nBorrowed $250,000,000 B. Interest accrues at SOFR + 250 bps.";
+        assert_eq!(
+            parse_item_203_obligation_principal_usd(series_b),
+            Some(250_000_000.0),
+            "spaced 'B.' label must not scale by 1e9"
+        );
     }
 
     #[test]
@@ -1294,5 +1338,44 @@ The notes pay $52.50 interest per $100,000 principal amount and were issued in a
             "4.02",
             "normalize_8k_item_code must strip whitespace, Item prefix, and trailing dot"
         );
+    }
+
+    #[test]
+    fn extract_acute_events_maps_items_103_105_206_and_html_breaks_with_attrs() {
+        let entries = vec![FilingIndexEntry {
+            accession_number: "0001234567-26-000777".into(),
+            form: "8-K".into(),
+            filing_date: "2026-12-10".into(),
+            report_date: Some("2026-12-10".into()),
+            acceptance_datetime: None,
+            primary_document: "d8k.htm".into(),
+            items: vec!["1.03".into(), "1.05".into(), "2.06".into()],
+            primary_doc_description: String::new(),
+        }];
+        let events = extract_acute_events_from_entries(&entries, "TEST");
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].item_code.as_deref(), Some("1.03"));
+        assert_eq!(
+            events[0].event_kind,
+            SecAcuteEventKind::Item103BankruptcyReceivership
+        );
+        assert!(events[0].event_kind.is_distress_shock());
+        assert_eq!(events[1].item_code.as_deref(), Some("1.05"));
+        assert_eq!(
+            events[1].event_kind,
+            SecAcuteEventKind::Item105CybersecurityIncident
+        );
+        assert!(!events[1].event_kind.is_distress_shock());
+        assert_eq!(events[2].item_code.as_deref(), Some("2.06"));
+        assert_eq!(
+            events[2].event_kind,
+            SecAcuteEventKind::Item206MaterialImpairments
+        );
+        assert!(!events[2].event_kind.is_distress_shock());
+
+        let lines = html_to_clean_lines(
+            r#"<p>Line one</p >Line two<Br class="sep" /><div>Line three</DIV >"#,
+        );
+        assert_eq!(lines, vec!["Line one", "Line two", "Line three"]);
     }
 }

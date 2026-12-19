@@ -89,7 +89,8 @@ define_empirical_flags! {
         "insider_cluster_buying",
         "Multiple insiders made discretionary buys",
         "Two or more distinct corporate insiders committed personal capital via open-market purchases.",
-        SignalTone::Positive
+        SignalTone::Positive,
+        alias: "insider_cluster_buy"
     ),
     InsiderHeavySelling => (
         "insider_heavy_selling",
@@ -2603,6 +2604,18 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<EmpiricalFlag>("\"filing_diff_distress_keywords\"").unwrap(),
             EmpiricalFlag::UnresolvedIcfrOrEnforcementShock
+        );
+        assert_eq!(
+            "insider_cluster_buy".parse::<EmpiricalFlag>(),
+            Ok(EmpiricalFlag::InsiderClusterBuying)
+        );
+        assert_eq!(
+            serde_json::from_str::<EmpiricalFlag>("\"insider_cluster_buy\"").unwrap(),
+            EmpiricalFlag::InsiderClusterBuying
+        );
+        assert_eq!(
+            EmpiricalFlag::InsiderClusterBuying.as_str(),
+            "insider_cluster_buying"
         );
     }
 }

@@ -556,17 +556,29 @@ fn unknown_doc_wire_tokens(
             }
         }
 
-        // 3. Equality comparison: lhs == rhs
-        if !handled && let Some((l, r)) = trimmed.split_once("==") {
-            let lhs = l.trim();
-            let rhs = r.trim();
-            if is_lower_wire_token(lhs) {
+        // 3. Comparison expressions: lhs (==|<=|>=|!=) rhs
+        if !handled
+            && let Some((l, r)) = ["==", "<=", ">=", "!="]
+                .into_iter()
+                .find_map(|op| trimmed.split_once(op))
+        {
+            let lhs = l.trim().strip_suffix("[]").unwrap_or(l.trim());
+            let rhs_raw = r.trim();
+            let rhs_unquoted = rhs_raw
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(rhs_raw);
+            let rhs = rhs_unquoted.strip_suffix("[]").unwrap_or(rhs_unquoted);
+            if is_lower_wire_token(lhs) || is_lower_wire_token(rhs) {
                 handled = true;
-                if !wire_ids.contains(lhs) {
+                if is_lower_wire_token(lhs)
+                    && !is_non_wire_allowlisted_token(lhs)
+                    && !wire_ids.contains(lhs)
+                {
                     unknown.push(lhs.to_string());
                 }
                 if is_lower_wire_token(rhs)
-                    && !matches!(rhs, "true" | "false" | "null")
+                    && !is_non_wire_allowlisted_token(rhs)
                     && !wire_ids.contains(rhs)
                 {
                     unknown.push(rhs.to_string());
@@ -590,17 +602,18 @@ fn unknown_doc_wire_tokens(
             }
         }
 
-        // 5. Single-word or snake_case lowercase token (optionally quoted, e.g. `"fred"` or `band`)
+        // 5. Single-word or snake_case lowercase token (optionally quoted or trailing `[]`)
         if !handled {
             let unquoted = trimmed
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
                 .unwrap_or(trimmed);
-            if (is_snake_case_identifier(unquoted) || is_lower_wire_token(unquoted))
-                && !is_non_wire_allowlisted_token(unquoted)
-                && !wire_ids.contains(unquoted)
+            let bare = unquoted.strip_suffix("[]").unwrap_or(unquoted);
+            if (is_snake_case_identifier(bare) || is_lower_wire_token(bare))
+                && !is_non_wire_allowlisted_token(bare)
+                && !wire_ids.contains(bare)
             {
-                unknown.push(unquoted.to_string());
+                unknown.push(bare.to_string());
             }
         }
 
@@ -687,6 +700,12 @@ fn wire_identifier_validator_rejects_cli_only_and_phantom_fields() {
         "get_dossier(ticker, window=\"30d\")",
         "get_macro_regime(section=\"unknown\")",
         "fred_series.level_band",
+        "bogus_metric <= 0",
+        "Conviction <= bogus_cap",
+        "phantom_ratio >= 1.5",
+        "crowd_state != bogus_state",
+        "bogus_field != 0",
+        "bogus_arr[]",
     ] {
         let sample = format!("Check `{bad}` before concluding.");
         let unknown = unknown_doc_identifiers(&sample, &wire_ids);

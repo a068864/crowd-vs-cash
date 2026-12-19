@@ -790,6 +790,8 @@ impl CvcMcpServer {
             })
             .collect();
 
+        let mut acute_events = acute_events;
+        acute_events.sort_by_key(|e| !e.is_distress_shock);
         let acute_rows = acute_events
             .into_iter()
             .take(10)
@@ -5306,5 +5308,144 @@ mod tests {
                 .iter()
                 .any(|r| r[0] == "TREASURY_DAILY_TGA")
         );
+    }
+
+    #[tokio::test]
+    async fn acute_events_total_90d_only_emitted_when_truncated_past_five() {
+        use crate::db::repo::{SecAcuteEventKind, SecAcuteEventRecord, TickerMetadata};
+
+        let db = Db::open_in_memory().await.unwrap();
+        let svc = CvcService::from_parts(
+            AppConfig::default(),
+            db.clone(),
+            SourceClients::new(&AppConfig::default()).unwrap(),
+        );
+        let now = Utc::now();
+        let now_ts = now.timestamp();
+        db.upsert_cached_ticker(&TickerMetadata {
+            symbol: "CLIP".into(),
+            name: "Clip Corp".into(),
+            cik: Some("0001234567".into()),
+            wiki_slug: None,
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+        let mk_ev = |idx: i64| SecAcuteEventRecord {
+            symbol: "CLIP".into(),
+            accession_no: format!("0001234567-26-0000{idx:02}"),
+            form: "8-K".into(),
+            item_code: Some("5.02".into()),
+            filing_date: (now.date_naive() - chrono::Duration::days(idx))
+                .format("%Y-%m-%d")
+                .to_string(),
+            event_kind: SecAcuteEventKind::Item502OfficerDirectorChange,
+            updated_at: now_ts,
+            ..Default::default()
+        };
+        let five: Vec<SecAcuteEventRecord> = (1..=5).map(mk_ev).collect();
+        db.upsert_sec_acute_events(&five).await.unwrap();
+
+        let res5 = invoke_get_dossier_for_test(svc.clone(), "CLIP", Some("all"), Some(true)).await;
+        assert_eq!(res5.is_error, Some(false));
+        let val5: Value = serde_json::from_str(&res5.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(
+            val5["forensics"]["acute_events_90d"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        assert!(
+            val5["forensics"].get("acute_events_total_90d").is_none(),
+            "must omit acute_events_total_90d when len <= 5: {}",
+            val5["forensics"]
+        );
+
+        db.upsert_sec_acute_events(&[mk_ev(6)]).await.unwrap();
+        let res6 = invoke_get_dossier_for_test(svc, "CLIP", Some("all"), Some(true)).await;
+        assert_eq!(res6.is_error, Some(false));
+        let val6: Value = serde_json::from_str(&res6.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(
+            val6["forensics"]["acute_events_90d"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        assert_eq!(
+            val6["forensics"]["acute_events_total_90d"], 6,
+            "must emit acute_events_total_90d=6 when 6 events are clipped to 5: {}",
+            val6["forensics"]
+        );
+    }
+
+    #[tokio::test]
+    async fn distress_acute_event_retained_ahead_of_newer_form_144_notices() {
+        use crate::db::repo::{SecAcuteEventKind, SecAcuteEventRecord, TickerMetadata};
+
+        let db = Db::open_in_memory().await.unwrap();
+        let svc = CvcService::from_parts(
+            AppConfig::default(),
+            db.clone(),
+            SourceClients::new(&AppConfig::default()).unwrap(),
+        );
+        let now = Utc::now();
+        let now_ts = now.timestamp();
+        db.upsert_cached_ticker(&TickerMetadata {
+            symbol: "DIST".into(),
+            name: "Distress Sort Corp".into(),
+            cik: Some("0001234567".into()),
+            wiki_slug: None,
+            added_at: now_ts,
+        })
+        .await
+        .unwrap();
+
+        let mut events: Vec<SecAcuteEventRecord> = (1..=10)
+            .map(|idx| SecAcuteEventRecord {
+                symbol: "DIST".into(),
+                accession_no: format!("0001234567-26-0001{idx:02}"),
+                form: "144".into(),
+                item_code: None,
+                filing_date: (now.date_naive() - chrono::Duration::days(idx))
+                    .format("%Y-%m-%d")
+                    .to_string(),
+                event_kind: SecAcuteEventKind::Form144PlannedSale,
+                updated_at: now_ts,
+                ..Default::default()
+            })
+            .collect();
+        events.push(SecAcuteEventRecord {
+            symbol: "DIST".into(),
+            accession_no: "0001234567-26-000042".into(),
+            form: "8-K".into(),
+            item_code: Some("4.02".into()),
+            filing_date: (now.date_naive() - chrono::Duration::days(20))
+                .format("%Y-%m-%d")
+                .to_string(),
+            event_kind: SecAcuteEventKind::Item402NonRelianceRestatement,
+            updated_at: now_ts,
+            ..Default::default()
+        });
+        db.upsert_sec_acute_events(&events).await.unwrap();
+
+        let res = invoke_get_dossier_for_test(svc.clone(), "DIST", Some("all"), Some(true)).await;
+        assert_eq!(res.is_error, Some(false));
+        let val: Value = serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
+        let acute = val["forensics"]["acute_events_90d"].as_array().unwrap();
+        assert_eq!(acute.len(), 5);
+        assert_eq!(val["forensics"]["acute_events_total_90d"], 11);
+        assert_eq!(acute[0]["kind"], "restatement");
+        assert_eq!(acute[0]["is_distress_shock"], true);
+
+        let diff_res = invoke_get_filing_diff_for_test(svc, "DIST", None, None, Some(true)).await;
+        assert_eq!(diff_res.is_error, Some(false));
+        let diff_val: Value =
+            serde_json::from_str(&diff_res.content[0].as_text().unwrap().text).unwrap();
+        let diff_acute = diff_val["acute_events_90d"].as_array().unwrap();
+        assert_eq!(diff_acute.len(), 10);
+        assert_eq!(diff_acute[0]["kind"], "restatement");
+        assert_eq!(diff_acute[0]["is_distress_shock"], true);
     }
 }

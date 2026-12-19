@@ -180,12 +180,12 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_TickerDossier",
             hash_json(&serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap()),
-            "73638c2bbd58df0a9e2bda9bf3140fe11011104c3fbbd7550a62e9fad1e75f1d",
+            "d5538256002362d383d49ccc07383971720d815497d538f4fb6c258849c61af0",
         ),
         (
             "schema_FundamentalContext",
             hash_json(&serde_json::to_value(schemars::schema_for!(FundamentalContext)).unwrap()),
-            "2043026fd32512ba0d0ad5eb5417aaa2cce14392a5a26aeeee3629b0aa8b95c0",
+            "917f9a67b3244c1f2864700ed5432fe898c1087f52148e2a94571b2b8d2aba13",
         ),
         (
             "schema_WatchlistScanRow",
@@ -215,7 +215,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_ForensicsStats",
             hash_json(&serde_json::to_value(schemars::schema_for!(ForensicsStats)).unwrap()),
-            "4cad744b96b46022128604bd9c7c768d6e9b59b306601c1455f599156525388b",
+            "33734ff81f0a1eb37fe7c76b658e865baecbf2d860e06150bcfe86e238177272",
         ),
     ];
     for (name, actual, exp) in schemas {
