@@ -1,6 +1,11 @@
 //! Property-based & algebraic invariant tests encoding first-principles financial,
 //! accounting, statistical, and SEC XBRL rules across `crowd-vs-cash`.
 
+#![expect(
+    clippy::too_many_lines,
+    reason = "integration test fixtures and scenario assertions exceed production line budget"
+)]
+
 use chrono::{Duration, NaiveDate};
 
 mod common;
@@ -817,9 +822,12 @@ fn live_valuation_parity_ntm_forward_pe_and_form144_clustering() {
             form: "144".to_string(),
             filing_date: "2026-12-01".to_string(),
             seller_cik: Some("0001197649".to_string()),
-            seller_name: Some("Huang Jen Hsun".to_string()),
-            is_10b5_1: Some(false),
             xml_parsed: true,
+            details: crowd_vs_cash::db::repo::AcuteEventDetails {
+                seller_name: Some("Huang Jen Hsun".to_string()),
+                is_10b5_1: Some(false),
+                ..Default::default()
+            },
             updated_at: 1,
             ..Default::default()
         },
@@ -830,9 +838,12 @@ fn live_valuation_parity_ntm_forward_pe_and_form144_clustering() {
             form: "144/A".to_string(),
             filing_date: "2026-12-02".to_string(),
             seller_cik: Some("0001197649".to_string()),
-            seller_name: Some("Huang Jen Hsun".to_string()),
-            is_10b5_1: Some(false),
             xml_parsed: true,
+            details: crowd_vs_cash::db::repo::AcuteEventDetails {
+                seller_name: Some("Huang Jen Hsun".to_string()),
+                is_10b5_1: Some(false),
+                ..Default::default()
+            },
             updated_at: 1,
             ..Default::default()
         },
@@ -855,8 +866,11 @@ fn live_valuation_parity_ntm_forward_pe_and_form144_clustering() {
             event_kind: SecAcuteEventKind::Form144PlannedSale,
             form: "144".to_string(),
             filing_date: "2026-12-01".to_string(),
-            seller_name: Some("Seller A".to_string()),
             xml_parsed: false,
+            details: crowd_vs_cash::db::repo::AcuteEventDetails {
+                seller_name: Some("Seller A".to_string()),
+                ..Default::default()
+            },
             updated_at: 1,
             ..Default::default()
         },
@@ -866,8 +880,11 @@ fn live_valuation_parity_ntm_forward_pe_and_form144_clustering() {
             event_kind: SecAcuteEventKind::Form144PlannedSale,
             form: "144".to_string(),
             filing_date: "2026-12-02".to_string(),
-            seller_name: Some("Seller B".to_string()),
             xml_parsed: false,
+            details: crowd_vs_cash::db::repo::AcuteEventDetails {
+                seller_name: Some("Seller B".to_string()),
+                ..Default::default()
+            },
             updated_at: 1,
             ..Default::default()
         },
@@ -891,8 +908,11 @@ fn live_valuation_parity_ntm_forward_pe_and_form144_clustering() {
             form: "144".to_string(),
             filing_date: "2026-12-01".to_string(),
             seller_cik: Some("0001111111".to_string()),
-            is_10b5_1: Some(false),
             xml_parsed: true,
+            details: crowd_vs_cash::db::repo::AcuteEventDetails {
+                is_10b5_1: Some(false),
+                ..Default::default()
+            },
             updated_at: 1,
             ..Default::default()
         },
@@ -903,8 +923,11 @@ fn live_valuation_parity_ntm_forward_pe_and_form144_clustering() {
             form: "144".to_string(),
             filing_date: "2026-12-02".to_string(),
             seller_cik: Some("0002222222".to_string()),
-            is_10b5_1: Some(false),
             xml_parsed: true,
+            details: crowd_vs_cash::db::repo::AcuteEventDetails {
+                is_10b5_1: Some(false),
+                ..Default::default()
+            },
             updated_at: 1,
             ..Default::default()
         },
@@ -4214,8 +4237,11 @@ async fn item_203_small_principal_with_distress_indicator_escalates() {
         form: "8-K".into(),
         item_code: Some("2.03".into()),
         filing_date: "2026-12-01".into(),
-        obligation_principal_usd: Some(50_000_000.0), // < 1% of mcap/assets
-        obligation_distress_indicator: Some(true),
+        details: crowd_vs_cash::db::repo::AcuteEventDetails {
+            obligation_principal_usd: Some(50_000_000.0), // < 1% of mcap/assets
+            obligation_distress_indicator: Some(true),
+            ..Default::default()
+        },
         updated_at: 0,
         ..Default::default()
     };
@@ -4242,7 +4268,7 @@ async fn item_203_small_principal_with_distress_indicator_escalates() {
     );
 
     let mut non_distress_ev = distress_ev.clone();
-    non_distress_ev.obligation_distress_indicator = Some(false);
+    non_distress_ev.details.obligation_distress_indicator = Some(false);
     let gate_routine = evaluate_forensic_gate(
         &EmpiricalFlagInputs {
             valuation: Some(&val),
@@ -4393,8 +4419,11 @@ async fn item_203_small_principal_with_distress_indicator_escalates() {
         filing_date: (now.date_naive() - Duration::days(3))
             .format("%Y-%m-%d")
             .to_string(),
-        obligation_principal_usd: Some(1_500_000_000.0),
-        obligation_distress_indicator: Some(false),
+        details: crowd_vs_cash::db::repo::AcuteEventDetails {
+            obligation_principal_usd: Some(1_500_000_000.0),
+            obligation_distress_indicator: Some(false),
+            ..Default::default()
+        },
         updated_at: now_ts,
         ..distress_ev
     }])

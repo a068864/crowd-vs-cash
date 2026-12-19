@@ -8,22 +8,9 @@ use crate::cli_style::Theme;
 use crate::error::CvcError;
 use crate::service::{
     CvcService, MacroRegimeOptions, MacroRegimeReport, MacroSection, MarketSearchOptions,
-    TickerDossier, validate_snapshot_since,
+    TickerDossier, WatchlistSortBy, validate_snapshot_since,
 };
 use crate::stats::{MacroDiffWindow, MetricStatus};
-
-const SORT_FIELDS: &[&str] = &[
-    "flag_count",
-    "wiki_pct_desc",
-    "news_vel_desc",
-    "short_pct_desc",
-    "insider_buys_desc",
-    "odds_move_desc",
-    "analyst_buy_desc",
-    "analyst_buy_asc",
-    "pe_asc",
-    "fcf_yield_desc",
-];
 
 #[derive(Debug, Parser)]
 #[command(
@@ -49,11 +36,12 @@ impl Cli {
                 since,
                 ..
             } => {
-                let sort_by = normalize_sort(sort_by);
-                if !SORT_FIELDS.contains(&sort_by.as_str()) {
+                if sort_by.parse::<WatchlistSortBy>().is_err() {
+                    let choices: Vec<&str> =
+                        WatchlistSortBy::ALL.iter().map(|s| s.as_str()).collect();
                     return Err(CvcError::InvalidArg(format!(
                         "Unsupported sort field '{sort_by}'. Choose: {}",
-                        SORT_FIELDS.join(", ")
+                        choices.join(", ")
                     )));
                 }
                 validate_limit("scan", *limit, 100)?;
@@ -179,14 +167,6 @@ fn validate_limit(command: &str, limit: usize, max: usize) -> crate::error::Resu
         )));
     }
     Ok(())
-}
-
-fn normalize_sort(sort_by: &str) -> String {
-    if sort_by.eq_ignore_ascii_case("flag-count") {
-        "flag_count".to_string()
-    } else {
-        sort_by.to_lowercase()
-    }
 }
 
 /// One-line fetch notice on stderr so TTY users know why output is delayed;
@@ -483,6 +463,11 @@ pub enum WatchAction {
     },
 }
 
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "legacy CLI dispatcher predating complexity ratchet"
+)]
 pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> {
     cli.validate()?;
     let theme = Theme::detect();
@@ -529,8 +514,8 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
             diff,
             since,
         } => {
-            let sort_by = normalize_sort(&sort_by);
-            let rows = service.scan_watchlist(&sort_by, limit).await?;
+            let sort_key: WatchlistSortBy = sort_by.parse().map_err(CvcError::InvalidArg)?;
+            let rows = service.scan_watchlist_by(sort_key, limit).await?;
             let diff_reports = if diff {
                 Some(service.get_watchlist_diff(Some(&since)).await?)
             } else {
@@ -556,7 +541,7 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                 let freshness = service.watchlist_cache_freshness().await.ok();
                 write_stdout(&output::render_scan_with_freshness(
                     &rows,
-                    &sort_by,
+                    sort_key.as_str(),
                     freshness.as_ref(),
                     &theme,
                 ))?;
@@ -1079,7 +1064,7 @@ mod tests {
         }
         let alias = Cli::try_parse_from(["cvc", "scan", "--sort-by", "flag-count"]).unwrap();
         alias.validate().unwrap();
-        assert_eq!(normalize_sort("flag-count"), "flag_count");
+        assert_eq!("flag-count".parse::<WatchlistSortBy>().unwrap().as_str(), "flag_count");
     }
 
     #[test]

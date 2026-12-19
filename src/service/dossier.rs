@@ -44,7 +44,7 @@ use crate::stats::{
     compute_valuation_stats_with_history, compute_wiki_stats, detect_financial_co_movement,
     diff_snapshots, evaluate_empirical_flags_with_regime, evaluate_forensic_gate,
     fiscal_period_label, format_diff_baseline, is_restatement_disclosure_keyword,
-    is_retailer_leases, round1, round2, sbc_adjusted_fcf_cagr_5y_detailed,
+    is_retailer_leases, round2, sbc_adjusted_fcf_cagr_5y_detailed,
     sbc_adjusted_fcf_provenance, ttm_sbc_adjusted_fcf_usd, ttm_xbrl_sum,
 };
 
@@ -52,11 +52,12 @@ use super::headlines::build_untrusted_text_table_with_company;
 
 use super::markets::build_cached_link_stats_from_snaps;
 use super::{
-    AttentionDimension, CvcService, DegradedSource, DimensionCaveat, DimensionDegradation,
-    DossierCompleteness, EquityDivergenceContext, FilingTextDiffSummary, ForensicSummary,
-    FundamentalContext, MarketContext, NarrativeDimension, SnapshotMetrics, TICKER_DOSSIER_SCHEMA,
-    TickerCacheFreshness, TickerDossier, TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY,
-    UntrustedTextBlock, WatchlistCacheFreshness, WatchlistScanRow, normalize_symbol,
+    AttentionDimension, CachedDossierBundle, CvcService, DegradedSource, DimensionCaveat,
+    DimensionDegradation, DossierCompleteness, EquityDivergenceContext, FilingTextDiffSummary,
+    ForensicSummary, FundamentalContext, MarketContext, NarrativeDimension, SnapshotMetrics,
+    TICKER_DOSSIER_SCHEMA, TickerCacheFreshness, TickerDossier, TickerSnapshot,
+    UNTRUSTED_TEXT_BOUNDARY, UntrustedTextBlock, WatchlistCacheFreshness, WatchlistScanRow,
+    WatchlistSortBy, age_hours_from_ts, normalize_symbol,
 };
 
 struct CachedTickerBundle {
@@ -229,17 +230,20 @@ struct ForensicSummaryInput<'a> {
     as_of: Option<&'a str>,
 }
 
-fn filing_diff_gate_inputs(diffs: &[FilingTextDiffSummary]) -> Vec<FilingDiffGateInput<'_>> {
-    diffs
-        .iter()
-        .map(|d| FilingDiffGateInput {
+impl<'a> From<&'a FilingTextDiffSummary> for FilingDiffGateInput<'a> {
+    fn from(d: &'a FilingTextDiffSummary) -> Self {
+        Self {
             form: d.form.as_str(),
             item_code: d.item_code.as_str(),
             is_material: d.is_material,
             jaccard_churn: d.jaccard_churn,
             risk_keywords: d.risk_keywords.as_deref(),
-        })
-        .collect()
+        }
+    }
+}
+
+fn filing_diff_gate_inputs(diffs: &[FilingTextDiffSummary]) -> Vec<FilingDiffGateInput<'_>> {
+    diffs.iter().map(FilingDiffGateInput::from).collect()
 }
 
 fn latest_canonical_balance_sheet(
@@ -420,39 +424,27 @@ fn compute_forensic_summary(input: ForensicSummaryInput<'_>) -> ForensicSummary 
     }
 }
 
-fn metric_status_str(status: MetricStatus) -> &'static str {
-    match status {
-        MetricStatus::Ok => "ok",
-        MetricStatus::Thin => "thin",
-        MetricStatus::Missing => "missing",
-        MetricStatus::Suspect => "suspect",
-    }
-}
-
 fn compute_equity_divergence_context(
-    empirical_flags: &[String],
+    empirical_flags: &[EmpiricalFlag],
     contrarian_regime: Option<ContrarianRegimeAssessment>,
 ) -> EquityDivergenceContext {
     let mut ctx = EquityDivergenceContext::default();
-    for flag in empirical_flags {
+    for &flag in empirical_flags {
         // Typed exhaustive match: a new EmpiricalFlag variant fails compilation here
-        // instead of being silently dropped by a wildcard arm.
-        let Ok(typed) = flag.parse::<EmpiricalFlag>() else {
-            continue;
-        };
-        match typed {
+        // instead of being silently dropped.
+        match flag {
             EmpiricalFlag::WikiAttentionSpike
             | EmpiricalFlag::NewsVolumeSpike
             | EmpiricalFlag::NewsNarrativeSpikeNoCatalyst
             | EmpiricalFlag::NewsVolumeSpikeCatalystUnavailable
-            | EmpiricalFlag::RetailChatterSpike => ctx.crowd_attention_flags.push(flag.clone()),
+            | EmpiricalFlag::RetailChatterSpike => ctx.crowd_attention_flags.push(flag),
             EmpiricalFlag::FinraShortTopDecile
             | EmpiricalFlag::FinraShortBottomDecile
             | EmpiricalFlag::InsiderClusterBuying
             | EmpiricalFlag::InsiderHeavySelling
             | EmpiricalFlag::InsiderExerciseFinancedSelling
             | EmpiricalFlag::Form144SupplyCluster
-            | EmpiricalFlag::OddsSharpMove => ctx.positioning_flags.push(flag.clone()),
+            | EmpiricalFlag::OddsSharpMove => ctx.positioning_flags.push(flag),
             EmpiricalFlag::AnalystCrowdedBuy
             | EmpiricalFlag::AnalystCrowdedSellOrHold
             | EmpiricalFlag::ValuationPeBottomQuintile5y
@@ -464,7 +456,7 @@ fn compute_equity_divergence_context(
             | EmpiricalFlag::ValuationDislocationPositiveRevisions
             | EmpiricalFlag::ValuationCheapFallingEstimates
             | EmpiricalFlag::ValuationRichFallingEstimates
-            | EmpiricalFlag::ContrarianNeglect => ctx.valuation_consensus_flags.push(flag.clone()),
+            | EmpiricalFlag::ContrarianNeglect => ctx.valuation_consensus_flags.push(flag),
             EmpiricalFlag::SloanAccrualsHigh
             | EmpiricalFlag::SloanAccrualsElevated
             | EmpiricalFlag::BeneishMManipulationWindow
@@ -486,8 +478,8 @@ fn compute_equity_divergence_context(
             | EmpiricalFlag::FundamentalDeterioration
             | EmpiricalFlag::BuybackMirage
             | EmpiricalFlag::UncoveredPayout
-            | EmpiricalFlag::RefinancingCliff => ctx.forensic_trap_flags.push(flag.clone()),
-            EmpiricalFlag::CompoundingMoat => ctx.quality_moat_flags.push(flag.clone()),
+            | EmpiricalFlag::RefinancingCliff => ctx.forensic_trap_flags.push(flag),
+            EmpiricalFlag::CompoundingMoat => ctx.quality_moat_flags.push(flag),
         }
     }
     ctx.contrarian_regime = contrarian_regime.filter(|a| a.regime.is_some());
@@ -496,19 +488,15 @@ fn compute_equity_divergence_context(
 
 /// Single triage predicate shared by the watchlist scan and the full dossier.
 fn triage_bucket_for(
-    empirical_flags: &[String],
+    empirical_flags: &[EmpiricalFlag],
     value_trap_gate_active: bool,
     filing_text_diffs: &[FilingTextDiffSummary],
 ) -> TriageBucket {
     if !empirical_flags.is_empty()
         || value_trap_gate_active
-        || filing_text_diffs.iter().any(|d| {
-            d.is_material
-                && (d.has_risk_keywords
-                    || d.is_high_churn
-                    || d.modal_hardening_count > 0
-                    || d.extraction_confidence == "truncated_head")
-        })
+        || filing_text_diffs
+            .iter()
+            .any(FilingTextDiffSummary::is_triage_material)
     {
         TriageBucket::ActionReviewRequired
     } else {
@@ -550,10 +538,7 @@ fn compute_confidence_cap_with_reasons(
         MetricStatus::Missing | MetricStatus::Suspect
     ) {
         low = true;
-        cap_reasons.push(format!(
-            "valuation is {}",
-            metric_status_str(statuses.valuation)
-        ));
+        cap_reasons.push(format!("valuation is {}", statuses.valuation.as_str()));
     }
     if statuses.sec_fundamentals == MetricStatus::Missing {
         low = true;
@@ -601,7 +586,7 @@ fn compute_confidence_cap_with_reasons(
         ] {
             if status != MetricStatus::Ok {
                 moderate = true;
-                cap_reasons.push(format!("{dim} is {}", metric_status_str(status)));
+                cap_reasons.push(format!("{dim} is {}", status.as_str()));
             }
         }
         if !errors.is_empty() {
@@ -636,6 +621,10 @@ fn compute_confidence_cap_with_reasons(
     (cap, cap_reasons)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy completeness builder predating complexity ratchet"
+)]
 fn compute_dossier_completeness(
     st: &ComputedTickerState,
     narrative: &NarrativeDimension,
@@ -763,7 +752,7 @@ fn compute_dossier_completeness(
         } else {
             degraded_dimensions.push(DimensionDegradation {
                 dimension: dim.to_string(),
-                status: metric_status_str(status).to_string(),
+                status,
                 reason: reason.map(str::to_string),
                 as_of: as_of.map(str::to_string),
             });
@@ -784,7 +773,7 @@ fn compute_dossier_completeness(
         );
     }
 
-    let (cap, cap_reasons) = compute_confidence_cap_with_reasons(
+    let (confidence_cap, cap_reasons) = compute_confidence_cap_with_reasons(
         &ConfidenceCapStatuses {
             valuation: st.valuation.status,
             sec_fundamentals: st.sec_fundamentals.status,
@@ -799,7 +788,6 @@ fn compute_dossier_completeness(
         degraded_sources,
         finnhub_configured,
     );
-    let confidence_cap = cap.as_str().to_string();
 
     let mut missing_count = 0usize;
     let mut thin_count = 0usize;
@@ -906,9 +894,7 @@ impl CvcService {
                 let daily_prices = get_equity_daily_prices_conn(conn, &ticker.symbol, 1900)?;
                 let quote_rec = get_market_quote_conn(conn, &ticker.symbol)?;
                 let val_cache = get_company_valuation_conn(conn, &ticker.symbol)?;
-                let issuer_class = get_issuer_class_conn(conn, &ticker.symbol)?
-                    .and_then(|label| IssuerClass::from_label(&label))
-                    .unwrap_or_default();
+                let issuer_class = get_issuer_class_conn(conn, &ticker.symbol)?.unwrap_or_default();
                 let (hy_oas_pct, ig_oas_pct, benchmark_5y_treasury_pct) =
                     latest_refinancing_rates_conn(conn, &spread_since)?;
                 let diff_rows = list_filing_text_diffs_conn(conn, &ticker.symbol, 32)?;
@@ -1096,6 +1082,15 @@ impl CvcService {
         sort_by: &str,
         limit: usize,
     ) -> Result<Vec<WatchlistScanRow>> {
+        let parsed: WatchlistSortBy = sort_by.parse().map_err(CvcError::InvalidArg)?;
+        self.scan_watchlist_by(parsed, limit).await
+    }
+
+    pub async fn scan_watchlist_by(
+        &self,
+        sort_by: WatchlistSortBy,
+        limit: usize,
+    ) -> Result<Vec<WatchlistScanRow>> {
         let now = Utc::now();
         let now_ts = now.timestamp();
         let today = now.date_naive();
@@ -1210,28 +1205,33 @@ impl CvcService {
             });
         }
 
-        match sort_by.trim().to_lowercase().as_str() {
-            "wiki_pct_desc" => sort_rows_by_f64(&mut rows, |r| r.wiki_90d_pctl, true),
-            "short_pct_desc" => sort_rows_by_f64(&mut rows, |r| r.finra_short_90d_pctl, true),
-            "insider_buys_desc" => {
+        match sort_by {
+            WatchlistSortBy::WikiPctDesc => sort_rows_by_f64(&mut rows, |r| r.wiki_90d_pctl, true),
+            WatchlistSortBy::ShortPctDesc => {
+                sort_rows_by_f64(&mut rows, |r| r.finra_short_90d_pctl, true);
+            }
+            WatchlistSortBy::InsiderBuysDesc => {
                 sort_rows_by_f64(&mut rows, |r| r.insider_discretionary_buys_usd_90d, true);
             }
-            "odds_move_desc" => sort_rows_by_f64(&mut rows, |r| r.max_odds_delta_7d_pp, true),
-            "analyst_buy_desc" => sort_rows_by_f64(&mut rows, |r| r.analyst_buy_pct, true),
-            "analyst_buy_asc" => sort_rows_by_f64(&mut rows, |r| r.analyst_buy_pct, false),
-            "news_vel_desc" => sort_rows_by_f64(&mut rows, |r| r.news_vel_90d_pctl, true),
-            "pe_asc" => sort_rows_by_f64(&mut rows, |r| r.pe_ttm, false),
-            "fcf_yield_desc" => sort_rows_by_f64(&mut rows, |r| r.fcf_yield_pct, true),
-            "flag_count" => rows.sort_by(|a, b| {
+            WatchlistSortBy::OddsMoveDesc => {
+                sort_rows_by_f64(&mut rows, |r| r.max_odds_delta_7d_pp, true);
+            }
+            WatchlistSortBy::AnalystBuyDesc => {
+                sort_rows_by_f64(&mut rows, |r| r.analyst_buy_pct, true);
+            }
+            WatchlistSortBy::AnalystBuyAsc => {
+                sort_rows_by_f64(&mut rows, |r| r.analyst_buy_pct, false);
+            }
+            WatchlistSortBy::NewsVelDesc => {
+                sort_rows_by_f64(&mut rows, |r| r.news_vel_90d_pctl, true);
+            }
+            WatchlistSortBy::PeAsc => sort_rows_by_f64(&mut rows, |r| r.pe_ttm, false),
+            WatchlistSortBy::FcfYieldDesc => sort_rows_by_f64(&mut rows, |r| r.fcf_yield_pct, true),
+            WatchlistSortBy::FlagCount => rows.sort_by(|a, b| {
                 b.flag_count
                     .cmp(&a.flag_count)
                     .then_with(|| a.symbol.cmp(&b.symbol))
             }),
-            other => {
-                return Err(CvcError::InvalidArg(format!(
-                    "unsupported sort_by '{other}'; expected flag_count, wiki_pct_desc, news_vel_desc, short_pct_desc, insider_buys_desc, odds_move_desc, analyst_buy_desc, analyst_buy_asc, pe_asc, or fcf_yield_desc"
-                )));
-            }
         }
 
         rows.truncate(limit.clamp(1, 100));
@@ -1353,7 +1353,11 @@ impl CvcService {
             ticker.symbol.clone(),
             snapshot_date.clone(),
             captured_at.to_string(),
-            state.empirical_flags.iter().cloned().collect(),
+            state
+                .empirical_flags
+                .iter()
+                .map(|f| f.as_str().to_string())
+                .collect(),
             build_snapshot_metrics(state),
         );
         let symbol = ticker.symbol.clone();
@@ -1645,7 +1649,7 @@ impl CvcService {
     pub async fn read_cached_ticker_dossier(
         &self,
         raw_symbol: &str,
-    ) -> Result<Option<(TickerDossier, Vec<InsiderTxRecord>, Option<f64>)>> {
+    ) -> Result<Option<CachedDossierBundle>> {
         let symbol = normalize_symbol(raw_symbol)?;
         let now = Utc::now();
         let as_of_utc = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -1687,6 +1691,8 @@ impl CvcService {
 
         let ttm_ebit_usd = bundle.ttm_ebit_usd;
         let txs = std::mem::take(&mut bundle.txs);
+        let valuation_state = bundle.state.contrarian_regime.valuation_state;
+        let crowd_state = bundle.state.contrarian_regime.crowd_state;
         let dossier = self.assemble_dossier_from_state(
             &ticker,
             as_of_utc,
@@ -1694,7 +1700,13 @@ impl CvcService {
             changes_since_last_scan,
             errors,
         );
-        Ok(Some((dossier, txs, ttm_ebit_usd)))
+        Ok(Some(CachedDossierBundle {
+            dossier,
+            insiders: txs,
+            ttm_ebit_usd,
+            valuation_state,
+            crowd_state,
+        }))
     }
 
     /// Strictly offline, read-only SEC filing diff & 90d acute event reader with optional filter.
@@ -1726,9 +1738,7 @@ impl CvcService {
                 let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 256)?;
                 let quote_rec = get_market_quote_conn(conn, &ticker.symbol)?;
                 let val_cache = get_company_valuation_conn(conn, &ticker.symbol)?;
-                let issuer_class = get_issuer_class_conn(conn, &ticker.symbol)?
-                    .and_then(|label| IssuerClass::from_label(&label))
-                    .unwrap_or_default();
+                let issuer_class = get_issuer_class_conn(conn, &ticker.symbol)?.unwrap_or_default();
                 let raw_filings =
                     query_text_evidence_conn(conn, &ticker.symbol, &["sec_filing"], None, 16)?;
                 let acute_events =
@@ -1822,11 +1832,6 @@ impl CvcService {
 /// same-day US `amc` releases stay visible past 00:00 UTC.
 fn earnings_reference_date(now: DateTime<Utc>) -> String {
     (now - Duration::hours(5)).format("%Y-%m-%d").to_string()
-}
-
-fn age_hours_from_ts(now_ts: i64, ts: i64) -> f64 {
-    let secs = (now_ts - ts).max(0) as f64;
-    round1(secs / 3600.0)
 }
 
 fn evaluate_ticker_freshness(
@@ -2283,13 +2288,7 @@ fn select_filing_text_highlights(
     let mut summaries: Vec<FilingTextDiffSummary> = diff_rows
         .into_iter()
         .map(FilingTextDiffSummary::from)
-        .filter(|d| {
-            d.is_material
-                && (d.modal_hardening_count > 0
-                    || d.has_risk_keywords
-                    || d.thesis_drift_excerpt.is_some()
-                    || d.priority_score > 0.5)
-        })
+        .filter(FilingTextDiffSummary::is_highlight_worthy)
         .collect();
     summaries.sort_by(|a, b| {
         b.priority_score
@@ -2452,9 +2451,7 @@ fn load_ticker_inputs_conn(
     };
     let q_rows = get_sec_xbrl_quarters_conn(conn, &ticker.symbol, 256)?;
     let daily_prices = get_equity_daily_prices_conn(conn, &ticker.symbol, 1900)?;
-    let issuer_class = get_issuer_class_conn(conn, &ticker.symbol)?
-        .and_then(|label| IssuerClass::from_label(&label))
-        .unwrap_or_default();
+    let issuer_class = get_issuer_class_conn(conn, &ticker.symbol)?.unwrap_or_default();
     let raw_filings = query_text_evidence_conn(conn, &ticker.symbol, &["sec_filing"], None, 8)?;
     let raw_finnhub_news =
         query_text_evidence_conn(conn, &ticker.symbol, &["finnhub"], Some(since_90d_ts), 3000)?;
@@ -2513,6 +2510,10 @@ fn is_crowd_telemetry_degraded(degraded_sources: &[DegradedSource]) -> bool {
 #[expect(
     clippy::too_many_arguments,
     reason = "internal state assembly joins pre-loaded DB slices and sync error context"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy state assembly predating complexity ratchet"
 )]
 fn assemble_ticker_state(
     ticker: &TickerRecord,
@@ -2901,7 +2902,7 @@ struct ComputedTickerState {
     filing_text_diffs: Vec<FilingTextDiffSummary>,
     forensic_summary: ForensicSummary,
     contrarian_regime: ContrarianRegimeAssessment,
-    empirical_flags: Vec<String>,
+    empirical_flags: Vec<EmpiricalFlag>,
 }
 
 fn sort_rows_by_f64(
@@ -2952,7 +2953,7 @@ mod tests {
             TriageBucket::QuietThesisIntact
         );
         assert_eq!(
-            triage_bucket_for(&["chronic_dilution".into()], false, &[]),
+            triage_bucket_for(&[crate::stats::EmpiricalFlag::ChronicDilution], false, &[]),
             TriageBucket::ActionReviewRequired
         );
         assert_eq!(
@@ -3004,11 +3005,7 @@ mod tests {
         use super::compute_equity_divergence_context;
         use crate::stats::EmpiricalFlag;
 
-        let flags: Vec<String> = EmpiricalFlag::ALL
-            .iter()
-            .map(|f| f.as_str().to_string())
-            .collect();
-        let ctx = compute_equity_divergence_context(&flags, None);
+        let ctx = compute_equity_divergence_context(EmpiricalFlag::ALL, None);
         let bucketed = ctx
             .crowd_attention_flags
             .iter()
@@ -3019,12 +3016,16 @@ mod tests {
             .count();
         assert_eq!(
             bucketed,
-            flags.len(),
+            EmpiricalFlag::ALL.len(),
             "every empirical flag must land in a divergence bucket"
         );
-        for f in ["buyback_mirage", "uncovered_payout", "refinancing_cliff"] {
+        for f in [
+            EmpiricalFlag::BuybackMirage,
+            EmpiricalFlag::UncoveredPayout,
+            EmpiricalFlag::RefinancingCliff,
+        ] {
             assert!(
-                ctx.forensic_trap_flags.iter().any(|s| s == f),
+                ctx.forensic_trap_flags.contains(&f),
                 "{f} must be surfaced as a forensic trap flag"
             );
         }

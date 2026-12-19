@@ -98,6 +98,10 @@ pub struct RefinancingCliffProfile {
 }
 
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy refinancing cliff evaluator predating complexity ratchet"
+)]
 pub fn compute_refinancing_cliff(
     input: ForensicsInput<'_>,
 ) -> MetricValue<RefinancingCliffProfile> {

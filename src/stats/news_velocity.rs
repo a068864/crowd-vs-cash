@@ -155,6 +155,10 @@ struct StoryCluster {
 
 /// Computes deduplicated `news_volume_spike` velocity, Poisson upper-tail p-value,
 /// log-MAD z-score, and 6-class catalyst breakdown over a homogeneous news baseline.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy news velocity evaluator predating complexity ratchet"
+)]
 pub fn compute_news_velocity_stats(
     rows: &[TextEvidenceRecord],
     baseline_source: &str,
@@ -574,6 +578,10 @@ pub fn classify_headline_event_type(
     classify_headline_event_type_parsed(headline, headline_day, &parsed_8k)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy headline event classifier predating complexity ratchet"
+)]
 fn classify_headline_event_type_parsed(
     headline: &str,
     headline_day: &str,
@@ -790,19 +798,7 @@ fn classify_headline_event_type_parsed(
 }
 
 fn contains_any_word(haystack: &str, patterns: &[&str]) -> bool {
-    let bytes = haystack.as_bytes();
-    patterns.iter().any(|raw| {
-        let (pat, prefix_only) = match raw.strip_suffix('*') {
-            Some(p) => (p, true),
-            None => (*raw, false),
-        };
-        haystack.match_indices(pat).any(|(start, _)| {
-            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-            let end = start + pat.len();
-            let right_ok = prefix_only || end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-            left_ok && right_ok
-        })
-    })
+    super::math::contains_any_word_pattern(haystack, patterns)
 }
 
 pub(crate) fn extract_publisher_name(title_or_text: &str, fallback_source: &str) -> String {

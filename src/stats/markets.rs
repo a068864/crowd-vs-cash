@@ -974,6 +974,10 @@ fn macro_event_match_score(a: &MacroEventSignature, b: &MacroEventSignature) -> 
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "test fixtures and scenario assertions exceed production line budget"
+)]
 mod tests {
     use super::*;
     use crate::sources::polymarket::MarketSignals;

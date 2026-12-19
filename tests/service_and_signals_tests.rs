@@ -1,3 +1,8 @@
+#![expect(
+    clippy::too_many_lines,
+    reason = "integration test fixtures and scenario assertions exceed production line budget"
+)]
+
 use std::path::PathBuf;
 
 use chrono::{Duration, NaiveDate, Utc};
@@ -614,7 +619,7 @@ async fn financial_co_movement_rejects_quotes_stale_relative_to_the_wiki_spike()
     assert!(
         !stale
             .empirical_flags
-            .contains(&"wiki_attention_spike".to_string())
+            .contains(&crowd_vs_cash::stats::EmpiricalFlag::WikiAttentionSpike)
     );
 
     quote.quote_ts = Some(anchor.and_hms_opt(16, 0, 0).unwrap().and_utc().timestamp());
@@ -627,7 +632,7 @@ async fn financial_co_movement_rejects_quotes_stale_relative_to_the_wiki_spike()
     assert!(
         aligned
             .empirical_flags
-            .contains(&"wiki_attention_spike".to_string())
+            .contains(&crowd_vs_cash::stats::EmpiricalFlag::WikiAttentionSpike)
     );
 }
 
@@ -1661,7 +1666,7 @@ async fn dossier_payload_exposes_completeness_value_trap_gate_ev_components_and_
         dossier
             .divergence_context
             .forensic_trap_flags
-            .contains(&"high_sbc_burn".to_string())
+            .contains(&crowd_vs_cash::stats::EmpiricalFlag::HighSbcBurn)
     );
 }
 
@@ -1991,7 +1996,10 @@ async fn fred_unconfigured_with_vix_and_cot_caps_confidence_at_low() {
         .read_cached_macro_regime(MacroRegimeOptions::default())
         .await
         .unwrap();
-    assert_eq!(report.data_completeness.confidence_cap, "low");
+    assert_eq!(
+        report.data_completeness.confidence_cap,
+        crowd_vs_cash::stats::ConfidenceCap::Low
+    );
     assert!(!report.data_completeness.real_economy_data_available);
     assert!(
         report
@@ -2115,12 +2123,16 @@ async fn offline_reads_honor_persisted_degraded_sources_and_fred_release_dates()
     .await
     .unwrap();
 
-    let (dossier, _, _) = svc
+    let dossier = svc
         .read_cached_ticker_dossier("OFFL")
         .await
         .unwrap()
-        .unwrap();
-    assert_eq!(dossier.data_completeness.confidence_cap, "low");
+        .unwrap()
+        .dossier;
+    assert_eq!(
+        dossier.data_completeness.confidence_cap,
+        crowd_vs_cash::stats::ConfidenceCap::Low
+    );
     assert_eq!(dossier.degraded_sources.len(), 3);
     assert!(
         dossier
@@ -2198,7 +2210,10 @@ async fn offline_reads_honor_persisted_degraded_sources_and_fred_release_dates()
         .await
         .unwrap();
     assert!(macro_rep.data_completeness.real_economy_data_available);
-    assert_eq!(macro_rep.data_completeness.confidence_cap, "low");
+    assert_eq!(
+        macro_rep.data_completeness.confidence_cap,
+        crowd_vs_cash::stats::ConfidenceCap::Low
+    );
     for ev in ["CPI", "NFP", "PCE"] {
         let cat = macro_rep
             .upcoming_catalysts
@@ -2532,7 +2547,7 @@ async fn degraded_crowd_telemetry_blocks_contrarian_neglect_in_dossier_and_scan(
     assert!(
         dossier_ok
             .empirical_flags
-            .contains(&"contrarian_neglect".to_string())
+            .contains(&crowd_vs_cash::stats::EmpiricalFlag::ContrarianNeglect)
     );
     let scan_ok = svc.scan_watchlist("flag_count", 25).await.unwrap();
     let row_ok = scan_ok.iter().find(|r| r.symbol == "NEGL").unwrap();
@@ -2543,7 +2558,7 @@ async fn degraded_crowd_telemetry_blocks_contrarian_neglect_in_dossier_and_scan(
     assert!(
         row_ok
             .empirical_flags
-            .contains(&"contrarian_neglect".to_string())
+            .contains(&crowd_vs_cash::stats::EmpiricalFlag::ContrarianNeglect)
     );
 
     // Unrelated RSS failure (seeking_alpha) must NOT block ContrarianNeglect.
@@ -2586,7 +2601,7 @@ async fn degraded_crowd_telemetry_blocks_contrarian_neglect_in_dossier_and_scan(
     assert!(
         !dossier_deg
             .empirical_flags
-            .contains(&"contrarian_neglect".to_string())
+            .contains(&crowd_vs_cash::stats::EmpiricalFlag::ContrarianNeglect)
     );
     assert!(
         dossier_deg
@@ -2601,7 +2616,7 @@ async fn degraded_crowd_telemetry_blocks_contrarian_neglect_in_dossier_and_scan(
     assert!(
         !row_deg
             .empirical_flags
-            .contains(&"contrarian_neglect".to_string())
+            .contains(&crowd_vs_cash::stats::EmpiricalFlag::ContrarianNeglect)
     );
 }
 
@@ -3178,7 +3193,7 @@ async fn future_daily_metric_date_does_not_shift_insider_flag_reference() {
     assert!(
         dossier
             .empirical_flags
-            .contains(&"insider_heavy_selling".to_string()),
+            .contains(&crowd_vs_cash::stats::EmpiricalFlag::InsiderHeavySelling),
         "future daily_metrics row must not age out recent insider sales: {:?}",
         dossier.empirical_flags
     );

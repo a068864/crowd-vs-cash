@@ -51,6 +51,8 @@ large_futures = "warn"
 large_stack_arrays = "warn"
 unchecked_time_subtraction = "warn"
 float_cmp = "warn"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
 
 [dependencies]
 # MCP stdio server & CLI dual-mode

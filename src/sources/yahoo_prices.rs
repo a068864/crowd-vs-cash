@@ -188,10 +188,9 @@ pub async fn fetch_yahoo_daily_prices_6y(
     let updated_at = Utc::now().timestamp();
     let sym_owned = symbol.trim().to_ascii_uppercase();
     let sym_ref = sym_owned.as_str();
-    let (rows, _) = clients
-        .cached_get(
+    let rows = clients
+        .get_cached_default(
             db,
-            &clients.http,
             Some(&clients.social_limiter),
             FetchSpec::new(
                 "yahoo_prices",

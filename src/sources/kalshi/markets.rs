@@ -11,8 +11,8 @@ use crate::sources::polymarket::{
     days_to_close,
 };
 use crate::sources::{
-    SourceClients, collect_macro_category_markets, parse_source_json,
-    sort_candidates_by_volume_desc,
+    SourceClients, collect_macro_category_markets, compute_prob_history_deltas,
+    deserialize_opt_f64, parse_source_json, sort_candidates_by_volume_desc,
 };
 
 use super::catalog::{MAX_SERIES_TO_FETCH, load_series_catalog, match_series_entries};
@@ -55,21 +55,30 @@ pub(super) struct KalshiMarket {
     yes_bid: Option<f64>,
     yes_ask: Option<f64>,
     last_price: Option<f64>,
-    yes_bid_dollars: Option<String>,
-    yes_ask_dollars: Option<String>,
-    last_price_dollars: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    yes_bid_dollars: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    yes_ask_dollars: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    last_price_dollars: Option<f64>,
     previous_price: Option<f64>,
-    previous_price_dollars: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    previous_price_dollars: Option<f64>,
     volume: Option<f64>,
-    volume_fp: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    volume_fp: Option<f64>,
     volume_24h: Option<f64>,
-    volume_24h_fp: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    volume_24h_fp: Option<f64>,
     open_interest: Option<f64>,
-    open_interest_fp: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    open_interest_fp: Option<f64>,
     liquidity: Option<f64>,
-    liquidity_dollars: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    liquidity_dollars: Option<f64>,
     notional_value: Option<f64>,
-    notional_value_dollars: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    notional_value_dollars: Option<f64>,
     close_time: Option<String>,
     expiration_time: Option<String>,
 }
@@ -88,7 +97,8 @@ struct KalshiCandlestick {
 #[derive(Debug, Deserialize)]
 struct KalshiCandlePrice {
     close: Option<f64>,
-    close_dollars: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    close_dollars: Option<f64>,
 }
 
 pub async fn search_markets_with_cache(
@@ -492,18 +502,10 @@ fn kalshi_market_to_candidate(m: KalshiMarket, fallback_title: &str) -> Predicti
             cleaned
         }
     };
-    let bid = extract_bid(&m);
-    let ask = extract_ask(&m);
     // Require a genuine two-sided book (bid > 0 and ask > 0) before computing spread/midpoint.
     let spread = extract_two_sided_spread(&m);
     let last_prob = extract_kalshi_last_prob(&m);
-    let prob = match (bid, ask, spread) {
-        (Some(bid), Some(ask), Some(spread)) if spread <= 0.10 => {
-            Some(((bid + ask) / 2.0).clamp(0.0, 1.0))
-        }
-        _ => last_prob,
-    }
-    .map(crate::stats::round4);
+    let prob = extract_kalshi_prob(&m).map(crate::stats::round4);
     let previous_prob = extract_kalshi_previous_prob(&m);
     let end_date = m.close_time.clone().or_else(|| m.expiration_time.clone());
     let volume_usd = extract_kalshi_volume(&m).map(crate::stats::round2);
@@ -559,8 +561,6 @@ fn is_kalshi_market_open(m: &KalshiMarket) -> bool {
 /// Returns the USD payout notional per contract (default `$1.00` for standard Kalshi binaries).
 fn kalshi_contract_notional_usd(m: &KalshiMarket) -> f64 {
     m.notional_value_dollars
-        .as_deref()
-        .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
         .or_else(|| {
             m.notional_value
@@ -570,65 +570,52 @@ fn kalshi_contract_notional_usd(m: &KalshiMarket) -> f64 {
         .unwrap_or(1.0)
 }
 
-/// Kalshi reports traded volume in contracts; multiplying by per-contract payout notional
-/// yields payout notional USD (`$1`/contract on standard binaries, not cash premium traded).
-fn extract_kalshi_volume(m: &KalshiMarket) -> Option<f64> {
-    let notional = kalshi_contract_notional_usd(m);
-    m.volume
-        .or_else(|| m.volume_fp.as_deref().and_then(|s| s.parse::<f64>().ok()))
+fn kalshi_contracts_usd(notional: f64, raw: Option<f64>, fp: Option<f64>) -> Option<f64> {
+    raw.or(fp)
         .filter(|v| v.is_finite() && *v >= 0.0)
         .map(|contracts| contracts * notional)
         .filter(|v| v.is_finite())
 }
 
+fn kalshi_prob_from_fields(
+    dollars: Option<f64>,
+    cents: Option<f64>,
+    reject_zero: bool,
+) -> Option<f64> {
+    let min_ok = |v: &f64| v.is_finite() && *v <= 1.0 && if reject_zero { *v > 0.0 } else { *v >= 0.0 };
+    dollars.or_else(|| cents.map(cents_or_prob)).filter(min_ok)
+}
+
+/// Kalshi reports traded volume in contracts; multiplying by per-contract payout notional
+/// yields payout notional USD (`$1`/contract on standard binaries, not cash premium traded).
+fn extract_kalshi_volume(m: &KalshiMarket) -> Option<f64> {
+    kalshi_contracts_usd(kalshi_contract_notional_usd(m), m.volume, m.volume_fp)
+}
+
 fn extract_kalshi_open_interest_usd(m: &KalshiMarket) -> Option<f64> {
-    let notional = kalshi_contract_notional_usd(m);
-    m.open_interest
-        .or_else(|| {
-            m.open_interest_fp
-                .as_deref()
-                .and_then(|s| s.trim().parse::<f64>().ok())
-        })
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(|contracts| contracts * notional)
-        .filter(|v| v.is_finite())
+    kalshi_contracts_usd(
+        kalshi_contract_notional_usd(m),
+        m.open_interest,
+        m.open_interest_fp,
+    )
 }
 
 fn extract_kalshi_liquidity_usd(m: &KalshiMarket) -> Option<f64> {
     m.liquidity_dollars
-        .as_deref()
-        .and_then(|s| s.trim().parse::<f64>().ok())
         .or_else(|| m.liquidity.map(|cents| cents / 100.0))
         .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 fn extract_kalshi_volume_24h(m: &KalshiMarket) -> Option<f64> {
-    let notional = kalshi_contract_notional_usd(m);
-    m.volume_24h
-        .or_else(|| {
-            m.volume_24h_fp
-                .as_deref()
-                .and_then(|s| s.parse::<f64>().ok())
-        })
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(|contracts| contracts * notional)
-        .filter(|v| v.is_finite())
+    kalshi_contracts_usd(kalshi_contract_notional_usd(m), m.volume_24h, m.volume_24h_fp)
 }
 
 fn extract_bid(m: &KalshiMarket) -> Option<f64> {
-    m.yes_bid_dollars
-        .as_deref()
-        .and_then(|s| s.parse::<f64>().ok())
-        .or_else(|| m.yes_bid.map(cents_or_prob))
-        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    kalshi_prob_from_fields(m.yes_bid_dollars, m.yes_bid, false)
 }
 
 fn extract_ask(m: &KalshiMarket) -> Option<f64> {
-    m.yes_ask_dollars
-        .as_deref()
-        .and_then(|s| s.parse::<f64>().ok())
-        .or_else(|| m.yes_ask.map(cents_or_prob))
-        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    kalshi_prob_from_fields(m.yes_ask_dollars, m.yes_ask, false)
 }
 
 fn extract_two_sided_spread(m: &KalshiMarket) -> Option<f64> {
@@ -653,20 +640,12 @@ fn extract_kalshi_prob(m: &KalshiMarket) -> Option<f64> {
 
 fn extract_kalshi_last_prob(m: &KalshiMarket) -> Option<f64> {
     // Kalshi returns 0 / "0.0000" as an untraded sentinel; reject <= 0.0.
-    m.last_price_dollars
-        .as_deref()
-        .and_then(|s| s.parse::<f64>().ok())
-        .or_else(|| m.last_price.map(cents_or_prob))
-        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+    kalshi_prob_from_fields(m.last_price_dollars, m.last_price, true)
 }
 
 fn extract_kalshi_previous_prob(m: &KalshiMarket) -> Option<f64> {
     // Kalshi returns 0 / "0.0000" on newly listed or previously untraded contracts.
-    m.previous_price_dollars
-        .as_deref()
-        .and_then(|s| s.parse::<f64>().ok())
-        .or_else(|| m.previous_price.map(cents_or_prob))
-        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+    kalshi_prob_from_fields(m.previous_price_dollars, m.previous_price, true)
 }
 
 fn cents_or_prob(v: f64) -> f64 {
@@ -701,34 +680,16 @@ fn compute_kalshi_candle_deltas(
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
     let mut pts: Vec<(i64, f64)> = Vec::new();
     for c in candlesticks {
-        if let Some(pr) = c.price.as_ref() {
-            let val = pr
-                .close_dollars
-                .as_deref()
-                .and_then(|s| s.parse::<f64>().ok())
-                .or_else(|| pr.close.map(cents_or_prob))
-                .filter(|p| p.is_finite() && (0.0..=1.0).contains(p));
-            if let Some(p) = val {
-                pts.push((c.end_period_ts, p));
-            }
+        if let Some(pr) = c.price.as_ref()
+            && let Some(p) = kalshi_prob_from_fields(pr.close_dollars, pr.close, false)
+        {
+            pts.push((c.end_period_ts, p));
         }
     }
     if pts.is_empty() {
         return (None, None, None);
     }
-
-    let lookup = |target: i64, tolerance: i64| -> Option<f64> {
-        let max_diff = u64::try_from(tolerance).unwrap_or(0);
-        pts.iter()
-            .min_by_key(|(ts, _)| ts.abs_diff(target))
-            .filter(|(ts, _)| ts.abs_diff(target) <= max_diff)
-            .map(|(_, p)| current_prob - *p)
-    };
-    (
-        lookup(now_sec - 86_400, 12 * 3_600),
-        lookup(now_sec - 7 * 86_400, 3 * 86_400),
-        lookup(now_sec - 14 * 86_400, 3 * 86_400),
-    )
+    compute_prob_history_deltas(&pts, current_prob, now_sec)
 }
 
 #[cfg(test)]

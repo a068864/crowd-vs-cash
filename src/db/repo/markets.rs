@@ -11,19 +11,9 @@ use super::{
     PredictionSnapshotRecord,
 };
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "1:1 SQL column mapping for ticker_event_links upsert"
-)]
 pub(crate) fn upsert_event_link_with_basis_conn(
     conn: &Connection,
-    symbol: &str,
-    venue: &str,
-    external_id: &str,
-    title: &str,
-    relation: &str,
-    link_basis: LinkBasis,
-    url: Option<&str>,
+    link: &EventLinkRecord,
 ) -> rusqlite::Result<EventLinkRecord> {
     conn.prepare_cached(
         r"
@@ -40,13 +30,13 @@ pub(crate) fn upsert_event_link_with_basis_conn(
     )?
     .query_row(
         params![
-            symbol,
-            venue,
-            external_id,
-            title,
-            relation,
-            link_basis.as_str(),
-            url
+            link.symbol,
+            link.venue,
+            link.external_id,
+            link.title,
+            link.relation,
+            link.link_basis,
+            link.url,
         ],
         row_to_event_link,
     )
@@ -95,44 +85,37 @@ pub(crate) fn insert_prediction_snapshot_tx(
 ) -> rusqlite::Result<()> {
     insert_prediction_snapshot_with_depth_tx(
         tx,
-        link_id,
-        captured_at,
-        yes_prob,
-        volume_usd,
-        spread,
-        None,
-        None,
+        &PredictionSnapshotRecord {
+            id: 0,
+            link_id,
+            captured_at,
+            yes_prob,
+            volume_usd,
+            spread,
+            liquidity_usd: None,
+            open_interest_usd: None,
+        },
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "1:1 SQL column mapping for prediction_snapshots insert"
-)]
 pub(crate) fn insert_prediction_snapshot_with_depth_tx(
     tx: &Transaction<'_>,
-    link_id: i64,
-    captured_at: i64,
-    yes_prob: f64,
-    volume_usd: Option<f64>,
-    spread: Option<f64>,
-    liquidity_usd: Option<f64>,
-    open_interest_usd: Option<f64>,
+    snap: &PredictionSnapshotRecord,
 ) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "INSERT INTO prediction_snapshots (link_id, captured_at, yes_prob, volume_usd, spread, liquidity_usd, open_interest_usd) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?
     .execute(params![
-        link_id,
-        captured_at,
-        yes_prob,
-        volume_usd,
-        spread,
-        liquidity_usd,
-        open_interest_usd
+        snap.link_id,
+        snap.captured_at,
+        snap.yes_prob,
+        snap.volume_usd,
+        snap.spread,
+        snap.liquidity_usd,
+        snap.open_interest_usd,
     ])?;
     tx.prepare_cached("DELETE FROM prediction_snapshots WHERE link_id = ?1 AND captured_at < ?2")?
-        .execute(params![link_id, Utc::now().timestamp() - 30 * 86_400])?;
+        .execute(params![snap.link_id, Utc::now().timestamp() - 30 * 86_400])?;
     Ok(())
 }
 
@@ -159,16 +142,7 @@ pub(crate) fn get_prediction_snapshots_for_links_conn(
         .chain(std::iter::once(rusqlite::types::Value::Integer(since_ts)));
     let mut rows = stmt.query(params_from_iter(params_iter))?;
     while let Some(r) = rows.next()? {
-        let rec = PredictionSnapshotRecord {
-            id: r.get(0)?,
-            link_id: r.get(1)?,
-            captured_at: r.get(2)?,
-            yes_prob: r.get(3)?,
-            volume_usd: r.get(4)?,
-            spread: r.get(5)?,
-            liquidity_usd: r.get(6)?,
-            open_interest_usd: r.get(7)?,
-        };
+        let rec = row_to_prediction_snapshot(r)?;
         grouped.entry(rec.link_id).or_default().push(rec);
     }
     Ok(grouped)
@@ -368,25 +342,19 @@ impl Db {
         link_basis: LinkBasis,
         url: Option<&str>,
     ) -> Result<EventLinkRecord> {
-        let symbol = symbol.to_string();
-        let venue = venue.to_string();
-        let external_id = external_id.to_string();
-        let title = title.to_string();
-        let relation = relation.to_string();
-        let url = url.map(str::to_string);
-        self.with_conn(move |conn| {
-            upsert_event_link_with_basis_conn(
-                conn,
-                &symbol,
-                &venue,
-                &external_id,
-                &title,
-                &relation,
-                link_basis,
-                url.as_deref(),
-            )
-        })
-        .await
+        let link = EventLinkRecord {
+            id: 0,
+            symbol: symbol.to_string(),
+            venue: venue.to_string(),
+            external_id: external_id.to_string(),
+            title: title.to_string(),
+            relation: relation.to_string(),
+            link_basis,
+            url: url.map(str::to_string),
+            active: true,
+        };
+        self.with_conn(move |conn| upsert_event_link_with_basis_conn(conn, &link))
+            .await
     }
 
     pub async fn deactivate_event_link(
@@ -443,18 +411,7 @@ impl Db {
                 ",
             )?;
             let rows = stmt
-                .query_map(params![link_id, since_ts], |r| {
-                    Ok(PredictionSnapshotRecord {
-                        id: r.get(0)?,
-                        link_id: r.get(1)?,
-                        captured_at: r.get(2)?,
-                        yes_prob: r.get(3)?,
-                        volume_usd: r.get(4)?,
-                        spread: r.get(5)?,
-                        liquidity_usd: r.get(6)?,
-                        open_interest_usd: r.get(7)?,
-                    })
-                })?
+                .query_map(params![link_id, since_ts], row_to_prediction_snapshot)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
@@ -506,15 +463,20 @@ impl Db {
     }
 }
 
+fn row_to_prediction_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<PredictionSnapshotRecord> {
+    Ok(PredictionSnapshotRecord {
+        id: r.get(0)?,
+        link_id: r.get(1)?,
+        captured_at: r.get(2)?,
+        yes_prob: r.get(3)?,
+        volume_usd: r.get(4)?,
+        spread: r.get(5)?,
+        liquidity_usd: r.get(6)?,
+        open_interest_usd: r.get(7)?,
+    })
+}
+
 fn row_to_event_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventLinkRecord> {
-    let basis_raw: String = r.get(6)?;
-    let link_basis = LinkBasis::from_db_str(&basis_raw).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            6,
-            rusqlite::types::Type::Text,
-            format!("unknown ticker_event_links.link_basis '{basis_raw}'").into(),
-        )
-    })?;
     Ok(EventLinkRecord {
         id: r.get(0)?,
         symbol: r.get(1)?,
@@ -522,7 +484,7 @@ fn row_to_event_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventLinkRecord>
         external_id: r.get(3)?,
         title: r.get(4)?,
         relation: r.get(5)?,
-        link_basis,
+        link_basis: r.get(6)?,
         url: r.get(7)?,
         active: r.get::<_, i64>(8)? != 0,
     })

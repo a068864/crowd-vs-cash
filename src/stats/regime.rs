@@ -18,8 +18,8 @@ use super::classifications::{
 };
 use super::flags::{
     CROWD_TELEMETRY_MAX_AGE_DAYS, EmpiricalFlagInputs, eps_revision_direction, is_date_within_age,
-    is_exercise_financed_selling, is_high_sbc_burn, is_optional_date_fresh, is_piotroski_weak,
-    is_wiki_spiking, is_wiki_suppressed, selling_window_stale,
+    is_heavy_discretionary_selling, is_high_sbc_burn, is_optional_date_fresh, is_piotroski_weak,
+    is_wiki_spiking, is_wiki_suppressed, material_filing_diff_keywords,
 };
 use super::forensics::{
     BENEISH_CLEAN_AQI_MAX, BENEISH_CLEAN_DEPI_MAX, BENEISH_CLEAN_DSRI_MAX, BENEISH_CLEAN_GMI_MAX,
@@ -682,6 +682,49 @@ pub enum BeneishCounterfactualOutcome {
     RetainedManipulationWindow { m_ex: f64 },
 }
 
+struct HypergrowthCashContext<'a> {
+    sgi: f64,
+    fcf_yield: f64,
+    ocf_to_ni: Option<f64>,
+    components: &'a BeneishComponents,
+}
+
+fn hypergrowth_cash_context<'a>(
+    forensics: &'a ForensicsStats,
+    valuation: Option<&ValuationStats>,
+    require_ocf_to_ni: bool,
+) -> Option<HypergrowthCashContext<'a>> {
+    let ocf_to_ni = sloan_cash_conversion(forensics);
+    let sloan_ok = if require_ocf_to_ni {
+        ocf_to_ni.is_some_and(|r| r >= BENEISH_HYPERGROWTH_OCF_TO_NI_MIN)
+    } else {
+        forensics.sloan_accruals.as_value().is_none()
+            || ocf_to_ni.is_some_and(|r| r >= BENEISH_HYPERGROWTH_OCF_TO_NI_MIN)
+    };
+    if !sloan_ok {
+        return None;
+    }
+    let sbc_fcf = forensics.sbc_fcf.as_value()?;
+    if !sbc_fcf.sbc_adjusted_fcf_ttm_usd.is_finite() || sbc_fcf.sbc_adjusted_fcf_ttm_usd <= 0.0 {
+        return None;
+    }
+    let fcf_yield = valuation.and_then(|v| finite(v.fcf_yield_pct))?;
+    if fcf_yield < HYPERGROWTH_FCF_YIELD_MIN_PCT {
+        return None;
+    }
+    let ben = forensics.beneish.as_value()?;
+    let sgi = finite(ben.components.sgi)?;
+    if sgi < BENEISH_HYPERGROWTH_SGI_MIN || !beneish_non_growth_indices_clean(&ben.components) {
+        return None;
+    }
+    Some(HypergrowthCashContext {
+        sgi,
+        fcf_yield,
+        ocf_to_ni,
+        components: &ben.components,
+    })
+}
+
 /// Evaluates hypergrowth SGI (+ cash-backed TATA) counterfactual for Beneish M-Score.
 /// Prevents grey-zone counterfactuals (`-1.78 < m_ex <= -1.49`) from falling back to raw `m > -1.49`
 /// and removes excess working-capital TATA distortion when `OCF / NI >= 0.70`, `sbc_adjusted_fcf > 0`,
@@ -695,53 +738,29 @@ pub fn evaluate_beneish_counterfactual(
     let Some(ben) = forensics.beneish.as_value() else {
         return BeneishCounterfactualOutcome::Ineligible;
     };
-    let Some(m) = finite(ben.m_score) else {
+    let Some(m) = finite(ben.m_score).filter(|&m| m > t.beneish_grey_gt) else {
         return BeneishCounterfactualOutcome::Ineligible;
     };
-    if m <= t.beneish_grey_gt {
-        return BeneishCounterfactualOutcome::Ineligible;
-    }
-    let Some(sgi) = finite(ben.components.sgi) else {
+    let Some(ctx) = hypergrowth_cash_context(forensics, valuation, false) else {
         return BeneishCounterfactualOutcome::Ineligible;
     };
-    if sgi < BENEISH_HYPERGROWTH_SGI_MIN {
-        return BeneishCounterfactualOutcome::Ineligible;
-    }
-    let Some(sbc_fcf) = forensics.sbc_fcf.as_value() else {
-        return BeneishCounterfactualOutcome::Ineligible;
-    };
-    if !sbc_fcf.sbc_adjusted_fcf_ttm_usd.is_finite() || sbc_fcf.sbc_adjusted_fcf_ttm_usd <= 0.0 {
-        return BeneishCounterfactualOutcome::Ineligible;
-    }
-    let Some(fcf_yield) = valuation.and_then(|v| finite(v.fcf_yield_pct)) else {
-        return BeneishCounterfactualOutcome::Ineligible;
-    };
-    if fcf_yield < HYPERGROWTH_FCF_YIELD_MIN_PCT {
-        return BeneishCounterfactualOutcome::Ineligible;
-    }
-    let c = &ben.components;
-    if !beneish_non_growth_indices_clean(c) {
-        return BeneishCounterfactualOutcome::Ineligible;
-    }
-    // When Sloan cash-flow inputs are available, weak or negative OCF/NI blocks counterfactual relief.
-    let ocf_to_ni = sloan_cash_conversion(forensics);
-    if forensics.sloan_accruals.as_value().is_some()
-        && !ocf_to_ni.is_some_and(|r| r >= BENEISH_HYPERGROWTH_OCF_TO_NI_MIN)
-    {
-        return BeneishCounterfactualOutcome::Ineligible;
-    }
+    let c = ctx.components;
+    let sgi = ctx.sgi;
     let is_eight_var =
         finite(c.sgai).is_some() && finite(c.lvgi).is_some() && finite(c.tata).is_some();
     let sgi_coeff = if is_eight_var { 0.892 } else { 0.717 };
     let sgi_adj = sgi_coeff * (sgi - BENEISH_HYPERGROWTH_SGI_BASELINE).max(0.0);
-    let tata_adj =
-        if is_eight_var && ocf_to_ni.is_some_and(|r| r >= BENEISH_HYPERGROWTH_OCF_TO_NI_MIN) {
-            finite(c.tata).map_or(0.0, |tata| {
-                4.679 * (tata - BENEISH_HYPERGROWTH_TATA_CAP).max(0.0)
-            })
-        } else {
-            0.0
-        };
+    let tata_adj = if is_eight_var
+        && ctx
+            .ocf_to_ni
+            .is_some_and(|r| r >= BENEISH_HYPERGROWTH_OCF_TO_NI_MIN)
+    {
+        finite(c.tata).map_or(0.0, |tata| {
+            4.679 * (tata - BENEISH_HYPERGROWTH_TATA_CAP).max(0.0)
+        })
+    } else {
+        0.0
+    };
     let m_ex = super::round4(m - sgi_adj - tata_adj);
     let tata_note = if tata_adj > 0.0 {
         " and cash-backed TATA scaling"
@@ -799,37 +818,20 @@ pub fn sloan_hypergrowth_suppression(
     if !sloan.ratio.is_finite() || sloan.ratio < t.sloan_elevated_min_ratio {
         return None;
     }
-    let ocf_to_ni = sloan_cash_conversion(forensics)?;
-    if ocf_to_ni < BENEISH_HYPERGROWTH_OCF_TO_NI_MIN {
-        return None;
-    }
-    let sbc_fcf = forensics.sbc_fcf.as_value()?;
-    if !sbc_fcf.sbc_adjusted_fcf_ttm_usd.is_finite() || sbc_fcf.sbc_adjusted_fcf_ttm_usd <= 0.0 {
-        return None;
-    }
-    let fcf_yield = valuation.and_then(|v| finite(v.fcf_yield_pct))?;
-    if fcf_yield < HYPERGROWTH_FCF_YIELD_MIN_PCT {
-        return None;
-    }
     let roic_med = forensics
         .roic
         .as_value()
-        .and_then(|r| finite(r.roic_5y_median_pct))?;
-    if roic_med < HYPERGROWTH_ROIC_MIN_PCT {
-        return None;
-    }
-    let ben = forensics.beneish.as_value()?;
-    let sgi = finite(ben.components.sgi)?;
-    if sgi < BENEISH_HYPERGROWTH_SGI_MIN || !beneish_non_growth_indices_clean(&ben.components) {
-        return None;
-    }
+        .and_then(|r| finite(r.roic_5y_median_pct))
+        .filter(|&r| r >= HYPERGROWTH_ROIC_MIN_PCT)?;
+    let ctx = hypergrowth_cash_context(forensics, valuation, true)?;
+    let ocf_to_ni = ctx.ocf_to_ni?;
     Some(format!(
         "Sloan accruals ({:.1}%) suppressed: asset-light hypergrowth denominator compression (ROIC {:.1}%, SGI {:.2}x) with {:.0}% OCF/NI cash conversion, positive SBC-adjusted FCF, and {:.1}% FCF yield",
         sloan.ratio_pct,
         roic_med,
-        sgi,
+        ctx.sgi,
         ocf_to_ni * 100.0,
-        fcf_yield
+        ctx.fcf_yield
     ))
 }
 
@@ -847,35 +849,24 @@ pub fn wc_hypergrowth_suppression(
     if !stretch_pct.is_finite() || stretch_pct > WC_HYPERGROWTH_MAX_STRETCH_PCT {
         return None;
     }
-    let ocf_to_ni = sloan_cash_conversion(forensics)?;
-    if ocf_to_ni < BENEISH_HYPERGROWTH_OCF_TO_NI_MIN {
-        return None;
-    }
-    let sbc_fcf = forensics.sbc_fcf.as_value()?;
-    if !sbc_fcf.sbc_adjusted_fcf_ttm_usd.is_finite() || sbc_fcf.sbc_adjusted_fcf_ttm_usd <= 0.0 {
-        return None;
-    }
-    let fcf_yield = valuation.and_then(|v| finite(v.fcf_yield_pct))?;
-    if fcf_yield < HYPERGROWTH_FCF_YIELD_MIN_PCT {
-        return None;
-    }
-    let ben = forensics.beneish.as_value()?;
-    let sgi = finite(ben.components.sgi)?;
-    if sgi < BENEISH_HYPERGROWTH_SGI_MIN {
-        return None;
-    }
-    let gmi = finite(ben.components.gmi)?;
-    if gmi > WC_HYPERGROWTH_GMI_MAX || !beneish_non_growth_indices_clean(&ben.components) {
-        return None;
-    }
+    let ctx = hypergrowth_cash_context(forensics, valuation, true)?;
+    let gmi = finite(ctx.components.gmi).filter(|&g| g <= WC_HYPERGROWTH_GMI_MAX)?;
+    let ocf_to_ni = ctx.ocf_to_ni?;
     Some(format!(
-        "{label} stretch (+{stretch_pct:.1}%) suppressed: hypergrowth scaling (SGI {sgi:.2}x) with flat/expanding gross margin (GMI {gmi:.2}), {:.0}% OCF/NI cash conversion, positive SBC-adjusted FCF, and {fcf_yield:.1}% FCF yield",
-        ocf_to_ni * 100.0
+        "{label} stretch (+{stretch_pct:.1}%) suppressed: hypergrowth scaling (SGI {:.2}x) with flat/expanding gross margin (GMI {gmi:.2}), {:.0}% OCF/NI cash conversion, positive SBC-adjusted FCF, and {:.1}% FCF yield",
+        ctx.sgi,
+        ocf_to_ni * 100.0,
+        ctx.fcf_yield
     ))
 }
 
 /// Evaluates the valuation-agnostic SEC & accounting forensic gate.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "legacy forensic gate evaluator predating complexity ratchet"
+)]
 pub fn evaluate_forensic_gate(
     inputs: &EmpiricalFlagInputs<'_>,
     t: &RegimeThresholds,
@@ -1044,31 +1035,20 @@ pub fn evaluate_forensic_gate(
                     has_churn_or_info_kw = true;
                 }
             }
-            if let Some(raw_kw) = d.risk_keywords {
-                for kw in raw_kw
-                    .split([',', ';'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let kw_low = kw.to_ascii_lowercase();
-                    // SEC Rule 10D-1 clawback policy prose in DEF 14A routinely references
-                    // "restatement" in hypothetical recoupment terms, not an accounting restatement.
-                    let proxy_clawback_boilerplate =
-                        d.form == "DEF 14A" && d.item_code == "clawback" && kw_low == "restatement";
-                    if proxy_clawback_boilerplate {
-                        if !informational_keywords.contains(&kw_low) {
-                            informational_keywords.push(kw_low);
-                        }
-                    } else if is_severe_filing_distress_keyword(&kw_low) {
-                        if !severe_keywords.contains(&kw_low) {
-                            severe_keywords.push(kw_low);
-                        }
-                    } else {
-                        has_churn_or_info_kw = true;
-                        if !informational_keywords.contains(&kw_low) {
-                            informational_keywords.push(kw_low);
-                        }
-                    }
+        }
+        for (kw_low, proxy_clawback_boilerplate) in material_filing_diff_keywords(diffs) {
+            if proxy_clawback_boilerplate {
+                if !informational_keywords.contains(&kw_low) {
+                    informational_keywords.push(kw_low);
+                }
+            } else if is_severe_filing_distress_keyword(&kw_low) {
+                if !severe_keywords.contains(&kw_low) {
+                    severe_keywords.push(kw_low);
+                }
+            } else {
+                has_churn_or_info_kw = true;
+                if !informational_keywords.contains(&kw_low) {
+                    informational_keywords.push(kw_low);
                 }
             }
         }
@@ -1123,11 +1103,11 @@ pub fn evaluate_forensic_gate(
                 )
             {
                 has_recent_debt_203 = true;
-                if let Some(p) = finite_pos(ev.obligation_principal_usd) {
+                if let Some(p) = finite_pos(ev.details.obligation_principal_usd) {
                     max_debt_203_principal_usd =
                         Some(max_debt_203_principal_usd.map_or(p, |cur| cur.max(p)));
                 }
-                if ev.obligation_distress_indicator == Some(true) {
+                if ev.details.obligation_distress_indicator == Some(true) {
                     has_distress_debt_203 = true;
                 }
             }
@@ -1385,7 +1365,7 @@ pub fn assess_debt_obligation_materiality(
                     as_of_date,
                     t.debt_obligation_acute_window_days,
                 )
-                && ev.obligation_distress_indicator == Some(true)
+                && ev.details.obligation_distress_indicator == Some(true)
         })
     });
     if !has_distress_indicator {
@@ -1440,17 +1420,20 @@ pub fn is_item_203_event_material_debt_shock(
     ) {
         return false;
     }
-    if finite_pos(ev.obligation_principal_usd)
+    if finite_pos(ev.details.obligation_principal_usd)
         .is_some_and(|p| assess_debt_obligation_materiality(inputs, Some(p), t).is_material())
     {
         return true;
     }
-    if ev.obligation_distress_indicator == Some(true) {
+    if ev.details.obligation_distress_indicator == Some(true) {
         let single_event = [crate::db::repo::SecAcuteEventRecord {
             event_kind: ev.event_kind,
             filing_date: ev.filing_date.clone(),
-            obligation_principal_usd: ev.obligation_principal_usd,
-            obligation_distress_indicator: ev.obligation_distress_indicator,
+            details: crate::db::repo::AcuteEventDetails {
+                obligation_principal_usd: ev.details.obligation_principal_usd,
+                obligation_distress_indicator: ev.details.obligation_distress_indicator,
+                ..Default::default()
+            },
             ..Default::default()
         }];
         let single_inputs = EmpiricalFlagInputs {
@@ -1522,18 +1505,7 @@ pub fn classify_regime(
     let discretionary_selling = inputs
         .insiders
         .filter(|i| i.status == MetricStatus::Ok)
-        .is_some_and(|i| {
-            i.other_sells.tx_count >= 3
-                && i.other_sells.distinct_insiders >= 2
-                && i.discretionary_buys.tx_count == 0
-                && !selling_window_stale(
-                    i.latest_discretionary_sell_date
-                        .as_deref()
-                        .or(i.net_30d_window_end.as_deref()),
-                    inputs.as_of,
-                )
-                && !is_exercise_financed_selling(i)
-        })
+        .is_some_and(|i| is_heavy_discretionary_selling(i, inputs.as_of))
         || form_144_distinct_sellers >= 2;
 
     let mut all_triggers = forensic_gate.triggers.clone();
@@ -1677,6 +1649,10 @@ pub fn classify_regime(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "test fixtures and scenario assertions exceed production line budget"
+)]
 mod tests {
     use super::*;
     use crate::db::repo::SecAcuteEventRecord;
@@ -1987,7 +1963,7 @@ mod tests {
                                         &inputs, &res,
                                     );
                                     assert!(
-                                        !flags.iter().any(|f| f.contains("value_trap")),
+                                        !flags.iter().any(|f| f.as_str().contains("value_trap")),
                                         "Rich flags must never emit value_trap: {flags:?}"
                                     );
                                 }
@@ -2315,7 +2291,10 @@ mod tests {
             item_code: Some("2.03".into()),
             filing_date: "2026-12-01".into(),
             acceptance_datetime: None,
-            obligation_distress_indicator: Some(true),
+            details: crate::db::repo::AcuteEventDetails {
+                obligation_distress_indicator: Some(true),
+                ..Default::default()
+            },
             updated_at: 0,
             ..Default::default()
         }];
@@ -3034,7 +3013,7 @@ mod tests {
             unfiled_regime
                 .forensic_triggers
                 .contains(&ForensicTrigger::AcuteAccountingOrDistressShock)
-                && unfiled_flags.contains(&"sec_acute_distress_shock".to_string()),
+                && unfiled_flags.contains(&super::super::EmpiricalFlag::SecAcuteDistressShock),
             "Active delinquency must emit both AcuteAccountingOrDistressShock and sec_acute_distress_shock"
         );
 
@@ -3067,7 +3046,7 @@ mod tests {
             !icfr_regime
                 .forensic_triggers
                 .contains(&ForensicTrigger::AcuteAccountingOrDistressShock)
-                && !icfr_flags.contains(&"sec_acute_distress_shock".to_string()),
+                && !icfr_flags.contains(&super::super::EmpiricalFlag::SecAcuteDistressShock),
             "Cured NT 10-Q without restatement must clear sec_acute_distress_shock: {icfr_flags:?}"
         );
         assert!(
@@ -3075,7 +3054,8 @@ mod tests {
                 && icfr_regime
                     .forensic_triggers
                     .contains(&ForensicTrigger::SevereFilingDistressKeywords)
-                && icfr_flags.contains(&"unresolved_icfr_or_enforcement_shock".to_string()),
+                && icfr_flags
+                    .contains(&super::super::EmpiricalFlag::UnresolvedIcfrOrEnforcementShock),
             "ICFR / subpoena must persist via UnresolvedIcfrOrEnforcementShock: {icfr_flags:?}"
         );
 
@@ -3183,8 +3163,11 @@ mod tests {
                 filing_date: "2026-12-01".into(),
                 acceptance_datetime: None,
                 updated_at: 0,
-                obligation_principal_usd: principal_usd,
-                obligation_distress_indicator: principal_usd.is_none().then_some(true),
+                details: crate::db::repo::AcuteEventDetails {
+                    obligation_principal_usd: principal_usd,
+                    obligation_distress_indicator: principal_usd.is_none().then_some(true),
+                    ..Default::default()
+                },
                 ..Default::default()
             }]
         };
@@ -3301,8 +3284,11 @@ mod tests {
                 form: "8-K".into(),
                 item_code: Some("2.03".into()),
                 filing_date: "2026-12-01".into(),
-                obligation_principal_usd: Some(25_000_000.0), // immaterial (0.38%)
-                obligation_distress_indicator: Some(false),
+                details: crate::db::repo::AcuteEventDetails {
+                    obligation_principal_usd: Some(25_000_000.0), // immaterial (0.38%)
+                    obligation_distress_indicator: Some(false),
+                    ..Default::default()
+                },
                 updated_at: 0,
                 ..Default::default()
             },
@@ -3313,8 +3299,11 @@ mod tests {
                 form: "8-K".into(),
                 item_code: Some("2.03".into()),
                 filing_date: "2026-12-05".into(),
-                obligation_principal_usd: None,
-                obligation_distress_indicator: Some(true),
+                details: crate::db::repo::AcuteEventDetails {
+                    obligation_principal_usd: None,
+                    obligation_distress_indicator: Some(true),
+                    ..Default::default()
+                },
                 updated_at: 0,
                 ..Default::default()
             },

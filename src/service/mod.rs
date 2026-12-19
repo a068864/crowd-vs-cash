@@ -24,14 +24,14 @@ pub use markets::{
     rank_and_dedupe_candidates_by,
 };
 pub use models::{
-    AttentionDimension, DegradedSource, DimensionCaveat, DimensionDegradation, DossierCompleteness,
-    EquityDivergenceContext, EvidenceItem, FilingTextDiffSummary, ForensicSummary,
-    FredSeriesSummary, FundamentalContext, MacroCacheFreshness, MacroDataCompleteness,
-    MacroRegimeOptions, MacroRegimeReport, MacroSection, MarketContext, NarrativeDimension,
-    SnapshotMetrics, SourceCategory, SourceFailureKind, SyncStatusReport, TICKER_DOSSIER_SCHEMA,
+    AttentionDimension, CachedDossierBundle, DegradedSource, DimensionCaveat, DimensionDegradation,
+    DossierCompleteness, EquityDivergenceContext, EvidenceItem, FilingTextDiffSummary,
+    ForensicSummary, FredSeriesSummary, FundamentalContext, MacroCacheFreshness,
+    MacroDataCompleteness, MacroRegimeOptions, MacroRegimeReport, MacroSection, MarketContext,
+    NarrativeDimension, SnapshotMetrics, SourceCategory, SourceFailureKind, SyncStatusReport, TICKER_DOSSIER_SCHEMA,
     TickerCacheFreshness, TickerDossier, TickerSnapshot, UNTRUSTED_TEXT_BOUNDARY,
     UntrustedTextBlock, UpstreamSource, WatchlistCacheFreshness, WatchlistScanRow,
-    summarize_fred_series,
+    WatchlistSortBy, summarize_fred_series,
 };
 pub use sync::MACRO_RELEASES_CACHE_KEY;
 
@@ -215,6 +215,11 @@ impl CvcService {
     pub async fn list_watchlist(&self) -> Result<Vec<TickerRecord>> {
         self.db.list_watched_tickers().await
     }
+}
+
+pub(crate) fn age_hours_from_ts(now_ts: i64, ts: i64) -> f64 {
+    let secs = (now_ts - ts).max(0) as f64;
+    crate::stats::round1(secs / 3600.0)
 }
 
 #[derive(Clone, Copy)]

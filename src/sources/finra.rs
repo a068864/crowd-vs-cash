@@ -293,11 +293,7 @@ fn finra_symbol_aliases(sym: &str) -> Vec<(String, u8)> {
     // Priority 2 = separator-less concatenation fallback (lower priority than exact/separator
     // matches so e.g. MET-A prefers MET A when present, while BRKB maps back to BRK-B).
     let mut aliases = vec![(up.clone(), 0u8)];
-    if let Some((base, cls)) = up.split_once('-').or_else(|| up.split_once('.'))
-        && !base.is_empty()
-        && cls.len() == 1
-        && cls.chars().all(|c| c.is_ascii_alphabetic())
-    {
+    if let Some((base, cls)) = crate::sources::split_share_class(&up, true) {
         for (candidate, prio) in [
             (format!("{base}-{cls}"), 1u8),
             (format!("{base}.{cls}"), 1u8),

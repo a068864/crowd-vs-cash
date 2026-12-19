@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
 use crate::error::{CvcError, Result};
-use crate::sources::{SourceClients, candidate_matches_query, parse_source_json};
+use crate::sources::{
+    SourceClients, candidate_matches_query, deserialize_opt_f64, parse_source_json,
+};
 
 use super::kalshi_get_raw;
 
@@ -33,7 +35,8 @@ struct KalshiSeriesRaw {
     title: Option<String>,
     tags: Option<Vec<String>>,
     volume: Option<f64>,
-    volume_fp: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    volume_fp: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,15 +53,11 @@ pub(super) async fn load_series_catalog(
     clients: &SourceClients,
     db: &Db,
 ) -> Result<Vec<KalshiSeriesEntry>> {
-    if let Some(hit) = db.cache_get(SERIES_CATALOG_CACHE_KEY, false).await? {
-        match serde_json::from_str::<Vec<KalshiSeriesEntry>>(&hit.body_text) {
-            Ok(entries) => return Ok(entries),
-            Err(err) => tracing::warn!(
-                error = %err,
-                cache_key = SERIES_CATALOG_CACHE_KEY,
-                "failed to deserialize cached Kalshi series catalog"
-            ),
-        }
+    if let Some(entries) = db
+        .cache_get_json::<Vec<KalshiSeriesEntry>>(SERIES_CATALOG_CACHE_KEY, false)
+        .await?
+    {
+        return Ok(entries);
     }
 
     let _guard = SERIES_CATALOG_LOCK
@@ -67,15 +66,11 @@ pub(super) async fn load_series_catalog(
         .await;
 
     // Double-check cache after acquiring lock so concurrent queries share one refresh.
-    if let Some(hit) = db.cache_get(SERIES_CATALOG_CACHE_KEY, false).await? {
-        match serde_json::from_str::<Vec<KalshiSeriesEntry>>(&hit.body_text) {
-            Ok(entries) => return Ok(entries),
-            Err(err) => tracing::warn!(
-                error = %err,
-                cache_key = SERIES_CATALOG_CACHE_KEY,
-                "failed to deserialize cached Kalshi series catalog"
-            ),
-        }
+    if let Some(entries) = db
+        .cache_get_json::<Vec<KalshiSeriesEntry>>(SERIES_CATALOG_CACHE_KEY, false)
+        .await?
+    {
+        return Ok(entries);
     }
 
     let fetched = join_all(SERIES_CATALOG_CATEGORIES.iter().map(|cat| async move {
@@ -126,15 +121,11 @@ pub(super) async fn load_series_catalog(
     }
 
     if !any_ok {
-        if let Some(stale) = db.cache_get(SERIES_CATALOG_CACHE_KEY, true).await? {
-            match serde_json::from_str::<Vec<KalshiSeriesEntry>>(&stale.body_text) {
-                Ok(entries) => return Ok(entries),
-                Err(err) => tracing::warn!(
-                    error = %err,
-                    cache_key = SERIES_CATALOG_CACHE_KEY,
-                    "failed to deserialize stale cached Kalshi series catalog"
-                ),
-            }
+        if let Some(entries) = db
+            .cache_get_json::<Vec<KalshiSeriesEntry>>(SERIES_CATALOG_CACHE_KEY, true)
+            .await?
+        {
+            return Ok(entries);
         }
         return Err(last_err.unwrap_or_else(|| {
             CvcError::source("kalshi", "failed loading Kalshi series catalog")
@@ -142,14 +133,9 @@ pub(super) async fn load_series_catalog(
     }
 
     let entries: Vec<KalshiSeriesEntry> = dedup.into_values().collect();
-    if let Ok(serialized) = serde_json::to_string(&entries)
-        && let Err(e) = db
-            .cache_put_owned(
-                SERIES_CATALOG_CACHE_KEY.to_string(),
-                serialized,
-                TTL_SERIES_CATALOG_SECS,
-            )
-            .await
+    if let Err(e) = db
+        .cache_put_json(SERIES_CATALOG_CACHE_KEY, &entries, TTL_SERIES_CATALOG_SECS)
+        .await
     {
         tracing::warn!(error = %e, "failed caching Kalshi series catalog");
     }
@@ -164,10 +150,7 @@ pub fn parse_kalshi_series_json(body: &str) -> Result<Vec<KalshiSeriesEntry>> {
         if ticker.is_empty() {
             continue;
         }
-        let volume = s
-            .volume
-            .or_else(|| s.volume_fp.as_deref().and_then(|v| v.parse::<f64>().ok()))
-            .filter(|v| v.is_finite());
+        let volume = s.volume.or(s.volume_fp).filter(|v| v.is_finite());
         let tags: Vec<String> = s
             .tags
             .unwrap_or_default()

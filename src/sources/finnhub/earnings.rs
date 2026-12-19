@@ -6,7 +6,7 @@ use crate::db::repo::{EarningsRecord, EpsEstimateSnapshotRecord};
 use crate::error::{CvcError, Result};
 use crate::sources::{SourceClients, parse_source_json};
 
-use super::client::{FINNHUB_BASE, finnhub_get, finnhub_query_symbol};
+use super::client::{FINNHUB_BASE, finnhub_get, finnhub_get_symbol, finnhub_query_symbol};
 
 const TTL_EARNINGS_SECS: i64 = 24 * 3_600;
 const TTL_CALENDAR_SECS: i64 = 12 * 3_600;
@@ -56,19 +56,16 @@ pub async fn fetch_earnings_surprises(
     symbol: &str,
     force_refresh: bool,
 ) -> Result<Vec<EarningsRecord>> {
-    let sym = symbol.trim().to_uppercase();
-    let query_sym = finnhub_query_symbol(&sym);
-    let encoded = urlencoding::encode(&query_sym);
-    let url = format!("{FINNHUB_BASE}/stock/earnings?symbol={encoded}");
-    let cache_key = format!("finnhub:earnings:{query_sym}");
-    finnhub_get(
+    finnhub_get_symbol(
         clients,
         db,
-        &cache_key,
-        &url,
+        symbol,
+        "/stock/earnings",
+        "",
+        "earnings",
         TTL_EARNINGS_SECS,
         force_refresh,
-        |body| parse_earnings_surprises_json(body, &sym),
+        parse_earnings_surprises_json,
     )
     .await
 }

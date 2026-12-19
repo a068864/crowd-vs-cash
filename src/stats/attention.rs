@@ -521,6 +521,10 @@ pub fn apply_wiki_spike_filter(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "test fixtures and scenario assertions exceed production line budget"
+)]
 mod tests {
     use super::*;
     use crate::stats::is_wiki_spiking;

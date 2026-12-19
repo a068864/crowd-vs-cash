@@ -100,6 +100,10 @@ pub(crate) fn render_status(r: &SyncStatusReport, db_path: &Path, theme: &Theme)
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy CLI status renderer predating complexity ratchet"
+)]
 pub(crate) fn render_status_with_freshness(
     r: &SyncStatusReport,
     db_path: &Path,

@@ -46,10 +46,9 @@ pub async fn fetch_apewisdom_retail_chatter(
     for page in 1..=APEWISDOM_PAGES {
         let url = format!("{APEWISDOM_BASE}/{page}");
         let cache_key = format!("apewisdom:all-stocks:{today}:p{page}");
-        let (rows, _) = clients
-            .cached_get(
+        let rows = clients
+            .get_cached_default(
                 db,
-                &clients.http,
                 Some(&clients.social_limiter),
                 FetchSpec::new(
                     "apewisdom",

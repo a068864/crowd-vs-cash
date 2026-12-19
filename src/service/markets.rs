@@ -236,6 +236,10 @@ impl CvcService {
         None
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy market discovery orchestrator predating complexity ratchet"
+    )]
     async fn discover_ticker_prediction_markets_with_options(
         &self,
         symbol: &str,
@@ -592,40 +596,10 @@ impl CvcService {
         let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let update_url = q.url.as_ref().filter(|_| q.url != link.url).cloned();
         let link_clone = link.clone();
-        let yes_prob = q.yes_prob;
-        let volume_usd = q.volume_usd;
-        let spread = q.spread;
-        let liquidity_usd = q.liquidity_usd;
-        let open_interest_usd = q.open_interest_usd;
+        let snap = snapshot_record_from_quote(link.id, now, &q);
         if let Err(e) = self
             .db
-            .with_conn(move |conn| {
-                let tx = conn.transaction()?;
-                if let Some(url) = update_url.as_deref() {
-                    upsert_event_link_with_basis_conn(
-                        &tx,
-                        &link_clone.symbol,
-                        &link_clone.venue,
-                        &link_clone.external_id,
-                        &link_clone.title,
-                        &link_clone.relation,
-                        link_clone.link_basis,
-                        Some(url),
-                    )?;
-                }
-                insert_prediction_snapshot_with_depth_tx(
-                    &tx,
-                    link_clone.id,
-                    now,
-                    yes_prob,
-                    volume_usd,
-                    spread,
-                    liquidity_usd,
-                    open_interest_usd,
-                )?;
-                tx.commit()?;
-                Ok(())
-            })
+            .with_tx(move |tx| persist_link_and_quote_tx(tx, &link_clone, update_url, &snap))
             .await
         {
             tracing::warn!(
@@ -639,19 +613,7 @@ impl CvcService {
                 format!("failed persisting snapshot: {e}"),
             ));
         }
-        build_linked_market_stats(
-            link,
-            q.yes_prob,
-            q.delta_24h.map(|d| d * 100.0),
-            q.delta_7d.map(|d| d * 100.0),
-            q.delta_14d.map(|d| d * 100.0),
-            q.volume_usd,
-            q.spread,
-            q.liquidity_usd,
-            q.open_interest_usd,
-            Some(as_of_utc),
-            q.url.or_else(|| link.url.clone()),
-        )
+        linked_market_stats_from_quote(link, q, as_of_utc)
     }
 
     pub(super) async fn refresh_links_parallel(
@@ -679,27 +641,17 @@ impl CvcService {
 
         let now = Utc::now().timestamp();
         let as_of_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let mut to_persist: Vec<(EventLinkRecord, Option<String>, MarketQuote)> = Vec::new();
+        let mut to_persist: Vec<(EventLinkRecord, Option<String>, PredictionSnapshotRecord)> =
+            Vec::new();
         let mut out = Vec::with_capacity(links.len());
 
         for (link, res) in links.iter().zip(fetched) {
             match res {
                 Ok(q) => {
                     let update_url = q.url.as_ref().filter(|_| q.url != link.url).cloned();
-                    out.push(build_linked_market_stats(
-                        link,
-                        q.yes_prob,
-                        q.delta_24h.map(|d| d * 100.0),
-                        q.delta_7d.map(|d| d * 100.0),
-                        q.delta_14d.map(|d| d * 100.0),
-                        q.volume_usd,
-                        q.spread,
-                        q.liquidity_usd,
-                        q.open_interest_usd,
-                        Some(as_of_utc.clone()),
-                        q.url.clone().or_else(|| link.url.clone()),
-                    ));
-                    to_persist.push((link.clone(), update_url, q));
+                    let snap = snapshot_record_from_quote(link.id, now, &q);
+                    out.push(linked_market_stats_from_quote(link, q, as_of_utc.clone()));
+                    to_persist.push((link.clone(), update_url, snap));
                 }
                 Err(e) => {
                     errors.push(SourceErrorRecord::new(
@@ -722,33 +674,10 @@ impl CvcService {
                 .collect();
             if let Err(e) = self
                 .db
-                .with_conn(move |conn| {
-                    let tx = conn.transaction()?;
-                    for (link, update_url, q) in to_persist {
-                        if let Some(url) = update_url.as_deref() {
-                            upsert_event_link_with_basis_conn(
-                                &tx,
-                                &link.symbol,
-                                &link.venue,
-                                &link.external_id,
-                                &link.title,
-                                &link.relation,
-                                link.link_basis,
-                                Some(url),
-                            )?;
-                        }
-                        insert_prediction_snapshot_with_depth_tx(
-                            &tx,
-                            link.id,
-                            now,
-                            q.yes_prob,
-                            q.volume_usd,
-                            q.spread,
-                            q.liquidity_usd,
-                            q.open_interest_usd,
-                        )?;
+                .with_tx(move |tx| {
+                    for (link, update_url, snap) in to_persist {
+                        persist_link_and_quote_tx(tx, &link, update_url, &snap)?;
                     }
-                    tx.commit()?;
                     Ok(())
                 })
                 .await
@@ -762,6 +691,56 @@ impl CvcService {
 
         out
     }
+}
+
+fn snapshot_record_from_quote(
+    link_id: i64,
+    captured_at: i64,
+    q: &MarketQuote,
+) -> PredictionSnapshotRecord {
+    PredictionSnapshotRecord {
+        id: 0,
+        link_id,
+        captured_at,
+        yes_prob: q.yes_prob,
+        volume_usd: q.volume_usd,
+        spread: q.spread,
+        liquidity_usd: q.liquidity_usd,
+        open_interest_usd: q.open_interest_usd,
+    }
+}
+
+fn persist_link_and_quote_tx(
+    tx: &rusqlite::Transaction<'_>,
+    link: &EventLinkRecord,
+    update_url: Option<String>,
+    snap: &PredictionSnapshotRecord,
+) -> rusqlite::Result<()> {
+    if let Some(url) = update_url {
+        let mut updated = link.clone();
+        updated.url = Some(url);
+        upsert_event_link_with_basis_conn(tx, &updated)?;
+    }
+    insert_prediction_snapshot_with_depth_tx(tx, snap)
+}
+
+fn linked_market_stats_from_quote(
+    link: &EventLinkRecord,
+    q: MarketQuote,
+    as_of_utc: String,
+) -> LinkedMarketStats {
+    let snap = snapshot_record_from_quote(link.id, 0, &q);
+    build_linked_market_stats(
+        link,
+        &snap,
+        (
+            q.delta_24h.map(|d| d * 100.0),
+            q.delta_7d.map(|d| d * 100.0),
+            q.delta_14d.map(|d| d * 100.0),
+        ),
+        Some(as_of_utc),
+        q.url.or_else(|| link.url.clone()),
+    )
 }
 
 pub(super) fn build_cached_link_stats_from_snaps(
@@ -782,33 +761,17 @@ pub(super) fn build_cached_link_stats_from_snaps(
         .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string());
     Some(build_linked_market_stats(
         link,
-        latest.yes_prob,
-        find_delta_pp(1),
-        find_delta_pp(7),
-        find_delta_pp(14),
-        latest.volume_usd,
-        latest.spread,
-        latest.liquidity_usd,
-        latest.open_interest_usd,
+        latest,
+        (find_delta_pp(1), find_delta_pp(7), find_delta_pp(14)),
         as_of_utc,
         link.url.clone(),
     ))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat constructor assembling LinkedMarketStats fields without intermediate wrapper"
-)]
 fn build_linked_market_stats(
     link: &EventLinkRecord,
-    yes_prob: f64,
-    delta_24h_pp: Option<f64>,
-    delta_7d_pp: Option<f64>,
-    delta_14d_pp: Option<f64>,
-    volume_usd: Option<f64>,
-    spread: Option<f64>,
-    liquidity_usd: Option<f64>,
-    open_interest_usd: Option<f64>,
+    snap: &PredictionSnapshotRecord,
+    (delta_24h_pp, delta_7d_pp, delta_14d_pp): (Option<f64>, Option<f64>, Option<f64>),
     as_of_utc: Option<String>,
     url: Option<String>,
 ) -> LinkedMarketStats {
@@ -817,23 +780,28 @@ fn build_linked_market_stats(
         external_id: link.external_id.clone(),
         title: link.title.clone(),
         relation: link.relation.clone(),
-        yes_prob_pct: yes_prob
+        yes_prob_pct: snap
+            .yes_prob
             .is_finite()
-            .then(|| round2(yes_prob.clamp(0.0, 1.0) * 100.0)),
+            .then(|| round2(snap.yes_prob.clamp(0.0, 1.0) * 100.0)),
         delta_24h_pp: delta_24h_pp.filter(|d| d.is_finite()).map(round2),
         delta_7d_pp: delta_7d_pp.filter(|d| d.is_finite()).map(round2),
         delta_14d_pp: delta_14d_pp.filter(|d| d.is_finite()).map(round2),
-        volume_usd: volume_usd
+        volume_usd: snap
+            .volume_usd
             .filter(|v| v.is_finite() && *v >= 0.0)
             .map(round2),
-        spread_pp: spread
+        spread_pp: snap
+            .spread
             .filter(|s| s.is_finite() && *s >= 0.0)
             .map(|s| round2(s * 100.0)),
         link_basis: link.link_basis,
-        liquidity_usd: liquidity_usd
+        liquidity_usd: snap
+            .liquidity_usd
             .filter(|v| v.is_finite() && *v >= 0.0)
             .map(round2),
-        open_interest_usd: open_interest_usd
+        open_interest_usd: snap
+            .open_interest_usd
             .filter(|v| v.is_finite() && *v >= 0.0)
             .map(round2),
         thin_or_context_only: false,

@@ -18,6 +18,10 @@ pub(crate) fn render_scan(rows: &[WatchlistScanRow], sort_by: &str, theme: &Them
 
 const SCAN_TABLE_MIN_WIDTH: usize = 113;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy CLI table renderer predating complexity ratchet"
+)]
 pub(crate) fn render_scan_with_freshness(
     rows: &[WatchlistScanRow],
     sort_by: &str,
@@ -199,13 +203,13 @@ pub(crate) fn render_scan_with_freshness(
             let all_flags_fit = r
                 .empirical_flags
                 .iter()
-                .all(|f| visible_width(&human_flag(f)) <= max_item_w);
+                .all(|f| visible_width(&human_flag(f.as_str())) <= max_item_w);
             let prefix = theme.detail_line(2, "");
             if all_flags_fit {
                 let styled_flags: Vec<String> = r
                     .empirical_flags
                     .iter()
-                    .map(|f| style_flag(f, &human_flag(f), theme))
+                    .map(|f| style_flag(f.as_str(), &human_flag(f.as_str()), theme))
                     .collect();
                 for flag_line in
                     wrap_styled_items(&styled_flags, "; ", &prefix, "     ", theme.max_width())
@@ -215,7 +219,7 @@ pub(crate) fn render_scan_with_freshness(
             } else {
                 let avail = theme.max_width().saturating_sub(5).max(1);
                 for (flag_idx, f) in r.empirical_flags.iter().enumerate() {
-                    let label = human_flag(f);
+                    let label = human_flag(f.as_str());
                     for (line_idx, part) in wrap_plain_text(&label, avail, avail).iter().enumerate()
                     {
                         let lead = if flag_idx == 0 && line_idx == 0 {
@@ -225,7 +229,7 @@ pub(crate) fn render_scan_with_freshness(
                         } else {
                             "     "
                         };
-                        let _ = writeln!(out, "{lead}{}", style_flag(f, part, theme));
+                        let _ = writeln!(out, "{lead}{}", style_flag(f.as_str(), part, theme));
                     }
                 }
             }
@@ -291,11 +295,11 @@ mod tests {
                 name: "Oracle".into(),
                 flag_count: 5,
                 empirical_flags: vec![
-                    "finra_short_top_decile".into(),
-                    "analyst_crowded_buy".into(),
-                    "valuation_pe_bottom_quintile_5y".into(),
-                    "valuation_pb_bottom_quintile_5y".into(),
-                    "valuation_ev_ebitda_bottom_quintile_5y".into(),
+                    crate::stats::EmpiricalFlag::FinraShortTopDecile,
+                    crate::stats::EmpiricalFlag::AnalystCrowdedBuy,
+                    crate::stats::EmpiricalFlag::ValuationPeBottomQuintile5y,
+                    crate::stats::EmpiricalFlag::ValuationPbBottomQuintile5y,
+                    crate::stats::EmpiricalFlag::ValuationEvEbitdaBottomQuintile5y,
                 ],
                 wiki_status: MetricStatus::Ok,
                 wiki_90d_pctl: Some(20.0),
@@ -325,8 +329,8 @@ mod tests {
                 name: "Encore Energy".into(),
                 flag_count: 2,
                 empirical_flags: vec![
-                    "insider_cluster_buying".into(),
-                    "valuation_pb_bottom_quintile_5y".into(),
+                    crate::stats::EmpiricalFlag::InsiderClusterBuying,
+                    crate::stats::EmpiricalFlag::ValuationPbBottomQuintile5y,
                 ],
                 wiki_status: MetricStatus::Suspect,
                 wiki_90d_pctl: None,
@@ -420,8 +424,8 @@ mod tests {
             name: "日本電信電話株式会社 Very Long International Corporation Name".into(),
             flag_count: 2,
             empirical_flags: vec![
-                "finra_short_top_decile".into(),
-                "analyst_crowded_buy".into(),
+                crate::stats::EmpiricalFlag::FinraShortTopDecile,
+                crate::stats::EmpiricalFlag::AnalystCrowdedBuy,
             ],
             wiki_status: MetricStatus::Ok,
             wiki_90d_pctl: Some(20.0),

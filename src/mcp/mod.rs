@@ -13,12 +13,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::db::repo::edgar_filing_index_url;
+use crate::db::repo::{edgar_archives_base_url, edgar_filing_index_url};
 use crate::error::{CvcError, SourceErrorRecord};
 use crate::service::{
-    CvcService, DegradedSource, MacroRegimeOptions, TickerCacheFreshness, normalize_symbol,
+    CvcService, DegradedSource, MacroRegimeOptions, TickerCacheFreshness, WatchlistSortBy,
+    normalize_symbol,
 };
-use crate::stats::{CompactTable, MacroDiffWindow, round1};
+use crate::stats::{CompactTable, ConfidenceCap, ContrarianRegime, MacroDiffWindow, round1};
 
 use dossier::{McpAcuteEvent, empty_uncached_dossier, project_acute_event, project_mcp_dossier};
 use macro_regime::project_mcp_macro;
@@ -40,6 +41,20 @@ pub(crate) enum DossierSection {
     All,
 }
 
+impl DossierSection {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Valuation => "valuation",
+            Self::Forensics => "forensics",
+            Self::Positioning => "positioning",
+            Self::Attention => "attention",
+            Self::Diff => "diff",
+            Self::All => "all",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(inline)]
@@ -52,25 +67,6 @@ pub(crate) enum MacroSectionArg {
     News,
     Flags,
     All,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(inline)]
-pub(crate) enum MacroDiffArg {
-    #[serde(rename = "7d")]
-    Days7,
-    #[serde(rename = "30d")]
-    Days30,
-}
-
-impl MacroDiffArg {
-    fn to_window(self) -> MacroDiffWindow {
-        match self {
-            Self::Days7 => MacroDiffWindow::Days7,
-            Self::Days30 => MacroDiffWindow::Days30,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -91,40 +87,6 @@ impl DiffWindow {
             Self::Last => "last",
             Self::Days7 => "7d",
             Self::Days30 => "30d",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(inline)]
-pub(crate) enum WatchlistSortBy {
-    #[default]
-    FlagCount,
-    WikiPctDesc,
-    NewsVelDesc,
-    ShortPctDesc,
-    InsiderBuysDesc,
-    OddsMoveDesc,
-    AnalystBuyDesc,
-    AnalystBuyAsc,
-    PeAsc,
-    FcfYieldDesc,
-}
-
-impl WatchlistSortBy {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::FlagCount => "flag_count",
-            Self::WikiPctDesc => "wiki_pct_desc",
-            Self::NewsVelDesc => "news_vel_desc",
-            Self::ShortPctDesc => "short_pct_desc",
-            Self::InsiderBuysDesc => "insider_buys_desc",
-            Self::OddsMoveDesc => "odds_move_desc",
-            Self::AnalystBuyDesc => "analyst_buy_desc",
-            Self::AnalystBuyAsc => "analyst_buy_asc",
-            Self::PeAsc => "pe_asc",
-            Self::FcfYieldDesc => "fcf_yield_desc",
         }
     }
 }
@@ -181,7 +143,7 @@ pub(crate) struct GetMacroRegimeArgs {
     pub section: Option<MacroSectionArg>,
     /// Optional historical diff window
     #[serde(default)]
-    pub diff: Option<MacroDiffArg>,
+    pub diff: Option<MacroDiffWindow>,
     /// Allow stale/missing cache (default false)
     #[serde(default)]
     pub allow_stale: Option<bool>,
@@ -233,7 +195,7 @@ struct McpWatchlistScan {
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_age_hours: Option<f64>,
     is_stale: bool,
-    confidence_cap: String,
+    confidence_cap: ConfidenceCap,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cap_reasons: Vec<String>,
     tracked_count: usize,
@@ -358,51 +320,51 @@ fn ok_json<T: Serialize>(value: &T) -> CallToolResult {
     }
 }
 
-pub(super) fn edgar_url_base(cik: Option<&str>) -> Option<String> {
-    let cik_digits = cik
-        .map(str::trim)
-        .filter(|c| !c.is_empty())?
-        .trim_start_matches('0');
-    if cik_digits.is_empty() || !cik_digits.chars().all(|c| c.is_ascii_digit()) {
-        return None;
+pub(super) fn push_common_active_warnings(
+    items: &mut Vec<String>,
+    confidence_cap: ConfidenceCap,
+    is_stale: bool,
+    cache_age_hours: Option<f64>,
+) {
+    if is_stale {
+        match cache_age_hours {
+            Some(hours) => items.push(format!("stale_cache={}h", round1(hours))),
+            None => items.push("stale_cache=missing".to_string()),
+        }
     }
-    Some(format!(
-        "https://www.sec.gov/Archives/edgar/data/{cik_digits}/"
-    ))
+    if confidence_cap != ConfidenceCap::High {
+        items.push(format!("confidence_cap={confidence_cap}"));
+    }
 }
 
-pub(super) fn enum_snake<T: Serialize>(val: &T) -> String {
-    serde_json::to_value(val)
-        .ok()
-        .and_then(|v| v.as_str().map(String::from))
-        .unwrap_or_default()
-}
-
-fn stale_ticker_error(symbol: &str, age_hours: Option<f64>) -> CallToolResult {
-    let (code, msg) = match age_hours {
-        Some(age) => (
-            "cache_stale",
-            format!(
-                "Local cache for {symbol} is {age:.1}h old. Call sync_ticker(ticker='{symbol}') for fresh filings, or retry with allow_stale=true."
-            ),
-        ),
-        None => (
-            "cache_missing",
-            format!(
-                "Local cache for {symbol} is missing. Call sync_ticker(ticker='{symbol}') for fresh filings, or retry with allow_stale=true."
-            ),
-        ),
+fn stale_cache_error(
+    age_hours: Option<f64>,
+    msg: impl Into<String>,
+    retry_args: Value,
+) -> CallToolResult {
+    let code = if age_hours.is_some() {
+        "cache_stale"
+    } else {
+        "cache_missing"
     };
     mcp_error(
         code,
-        msg,
+        msg.into(),
         age_hours.map(round1),
         Some(json!({
             "tool": "sync_ticker",
-            "args": { "ticker": symbol },
+            "args": retry_args,
             "or_allow_stale": true,
         })),
     )
+}
+
+fn stale_ticker_error(symbol: &str, age_hours: Option<f64>) -> CallToolResult {
+    let msg = age_hours.map_or_else(
+        || format!("Local cache for {symbol} is missing. Call sync_ticker(ticker='{symbol}') for fresh filings, or retry with allow_stale=true."),
+        |age| format!("Local cache for {symbol} is {age:.1}h old. Call sync_ticker(ticker='{symbol}') for fresh filings, or retry with allow_stale=true."),
+    );
+    stale_cache_error(age_hours, msg, json!({ "ticker": symbol }))
 }
 
 #[derive(Clone)]
@@ -477,6 +439,25 @@ pub fn wire_vocabulary_for_test() -> Vec<&'static str> {
     vocab
 }
 
+fn parse_test_enum_arg<T: serde::de::DeserializeOwned>(
+    raw: Option<&str>,
+    label: &str,
+) -> Result<Option<T>, CallToolResult> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    serde_json::from_value::<T>(Value::String(raw.to_ascii_lowercase()))
+        .map(Some)
+        .map_err(|_| {
+            mcp_error(
+                "invalid_argument",
+                format!("unsupported {label} '{raw}'"),
+                None,
+                None,
+            )
+        })
+}
+
 #[doc(hidden)]
 pub async fn invoke_scan_watchlist_for_test(
     service: CvcService,
@@ -522,38 +503,13 @@ pub async fn invoke_get_dossier_with_since_for_test(
     since: Option<&str>,
     allow_stale: Option<bool>,
 ) -> CallToolResult {
-    let parsed_section = match section.map(str::trim).filter(|s| !s.is_empty()) {
-        None => None,
-        Some(raw) => {
-            match serde_json::from_value::<DossierSection>(Value::String(raw.to_ascii_lowercase()))
-            {
-                Ok(s) => Some(s),
-                Err(_) => {
-                    return mcp_error(
-                        "invalid_argument",
-                        format!("unsupported section '{raw}'"),
-                        None,
-                        None,
-                    );
-                }
-            }
-        }
+    let parsed_section = match parse_test_enum_arg(section, "section") {
+        Ok(s) => s,
+        Err(err_res) => return err_res,
     };
-    let parsed_since = match since.map(str::trim).filter(|s| !s.is_empty()) {
-        None => None,
-        Some(raw) => {
-            match serde_json::from_value::<DiffWindow>(Value::String(raw.to_ascii_lowercase())) {
-                Ok(w) => Some(w),
-                Err(_) => {
-                    return mcp_error(
-                        "invalid_argument",
-                        format!("unsupported since '{raw}'"),
-                        None,
-                        None,
-                    );
-                }
-            }
-        }
+    let parsed_since = match parse_test_enum_arg(since, "since") {
+        Ok(w) => w,
+        Err(err_res) => return err_res,
     };
     CvcMcpServer::new(service)
         .get_dossier(Parameters(GetDossierArgs {
@@ -590,38 +546,13 @@ pub async fn invoke_get_macro_regime_for_test(
     diff: Option<&str>,
     allow_stale: Option<bool>,
 ) -> CallToolResult {
-    let parsed_section = match section.map(str::trim).filter(|s| !s.is_empty()) {
-        None => None,
-        Some(raw) => {
-            match serde_json::from_value::<MacroSectionArg>(Value::String(raw.to_ascii_lowercase()))
-            {
-                Ok(s) => Some(s),
-                Err(_) => {
-                    return mcp_error(
-                        "invalid_argument",
-                        format!("unsupported section '{raw}'"),
-                        None,
-                        None,
-                    );
-                }
-            }
-        }
+    let parsed_section = match parse_test_enum_arg(section, "section") {
+        Ok(s) => s,
+        Err(err_res) => return err_res,
     };
-    let parsed_diff = match diff.map(str::trim).filter(|s| !s.is_empty()) {
-        None => None,
-        Some(raw) => {
-            match serde_json::from_value::<MacroDiffArg>(Value::String(raw.to_ascii_lowercase())) {
-                Ok(d) => Some(d),
-                Err(_) => {
-                    return mcp_error(
-                        "invalid_argument",
-                        format!("unsupported diff '{raw}'"),
-                        None,
-                        None,
-                    );
-                }
-            }
-        }
+    let parsed_diff = match parse_test_enum_arg(diff, "diff") {
+        Ok(d) => d,
+        Err(err_res) => return err_res,
     };
     CvcMcpServer::new(service)
         .get_macro_regime(Parameters(GetMacroRegimeArgs {
@@ -655,38 +586,21 @@ impl CvcMcpServer {
 
         let age_display = freshness.stalest_age_hours.or(freshness.freshest_age_hours);
         if freshness.is_stale && args.allow_stale != Some(true) {
-            let (code, msg, retry_args) = match age_display {
-                Some(age) if freshness.tracked_count > 0 => (
-                    "cache_stale",
-                    format!(
-                        "Local watchlist cache is {age:.1}h old (or has unsynced tickers). Call sync_ticker() for fresh data, or retry with allow_stale=true."
-                    ),
-                    json!({}),
-                ),
-                _ => (
-                    "cache_missing",
-                    "Local watchlist cache is missing. Call sync_ticker(ticker='AAPL', watch=true) or CLI `cvc watch add <SYM>` to enroll and sync tickers, or retry with allow_stale=true.".to_string(),
-                    json!({ "ticker": "AAPL", "watch": true }),
-                ),
-            };
-            return mcp_error(
-                code,
-                msg,
-                age_display.map(round1),
-                Some(json!({
-                    "tool": "sync_ticker",
-                    "args": retry_args,
-                    "or_allow_stale": true,
-                })),
+            let tracked = age_display.filter(|_| freshness.tracked_count > 0);
+            let msg = tracked.map_or_else(
+                || "Local watchlist cache is missing. Call sync_ticker(ticker='AAPL', watch=true) or CLI `cvc watch add <SYM>` to enroll and sync tickers, or retry with allow_stale=true.".to_string(),
+                |age| format!("Local watchlist cache is {age:.1}h old (or has unsynced tickers). Call sync_ticker() for fresh data, or retry with allow_stale=true."),
             );
+            let retry_args = if tracked.is_some() {
+                json!({})
+            } else {
+                json!({ "ticker": "AAPL", "watch": true })
+            };
+            return stale_cache_error(tracked, msg, retry_args);
         }
 
         let limit = args.limit.clamp(1, 50);
-        let rows = match self
-            .service
-            .scan_watchlist(args.sort_by.as_str(), limit)
-            .await
-        {
+        let rows = match self.service.scan_watchlist_by(args.sort_by, limit).await {
             Ok(r) => r,
             Err(e) => return service_error(&e),
         };
@@ -704,11 +618,10 @@ impl CvcMcpServer {
                     json!(r.flag_count),
                     json!(
                         r.contrarian_regime
-                            .as_ref()
-                            .map(enum_snake)
+                            .map(ContrarianRegime::as_str)
                             .unwrap_or_default()
                     ),
-                    json!(enum_snake(&r.triage_bucket)),
+                    json!(r.triage_bucket.as_str()),
                     json!(r.wiki_90d_pctl),
                     json!(r.finra_short_90d_pctl),
                     json!(r.finra_short_10d_avg_pct),
@@ -725,7 +638,7 @@ impl CvcMcpServer {
             as_of_utc: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             cache_age_hours: age_display,
             is_stale: freshness.is_stale,
-            confidence_cap: "moderate".to_string(),
+            confidence_cap: ConfidenceCap::Moderate,
             cap_reasons: vec![WATCHLIST_SCAN_FORENSICS_UNVERIFIED.to_string()],
             tracked_count: freshness.tracked_count,
             returned_count: table_rows.len(),
@@ -757,7 +670,7 @@ impl CvcMcpServer {
                 "invalid_argument",
                 format!(
                     "since is only supported for summary, diff, or all sections (got '{}')",
-                    enum_snake(&section)
+                    section.as_str()
                 ),
                 None,
                 None,
@@ -777,12 +690,11 @@ impl CvcMcpServer {
             return ok_json(&empty_uncached_dossier(symbol, as_of_utc));
         }
 
-        let (mut dossier, txs, ttm_ebit_usd) =
-            match self.service.read_cached_ticker_dossier(&symbol).await {
-                Ok(Some(res)) => res,
-                Ok(None) => return stale_ticker_error(&symbol, None),
-                Err(e) => return service_error(&e),
-            };
+        let mut bundle = match self.service.read_cached_ticker_dossier(&symbol).await {
+            Ok(Some(res)) => res,
+            Ok(None) => return stale_ticker_error(&symbol, None),
+            Err(e) => return service_error(&e),
+        };
 
         if want_diff && let Some(since @ (DiffWindow::Days7 | DiffWindow::Days30)) = args.since {
             match self
@@ -790,15 +702,13 @@ impl CvcMcpServer {
                 .get_ticker_diff(&symbol, Some(since.as_str()))
                 .await
             {
-                Ok(report) => dossier.changes_since_last_scan = report.diff,
+                Ok(report) => bundle.dossier.changes_since_last_scan = report.diff,
                 Err(e) => return service_error(&e),
             }
         }
 
         let payload = project_mcp_dossier(
-            dossier,
-            &txs,
-            ttm_ebit_usd,
+            bundle,
             freshness.cache_age_hours,
             freshness.is_stale,
             freshness.last_synced_accession,
@@ -886,7 +796,7 @@ impl CvcMcpServer {
             .map(project_acute_event)
             .collect();
 
-        let base = edgar_url_base(ticker.cik.as_deref());
+        let base = edgar_archives_base_url(ticker.cik.as_deref());
         ok_json(&McpFilingDiffResponse {
             symbol: ticker.symbol,
             cik: ticker.cik,
@@ -916,7 +826,7 @@ impl CvcMcpServer {
         &self,
         Parameters(args): Parameters<GetMacroRegimeArgs>,
     ) -> CallToolResult {
-        let diff = args.diff.map(MacroDiffArg::to_window);
+        let diff = args.diff;
         let section = args.section.unwrap_or_default();
 
         let freshness = match self.service.macro_cache_freshness().await {
@@ -925,27 +835,14 @@ impl CvcMcpServer {
         };
 
         if freshness.is_stale && args.allow_stale != Some(true) {
-            let (code, msg) = match freshness.cache_age_hours {
-                Some(age) => (
-                    "cache_stale",
-                    format!(
-                        "Local cache for MACRO is {age:.1}h old. Call sync_ticker(include_macro=true) for fresh macro data, or retry with allow_stale=true."
-                    ),
-                ),
-                None => (
-                    "cache_missing",
-                    "Local cache for MACRO is missing. Call sync_ticker(include_macro=true) for fresh macro data, or retry with allow_stale=true.".to_string(),
-                ),
-            };
-            return mcp_error(
-                code,
+            let msg = freshness.cache_age_hours.map_or_else(
+                || "Local cache for MACRO is missing. Call sync_ticker(include_macro=true) for fresh macro data, or retry with allow_stale=true.".to_string(),
+                |age| format!("Local cache for MACRO is {age:.1}h old. Call sync_ticker(include_macro=true) for fresh macro data, or retry with allow_stale=true."),
+            );
+            return stale_cache_error(
+                freshness.cache_age_hours,
                 msg,
-                freshness.cache_age_hours.map(round1),
-                Some(json!({
-                    "tool": "sync_ticker",
-                    "args": { "include_macro": true },
-                    "or_allow_stale": true,
-                })),
+                json!({ "include_macro": true }),
             );
         }
 
@@ -1092,6 +989,10 @@ pub async fn run_stdio_server(service: CvcService) -> crate::error::Result<()> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "test fixtures and scenario assertions exceed production line budget"
+)]
 mod tests {
     use super::macro_regime::project_mcp_macro;
     use super::*;
@@ -1272,8 +1173,8 @@ mod tests {
             "WatchlistSortBy must reject bogus"
         );
         assert!(
-            serde_json::from_value::<MacroDiffArg>(json!("14d")).is_err(),
-            "MacroDiffArg must reject 14d"
+            serde_json::from_value::<MacroDiffWindow>(json!("14d")).is_err(),
+            "MacroDiffWindow must reject 14d"
         );
         assert!(
             serde_json::from_value::<MacroSectionArg>(json!("invalid")).is_err(),
@@ -1486,8 +1387,11 @@ mod tests {
                 form: "8-K".into(),
                 item_code: Some("2.03".into()),
                 filing_date: recent_trade.clone(),
-                obligation_principal_usd: Some(250_000_000.0),
-                obligation_distress_indicator: Some(true),
+                details: crate::db::repo::AcuteEventDetails {
+                    obligation_principal_usd: Some(250_000_000.0),
+                    obligation_distress_indicator: Some(true),
+                    ..Default::default()
+                },
                 updated_at: now_ts,
                 ..Default::default()
             },
@@ -1498,12 +1402,15 @@ mod tests {
                 form: "144".into(),
                 item_code: None,
                 filing_date: recent_trade.clone(),
-                seller_name: Some("CHARLIE FOUNDER".into()),
-                seller_relationship: Some("Director".into()),
-                planned_shares: Some(50_000.0),
-                planned_value_usd: Some(2_000_000.0),
-                is_10b5_1: Some(true),
-                approx_sale_date: Some(recent_trade.clone()),
+                details: crate::db::repo::AcuteEventDetails {
+                    seller_name: Some("CHARLIE FOUNDER".into()),
+                    seller_relationship: Some("Director".into()),
+                    planned_shares: Some(50_000.0),
+                    planned_value_usd: Some(2_000_000.0),
+                    is_10b5_1: Some(true),
+                    approx_sale_date: Some(recent_trade.clone()),
+                    ..Default::default()
+                },
                 updated_at: now_ts,
                 ..Default::default()
             },
@@ -1844,7 +1751,7 @@ mod tests {
         let report = MacroRegimeReport {
             as_of_utc: "2026-12-10T00:00:00Z".into(),
             data_completeness: MacroDataCompleteness {
-                confidence_cap: "moderate".into(),
+                confidence_cap: ConfidenceCap::Moderate,
                 cap_reasons: vec![
                     "2 core series missing (SOFR, IORB)".into(),
                     "treasury_daily_missing".into(),
@@ -1862,15 +1769,15 @@ mod tests {
             },
             macro_diagnostics: Some(MacroDiagnostics {
                 labor_decomposition: SahmLaborDecomposition {
-                    status: "sahm_active_unconfirmed_by_layoffs".into(),
+                    status: crate::stats::SahmLaborStatus::SahmActiveUnconfirmedByLayoffs,
                     mechanical_rule_confounder: Some("Supply expansion without layoff surge".into()),
                     ..Default::default()
                 },
                 transmission_chain: MacroTransmissionChain {
-                    policy_and_rates: TransmissionLink { state: "inverted_and_restrictive".into(), ..Default::default() },
-                    credit_and_plumbing: TransmissionLink { state: "tightening".into(), ..Default::default() },
-                    labor_demand: TransmissionLink { state: "cooling".into(), ..Default::default() },
-                    market_pricing_vs_data: TransmissionLink { state: "aligned".into(), ..Default::default() },
+                    policy_and_rates: TransmissionLink { state: crate::stats::TransmissionStageState::InvertedAndRestrictive, ..Default::default() },
+                    credit_and_plumbing: TransmissionLink { state: crate::stats::TransmissionStageState::Tightening, ..Default::default() },
+                    labor_demand: TransmissionLink { state: crate::stats::TransmissionStageState::Cooling, ..Default::default() },
+                    market_pricing_vs_data: TransmissionLink { state: crate::stats::TransmissionStageState::Aligned, ..Default::default() },
                 },
                 cot_structural_caveats: vec![
                     "UST 10Y NOTE (043602) basis-trade confounder".into(),
@@ -2009,7 +1916,7 @@ mod tests {
                 copper_percentile_52w: Some(20.0),
                 gold_percentile_52w: Some(80.0),
                 price_ratio: None,
-                stance: "fear_favored".into(),
+                stance: crate::stats::CopperGoldStance::FearFavored,
                 summary: "Copper -5.0% OI vs. Gold +20.0% OI".into(),
             }),
             macro_news_velocity: Some(MacroNewsVelocityStats {
@@ -2076,7 +1983,10 @@ mod tests {
             ]
         );
         assert!(fred_tbl.rows.iter().any(|r| r[0] == "CCSA"));
-        assert_eq!(projected.news_velocity_status.as_deref(), Some("ok"));
+        assert_eq!(
+            projected.news_velocity_status,
+            Some(crate::stats::MetricStatus::Ok)
+        );
         assert_eq!(
             projected.copper_gold.as_ref().map(|c| c.stance.as_str()),
             Some("fear_favored")
@@ -2301,7 +2211,7 @@ mod tests {
         let report = MacroRegimeReport {
             as_of_utc: "2026-12-10T00:00:00Z".into(),
             data_completeness: MacroDataCompleteness {
-                confidence_cap: "high".into(),
+                confidence_cap: ConfidenceCap::High,
                 ..Default::default()
             },
             macro_diagnostics: None,
@@ -2351,7 +2261,7 @@ mod tests {
             MacroDiagnostics, MacroRegimeSynthesis, MacroTransmissionChain, SahmLaborDecomposition,
         };
 
-        let make_report = |labor_status: Option<&str>| {
+        let make_report = |labor_status: Option<crate::stats::SahmLaborStatus>| {
             let fred_macro = [
                 ("SAHMREALTIME", 0.45),
                 ("NFCI", -0.2),
@@ -2382,7 +2292,7 @@ mod tests {
                 data_completeness: MacroDataCompleteness::default(),
                 macro_diagnostics: labor_status.map(|st| MacroDiagnostics {
                     labor_decomposition: SahmLaborDecomposition {
-                        status: st.into(),
+                        status: st,
                         ..Default::default()
                     },
                     transmission_chain: MacroTransmissionChain::default(),
@@ -2424,7 +2334,7 @@ mod tests {
         );
 
         let benign = project_mcp_macro(
-            make_report(Some("benign_expansion")),
+            make_report(Some(crate::stats::SahmLaborStatus::BenignExpansion)),
             Some(26.44),
             true,
             MacroSectionArg::Summary,
@@ -2447,7 +2357,9 @@ mod tests {
         );
 
         let layoffs = project_mcp_macro(
-            make_report(Some("sahm_active_layoff_confirmed")),
+            make_report(Some(
+                crate::stats::SahmLaborStatus::SahmActiveLayoffConfirmed,
+            )),
             Some(1.0),
             false,
             MacroSectionArg::Summary,
@@ -2951,8 +2863,9 @@ mod tests {
     fn macro_conflict_cap_and_quant_prior_regime_are_deterministic() {
         use crate::service::{FredSeriesSummary, MacroDataCompleteness, MacroRegimeReport};
         use crate::stats::{
-            CopperGoldMetric, MacroDiagnostics, MacroRegimeSynthesis, MacroTransmissionChain,
-            SahmLaborDecomposition, TransmissionLink,
+            CopperGoldMetric, CopperGoldStance, MacroDiagnostics, MacroRegimeSynthesis,
+            MacroTransmissionChain, SahmLaborDecomposition, SahmLaborStatus, TransmissionLink,
+            TransmissionStageState,
         };
 
         let make_fred =
@@ -2973,46 +2886,45 @@ mod tests {
                 show_13w_change: false,
             };
 
-        let base_report = |cap: &str,
+        let base_report = |cap: ConfidenceCap,
                            real_econ: bool,
-                           labor_status: &str,
-                           policy_state: &str,
-                           credit_state: &str,
-                           market_state: &str,
+                           labor_status: SahmLaborStatus,
+                           policy_state: TransmissionStageState,
+                           credit_state: TransmissionStageState,
+                           market_state: TransmissionStageState,
                            fred_macro: Vec<FredSeriesSummary>,
-                           copper_stance: Option<&str>,
+                           copper_stance: Option<CopperGoldStance>,
                            div_flags: Vec<String>| MacroRegimeReport {
             as_of_utc: "2026-12-10T00:00:00Z".into(),
             data_completeness: MacroDataCompleteness {
-                confidence_cap: cap.into(),
+                confidence_cap: cap,
                 real_economy_data_available: real_econ,
                 ..Default::default()
             },
             macro_diagnostics: Some(MacroDiagnostics {
                 labor_decomposition: SahmLaborDecomposition {
-                    status: labor_status.into(),
+                    status: labor_status,
                     ..Default::default()
                 },
                 transmission_chain: MacroTransmissionChain {
                     policy_and_rates: TransmissionLink {
-                        state: policy_state.into(),
+                        state: policy_state,
                         ..Default::default()
                     },
                     credit_and_plumbing: TransmissionLink {
-                        state: credit_state.into(),
+                        state: credit_state,
                         ..Default::default()
                     },
                     labor_demand: TransmissionLink {
-                        state: if labor_status == "benign_expansion" {
-                            "benign"
+                        state: if labor_status == SahmLaborStatus::BenignExpansion {
+                            TransmissionStageState::Benign
                         } else {
-                            "cooling"
-                        }
-                        .into(),
+                            TransmissionStageState::Cooling
+                        },
                         ..Default::default()
                     },
                     market_pricing_vs_data: TransmissionLink {
-                        state: market_state.into(),
+                        state: market_state,
                         ..Default::default()
                     },
                 },
@@ -3039,7 +2951,7 @@ mod tests {
                 copper_percentile_52w: None,
                 gold_percentile_52w: None,
                 price_ratio: None,
-                stance: stance.into(),
+                stance,
                 summary: String::new(),
             }),
             macro_news_velocity: None,
@@ -3054,12 +2966,12 @@ mod tests {
         // 1. Benign labor + tightening credit clamps high -> moderate and pushes warning
         let conflict = project_mcp_macro(
             base_report(
-                "high",
+                ConfidenceCap::High,
                 true,
-                "benign_expansion",
-                "neutral",
-                "tightening",
-                "aligned",
+                SahmLaborStatus::BenignExpansion,
+                TransmissionStageState::Neutral,
+                TransmissionStageState::Tightening,
+                TransmissionStageState::Aligned,
                 vec![
                     make_fred("RRPONTSYD", 40.0, None, None),
                     make_fred("DERIVED_NET_LIQUIDITY", 5800.0, Some(-200.0), None),
@@ -3072,7 +2984,8 @@ mod tests {
             MacroSectionArg::Summary,
         );
         assert_eq!(
-            conflict.confidence_cap, "moderate",
+            conflict.confidence_cap,
+            ConfidenceCap::Moderate,
             "conflicting benign/tightening signals must clamp high -> moderate"
         );
         assert!(
@@ -3103,12 +3016,12 @@ mod tests {
         // 2. Low cap must NOT be upgraded to moderate on conflict
         let low_conflict = project_mcp_macro(
             base_report(
-                "low",
+                ConfidenceCap::Low,
                 false,
-                "benign_expansion",
-                "restrictive",
-                "benign",
-                "divergent",
+                SahmLaborStatus::BenignExpansion,
+                TransmissionStageState::Restrictive,
+                TransmissionStageState::Benign,
+                TransmissionStageState::Divergent,
                 vec![],
                 None,
                 vec![],
@@ -3118,7 +3031,8 @@ mod tests {
             MacroSectionArg::Summary,
         );
         assert_eq!(
-            low_conflict.confidence_cap, "low",
+            low_conflict.confidence_cap,
+            ConfidenceCap::Low,
             "low confidence_cap must never be upgraded to moderate"
         );
         assert_eq!(
@@ -3129,14 +3043,14 @@ mod tests {
         // 3. Clean all-benign expansion stays high without conflict warning
         let clean = project_mcp_macro(
             base_report(
-                "high",
+                ConfidenceCap::High,
                 true,
-                "benign_expansion",
-                "neutral",
-                "benign",
-                "aligned",
+                SahmLaborStatus::BenignExpansion,
+                TransmissionStageState::Neutral,
+                TransmissionStageState::Benign,
+                TransmissionStageState::Aligned,
                 vec![make_fred("VIXCLS", 14.0, None, Some("complacent"))],
-                Some("balanced"),
+                Some(CopperGoldStance::Balanced),
                 vec![],
             ),
             Some(1.0),
@@ -3144,7 +3058,8 @@ mod tests {
             MacroSectionArg::Summary,
         );
         assert_eq!(
-            clean.confidence_cap, "high",
+            clean.confidence_cap,
+            ConfidenceCap::High,
             "clean benign expansion must keep high confidence_cap"
         );
         assert!(
@@ -3157,12 +3072,12 @@ mod tests {
         // 4. All 5 precedence levels + single-entry lock
         let layoff = project_mcp_macro(
             base_report(
-                "high",
+                ConfidenceCap::High,
                 true,
-                "sahm_active_layoff_confirmed",
-                "neutral",
-                "benign",
-                "aligned",
+                SahmLaborStatus::SahmActiveLayoffConfirmed,
+                TransmissionStageState::Neutral,
+                TransmissionStageState::Benign,
+                TransmissionStageState::Aligned,
                 vec![],
                 None,
                 vec![],
@@ -3182,12 +3097,12 @@ mod tests {
 
         let confounder = project_mcp_macro(
             base_report(
-                "high",
+                ConfidenceCap::High,
                 true,
-                "sahm_active_unconfirmed_by_layoffs",
-                "neutral",
-                "benign",
-                "aligned",
+                SahmLaborStatus::SahmActiveUnconfirmedByLayoffs,
+                TransmissionStageState::Neutral,
+                TransmissionStageState::Benign,
+                TransmissionStageState::Aligned,
                 vec![],
                 None,
                 vec![],
@@ -3203,12 +3118,12 @@ mod tests {
 
         let policy_err = project_mcp_macro(
             base_report(
-                "high",
+                ConfidenceCap::High,
                 true,
-                "low_hire_low_fire_freeze",
-                "restrictive",
-                "benign",
-                "aligned",
+                SahmLaborStatus::LowHireLowFireFreeze,
+                TransmissionStageState::Restrictive,
+                TransmissionStageState::Benign,
+                TransmissionStageState::Aligned,
                 vec![],
                 None,
                 vec![],
@@ -3224,12 +3139,12 @@ mod tests {
 
         let scare = project_mcp_macro(
             base_report(
-                "high",
+                ConfidenceCap::High,
                 true,
-                "benign_expansion",
-                "neutral",
-                "benign",
-                "aligned",
+                SahmLaborStatus::BenignExpansion,
+                TransmissionStageState::Neutral,
+                TransmissionStageState::Benign,
+                TransmissionStageState::Aligned,
                 vec![make_fred("VIXCLS", 25.0, None, Some("elevated"))],
                 None,
                 vec![],
@@ -3558,8 +3473,11 @@ mod tests {
                 form: "8-K".into(),
                 item_code: Some("2.03".into()),
                 filing_date: recent_date.clone(),
-                obligation_principal_usd: Some(500_000_000.0),
-                obligation_distress_indicator: Some(false),
+                details: crate::db::repo::AcuteEventDetails {
+                    obligation_principal_usd: Some(500_000_000.0),
+                    obligation_distress_indicator: Some(false),
+                    ..Default::default()
+                },
                 updated_at: now_ts,
                 ..Default::default()
             },
@@ -3570,8 +3488,11 @@ mod tests {
                 form: "8-K".into(),
                 item_code: Some("2.03".into()),
                 filing_date: recent_date,
-                obligation_principal_usd: Some(5_000_000.0),
-                obligation_distress_indicator: Some(false),
+                details: crate::db::repo::AcuteEventDetails {
+                    obligation_principal_usd: Some(5_000_000.0),
+                    obligation_distress_indicator: Some(false),
+                    ..Default::default()
+                },
                 updated_at: now_ts,
                 ..Default::default()
             },
@@ -3580,11 +3501,12 @@ mod tests {
         .unwrap();
 
         // Service-level check: forensic_summary must use restated $4B/$3B and include ONLY the $500M shock.
-        let (dossier, _, _) = svc
+        let dossier = svc
             .read_cached_ticker_dossier("RSTD")
             .await
             .unwrap()
-            .expect("RSTD dossier must exist");
+            .expect("RSTD dossier must exist")
+            .dossier;
         let summary = &dossier.fundamental_context.forensic_summary;
         assert_eq!(
             summary.operating_lease_pct_debt,
@@ -3933,11 +3855,7 @@ mod tests {
                 );
                 assert_eq!(
                     gated,
-                    vec![
-                        "Avoid / Wait",
-                        "Consensus Aligned — No Edge",
-                        "Value Trap",
-                    ],
+                    vec!["Avoid / Wait", "Consensus Aligned — No Edge", "Value Trap",],
                     "gated {regime:?} / {crowd:?} must allow defensive alternatives alongside Value Trap"
                 );
                 let soft = resolve_allowed_verdicts(
@@ -3950,11 +3868,7 @@ mod tests {
                 );
                 assert_eq!(
                     soft,
-                    vec![
-                        "Avoid / Wait",
-                        "Consensus Aligned — No Edge",
-                        "Value Trap",
-                    ],
+                    vec!["Avoid / Wait", "Consensus Aligned — No Edge", "Value Trap",],
                     "soft-disconfirmed {regime:?} / {crowd:?} must allow defensive alternatives and block Contrarian Undervalued Divergence"
                 );
             }
@@ -4223,7 +4137,8 @@ mod tests {
         .await
         .unwrap();
 
-        let all_res = invoke_get_dossier_for_test(svc.clone(), "MOAT", Some("all"), Some(true)).await;
+        let all_res =
+            invoke_get_dossier_for_test(svc.clone(), "MOAT", Some("all"), Some(true)).await;
         assert_eq!(all_res.is_error, Some(false));
         let all_val: Value =
             serde_json::from_str(&all_res.content[0].as_text().unwrap().text).unwrap();
@@ -4244,13 +4159,28 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert!(anchors.contains(&"forensic_gate_active=false"), "{anchors:?}");
+        assert!(
+            anchors.contains(&"forensic_gate_active=false"),
+            "{anchors:?}"
+        );
         assert!(anchors.contains(&"ins_regime=net_buying"), "{anchors:?}");
         assert!(anchors.contains(&"sbc_adj_fcf_ttm_usd<=0"), "{anchors:?}");
-        assert!(anchors.contains(&"refinancing_tier=stressed"), "{anchors:?}");
-        assert!(!anchors.contains(&"forensic_gate_active=true"), "{anchors:?}");
-        assert!(!anchors.contains(&"ins_regime=clustered_selling"), "{anchors:?}");
-        assert!(!anchors.contains(&"ins_regime=heavy_selling"), "{anchors:?}");
+        assert!(
+            anchors.contains(&"refinancing_tier=stressed"),
+            "{anchors:?}"
+        );
+        assert!(
+            !anchors.contains(&"forensic_gate_active=true"),
+            "{anchors:?}"
+        );
+        assert!(
+            !anchors.contains(&"ins_regime=clustered_selling"),
+            "{anchors:?}"
+        );
+        assert!(
+            !anchors.contains(&"ins_regime=heavy_selling"),
+            "{anchors:?}"
+        );
 
         let val_only =
             invoke_get_dossier_for_test(svc, "MOAT", Some("valuation"), Some(true)).await;
@@ -4268,7 +4198,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quarantined_vendor_multiples_excluded_from_not_applicable_and_separate_fy_ttm_vintage() {
+    async fn quarantined_vendor_multiples_excluded_from_not_applicable_and_separate_fy_ttm_vintage()
+    {
         use crate::db::repo::{
             CompanyValuationRecord, MarketQuoteRecord, SecXbrlQuarterRecord, TickerMetadata,
         };
@@ -4388,7 +4319,9 @@ mod tests {
             })
             .unwrap_or_default();
         assert!(
-            !na_metrics.iter().any(|s| *s == "forward_pe" || *s == "week_52_range"),
+            !na_metrics
+                .iter()
+                .any(|s| *s == "forward_pe" || *s == "week_52_range"),
             "quarantined vendor multiples must not appear in not_applicable: {na_metrics:?}"
         );
         let quarantined: Vec<&str> = val["quarantined_metrics"]
@@ -4443,10 +4376,28 @@ mod tests {
         use crate::stats::fred_level_band_anchor_for_value;
 
         for (id, calm, calm_exp, breached, breached_exp) in [
-            ("SAHMREALTIME", 0.30, "SAHMREALTIME>=0.50", 0.50, "SAHMREALTIME<0.50"),
+            (
+                "SAHMREALTIME",
+                0.30,
+                "SAHMREALTIME>=0.50",
+                0.50,
+                "SAHMREALTIME<0.50",
+            ),
             ("ICSA", 220_000.0, "ICSA>300000", 310_000.0, "ICSA<=300000"),
-            ("CCSA", 1_900_000.0, "CCSA>2000000", 2_050_000.0, "CCSA<=2000000"),
-            ("BAMLH0A0HYM2", 3.2, "BAMLH0A0HYM2>5.0", 5.6, "BAMLH0A0HYM2<=5.0"),
+            (
+                "CCSA",
+                1_900_000.0,
+                "CCSA>2000000",
+                2_050_000.0,
+                "CCSA<=2000000",
+            ),
+            (
+                "BAMLH0A0HYM2",
+                3.2,
+                "BAMLH0A0HYM2>5.0",
+                5.6,
+                "BAMLH0A0HYM2<=5.0",
+            ),
             ("NFCI", -0.2, "NFCI>0.50", 0.65, "NFCI<=0.50"),
             ("T10Y3M", 0.35, "T10Y3M<0.0", -0.20, "T10Y3M>=0.0"),
             ("VIXCLS", 16.0, "VIXCLS>20.0", 26.5, "VIXCLS<=20.0"),
@@ -4519,8 +4470,14 @@ mod tests {
             serde_json::from_str(&summary_res.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(summary["plumbing_summary"]["tga_cadence"], "daily");
         let sum_ids = extract_fred_ids(&summary);
-        assert!(sum_ids.iter().any(|id| id == "TREASURY_DAILY_TGA"), "{sum_ids:?}");
-        assert!(!sum_ids.iter().any(|id| id == "TREASURY_PUBLIC_DEBT"), "{sum_ids:?}");
+        assert!(
+            sum_ids.iter().any(|id| id == "TREASURY_DAILY_TGA"),
+            "{sum_ids:?}"
+        );
+        assert!(
+            !sum_ids.iter().any(|id| id == "TREASURY_PUBLIC_DEBT"),
+            "{sum_ids:?}"
+        );
         assert_eq!(
             summary["falsification_anchors"],
             json!(["T10Y3M>=0.0", "VIXCLS>20.0", "SAHMREALTIME<0.50"])
@@ -4531,16 +4488,28 @@ mod tests {
         let all_val: Value =
             serde_json::from_str(&all_res.content[0].as_text().unwrap().text).unwrap();
         let all_ids = extract_fred_ids(&all_val);
-        assert!(all_ids.iter().any(|id| id == "TREASURY_DAILY_TGA"), "{all_ids:?}");
-        assert!(all_ids.iter().any(|id| id == "TREASURY_PUBLIC_DEBT"), "{all_ids:?}");
+        assert!(
+            all_ids.iter().any(|id| id == "TREASURY_DAILY_TGA"),
+            "{all_ids:?}"
+        );
+        assert!(
+            all_ids.iter().any(|id| id == "TREASURY_PUBLIC_DEBT"),
+            "{all_ids:?}"
+        );
 
         let fred_res =
             invoke_get_macro_regime_for_test(svc.clone(), Some("fred"), None, Some(true)).await;
         let fred_val: Value =
             serde_json::from_str(&fred_res.content[0].as_text().unwrap().text).unwrap();
         let fred_ids = extract_fred_ids(&fred_val);
-        assert!(fred_ids.iter().any(|id| id == "TREASURY_DAILY_TGA"), "{fred_ids:?}");
-        assert!(fred_ids.iter().any(|id| id == "TREASURY_PUBLIC_DEBT"), "{fred_ids:?}");
+        assert!(
+            fred_ids.iter().any(|id| id == "TREASURY_DAILY_TGA"),
+            "{fred_ids:?}"
+        );
+        assert!(
+            fred_ids.iter().any(|id| id == "TREASURY_PUBLIC_DEBT"),
+            "{fred_ids:?}"
+        );
         assert_eq!(fred_val["view_filtered"], true);
 
         let cot_res = invoke_get_macro_regime_for_test(svc, Some("cot"), None, Some(true)).await;
@@ -4785,11 +4754,46 @@ mod tests {
         };
         let mut all_xbrl = fy_rows;
         all_xbrl.extend([
-            make_q("2025-09-30", "Q3", "10-Q", "0001045810-25-000013", "2025-11-20", 40_000_000_000.0),
-            make_q("2025-12-31", "Q4", "10-K", "0001045810-26-000001", "2026-02-25", 55_000_000_000.0),
-            make_q("2026-03-31", "Q1", "10-Q", "0001045810-26-000002", "2026-05-20", 65_000_000_000.0),
-            make_q("2026-06-30", "Q2", "10-Q", "0001045810-26-000003", "2026-08-20", 75_000_000_000.0),
-            make_q("2026-09-30", "Q3", "10-Q", "0001045810-26-000004", &cure_date, 90_000_000_000.0),
+            make_q(
+                "2025-09-30",
+                "Q3",
+                "10-Q",
+                "0001045810-25-000013",
+                "2025-11-20",
+                40_000_000_000.0,
+            ),
+            make_q(
+                "2025-12-31",
+                "Q4",
+                "10-K",
+                "0001045810-26-000001",
+                "2026-02-25",
+                55_000_000_000.0,
+            ),
+            make_q(
+                "2026-03-31",
+                "Q1",
+                "10-Q",
+                "0001045810-26-000002",
+                "2026-05-20",
+                65_000_000_000.0,
+            ),
+            make_q(
+                "2026-06-30",
+                "Q2",
+                "10-Q",
+                "0001045810-26-000003",
+                "2026-08-20",
+                75_000_000_000.0,
+            ),
+            make_q(
+                "2026-09-30",
+                "Q3",
+                "10-Q",
+                "0001045810-26-000004",
+                &cure_date,
+                90_000_000_000.0,
+            ),
         ]);
         db.upsert_sec_xbrl_quarters(&all_xbrl).await.unwrap();
 
@@ -4949,8 +4953,7 @@ mod tests {
 
         let res = invoke_get_dossier_for_test(svc.clone(), "NVDAX", Some("all"), Some(true)).await;
         assert_eq!(res.is_error, Some(false));
-        let payload: Value =
-            serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
+        let payload: Value = serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
 
         assert!(
             payload["forensics"]["roic_5y_median_pct"]
@@ -5040,14 +5043,29 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert!(anchors.contains(&"forensic_gate_active=true"), "{anchors:?}");
-        assert!(anchors.contains(&"ins_regime=clustered_selling"), "{anchors:?}");
+        assert!(
+            anchors.contains(&"forensic_gate_active=true"),
+            "{anchors:?}"
+        );
+        assert!(
+            anchors.contains(&"ins_regime=clustered_selling"),
+            "{anchors:?}"
+        );
         assert!(anchors.contains(&"sbc_adj_fcf_ttm_usd<=0"), "{anchors:?}");
-        assert!(anchors.contains(&"refinancing_tier=stressed"), "{anchors:?}");
-        assert!(!anchors.contains(&"forensic_gate_active=false"), "{anchors:?}");
+        assert!(
+            anchors.contains(&"refinancing_tier=stressed"),
+            "{anchors:?}"
+        );
+        assert!(
+            !anchors.contains(&"forensic_gate_active=false"),
+            "{anchors:?}"
+        );
         assert!(!anchors.contains(&"ins_regime=net_buying"), "{anchors:?}");
         assert!(!anchors.contains(&"sbc_adj_fcf_ttm_usd>0"), "{anchors:?}");
-        assert!(!anchors.contains(&"refinancing_tier=comfortable"), "{anchors:?}");
+        assert!(
+            !anchors.contains(&"refinancing_tier=comfortable"),
+            "{anchors:?}"
+        );
 
         assert!(payload["valuation"].get("forward_pe_x").is_none());
         let quarantined: Vec<&str> = payload["quarantined_metrics"]
@@ -5077,11 +5095,12 @@ mod tests {
             "quarantined forward_pe must NEVER appear in domain not_applicable: {na_metrics:?}"
         );
 
-        let (dossier, _, _) = svc
+        let dossier = svc
             .read_cached_ticker_dossier("NVDAX")
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .dossier;
         let cli_rendered = crate::cli_output::render_dossier_with_freshness(
             &dossier,
             false,
@@ -5102,7 +5121,13 @@ mod tests {
     async fn macro_all_seven_anchors_active_vs_inactive_and_tga_surface() {
         use crate::db::repo::MacroSeriesObservationRecord;
 
-        let seed_macro = |sahm: f64, hy: f64, vix: f64, t10y3m: f64, nfci: f64, icsa: f64, ccsa: f64| async move {
+        let seed_macro = |sahm: f64,
+                          hy: f64,
+                          vix: f64,
+                          t10y3m: f64,
+                          nfci: f64,
+                          icsa: f64,
+                          ccsa: f64| async move {
             let db = Db::open_in_memory().await.unwrap();
             let svc = CvcService::from_parts(
                 AppConfig::default(),

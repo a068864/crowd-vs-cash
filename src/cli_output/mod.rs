@@ -3,7 +3,6 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use serde_json::Value;
 
 use crate::cli_format::{
     capitalize_first, fmt_cot_market_name, fmt_f64_commas, fmt_filing_type, fmt_i64,
@@ -249,19 +248,16 @@ fn append_data_status(
 
 fn append_confidence_cap(
     out: &mut String,
-    confidence_cap: &str,
+    confidence_cap: crate::stats::ConfidenceCap,
     cap_reasons: &[String],
     theme: &Theme,
 ) {
-    if confidence_cap.is_empty() {
-        return;
-    }
     let tone = match confidence_cap {
-        "low" => Tone::Danger,
-        "moderate" => Tone::Warning,
-        _ => Tone::Positive,
+        crate::stats::ConfidenceCap::Low => Tone::Danger,
+        crate::stats::ConfidenceCap::Moderate => Tone::Warning,
+        crate::stats::ConfidenceCap::High => Tone::Positive,
     };
-    let cap_upper = confidence_cap.to_ascii_uppercase();
+    let cap_upper = confidence_cap.as_str().to_ascii_uppercase();
     let msg = if cap_reasons.is_empty() {
         format!("Confidence cap: {cap_upper}")
     } else {
@@ -606,14 +602,6 @@ fn metric_status(status: MetricStatus) -> &'static str {
         MetricStatus::Missing => "NOT AVAILABLE",
         MetricStatus::Suspect => "CHECK SOURCE",
     }
-}
-
-fn json_str(value: Option<&Value>) -> &str {
-    value.and_then(Value::as_str).unwrap_or(MISSING)
-}
-
-fn json_f64(value: Option<&Value>) -> Option<f64> {
-    value.and_then(Value::as_f64).filter(|v| v.is_finite())
 }
 
 fn fmt_opt_f64(value: Option<f64>, decimals: usize) -> String {

@@ -94,16 +94,18 @@ pub use fundamentals::{
 pub use issuers::{
     IssuerClass, MetricNullReason, MetricValue, PeriodBasis, Provenance, is_retailer_leases,
 };
+pub use crate::db::repo::AcuteEventDetails;
 pub use macro_metrics::{
-    CopperGoldMetric, DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC,
-    DERIVED_SOFR_IORB_SPEC, DERIVED_VIX_VIX3M_SPEC, MacroCatalystDate, MacroCotDiff,
-    MacroDiagnostics, MacroDiffWindow, MacroHistoricalDiff, MacroSeriesDiff,
-    MacroTransmissionChain, SahmLaborDecomposition, TransmissionLink, YieldCurveState,
-    build_upcoming_macro_catalysts, classify_fred_level_band, compute_copper_gold_metric,
-    compute_hy_ig_spread_series, compute_macro_diagnostics, compute_macro_historical_diff,
-    compute_net_liquidity_series, compute_sofr_iorb_spread_series, compute_vix_vix3m_ratio_series,
-    compute_yield_curve_states, fomc_decision_date_for_month, fred_level_band_anchor_for_value,
-    fred_level_band_anchors, is_fomc_meeting_past, is_us_federal_holiday,
+    CONFLICTING_MACRO_TRANSMISSION_SIGNALS, CopperGoldMetric, CopperGoldStance,
+    DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC, DERIVED_SOFR_IORB_SPEC,
+    DERIVED_VIX_VIX3M_SPEC, MacroCatalystDate, MacroCotDiff, MacroDiagnostics, MacroDiffWindow,
+    MacroHistoricalDiff, MacroSeriesDiff, MacroTransmissionChain, SahmLaborDecomposition,
+    SahmLaborStatus, TransmissionLink, TransmissionStageState, YieldCurveState, build_upcoming_macro_catalysts, classify_fred_level_band,
+    compute_copper_gold_metric, compute_hy_ig_spread_series, compute_macro_diagnostics,
+    compute_macro_historical_diff, compute_net_liquidity_series, compute_sofr_iorb_spread_series,
+    compute_vix_vix3m_ratio_series, compute_yield_curve_states, fomc_decision_date_for_month,
+    fred_level_band_anchor_for_value, fred_level_band_anchors,
+    has_conflicting_macro_transmission_signals, is_fomc_meeting_past, is_us_federal_holiday,
 };
 pub(crate) use macro_metrics::{
     MARKET_PRICING_UNAVAILABLE_SUMMARY, select_diagnostic_recession_market,
@@ -222,7 +224,7 @@ pub const PERCENTILE_GUARD_PAIRS: &[(&str, usize, f64, bool)] = &[
     ),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(
     description = "Deterministic data-hygiene status for a metric section: ok (passes sample and validity guards), thin (insufficient sample depth; percentiles nulled), missing (no data or not applicable), or suspect (artifact detected such as unverified Wikipedia slug or IPO liquidity window)."
@@ -230,8 +232,21 @@ pub const PERCENTILE_GUARD_PAIRS: &[(&str, usize, f64, bool)] = &[
 pub enum MetricStatus {
     Ok,
     Thin,
+    #[default]
     Missing,
     Suspect,
+}
+
+impl MetricStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Thin => "thin",
+            Self::Missing => "missing",
+            Self::Suspect => "suspect",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -266,4 +281,97 @@ impl CompactTable {
             .position(|name| name == column)
             .and_then(|index| row.get(index))
     }
+
+    pub fn strip_column(&mut self, column: &str) -> bool {
+        let Some(idx) = self.columns.iter().position(|c| c == column) else {
+            return false;
+        };
+        self.columns.remove(idx);
+        for row in &mut self.rows {
+            if idx < row.len() {
+                row.remove(idx);
+            }
+        }
+        true
+    }
+
+    pub fn iter_contracts(&self) -> impl Iterator<Item = ContractTableRow<'_>> {
+        self.rows.iter().map(|row| ContractTableRow {
+            venue: self.cell(row, "venue").and_then(Value::as_str).unwrap_or(""),
+            external_id: self
+                .cell(row, "external_id")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            title: self.cell(row, "title").and_then(Value::as_str).unwrap_or(""),
+            relation: self
+                .cell(row, "relation")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            link_basis: self
+                .cell(row, "link_basis")
+                .and_then(Value::as_str)
+                .unwrap_or("narrative_only"),
+            yes_prob_pct: self
+                .cell(row, "yes_prob_pct")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite()),
+            delta_7d_pp: self
+                .cell(row, "delta_7d_pp")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite()),
+            thin_or_context_only: self
+                .cell(row, "thin_or_context_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            url: self.cell(row, "url").and_then(Value::as_str),
+        })
+    }
+
+    pub fn iter_filings(&self) -> impl Iterator<Item = FilingTableRow<'_>> {
+        self.rows.iter().map(|row| FilingTableRow {
+            date: self.cell(row, "date").and_then(Value::as_str).unwrap_or(""),
+            summary: self
+                .cell(row, "summary")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            url: self.cell(row, "url").and_then(Value::as_str),
+        })
+    }
+
+    pub fn iter_headlines(&self) -> impl Iterator<Item = HeadlineTableRow<'_>> {
+        self.rows.iter().map(|row| HeadlineTableRow {
+            date: self.cell(row, "date").and_then(Value::as_str),
+            source: self.cell(row, "source").and_then(Value::as_str),
+            text: self.cell(row, "text").and_then(Value::as_str).unwrap_or(""),
+            url: self.cell(row, "url").and_then(Value::as_str),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ContractTableRow<'a> {
+    pub venue: &'a str,
+    pub external_id: &'a str,
+    pub title: &'a str,
+    pub relation: &'a str,
+    pub link_basis: &'a str,
+    pub yes_prob_pct: Option<f64>,
+    pub delta_7d_pp: Option<f64>,
+    pub thin_or_context_only: bool,
+    pub url: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FilingTableRow<'a> {
+    pub date: &'a str,
+    pub summary: &'a str,
+    pub url: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HeadlineTableRow<'a> {
+    pub date: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub text: &'a str,
+    pub url: Option<&'a str>,
 }

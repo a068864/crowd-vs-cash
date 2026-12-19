@@ -34,7 +34,7 @@ use super::{
     MAX_ISSUER_FORM4_FILINGS, MAX_OVERFLOW_SUBMISSION_FILES,
     MAX_OVERFLOW_SUBMISSION_FILES_TEXT_DIFFS, RecentFilings, SEC_TICKERS_URL, SubmissionsResp,
     TTL_8K_DOC_SECS, TTL_FORM4_XML_SECS, TTL_FORM144_XML_SECS, TTL_SUBMISSIONS_SECS,
-    TTL_TICKERS_SECS, TTL_XBRL_SECS, flatten_recent_filings, sec_path_filename,
+    TTL_TICKERS_SECS, TTL_XBRL_SECS, flatten_recent_filings, sec_archive_url, sec_path_filename,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,61 +63,159 @@ fn lookup_sec_ticker(
         .map(|(cik, title)| (format!("{cik:010}"), title.clone()))
 }
 
+async fn sec_get<T, F>(
+    clients: &SourceClients,
+    db: &Db,
+    spec: FetchSpec<'_>,
+    parser: F,
+) -> Result<T>
+where
+    F: Fn(&str) -> Result<T> + Copy,
+{
+    clients
+        .get_cached(db, HttpProfile::Sec, Some(&clients.sec_limiter), spec, parser)
+        .await
+}
+
+async fn sec_get_text(
+    clients: &SourceClients,
+    db: &Db,
+    source: &str,
+    cache_key: &str,
+    url: &str,
+    ttl_secs: i64,
+) -> Result<String> {
+    clients
+        .get_cached_text(
+            db,
+            HttpProfile::Sec,
+            Some(&clients.sec_limiter),
+            FetchSpec::new(source, cache_key, url, ttl_secs, false),
+        )
+        .await
+}
+
+async fn collect_submission_entries(
+    clients: &SourceClients,
+    db: &Db,
+    subs: &SubmissionsResp,
+    cutoff: &str,
+    max_overflow: usize,
+    stop_when: impl Fn(&[FilingIndexEntry]) -> bool,
+) -> Vec<FilingIndexEntry> {
+    let mut entries = Vec::new();
+    let mut seen_accessions = HashSet::new();
+    extend_entries_dedup(
+        &mut entries,
+        &mut seen_accessions,
+        flatten_recent_filings(&subs.filings.recent),
+    );
+    if stop_when(&entries) {
+        return entries;
+    }
+
+    let mut overflow_fetched = 0usize;
+    for f in &subs.filings.files {
+        if stop_when(&entries) || overflow_fetched >= max_overflow {
+            break;
+        }
+        if let Some(to_date) = f.filing_to.as_deref()
+            && to_date < cutoff
+        {
+            continue;
+        }
+        let Some(file_name) = sec_path_filename(&f.name) else {
+            tracing::warn!(name = %f.name, "skipping unsafe SEC overflow filename");
+            continue;
+        };
+        let ov_url = format!("https://data.sec.gov/submissions/{file_name}");
+        let ov_key = format!("sec:submissions:ov:{file_name}");
+        overflow_fetched += 1;
+        match sec_get(
+            clients,
+            db,
+            FetchSpec::new("edgar", &ov_key, &ov_url, TTL_SUBMISSIONS_SECS, false),
+            |body| {
+                parse_source_json::<RecentFilings>("edgar", "overflow submissions JSON", body)
+            },
+        )
+        .await
+        {
+            Ok(ov_recent) => {
+                extend_entries_dedup(
+                    &mut entries,
+                    &mut seen_accessions,
+                    flatten_recent_filings(&ov_recent),
+                );
+            }
+            Err(e) => {
+                tracing::debug!(file = %file_name, error = %e, "SEC overflow submissions fetch failed");
+            }
+        }
+    }
+    entries
+}
+
+fn advance_cutoff_clamp(clamp: &mut Option<String>, date_str: &str) {
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+        let next = (d + Duration::days(1)).format("%Y-%m-%d").to_string();
+        if clamp.as_ref().is_none_or(|cur| next > *cur) {
+            *clamp = Some(next);
+        }
+    }
+}
+
 /// Resolves a US equity ticker to `(10-digit zero-padded CIK, company name)`.
 pub async fn resolve_cik_and_name(
     clients: &SourceClients,
     db: &Db,
     symbol: &str,
 ) -> Result<Option<(String, String)>> {
-    let (result, _) = clients
-        .cached_get_profile(
-            db,
-            HttpProfile::Sec,
-            Some(&clients.sec_limiter),
-            FetchSpec::new(
-                "edgar",
-                "sec:company_tickers",
-                SEC_TICKERS_URL,
-                TTL_TICKERS_SECS,
-                false,
-            ),
-            |body| {
-                let body_hash = blake3::hash(body.as_bytes());
-                let cache = SEC_TICKER_LOOKUP.get_or_init(|| Mutex::new(None));
-                if let Ok(guard) = cache.lock()
-                    && let Some(cached) = guard.as_ref()
-                    && cached.body_hash == body_hash
-                {
-                    return Ok(lookup_sec_ticker(&cached.entries, symbol));
-                }
+    sec_get(
+        clients,
+        db,
+        FetchSpec::new(
+            "edgar",
+            "sec:company_tickers",
+            SEC_TICKERS_URL,
+            TTL_TICKERS_SECS,
+            false,
+        ),
+        |body| {
+            let body_hash = blake3::hash(body.as_bytes());
+            let cache = SEC_TICKER_LOOKUP.get_or_init(|| Mutex::new(None));
+            if let Ok(guard) = cache.lock()
+                && let Some(cached) = guard.as_ref()
+                && cached.body_hash == body_hash
+            {
+                return Ok(lookup_sec_ticker(&cached.entries, symbol));
+            }
 
-                let map: HashMap<String, SecTickerEntry> =
-                    parse_source_json("edgar", "company_tickers.json", body)?;
-                if map.is_empty() {
-                    return Err(crate::error::CvcError::source(
-                        "edgar",
-                        "company_tickers.json is empty",
-                    ));
-                }
-                let entries: HashMap<String, (u64, String)> = map
-                    .into_values()
-                    .flat_map(|entry| {
-                        let ticker = entry.ticker.to_uppercase();
-                        let dashed = ticker.replace('.', "-");
-                        let value = (entry.cik_str, entry.title);
-                        [(ticker, value.clone()), (dashed, value)]
-                    })
-                    .collect();
-                let result = lookup_sec_ticker(&entries, symbol);
-                if let Ok(mut guard) = cache.lock() {
-                    *guard = Some(SecTickerLookup { body_hash, entries });
-                }
-                Ok(result)
-            },
-        )
-        .await?;
-
-    Ok(result)
+            let map: HashMap<String, SecTickerEntry> =
+                parse_source_json("edgar", "company_tickers.json", body)?;
+            if map.is_empty() {
+                return Err(crate::error::CvcError::source(
+                    "edgar",
+                    "company_tickers.json is empty",
+                ));
+            }
+            let entries: HashMap<String, (u64, String)> = map
+                .into_values()
+                .flat_map(|entry| {
+                    let ticker = entry.ticker.to_uppercase();
+                    let dashed = ticker.replace('.', "-");
+                    let value = (entry.cik_str, entry.title);
+                    [(ticker, value.clone()), (dashed, value)]
+                })
+                .collect();
+            let result = lookup_sec_ticker(&entries, symbol);
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some(SecTickerLookup { body_hash, entries });
+            }
+            Ok(result)
+        },
+    )
+    .await
 }
 
 #[derive(Debug, Clone)]
@@ -185,21 +283,13 @@ async fn fetch_submissions(
         .trim_end_matches('/');
     let url = format!("{base}/submissions/CIK{padded}.json");
     let cache_key = format!("sec:submissions:{padded}");
-    let (subs, _) = clients
-        .cached_get_profile(
-            db,
-            HttpProfile::Sec,
-            Some(&clients.sec_limiter),
-            FetchSpec::new(
-                "edgar",
-                &cache_key,
-                &url,
-                TTL_SUBMISSIONS_SECS,
-                force_refresh,
-            ),
-            |body| parse_source_json::<SubmissionsResp>("edgar", "submissions JSON", body),
-        )
-        .await?;
+    let subs = sec_get(
+        clients,
+        db,
+        FetchSpec::new("edgar", &cache_key, &url, TTL_SUBMISSIONS_SECS, force_refresh),
+        |body| parse_source_json::<SubmissionsResp>("edgar", "submissions JSON", body),
+    )
+    .await?;
     Ok((cik_num, subs))
 }
 
@@ -217,93 +307,41 @@ pub async fn fetch_form4_transactions(
         .to_string();
     let target_cik = normalize_cik_10(cik_padded);
 
-    let mut entries = Vec::new();
-    let mut seen_accessions = HashSet::new();
-    extend_entries_dedup(
-        &mut entries,
-        &mut seen_accessions,
-        flatten_recent_filings(&subs.filings.recent),
-    );
-
     // Overflow pagination: if heavy structured-note filers (e.g. JPM/GS/MS) fill `recent`
     // within the last 95 days, fetch overflow submission files covering the cutoff window.
-    let oldest_recent_date = entries.last().map_or("", |e| e.filing_date.as_str());
-    if !oldest_recent_date.is_empty() && oldest_recent_date >= cutoff.as_str() {
-        let mut overflow_fetched = 0usize;
-        for f in &subs.filings.files {
-            if overflow_fetched >= MAX_OVERFLOW_SUBMISSION_FILES {
-                break;
-            }
-            if let Some(to_date) = f.filing_to.as_deref()
-                && to_date < cutoff.as_str()
-            {
-                continue;
-            }
-            let Some(file_name) = sec_path_filename(&f.name) else {
-                tracing::warn!(name = %f.name, "skipping unsafe SEC overflow filename");
-                continue;
-            };
-            let ov_url = format!("https://data.sec.gov/submissions/{file_name}");
-            let ov_key = format!("sec:submissions:ov:{file_name}");
-            overflow_fetched += 1;
-            match clients
-                .cached_get_profile(
-                    db,
-                    HttpProfile::Sec,
-                    Some(&clients.sec_limiter),
-                    FetchSpec::new("edgar", &ov_key, &ov_url, TTL_SUBMISSIONS_SECS, false),
-                    |body| {
-                        parse_source_json::<RecentFilings>(
-                            "edgar",
-                            "overflow submissions JSON",
-                            body,
-                        )
-                    },
-                )
-                .await
-            {
-                Ok((ov_recent, _)) => {
-                    extend_entries_dedup(
-                        &mut entries,
-                        &mut seen_accessions,
-                        flatten_recent_filings(&ov_recent),
-                    );
-                }
-                Err(e) => {
-                    tracing::debug!(file = %file_name, error = %e, "SEC overflow submissions fetch failed");
-                }
-            }
-        }
-    }
+    let entries = collect_submission_entries(
+        clients,
+        db,
+        &subs,
+        &cutoff,
+        MAX_OVERFLOW_SUBMISSION_FILES,
+        |ents| {
+            let oldest = ents.last().map_or("", |e| e.filing_date.as_str());
+            oldest.is_empty() || oldest < cutoff.as_str()
+        },
+    )
+    .await;
 
     let mut parsed_all: Vec<InsiderTxRecord> = Vec::new();
     let mut matched_issuer_filings = 0usize;
     let mut skipped_non_issuer_filings = 0i64;
     let (xml_entries, mut truncated_by_fetch_cap) = form4_xml_candidates(&entries, &cutoff);
-    let requests = stream::iter(xml_entries.into_iter().map(
+    let requests = stream::iter(xml_entries.into_iter().filter_map(
         |(idx, acc, filing_date, is_amendment, xml_doc)| {
-            let acc_nodashes = acc.replace('-', "");
-            let doc_url = format!(
-                "https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{xml_doc}"
-            );
+            let doc_url = sec_archive_url(cik_num, &acc, &xml_doc)?;
             let doc_cache_key = format!("sec:form4:{acc}");
-            async move {
-                let result = clients
-                    .cached_get_text(
-                        db,
-                        HttpProfile::Sec,
-                        Some(&clients.sec_limiter),
-                        FetchSpec::new(
-                            "edgar",
-                            &doc_cache_key,
-                            &doc_url,
-                            TTL_FORM4_XML_SECS,
-                            false,
-                        ),
-                    )
-                    .await;
+            Some(async move {
+                let result = sec_get_text(
+                    clients,
+                    db,
+                    "edgar",
+                    &doc_cache_key,
+                    &doc_url,
+                    TTL_FORM4_XML_SECS,
+                )
+                .await;
                 (idx, acc, filing_date, is_amendment, result)
-            }
+            })
         },
     ));
     let mut responses = requests.buffered(4);
@@ -318,7 +356,7 @@ pub async fn fetch_form4_transactions(
             oldest_fetched_form4_date = Some(filing_date.clone());
         }
         match result {
-            Ok((xml, _)) => {
+            Ok(xml) => {
                 let res = parse_form4_xml_strict(
                     &xml,
                     &acc,
@@ -337,12 +375,7 @@ pub async fn fetch_form4_transactions(
             Err(e) => {
                 tracing::warn!(symbol, accession = %acc, error = %e, "skipping unreadable Form 4 XML");
                 // Do not delete persisted rows on/before an unreadable filing's date.
-                if let Ok(d) = chrono::NaiveDate::parse_from_str(&filing_date, "%Y-%m-%d") {
-                    let next = (d + Duration::days(1)).format("%Y-%m-%d").to_string();
-                    if earliest_cutoff_clamp.as_ref().is_none_or(|cur| next > *cur) {
-                        earliest_cutoff_clamp = Some(next);
-                    }
-                }
+                advance_cutoff_clamp(&mut earliest_cutoff_clamp, &filing_date);
             }
         }
         if matched_issuer_filings >= MAX_ISSUER_FORM4_FILINGS {
@@ -351,13 +384,8 @@ pub async fn fetch_form4_transactions(
                     && entry.filing_date.as_str() >= cutoff.as_str()
             });
             truncated_by_fetch_cap |= has_more_in_window;
-            if has_more_in_window
-                && let Ok(d) = chrono::NaiveDate::parse_from_str(&filing_date, "%Y-%m-%d")
-            {
-                let next = (d + Duration::days(1)).format("%Y-%m-%d").to_string();
-                if earliest_cutoff_clamp.as_ref().is_none_or(|cur| next > *cur) {
-                    earliest_cutoff_clamp = Some(next);
-                }
+            if has_more_in_window {
+                advance_cutoff_clamp(&mut earliest_cutoff_clamp, &filing_date);
             }
             break;
         }
@@ -365,12 +393,8 @@ pub async fn fetch_form4_transactions(
 
     if truncated_by_fetch_cap
         && let Some(ref oldest_date) = oldest_fetched_form4_date
-        && let Ok(d) = chrono::NaiveDate::parse_from_str(oldest_date, "%Y-%m-%d")
     {
-        let next = (d + Duration::days(1)).format("%Y-%m-%d").to_string();
-        if earliest_cutoff_clamp.as_ref().is_none_or(|cur| next > *cur) {
-            earliest_cutoff_clamp = Some(next);
-        }
+        advance_cutoff_clamp(&mut earliest_cutoff_clamp, oldest_date);
     }
 
     let effective_cutoff = match earliest_cutoff_clamp {
@@ -470,33 +494,26 @@ async fn enrich_form144_acute_events(
         return;
     }
 
-    let requests = stream::iter(targets.into_iter().map(|(acc, xml_doc)| {
-        let acc_nodashes = acc.replace('-', "");
-        let doc_url =
-            format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{xml_doc}");
+    let requests = stream::iter(targets.into_iter().filter_map(|(acc, xml_doc)| {
+        let doc_url = sec_archive_url(cik_num, &acc, &xml_doc)?;
         let doc_cache_key = format!("sec:form144:{acc}");
-        async move {
-            let result = clients
-                .cached_get_text(
-                    db,
-                    HttpProfile::Sec,
-                    Some(&clients.sec_limiter),
-                    FetchSpec::new(
-                        "edgar",
-                        &doc_cache_key,
-                        &doc_url,
-                        TTL_FORM144_XML_SECS,
-                        false,
-                    ),
-                )
-                .await;
+        Some(async move {
+            let result = sec_get_text(
+                clients,
+                db,
+                "edgar",
+                &doc_cache_key,
+                &doc_url,
+                TTL_FORM144_XML_SECS,
+            )
+            .await;
             (acc, result)
-        }
+        })
     }));
     let mut responses = requests.buffered(4);
     let mut parsed_by_acc: HashMap<String, super::form144::Form144ParseResult> = HashMap::new();
     while let Some((acc, res)) = responses.next().await {
-        if let Ok((xml, _)) = res {
+        if let Ok(xml) = res {
             let parsed = parse_form144_xml_strict(&xml, target_cik);
             if parsed.xml_parsed {
                 parsed_by_acc.insert(acc, parsed);
@@ -518,13 +535,13 @@ async fn enrich_form144_acute_events(
             && let Some(parsed) = parsed_by_acc.get(&ev.accession_no)
         {
             ev.seller_cik = parsed.seller_cik.clone();
-            ev.seller_name = parsed.seller_name.clone();
-            ev.seller_relationship = parsed.seller_relationship.clone();
-            ev.planned_shares = parsed.planned_shares;
-            ev.planned_value_usd = parsed.planned_value_usd;
-            ev.approx_sale_date = parsed.approx_sale_date.clone();
+            ev.details.seller_name = parsed.seller_name.clone();
+            ev.details.seller_relationship = parsed.seller_relationship.clone();
+            ev.details.planned_shares = parsed.planned_shares;
+            ev.details.planned_value_usd = parsed.planned_value_usd;
+            ev.details.approx_sale_date = parsed.approx_sale_date.clone();
             ev.plan_10b5_1_adoption_date = parsed.plan_10b5_1_adoption_date.clone();
-            ev.is_10b5_1 = parsed.is_10b5_1;
+            ev.details.is_10b5_1 = parsed.is_10b5_1;
             ev.xml_parsed = true;
         }
     }
@@ -562,24 +579,21 @@ async fn enrich_recent_8k_summaries(
         }
 
         let acc = entry.accession_number.as_str();
-        let acc_nodashes = acc.replace('-', "");
-        let Some(primary_doc) = sec_path_filename(&entry.primary_document) else {
+        let Some(primary_url) = sec_archive_url(cik_num, acc, &entry.primary_document) else {
             continue;
         };
-        let primary_url = format!(
-            "https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{primary_doc}"
-        );
         let cache_key = format!("sec:8k_primary:{acc}");
         summarized += 1;
 
-        let Ok((html, _)) = clients
-            .cached_get_text(
-                db,
-                HttpProfile::Sec,
-                Some(&clients.sec_limiter),
-                FetchSpec::new("edgar_8k", &cache_key, &primary_url, TTL_8K_DOC_SECS, false),
-            )
-            .await
+        let Ok(html) = sec_get_text(
+            clients,
+            db,
+            "edgar_8k",
+            &cache_key,
+            &primary_url,
+            TTL_8K_DOC_SECS,
+        )
+        .await
         else {
             continue;
         };
@@ -601,19 +615,12 @@ async fn enrich_recent_8k_summaries(
             let Some(ex_doc) = sec_path_filename(&ex_href) else {
                 continue;
             };
-            if ex_doc.to_lowercase().ends_with(".htm") || ex_doc.to_lowercase().ends_with(".html") {
-                let ex_url = format!(
-                    "https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{ex_doc}"
-                );
+            if (ex_doc.to_lowercase().ends_with(".htm") || ex_doc.to_lowercase().ends_with(".html"))
+                && let Some(ex_url) = sec_archive_url(cik_num, acc, ex_doc)
+            {
                 let ex_key = format!("sec:8k_ex991:{acc}");
-                if let Ok((ex_html, _)) = clients
-                    .cached_get_text(
-                        db,
-                        HttpProfile::Sec,
-                        Some(&clients.sec_limiter),
-                        FetchSpec::new("edgar_8k", &ex_key, &ex_url, TTL_8K_DOC_SECS, false),
-                    )
-                    .await
+                if let Ok(ex_html) =
+                    sec_get_text(clients, db, "edgar_8k", &ex_key, &ex_url, TTL_8K_DOC_SECS).await
                 {
                     let slice = truncate_utf8_bytes(&ex_html, MAX_EX99_1_SLICE_BYTES);
                     if let Some(ex_line) = extract_exhibit_99_1_headline(slice) {
@@ -658,35 +665,32 @@ async fn enrich_item203_acute_events(
     for ev in acute_events.iter_mut() {
         if ev.event_kind != crate::db::repo::SecAcuteEventKind::Item203DirectFinancialObligation
             || ev.filing_date.as_str() < cutoff
-            || ev.obligation_principal_usd.is_some()
+            || ev.details.obligation_principal_usd.is_some()
         {
             continue;
         }
         let Some(entry) = entry_by_acc.get(ev.accession_no.as_str()) else {
             continue;
         };
-        let Some(primary_doc) = sec_path_filename(&entry.primary_document) else {
+        let acc = ev.accession_no.as_str();
+        let Some(primary_url) = sec_archive_url(cik_num, acc, &entry.primary_document) else {
             continue;
         };
-        let acc = ev.accession_no.as_str();
-        let acc_nodashes = acc.replace('-', "");
-        let primary_url = format!(
-            "https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{primary_doc}"
-        );
         let cache_key = format!("sec:8k_primary:{acc}");
-        let Ok((html, _)) = clients
-            .cached_get_text(
-                db,
-                HttpProfile::Sec,
-                Some(&clients.sec_limiter),
-                FetchSpec::new("edgar_8k", &cache_key, &primary_url, TTL_8K_DOC_SECS, false),
-            )
-            .await
+        let Ok(html) = sec_get_text(
+            clients,
+            db,
+            "edgar_8k",
+            &cache_key,
+            &primary_url,
+            TTL_8K_DOC_SECS,
+        )
+        .await
         else {
             continue;
         };
-        ev.obligation_principal_usd = super::parse_item_203_obligation_principal_usd(&html);
-        ev.obligation_distress_indicator =
+        ev.details.obligation_principal_usd = super::parse_item_203_obligation_principal_usd(&html);
+        ev.details.obligation_distress_indicator =
             Some(super::has_item_203_distress_or_replacement_indicator(&html));
     }
 }
@@ -702,32 +706,32 @@ pub async fn fetch_xbrl_company_facts(
 ) -> Result<Vec<SecXbrlQuarterRecord>> {
     let url = format!("https://data.sec.gov/api/xbrl/companyfacts/CIK{cik_padded}.json");
     let cache_key = format!("sec:xbrl:{cik_padded}");
-    let (records, _) = clients
-        .cached_get_profile(
-            db,
-            HttpProfile::Sec,
-            Some(&clients.sec_limiter),
-            FetchSpec::new("edgar_xbrl", &cache_key, &url, TTL_XBRL_SECS, force_refresh),
-            |body| {
-                let records = parse_xbrl_company_facts_json(body, symbol)?;
-                if records.is_empty() && !body.contains("\"facts\"") {
-                    return Err(crate::error::CvcError::source(
-                        "edgar_xbrl",
-                        "companyfacts response has no facts object",
-                    ));
-                }
-                Ok(records)
-            },
-        )
-        .await?;
-
-    Ok(records)
+    sec_get(
+        clients,
+        db,
+        FetchSpec::new("edgar_xbrl", &cache_key, &url, TTL_XBRL_SECS, force_refresh),
+        |body| {
+            let records = parse_xbrl_company_facts_json(body, symbol)?;
+            if records.is_empty() && !body.contains("\"facts\"") {
+                return Err(crate::error::CvcError::source(
+                    "edgar_xbrl",
+                    "companyfacts response has no facts object",
+                ));
+            }
+            Ok(records)
+        },
+    )
+    .await
 }
 
 /// Fetches the primary documents needed for filing text forensics and computes
 /// deterministic `YoY` section diffs (10-K, DEF 14A) plus 8-K priority-item watcher rows.
 /// Rows are ready to persist into `edgar_filing_text_diffs`. Empty when a form has
 /// fewer than two filings in the submissions window or docs are unreadable.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy filing text diff fetcher predating complexity ratchet"
+)]
 pub async fn fetch_filing_text_diffs(
     clients: &SourceClients,
     db: &Db,
@@ -976,63 +980,15 @@ async fn collect_filing_diff_entries(
     subs: &SubmissionsResp,
     horizon_cutoff: &str,
 ) -> Vec<FilingIndexEntry> {
-    let mut entries = Vec::new();
-    let mut seen_accessions = HashSet::new();
-    extend_entries_dedup(
-        &mut entries,
-        &mut seen_accessions,
-        flatten_recent_filings(&subs.filings.recent),
-    );
-
-    if has_sufficient_diff_pairs(&entries) {
-        return entries;
-    }
-
-    let mut overflow_fetched = 0usize;
-    for f in &subs.filings.files {
-        if has_sufficient_diff_pairs(&entries)
-            || overflow_fetched >= MAX_OVERFLOW_SUBMISSION_FILES_TEXT_DIFFS
-        {
-            break;
-        }
-        if let Some(to_date) = f.filing_to.as_deref()
-            && to_date < horizon_cutoff
-        {
-            continue;
-        }
-        let Some(file_name) = sec_path_filename(&f.name) else {
-            tracing::warn!(name = %f.name, "skipping unsafe SEC overflow filename");
-            continue;
-        };
-        let ov_url = format!("https://data.sec.gov/submissions/{file_name}");
-        let ov_key = format!("sec:submissions:ov:{file_name}");
-        overflow_fetched += 1;
-        match clients
-            .cached_get_profile(
-                db,
-                HttpProfile::Sec,
-                Some(&clients.sec_limiter),
-                FetchSpec::new("edgar", &ov_key, &ov_url, TTL_SUBMISSIONS_SECS, false),
-                |body| {
-                    parse_source_json::<RecentFilings>("edgar", "overflow submissions JSON", body)
-                },
-            )
-            .await
-        {
-            Ok((ov_recent, _)) => {
-                extend_entries_dedup(
-                    &mut entries,
-                    &mut seen_accessions,
-                    flatten_recent_filings(&ov_recent),
-                );
-            }
-            Err(e) => {
-                tracing::debug!(file = %file_name, error = %e, "SEC overflow submissions fetch failed");
-            }
-        }
-    }
-
-    entries
+    collect_submission_entries(
+        clients,
+        db,
+        subs,
+        horizon_cutoff,
+        MAX_OVERFLOW_SUBMISSION_FILES_TEXT_DIFFS,
+        has_sufficient_diff_pairs,
+    )
+    .await
 }
 
 async fn fetch_filing_lines(
@@ -1040,11 +996,10 @@ async fn fetch_filing_lines(
     cik_num: u64,
     entry: &FilingIndexEntry,
 ) -> Result<Option<FilingText>> {
-    let acc_nodashes = entry.accession_number.replace('-', "");
-    let Some(doc) = sec_path_filename(&entry.primary_document) else {
+    let Some(url) = sec_archive_url(cik_num, &entry.accession_number, &entry.primary_document)
+    else {
         return Ok(None);
     };
-    let url = format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{doc}");
     let retry_key = format!("sec:filing_text:{}", entry.accession_number);
     // Fetch uncached: 10-K/DEF 14A iXBRL documents can be 10-25 MB each and the
     // computed diffs are already persisted in `edgar_filing_text_diffs`.

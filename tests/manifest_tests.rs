@@ -401,9 +401,10 @@ fn build_mcp_wire_identifier_set() -> std::collections::BTreeSet<String> {
 
     use crowd_vs_cash::db::repo::LinkBasis;
     use crowd_vs_cash::stats::{
-        ConfidenceCap, ContrarianRegime, CrowdState, DiffSeverity, EmpiricalFlag, ForensicTrigger,
-        InsiderRegime, IssuerClass, MetricStatus, NtFilingState, PeSuppressionReason, PeriodBasis,
-        RefinancingTier, TriageBucket, ValuationState,
+        ConfidenceCap, ContrarianRegime, CopperGoldStance, CrowdState, DiffSeverity, EmpiricalFlag,
+        ForensicTrigger, InsiderRegime, IssuerClass, MetricStatus, NtFilingState,
+        PeSuppressionReason, PeriodBasis, RefinancingTier, SahmLaborStatus,
+        TransmissionStageState, TriageBucket, ValuationState,
     };
 
     let mut wire_ids: BTreeSet<String> = BTreeSet::new();
@@ -454,6 +455,9 @@ fn build_mcp_wire_identifier_set() -> std::collections::BTreeSet<String> {
         serde_json::to_value(schemars::schema_for!(NtFilingState)).unwrap(),
         serde_json::to_value(schemars::schema_for!(DiffSeverity)).unwrap(),
         serde_json::to_value(schemars::schema_for!(PeriodBasis)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(CopperGoldStance)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(SahmLaborStatus)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(TransmissionStageState)).unwrap(),
     ] {
         collect_schema_tokens(&schema, &mut wire_ids);
     }

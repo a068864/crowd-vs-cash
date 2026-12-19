@@ -9,7 +9,9 @@ mod snapshots;
 mod sync_health;
 mod tickers;
 
-pub use evidence::{edgar_filing_index_url, fred_series_url, prediction_market_url};
+pub use evidence::{
+    edgar_archives_base_url, edgar_filing_index_url, fred_series_url, prediction_market_url,
+};
 pub use fundamentals::EPS_SNAPSHOT_RETENTION_DAYS;
 pub use models::*;
 

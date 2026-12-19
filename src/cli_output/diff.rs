@@ -99,13 +99,11 @@ pub(crate) fn render_watchlist_diff(
 pub(super) fn market_titles_from_dossier(d: &TickerDossier) -> BTreeMap<String, String> {
     let mut titles = BTreeMap::new();
     if let Some(tbl) = &d.prediction_markets.contracts {
-        for row in &tbl.rows {
-            let external_id = json_str(tbl.cell(row, "external_id"));
-            let title = json_str(tbl.cell(row, "title"));
-            if !external_id.is_empty() && !title.is_empty() {
+        for c in tbl.iter_contracts() {
+            if !c.external_id.is_empty() && !c.title.is_empty() {
                 titles.insert(
-                    format!("{}:{}", json_str(tbl.cell(row, "venue")), external_id),
-                    title.to_string(),
+                    format!("{}:{}", c.venue, c.external_id),
+                    c.title.to_string(),
                 );
             }
         }

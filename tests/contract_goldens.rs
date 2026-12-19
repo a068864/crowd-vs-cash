@@ -1,3 +1,8 @@
+#![expect(
+    clippy::too_many_lines,
+    reason = "integration test fixtures and scenario assertions exceed production line budget"
+)]
+
 use std::path::Path;
 
 use chrono::{Duration, Utc};
@@ -175,7 +180,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_TickerDossier",
             hash_json(&serde_json::to_value(schemars::schema_for!(TickerDossier)).unwrap()),
-            "46c95155d7ca5a2e3cd5c812a437b364647debafba2276a6e3d028d655cb0f67",
+            "73638c2bbd58df0a9e2bda9bf3140fe11011104c3fbbd7550a62e9fad1e75f1d",
         ),
         (
             "schema_FundamentalContext",
@@ -185,7 +190,7 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_WatchlistScanRow",
             hash_json(&serde_json::to_value(schemars::schema_for!(WatchlistScanRow)).unwrap()),
-            "889902dda0d39f9bfa3cd2724621fb8f51d9caffff9a5f09d1d13c5e19b7e593",
+            "8952b5a93c7da7bb15ada58d14e54511b667b74a050faf2c797890cc5fa3eab0",
         ),
         (
             "schema_SnapshotDiffReport",
@@ -195,17 +200,17 @@ fn xbrl_fixtures_and_schemas_match_baseline_goldens() {
         (
             "schema_DossierCompleteness",
             hash_json(&serde_json::to_value(schemars::schema_for!(DossierCompleteness)).unwrap()),
-            "4b17e738723182306ffa4cad89eb57a341598c4770a7ec6435aff7fcc0b304e9",
+            "fe47f219e4aa96185eec931983d205d4d39033221f5def50befdd16e84c32ce2",
         ),
         (
             "schema_MacroDataCompleteness",
             hash_json(&serde_json::to_value(schemars::schema_for!(MacroDataCompleteness)).unwrap()),
-            "fc86346b47ced4f99b56ca35aaec8ab772b9d5da4b1fef1b61a1c9947d9b715d",
+            "3d3b6019c0616d722333643c2afa1a54a7ee1ef7225eebcdc0169d923aac8ae0",
         ),
         (
             "schema_MacroDiagnostics",
             hash_json(&serde_json::to_value(schemars::schema_for!(MacroDiagnostics)).unwrap()),
-            "21c54ec69bba5342b6106f5a845afb7de1fcc6d76153dbfe37f2c107a968757d",
+            "4b4c023864d93bd6ba33a58aacfc5f1d70aeca41372c72e60dbd2b65d4f122f1",
         ),
         (
             "schema_ForensicsStats",
@@ -831,7 +836,11 @@ async fn presentation_parity_cli_publisher_and_mcp_emit_identical_flags() {
         .build_ticker_dossier(&ticker, false, vec![])
         .await
         .unwrap();
-    let expected: BTreeSet<String> = dossier.empirical_flags.iter().cloned().collect();
+    let expected: BTreeSet<String> = dossier
+        .empirical_flags
+        .iter()
+        .map(|f| f.as_str().to_string())
+        .collect();
     assert!(expected.contains("buyback_mirage"), "{expected:?}");
     assert!(expected.contains("refinancing_cliff"), "{expected:?}");
     assert!(expected.contains("sloan_accruals_high"), "{expected:?}");
@@ -1327,8 +1336,11 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
                 .format("%Y-%m-%d")
                 .to_string(),
             acceptance_datetime: None,
-            obligation_principal_usd: Some(150_000_000.0),
-            obligation_distress_indicator: Some(false),
+            details: crowd_vs_cash::db::repo::AcuteEventDetails {
+                obligation_principal_usd: Some(150_000_000.0),
+                obligation_distress_indicator: Some(false),
+                ..Default::default()
+            },
             updated_at: now_ts,
             ..Default::default()
         })
@@ -1340,12 +1352,15 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
         form: "144".into(),
         item_code: None,
         filing_date: (today - Duration::days(2)).format("%Y-%m-%d").to_string(),
-        seller_name: Some("JOHN EXEC".into()),
-        seller_relationship: Some("Officer".into()),
-        planned_shares: Some(25_000.0),
-        planned_value_usd: Some(2_625_000.0),
-        is_10b5_1: Some(true),
-        approx_sale_date: Some((today - Duration::days(1)).format("%Y-%m-%d").to_string()),
+        details: crowd_vs_cash::db::repo::AcuteEventDetails {
+            seller_name: Some("JOHN EXEC".into()),
+            seller_relationship: Some("Officer".into()),
+            planned_shares: Some(25_000.0),
+            planned_value_usd: Some(2_625_000.0),
+            is_10b5_1: Some(true),
+            approx_sale_date: Some((today - Duration::days(1)).format("%Y-%m-%d").to_string()),
+            ..Default::default()
+        },
         updated_at: now_ts,
         ..Default::default()
     });
@@ -2227,8 +2242,11 @@ async fn skill_dry_run_payload_keys_align_with_memo_structure() {
         form: "8-K".into(),
         item_code: Some("2.03".into()),
         filing_date: (today - Duration::days(2)).format("%Y-%m-%d").to_string(),
-        obligation_principal_usd: Some(150_000_000.0),
-        obligation_distress_indicator: Some(true),
+        details: crowd_vs_cash::db::repo::AcuteEventDetails {
+            obligation_principal_usd: Some(150_000_000.0),
+            obligation_distress_indicator: Some(true),
+            ..Default::default()
+        },
         updated_at: now_ts,
         ..Default::default()
     }])

@@ -42,7 +42,7 @@ pub(crate) fn render_dossier_with_freshness(
     );
     append_confidence_cap(
         &mut out,
-        &d.data_completeness.confidence_cap,
+        d.data_completeness.confidence_cap,
         &d.data_completeness.cap_reasons,
         theme,
     );
@@ -61,6 +61,64 @@ pub(crate) fn render_dossier_with_freshness(
     }
     let _ = writeln!(out, "{}", theme.divider(theme.max_width().min(78)));
 
+    append_dossier_signals_banner(&mut out, d, theme);
+
+    if let Some(changes) = &d.changes_since_last_scan {
+        out.push_str(&render_snapshot_diff(
+            changes,
+            theme,
+            &market_titles_from_dossier(d),
+        ));
+    }
+
+    append_market_quote(&mut out, &d.market_context.quote, theme);
+    append_valuation_section(&mut out, &d.market_context.valuation, theme);
+
+    render_sec_fundamentals_and_forensics(
+        &mut out,
+        &d.market_context.sec_fundamentals,
+        &d.fundamental_context,
+        theme,
+    );
+
+    append_analyst_consensus_section(&mut out, &d.market_context.analyst_ratings, theme);
+    append_earnings_section(
+        &mut out,
+        &d.market_context.eps_revisions,
+        &d.market_context.earnings,
+        theme,
+    );
+    append_attention_and_news_section(&mut out, &d.attention, theme);
+    append_short_volume_section(&mut out, &d.short_volume, theme);
+    append_insider_stats(&mut out, &d.insiders, theme);
+
+    render_prediction_markets(&mut out, &d.prediction_markets, show_urls, theme);
+    render_filing_text_diffs_section(&mut out, &d.fundamental_context.filing_text_diffs, theme);
+    render_filings_and_headlines(
+        &mut out,
+        &d.market_context.recent_filings,
+        &d.untrusted_text.headlines,
+        show_urls,
+        theme,
+    );
+    if !d.degraded_sources.is_empty() {
+        let _ = writeln!(out, "\n{}", theme.warning("DEGRADED SOURCES"));
+        for ds in &d.degraded_sources {
+            let last_good = ds.last_good_sync_utc.as_deref().unwrap_or("never");
+            let line = format!(
+                "{} ({}, last clean sync: {})",
+                ds.source_name,
+                ds.failure_kind.as_str(),
+                last_good
+            );
+            append_wrapped_text(&mut out, "  - ", "    ", &line, theme, Tone::Plain);
+        }
+    }
+    append_source_errors(&mut out, &d.source_errors, theme);
+    out
+}
+
+fn append_dossier_signals_banner(out: &mut String, d: &TickerDossier, theme: &Theme) {
     let key_signals_sub = "— factual indicators, not a recommendation";
     if visible_width("KEY SIGNALS") + 1 + visible_width(key_signals_sub) <= theme.max_width() {
         let _ = writeln!(
@@ -71,31 +129,25 @@ pub(crate) fn render_dossier_with_freshness(
         );
     } else {
         let _ = writeln!(out, "\n{}", theme.header("KEY SIGNALS"));
-        append_wrapped_text(&mut out, "  ", "  ", key_signals_sub, theme, Tone::Muted);
+        append_wrapped_text(out, "  ", "  ", key_signals_sub, theme, Tone::Muted);
     }
     kv(
-        &mut out,
+        out,
         "  ",
         "Crowd attention",
         &attention_signal(&d.attention.wikipedia, theme),
         theme,
     );
     kv(
-        &mut out,
+        out,
         "  ",
         "Positioning",
         &positioning_signal(&d.short_volume, theme),
         theme,
     );
+    kv(out, "  ", "Cash / insiders", &insider_signal(d, theme), theme);
     kv(
-        &mut out,
-        "  ",
-        "Cash / insiders",
-        &insider_signal(d, theme),
-        theme,
-    );
-    kv(
-        &mut out,
+        out,
         "  ",
         "Valuation",
         &valuation_signal(&d.market_context.valuation, theme),
@@ -142,14 +194,14 @@ pub(crate) fn render_dossier_with_freshness(
                 }
             }
         };
-        kv_tone(&mut out, "  ", "Regime", &label, tone, theme);
+        kv_tone(out, "  ", "Regime", &label, tone, theme);
     }
 
     if !d.empirical_flags.is_empty() {
         let _ = writeln!(out, "\n{}", theme.header("SIGNAL DETAILS"));
         let avail = theme.max_width().saturating_sub(4).max(1);
-        for flag in &d.empirical_flags {
-            let label = if flag == "fundamental_deterioration"
+        for &flag in &d.empirical_flags {
+            let label = if flag == crate::stats::EmpiricalFlag::FundamentalDeterioration
                 && d.divergence_context
                     .contrarian_regime
                     .as_ref()
@@ -161,181 +213,160 @@ pub(crate) fn render_dossier_with_freshness(
                     }) {
                 human_flag("crowded_fundamental_deterioration")
             } else {
-                human_flag(flag)
+                human_flag(flag.as_str())
             };
             for (idx, part) in wrap_plain_text(&label, avail, avail).iter().enumerate() {
                 let prefix = if idx == 0 { "  - " } else { "    " };
-                let _ = writeln!(out, "{prefix}{}", style_flag(flag, part, theme));
+                let _ = writeln!(out, "{prefix}{}", style_flag(flag.as_str(), part, theme));
             }
         }
     }
+}
 
-    if let Some(changes) = &d.changes_since_last_scan {
-        out.push_str(&render_snapshot_diff(
-            changes,
-            theme,
-            &market_titles_from_dossier(d),
-        ));
-    }
-
-    append_market_quote(&mut out, &d.market_context.quote, theme);
-
-    let v = &d.market_context.valuation;
-    append_section_header(
-        &mut out,
-        "VALUATION",
-        Some(v.status),
-        v.as_of.as_deref(),
-        theme,
-    );
+fn append_valuation_section(out: &mut String, v: &ValuationStats, theme: &Theme) {
+    append_section_header(out, "VALUATION", Some(v.status), v.as_of.as_deref(), theme);
     if v.status == MetricStatus::Missing {
         // No valuation inputs at all: omit the metric template, keep the reason.
-        append_reason(&mut out, v.reason.as_deref(), theme);
-    } else {
-        // Populated rows render normally; absent fields collapse onto one
-        // muted "Missing:" line instead of rows of dashes.
-        let mult_row_display = |cur: Option<String>,
-                                med: Option<f64>,
-                                band: Option<PercentileBand>,
-                                pctl: Option<f64>| {
+        append_reason(out, v.reason.as_deref(), theme);
+        return;
+    }
+    // Populated rows render normally; absent fields collapse onto one
+    // muted "Missing:" line instead of rows of dashes.
+    let mult_row_display =
+        |cur: Option<String>, med: Option<f64>, band: Option<PercentileBand>, pctl: Option<f64>| {
             join_present(&[
                 cur,
                 med.map(|x| format!("5y median {}", fmt_f64(x, 1))),
                 pctl.map(|p| style_valuation_band(band, &fmt_pctl(p), theme)),
             ])
         };
-        let mult_row = |cur: Option<f64>,
-                        med: Option<f64>,
-                        band: Option<PercentileBand>,
-                        pctl: Option<f64>| {
+    let mult_row =
+        |cur: Option<f64>, med: Option<f64>, band: Option<PercentileBand>, pctl: Option<f64>| {
             mult_row_display(cur.map(|x| fmt_f64(x, 1)), med, band, pctl)
         };
-        let rows: Vec<(&str, String)> = vec![
-            (
-                "Market cap",
-                v.market_cap_usd.map_or_default(fmt_compact_usd),
-            ),
-            (
-                "Enterprise value",
-                v.enterprise_value_usd.map_or_default(fmt_compact_usd),
-            ),
-            (
-                "P/E",
-                if let Some(pe) = v.pe_ttm {
-                    if pe > 200.0 {
-                        mult_row_display(
-                            Some(theme.muted(&fmt_pe_cli(pe, v.earnings_yield_ttm_pct))),
-                            v.pe_ttm_5y_median,
-                            v.pe_5y_band,
-                            v.pe_ttm_5y_pctl,
-                        )
-                    } else {
-                        mult_row(Some(pe), v.pe_ttm_5y_median, v.pe_5y_band, v.pe_ttm_5y_pctl)
-                    }
-                } else if let Some(sup) = v.pe_suppression_reason {
-                    match sup {
-                        crate::stats::PeSuppressionReason::OutlierGt200 => mult_row_display(
-                            Some(theme.muted(&fmt_pe_outlier_cap(v.earnings_yield_ttm_pct))),
-                            v.pe_ttm_5y_median,
-                            v.pe_5y_band,
-                            v.pe_ttm_5y_pctl,
-                        ),
-                        crate::stats::PeSuppressionReason::NonPositiveEarnings => {
-                            theme.muted("n/m (negative earnings)")
-                        }
-                    }
+    let rows: Vec<(&str, String)> = vec![
+        (
+            "Market cap",
+            v.market_cap_usd.map_or_default(fmt_compact_usd),
+        ),
+        (
+            "Enterprise value",
+            v.enterprise_value_usd.map_or_default(fmt_compact_usd),
+        ),
+        (
+            "P/E",
+            if let Some(pe) = v.pe_ttm {
+                if pe > 200.0 {
+                    mult_row_display(
+                        Some(theme.muted(&fmt_pe_cli(pe, v.earnings_yield_ttm_pct))),
+                        v.pe_ttm_5y_median,
+                        v.pe_5y_band,
+                        v.pe_ttm_5y_pctl,
+                    )
                 } else {
-                    String::new()
-                },
-            ),
-            (
-                "Forward P/E",
-                if let Some(fpe) = v.forward_pe {
-                    if fpe > 200.0 {
-                        theme.muted(&fmt_pe_cli(fpe, v.forward_earnings_yield_pct))
-                    } else {
-                        fmt_f64(fpe, 1)
+                    mult_row(Some(pe), v.pe_ttm_5y_median, v.pe_5y_band, v.pe_ttm_5y_pctl)
+                }
+            } else if let Some(sup) = v.pe_suppression_reason {
+                match sup {
+                    crate::stats::PeSuppressionReason::OutlierGt200 => mult_row_display(
+                        Some(theme.muted(&fmt_pe_outlier_cap(v.earnings_yield_ttm_pct))),
+                        v.pe_ttm_5y_median,
+                        v.pe_5y_band,
+                        v.pe_ttm_5y_pctl,
+                    ),
+                    crate::stats::PeSuppressionReason::NonPositiveEarnings => {
+                        theme.muted("n/m (negative earnings)")
                     }
-                } else if v.forward_pe_display.as_deref() == Some(">200x") {
-                    theme.muted(&fmt_pe_outlier_cap(v.forward_earnings_yield_pct))
-                } else if v
-                    .suppressed_multiples
-                    .iter()
-                    .any(|s| s.metric == "forward_pe" && s.is_data_quality_quarantine())
-                {
-                    theme.warning("quarantined (vendor mismatch)")
-                } else {
-                    String::new()
-                },
-            ),
-            (
-                "Price / book",
-                mult_row(v.pb, v.pb_5y_median, v.pb_5y_band, v.pb_5y_pctl),
-            ),
-            (
-                "EV / EBITDA",
-                mult_row(
-                    v.ev_ebitda,
-                    v.ev_ebitda_5y_median,
-                    v.ev_ebitda_5y_band,
-                    v.ev_ebitda_5y_pctl,
-                ),
-            ),
-            (
-                "FCF yield",
-                v.fcf_yield_pct
-                    .map_or_default(|x| style_signal(v.fcf_yield_tone, &fmt_pct(x), theme)),
-            ),
-            (
-                "Operating margin",
-                v.operating_margin_ttm_pct.map_or_default(fmt_pct),
-            ),
-            (
-                "Net cash / cap",
-                v.net_cash_pct_mcap.map_or_default(fmt_pct),
-            ),
-            (
-                "Gross buyback",
-                v.gross_buyback_yield_pct
-                    .map_or_default(|x| style_signal(v.buyback_yield_tone, &fmt_pct(x), theme)),
-            ),
-            (
-                "Share change YoY",
-                v.net_diluted_share_chg_yoy_pct
-                    .map_or_default(|x| fmt_opt_signed_pct(Some(x))),
-            ),
-        ];
-        let mut missing: Vec<&str> = Vec::new();
-        for (label, value) in rows {
-            if value.trim().is_empty() || value.trim() == MISSING {
-                missing.push(label);
+                }
             } else {
-                kv(&mut out, "  ", label, &value, theme);
-            }
+                String::new()
+            },
+        ),
+        (
+            "Forward P/E",
+            if let Some(fpe) = v.forward_pe {
+                if fpe > 200.0 {
+                    theme.muted(&fmt_pe_cli(fpe, v.forward_earnings_yield_pct))
+                } else {
+                    fmt_f64(fpe, 1)
+                }
+            } else if v.forward_pe_display.as_deref() == Some(">200x") {
+                theme.muted(&fmt_pe_outlier_cap(v.forward_earnings_yield_pct))
+            } else if v
+                .suppressed_multiples
+                .iter()
+                .any(|s| s.metric == "forward_pe" && s.is_data_quality_quarantine())
+            {
+                theme.warning("quarantined (vendor mismatch)")
+            } else {
+                String::new()
+            },
+        ),
+        (
+            "Price / book",
+            mult_row(v.pb, v.pb_5y_median, v.pb_5y_band, v.pb_5y_pctl),
+        ),
+        (
+            "EV / EBITDA",
+            mult_row(
+                v.ev_ebitda,
+                v.ev_ebitda_5y_median,
+                v.ev_ebitda_5y_band,
+                v.ev_ebitda_5y_pctl,
+            ),
+        ),
+        (
+            "FCF yield",
+            v.fcf_yield_pct
+                .map_or_default(|x| style_signal(v.fcf_yield_tone, &fmt_pct(x), theme)),
+        ),
+        (
+            "Operating margin",
+            v.operating_margin_ttm_pct.map_or_default(fmt_pct),
+        ),
+        (
+            "Net cash / cap",
+            v.net_cash_pct_mcap.map_or_default(fmt_pct),
+        ),
+        (
+            "Gross buyback",
+            v.gross_buyback_yield_pct
+                .map_or_default(|x| style_signal(v.buyback_yield_tone, &fmt_pct(x), theme)),
+        ),
+        (
+            "Share change YoY",
+            v.net_diluted_share_chg_yoy_pct
+                .map_or_default(|x| fmt_opt_signed_pct(Some(x))),
+        ),
+    ];
+    let mut missing: Vec<&str> = Vec::new();
+    for (label, value) in rows {
+        if value.trim().is_empty() || value.trim() == MISSING {
+            missing.push(label);
+        } else {
+            kv(out, "  ", label, &value, theme);
         }
-        if !missing.is_empty() {
-            kv_tone(
-                &mut out,
-                "  ",
-                "Missing",
-                &missing.join(", "),
-                Tone::Muted,
-                theme,
-            );
-        }
-        append_reason(&mut out, v.reason.as_deref(), theme);
     }
+    if !missing.is_empty() {
+        kv_tone(
+            out,
+            "  ",
+            "Missing",
+            &missing.join(", "),
+            Tone::Muted,
+            theme,
+        );
+    }
+    append_reason(out, v.reason.as_deref(), theme);
+}
 
-    render_sec_fundamentals_and_forensics(
-        &mut out,
-        &d.market_context.sec_fundamentals,
-        &d.fundamental_context,
-        theme,
-    );
-
-    let r = &d.market_context.analyst_ratings;
+fn append_analyst_consensus_section(
+    out: &mut String,
+    r: &crate::stats::AnalystRatingStats,
+    theme: &Theme,
+) {
     append_section_header(
-        &mut out,
+        out,
         "ANALYST CONSENSUS",
         Some(r.status),
         r.as_of.as_deref(),
@@ -343,83 +374,82 @@ pub(crate) fn render_dossier_with_freshness(
     );
     if r.status == MetricStatus::Missing {
         // No analyst data: omit the positional template, keep only the reason.
-        append_reason(&mut out, r.reason.as_deref(), theme);
-    } else {
-        // Labeled inline values replace the split header + positional row.
-        let counts = join_present(&[
-            r.strong_buy.map(|n| format!("Strong buy {n}")),
-            r.buy.map(|n| format!("Buy {n}")),
-            r.hold.map(|n| format!("Hold {n}")),
-            r.sell.map(|n| format!("Sell {n}")),
-            r.strong_sell.map(|n| format!("Strong sell {n}")),
-        ]);
-        let counts_display = if counts.is_empty() {
-            theme.muted(MISSING)
-        } else {
-            counts
-        };
-        kv(&mut out, "  ", "Counts", &counts_display, theme);
-        // One paired buy/sell reading, sample size, and the explicit MoM buy
-        // delta: `81.7% / 2.8% (71 analysts) · buy -14.0 pp MoM`.
-        let pair = match (&r.buy_pct, &r.sell_pct) {
-            (Some(b), Some(s)) => match r.crowding {
-                AnalystCrowding::CrowdedBuy => {
-                    format!("{} / {}", theme.warning(&fmt_pct(*b)), fmt_pct(*s))
-                }
-                AnalystCrowding::CrowdedSellHold => {
-                    format!("{} / {}", theme.positive(&fmt_pct(*b)), fmt_pct(*s))
-                }
-                AnalystCrowding::Neutral | AnalystCrowding::Unrated => {
-                    format!("{} / {}", fmt_pct(*b), fmt_pct(*s))
-                }
-            },
-            (Some(b), None) => fmt_pct(*b),
-            (None, Some(s)) => fmt_pct(*s),
-            (None, None) => String::new(),
-        };
-        let mut buy_sell = pair;
-        if let Some(total) = r
-            .total_analysts
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n > 0)
-            && !buy_sell.is_empty()
-        {
-            buy_sell.push_str(&format!(" ({})", plural(total, "analyst", "analysts")));
-        }
-        if let Some(d) = r.buy_pct_delta_1m_pp {
-            let mom = format!("buy {} MoM", fmt_opt_pp(Some(d)));
-            if buy_sell.is_empty() {
-                buy_sell = mom;
-            } else {
-                buy_sell.push_str(&format!(" · {mom}"));
-            }
-        }
-        let buy_sell_display = if buy_sell.is_empty() {
-            theme.muted(MISSING)
-        } else {
-            buy_sell
-        };
-        kv(&mut out, "  ", "Buy / sell", &buy_sell_display, theme);
-        append_reason(&mut out, r.reason.as_deref(), theme);
+        append_reason(out, r.reason.as_deref(), theme);
+        return;
     }
+    // Labeled inline values replace the split header + positional row.
+    let counts = join_present(&[
+        r.strong_buy.map(|n| format!("Strong buy {n}")),
+        r.buy.map(|n| format!("Buy {n}")),
+        r.hold.map(|n| format!("Hold {n}")),
+        r.sell.map(|n| format!("Sell {n}")),
+        r.strong_sell.map(|n| format!("Strong sell {n}")),
+    ]);
+    let counts_display = if counts.is_empty() {
+        theme.muted(MISSING)
+    } else {
+        counts
+    };
+    kv(out, "  ", "Counts", &counts_display, theme);
+    // One paired buy/sell reading, sample size, and the explicit MoM buy
+    // delta: `81.7% / 2.8% (71 analysts) · buy -14.0 pp MoM`.
+    let pair = match (&r.buy_pct, &r.sell_pct) {
+        (Some(b), Some(s)) => match r.crowding {
+            AnalystCrowding::CrowdedBuy => {
+                format!("{} / {}", theme.warning(&fmt_pct(*b)), fmt_pct(*s))
+            }
+            AnalystCrowding::CrowdedSellHold => {
+                format!("{} / {}", theme.positive(&fmt_pct(*b)), fmt_pct(*s))
+            }
+            AnalystCrowding::Neutral | AnalystCrowding::Unrated => {
+                format!("{} / {}", fmt_pct(*b), fmt_pct(*s))
+            }
+        },
+        (Some(b), None) => fmt_pct(*b),
+        (None, Some(s)) => fmt_pct(*s),
+        (None, None) => String::new(),
+    };
+    let mut buy_sell = pair;
+    if let Some(total) = r
+        .total_analysts
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0)
+        && !buy_sell.is_empty()
+    {
+        buy_sell.push_str(&format!(" ({})", plural(total, "analyst", "analysts")));
+    }
+    if let Some(d) = r.buy_pct_delta_1m_pp {
+        let mom = format!("buy {} MoM", fmt_opt_pp(Some(d)));
+        if buy_sell.is_empty() {
+            buy_sell = mom;
+        } else {
+            buy_sell.push_str(&format!(" · {mom}"));
+        }
+    }
+    let buy_sell_display = if buy_sell.is_empty() {
+        theme.muted(MISSING)
+    } else {
+        buy_sell
+    };
+    kv(out, "  ", "Buy / sell", &buy_sell_display, theme);
+    append_reason(out, r.reason.as_deref(), theme);
+}
 
-    append_earnings_section(
-        &mut out,
-        &d.market_context.eps_revisions,
-        &d.market_context.earnings,
-        theme,
-    );
-
-    let w = &d.attention.wikipedia;
+fn append_attention_and_news_section(
+    out: &mut String,
+    att: &crate::service::AttentionDimension,
+    theme: &Theme,
+) {
+    let w = &att.wikipedia;
     append_section_header(
-        &mut out,
+        out,
         "CROWD ATTENTION · Wikipedia",
         Some(w.status),
         w.as_of.as_deref(),
         theme,
     );
     kv_present(
-        &mut out,
+        out,
         "  ",
         "Views / day",
         join_present(&[
@@ -431,7 +461,7 @@ pub(crate) fn render_dossier_with_freshness(
         theme,
     );
     kv_present(
-        &mut out,
+        out,
         "  ",
         "Comparison",
         join_present(&[
@@ -449,18 +479,18 @@ pub(crate) fn render_dossier_with_freshness(
         ]),
         theme,
     );
-    append_reason(&mut out, w.reason.as_deref(), theme);
+    append_reason(out, w.reason.as_deref(), theme);
 
-    let nv = &d.attention.news_velocity;
+    let nv = &att.news_velocity;
     append_section_header(
-        &mut out,
+        out,
         "NEWS ATTENTION",
         Some(nv.status),
         nv.as_of.as_deref(),
         theme,
     );
     kv_present(
-        &mut out,
+        out,
         "  ",
         "Last 3 days",
         join_present(&[
@@ -473,7 +503,7 @@ pub(crate) fn render_dossier_with_freshness(
         theme,
     );
     kv_present(
-        &mut out,
+        out,
         "  ",
         "Comparison",
         join_present(&[
@@ -485,20 +515,21 @@ pub(crate) fn render_dossier_with_freshness(
         ]),
         theme,
     );
-    append_reason(&mut out, nv.reason.as_deref(), theme);
+    append_reason(out, nv.reason.as_deref(), theme);
 
-    append_retail_chatter_section(&mut out, &d.attention.retail_chatter, theme);
+    append_retail_chatter_section(out, &att.retail_chatter, theme);
+}
 
-    let f = &d.short_volume;
+fn append_short_volume_section(out: &mut String, f: &FinraShortStats, theme: &Theme) {
     append_section_header(
-        &mut out,
+        out,
         "FINRA SHORT-VOLUME SHARE",
         Some(f.status),
         f.as_of.as_deref(),
         theme,
     );
     append_wrapped_text(
-        &mut out,
+        out,
         "  ",
         "  ",
         "Not short interest; this is off-exchange short volume / total volume.",
@@ -506,7 +537,7 @@ pub(crate) fn render_dossier_with_freshness(
         Tone::Muted,
     );
     kv_present(
-        &mut out,
+        out,
         "  ",
         "Share",
         join_present(&[
@@ -520,7 +551,7 @@ pub(crate) fn render_dossier_with_freshness(
         theme,
     );
     kv_present(
-        &mut out,
+        out,
         "  ",
         "Comparison",
         join_present(&[
@@ -531,34 +562,7 @@ pub(crate) fn render_dossier_with_freshness(
         ]),
         theme,
     );
-    append_reason(&mut out, f.reason.as_deref(), theme);
-
-    append_insider_stats(&mut out, &d.insiders, theme);
-
-    render_prediction_markets(&mut out, &d.prediction_markets, show_urls, theme);
-    render_filing_text_diffs_section(&mut out, &d.fundamental_context.filing_text_diffs, theme);
-    render_filings_and_headlines(
-        &mut out,
-        &d.market_context.recent_filings,
-        &d.untrusted_text.headlines,
-        show_urls,
-        theme,
-    );
-    if !d.degraded_sources.is_empty() {
-        let _ = writeln!(out, "\n{}", theme.warning("DEGRADED SOURCES"));
-        for ds in &d.degraded_sources {
-            let last_good = ds.last_good_sync_utc.as_deref().unwrap_or("never");
-            let line = format!(
-                "{} ({}, last clean sync: {})",
-                ds.source_name,
-                ds.failure_kind.as_str(),
-                last_good
-            );
-            append_wrapped_text(&mut out, "  - ", "    ", &line, theme, Tone::Plain);
-        }
-    }
-    append_source_errors(&mut out, &d.source_errors, theme);
-    out
+    append_reason(out, f.reason.as_deref(), theme);
 }
 
 pub(super) fn append_earnings_section(
@@ -636,6 +640,19 @@ pub(super) fn append_earnings_section(
 }
 
 pub(super) fn render_sec_fundamentals_and_forensics(
+    out: &mut String,
+    sec: &SecFundamentalsStats,
+    fc: &FundamentalContext,
+    theme: &Theme,
+) {
+    append_sec_issuer_and_quarter_row(out, sec, fc, theme);
+    append_cash_and_returns_rows(out, fc, theme);
+    append_accounting_quality_row(out, fc, theme);
+    append_working_capital_row(out, fc, theme);
+    append_debt_and_acute_events_rows(out, fc, theme);
+}
+
+fn append_sec_issuer_and_quarter_row(
     out: &mut String,
     sec: &SecFundamentalsStats,
     fc: &FundamentalContext,
@@ -720,7 +737,9 @@ pub(super) fn render_sec_fundamentals_and_forensics(
         }
         append_reason(out, sec.reason.as_deref(), theme);
     }
+}
 
+fn append_cash_and_returns_rows(out: &mut String, fc: &FundamentalContext, theme: &Theme) {
     let f = &fc.forensics;
     match &f.sbc_fcf {
         MetricValue::Computed { value: v, .. } => {
@@ -796,7 +815,10 @@ pub(super) fn render_sec_fundamentals_and_forensics(
         };
         kv_tone(out, "  ", "Dilution / returns", &dil_roic, dil_tone, theme);
     }
+}
 
+fn append_accounting_quality_row(out: &mut String, fc: &FundamentalContext, theme: &Theme) {
+    let f = &fc.forensics;
     let issuer_suppressed_quality = matches!(
         (&f.piotroski, &f.sloan_accruals, &f.beneish),
         (
@@ -811,114 +833,117 @@ pub(super) fn render_sec_fundamentals_and_forensics(
         }
         .short_label();
         kv_tone(out, "  ", "Accounting quality", &label, Tone::Muted, theme);
-    } else {
-        let pio_leg = match &f.piotroski {
-            MetricValue::Computed { value: v, .. } => {
-                if v.available_components == 9 {
-                    Some(format!("Piotroski F {}/9 (FY YoY)", v.score))
-                } else {
-                    Some(format!(
-                        "Piotroski F {}/{} (FY YoY)",
-                        v.score, v.available_components
-                    ))
-                }
-            }
-            other => other
-                .null_reason(fc.issuer_class)
-                .map(|r| format!("Piotroski F {}", r.short_label())),
-        };
-        let sloan_suppressed = fc
-            .forensic_summary
-            .suppressed_metrics
-            .iter()
-            .any(|s| s.metric == "forensics.sloan_accruals");
-        let sloan_leg = match &f.sloan_accruals {
-            MetricValue::Computed { value: v, .. } => {
-                let p = v.period_label.as_deref().unwrap_or("FY");
-                let note = if sloan_suppressed { "; suppressed" } else { "" };
-                Some(format!("Sloan accruals {:.1}% ({p}{note})", v.ratio_pct))
-            }
-            other => other
-                .null_reason(fc.issuer_class)
-                .map(|r| format!("Sloan accruals {}", r.short_label())),
-        };
-        let beneish_sgi_suppressed = fc
-            .forensic_summary
-            .suppressed_metrics
-            .iter()
-            .any(|s| s.metric == "forensics.beneish");
-        let beneish_manip_downgraded = fc
-            .forensic_summary
-            .suppressed_metrics
-            .iter()
-            .any(|s| s.metric == "forensics.beneish_manipulation_window");
-        let beneish_leg = match &f.beneish {
-            MetricValue::Computed { value: v, .. } => match v.m_score {
-                Some(m) => {
-                    let amended = if v.restated_inputs { " [amended]" } else { "" };
-                    let sgi_note = match (
-                        beneish_sgi_suppressed,
-                        beneish_manip_downgraded,
-                        v.m_score_ex_hypergrowth,
-                    ) {
-                        (true, _, Some(m_ex)) => format!("; ex-SGI {m_ex:.2}, suppressed"),
-                        (true, _, None) => "; SGI-suppressed".to_string(),
-                        (false, true, Some(m_ex)) => format!("; ex-SGI {m_ex:.2}, grey zone"),
-                        (false, true, None) => "; ex-SGI grey zone".to_string(),
-                        (false, false, _) => String::new(),
-                    };
-                    Some(format!("Beneish M {m:.2} (FY YoY{sgi_note}){amended}"))
-                }
-                None => {
-                    let reason = v
-                        .null_reason
-                        .as_ref()
-                        .map_or_else(|| "missing XBRL".to_string(), |r| r.short_label());
-                    Some(format!("Beneish M {reason}"))
-                }
-            },
-            other => other
-                .null_reason(fc.issuer_class)
-                .map(|r| format!("Beneish M {}", r.short_label())),
-        };
-        let acct = join_present(&[pio_leg, sloan_leg, beneish_leg]);
-        if !acct.is_empty() {
-            let acct_tone = if (!sloan_suppressed
-                && matches!(
-                    &f.sloan_accruals,
-                    MetricValue::Computed { value: v, .. } if v.band == AccrualBand::High
-                ))
-                || (!beneish_sgi_suppressed
-                    && !beneish_manip_downgraded
-                    && matches!(
-                        &f.beneish,
-                        MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::ManipulationWindow
-                    ))
-            {
-                Tone::Danger
-            } else if matches!(
-                &f.piotroski,
-                MetricValue::Computed { value: v, .. } if v.is_weak
-            ) || (!sloan_suppressed
-                && matches!(
-                    &f.sloan_accruals,
-                    MetricValue::Computed { value: v, .. } if v.band == AccrualBand::Elevated
-                ))
-                || (!beneish_sgi_suppressed
-                    && (beneish_manip_downgraded
-                        || matches!(
-                            &f.beneish,
-                            MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::GreyZone
-                        )))
-            {
-                Tone::Warning
-            } else {
-                Tone::Plain
-            };
-            kv_tone(out, "  ", "Accounting quality", &acct, acct_tone, theme);
-        }
+        return;
     }
+    let pio_leg = match &f.piotroski {
+        MetricValue::Computed { value: v, .. } => {
+            if v.available_components == 9 {
+                Some(format!("Piotroski F {}/9 (FY YoY)", v.score))
+            } else {
+                Some(format!(
+                    "Piotroski F {}/{} (FY YoY)",
+                    v.score, v.available_components
+                ))
+            }
+        }
+        other => other
+            .null_reason(fc.issuer_class)
+            .map(|r| format!("Piotroski F {}", r.short_label())),
+    };
+    let sloan_suppressed = fc
+        .forensic_summary
+        .suppressed_metrics
+        .iter()
+        .any(|s| s.metric == "forensics.sloan_accruals");
+    let sloan_leg = match &f.sloan_accruals {
+        MetricValue::Computed { value: v, .. } => {
+            let p = v.period_label.as_deref().unwrap_or("FY");
+            let note = if sloan_suppressed { "; suppressed" } else { "" };
+            Some(format!("Sloan accruals {:.1}% ({p}{note})", v.ratio_pct))
+        }
+        other => other
+            .null_reason(fc.issuer_class)
+            .map(|r| format!("Sloan accruals {}", r.short_label())),
+    };
+    let beneish_sgi_suppressed = fc
+        .forensic_summary
+        .suppressed_metrics
+        .iter()
+        .any(|s| s.metric == "forensics.beneish");
+    let beneish_manip_downgraded = fc
+        .forensic_summary
+        .suppressed_metrics
+        .iter()
+        .any(|s| s.metric == "forensics.beneish_manipulation_window");
+    let beneish_leg = match &f.beneish {
+        MetricValue::Computed { value: v, .. } => match v.m_score {
+            Some(m) => {
+                let amended = if v.restated_inputs { " [amended]" } else { "" };
+                let sgi_note = match (
+                    beneish_sgi_suppressed,
+                    beneish_manip_downgraded,
+                    v.m_score_ex_hypergrowth,
+                ) {
+                    (true, _, Some(m_ex)) => format!("; ex-SGI {m_ex:.2}, suppressed"),
+                    (true, _, None) => "; SGI-suppressed".to_string(),
+                    (false, true, Some(m_ex)) => format!("; ex-SGI {m_ex:.2}, grey zone"),
+                    (false, true, None) => "; ex-SGI grey zone".to_string(),
+                    (false, false, _) => String::new(),
+                };
+                Some(format!("Beneish M {m:.2} (FY YoY{sgi_note}){amended}"))
+            }
+            None => {
+                let reason = v
+                    .null_reason
+                    .as_ref()
+                    .map_or_else(|| "missing XBRL".to_string(), |r| r.short_label());
+                Some(format!("Beneish M {reason}"))
+            }
+        },
+        other => other
+            .null_reason(fc.issuer_class)
+            .map(|r| format!("Beneish M {}", r.short_label())),
+    };
+    let acct = join_present(&[pio_leg, sloan_leg, beneish_leg]);
+    if acct.is_empty() {
+        return;
+    }
+    let acct_tone = if (!sloan_suppressed
+        && matches!(
+            &f.sloan_accruals,
+            MetricValue::Computed { value: v, .. } if v.band == AccrualBand::High
+        ))
+        || (!beneish_sgi_suppressed
+            && !beneish_manip_downgraded
+            && matches!(
+                &f.beneish,
+                MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::ManipulationWindow
+            )) {
+        Tone::Danger
+    } else if matches!(
+        &f.piotroski,
+        MetricValue::Computed { value: v, .. } if v.is_weak
+    ) || (!sloan_suppressed
+        && matches!(
+            &f.sloan_accruals,
+            MetricValue::Computed { value: v, .. } if v.band == AccrualBand::Elevated
+        ))
+        || (!beneish_sgi_suppressed
+            && (beneish_manip_downgraded
+                || matches!(
+                    &f.beneish,
+                    MetricValue::Computed { value: v, .. } if v.zone == BeneishZone::GreyZone
+                )))
+    {
+        Tone::Warning
+    } else {
+        Tone::Plain
+    };
+    kv_tone(out, "  ", "Accounting quality", &acct, acct_tone, theme);
+}
 
+fn append_working_capital_row(out: &mut String, fc: &FundamentalContext, theme: &Theme) {
+    let f = &fc.forensics;
     let wc_suppressed = matches!(
         (&f.working_capital_divergence, &fc.expectations),
         (
@@ -926,82 +951,87 @@ pub(super) fn render_sec_fundamentals_and_forensics(
             MetricValue::NotApplicable { .. }
         )
     );
-    if !wc_suppressed {
-        let ar_suppressed = fc
-            .forensic_summary
-            .suppressed_metrics
-            .iter()
-            .any(|s| s.metric == "forensics.working_capital_divergence.ar");
-        let inv_suppressed = fc
-            .forensic_summary
-            .suppressed_metrics
-            .iter()
-            .any(|s| s.metric == "forensics.working_capital_divergence.inventory");
-        let wc_leg = match &f.working_capital_divergence {
-            MetricValue::Computed { value: v, .. } => {
-                let basis = v.period_basis.as_deref().unwrap_or("FY YoY");
-                let ar_note = if ar_suppressed { "; suppressed" } else { "" };
-                let ar_str = match v.delta_dso_days.filter(|d| d.is_finite()) {
-                    Some(d) => format!("AR {:+.1}% ({d:+.1}d DSO{ar_note})", v.ar_stretch_pct),
-                    None => format!("AR {:+.1}% stretch{ar_note}", v.ar_stretch_pct),
-                };
-                let inv_note = if inv_suppressed { "; suppressed" } else { "" };
-                let inv_str = v
-                    .inventory_stretch_vs_revenue_pct
-                    .filter(|g| g.is_finite())
-                    .map(|g| match v.delta_dio_days.filter(|d| d.is_finite()) {
-                        Some(d) => format!("Inv {g:+.1}% ({d:+.1}d DIO{inv_note})"),
-                        None => format!("Inv {g:+.1}% stretch{inv_note}"),
-                    });
-                let legs = join_present(&[Some(ar_str), inv_str]);
-                Some(format!("{legs} ({basis})"))
-            }
-            other => other
-                .null_reason(fc.issuer_class)
-                .map(|r| format!("WC {}", r.short_label())),
-        };
-        let exp_leg = match &fc.expectations {
-            MetricValue::Computed { value: v, .. } => match v.expectations_gap_pp {
-                Some(gap_pp) if gap_pp.is_finite() => {
-                    Some(format!("Implied-realized {gap_pp:+.1} pp (5y)"))
-                }
-                _ => Some(format!(
-                    "Implied-realized {}",
-                    v.gap_null_reason
-                        .as_ref()
-                        .map_or_else(|| "n/a".to_string(), |r| r.short_label())
-                )),
-            },
-            other => other
-                .null_reason(fc.issuer_class)
-                .map(|r| format!("Implied-realized {}", r.short_label())),
-        };
-        let wc_row = join_present(&[wc_leg, exp_leg]);
-        if !wc_row.is_empty() {
-            let wc_tone = match &f.working_capital_divergence {
-                MetricValue::Computed { value: v, .. } if v.is_divergent => {
-                    let ar_active = !ar_suppressed
-                        && fc
-                            .forensic_summary
-                            .forensic_triggers
-                            .contains(&crate::stats::ForensicTrigger::ArOutpacingRevenue);
-                    let inv_active = !inv_suppressed
-                        && fc
-                            .forensic_summary
-                            .forensic_triggers
-                            .contains(&crate::stats::ForensicTrigger::InventoryOutpacingRevenue);
-                    if (ar_suppressed || inv_suppressed) && !ar_active && !inv_active {
-                        Tone::Plain
-                    } else {
-                        Tone::Warning
-                    }
-                }
-                _ => Tone::Plain,
-            };
-            kv_tone(out, "  ", "Working capital", &wc_row, wc_tone, theme);
-        }
+    if wc_suppressed {
+        return;
     }
+    let ar_suppressed = fc
+        .forensic_summary
+        .suppressed_metrics
+        .iter()
+        .any(|s| s.metric == "forensics.working_capital_divergence.ar");
+    let inv_suppressed = fc
+        .forensic_summary
+        .suppressed_metrics
+        .iter()
+        .any(|s| s.metric == "forensics.working_capital_divergence.inventory");
+    let wc_leg = match &f.working_capital_divergence {
+        MetricValue::Computed { value: v, .. } => {
+            let basis = v.period_basis.as_deref().unwrap_or("FY YoY");
+            let ar_note = if ar_suppressed { "; suppressed" } else { "" };
+            let ar_str = match v.delta_dso_days.filter(|d| d.is_finite()) {
+                Some(d) => format!("AR {:+.1}% ({d:+.1}d DSO{ar_note})", v.ar_stretch_pct),
+                None => format!("AR {:+.1}% stretch{ar_note}", v.ar_stretch_pct),
+            };
+            let inv_note = if inv_suppressed { "; suppressed" } else { "" };
+            let inv_str = v
+                .inventory_stretch_vs_revenue_pct
+                .filter(|g| g.is_finite())
+                .map(|g| match v.delta_dio_days.filter(|d| d.is_finite()) {
+                    Some(d) => format!("Inv {g:+.1}% ({d:+.1}d DIO{inv_note})"),
+                    None => format!("Inv {g:+.1}% stretch{inv_note}"),
+                });
+            let legs = join_present(&[Some(ar_str), inv_str]);
+            Some(format!("{legs} ({basis})"))
+        }
+        other => other
+            .null_reason(fc.issuer_class)
+            .map(|r| format!("WC {}", r.short_label())),
+    };
+    let exp_leg = match &fc.expectations {
+        MetricValue::Computed { value: v, .. } => match v.expectations_gap_pp {
+            Some(gap_pp) if gap_pp.is_finite() => {
+                Some(format!("Implied-realized {gap_pp:+.1} pp (5y)"))
+            }
+            _ => Some(format!(
+                "Implied-realized {}",
+                v.gap_null_reason
+                    .as_ref()
+                    .map_or_else(|| "n/a".to_string(), |r| r.short_label())
+            )),
+        },
+        other => other
+            .null_reason(fc.issuer_class)
+            .map(|r| format!("Implied-realized {}", r.short_label())),
+    };
+    let wc_row = join_present(&[wc_leg, exp_leg]);
+    if wc_row.is_empty() {
+        return;
+    }
+    let wc_tone = match &f.working_capital_divergence {
+        MetricValue::Computed { value: v, .. } if v.is_divergent => {
+            let ar_active = !ar_suppressed
+                && fc
+                    .forensic_summary
+                    .forensic_triggers
+                    .contains(&crate::stats::ForensicTrigger::ArOutpacingRevenue);
+            let inv_active = !inv_suppressed
+                && fc
+                    .forensic_summary
+                    .forensic_triggers
+                    .contains(&crate::stats::ForensicTrigger::InventoryOutpacingRevenue);
+            if (ar_suppressed || inv_suppressed) && !ar_active && !inv_active {
+                Tone::Plain
+            } else {
+                Tone::Warning
+            }
+        }
+        _ => Tone::Plain,
+    };
+    kv_tone(out, "  ", "Working capital", &wc_row, wc_tone, theme);
+}
 
+fn append_debt_and_acute_events_rows(out: &mut String, fc: &FundamentalContext, theme: &Theme) {
+    let f = &fc.forensics;
     if let MetricValue::Computed { value: bs, .. } = &f.balance_sheet_delta {
         let debt_leg = fmt_bs_delta_leg(
             "Gross debt",
@@ -1118,16 +1148,11 @@ pub(super) fn render_filing_text_diffs_section(
         .iter()
         .filter(|d| d.form == primary.form && d.accession_no == primary.accession_no)
         .collect();
-    let is_substantive_material = |d: &&crate::service::FilingTextDiffSummary| {
-        d.is_material
-            && (d.added_paragraphs > 0
-                || d.removed_paragraphs > 0
-                || d.has_risk_keywords
-                || d.modal_hardening_count > 0
-                || d.extraction_confidence == "truncated_head")
-    };
-    let mut material: Vec<&crate::service::FilingTextDiffSummary> =
-        group.iter().copied().filter(is_substantive_material).collect();
+    let mut material: Vec<&crate::service::FilingTextDiffSummary> = group
+        .iter()
+        .copied()
+        .filter(|d| d.is_substantive_for_display())
+        .collect();
     let suppressed_count = group.len().saturating_sub(material.len());
     // Surface material cross-form distress warnings (e.g. 8-K, DEF 14A, or prior 10-K)
     // so a clean newer 10-Q never hides active forensic-gate disclosures.
@@ -1463,9 +1488,9 @@ pub(super) fn render_filings_and_headlines(
 ) {
     if let Some(tbl) = &recent_filings.items {
         let _ = writeln!(out, "\n{}", theme.header("RECENT SEC FILINGS"));
-        for row in tbl.rows.iter().take(5) {
-            let date = fmt_timestamp(json_str(tbl.cell(row, "date")));
-            let summary = human_filing_summary(json_str(tbl.cell(row, "summary")));
+        for filing in tbl.iter_filings().take(5) {
+            let date = fmt_timestamp(filing.date);
+            let summary = human_filing_summary(filing.summary);
             let date_w = date.chars().count();
             let wrapped = wrap_plain_text(
                 &summary,
@@ -1478,27 +1503,17 @@ pub(super) fn render_filings_and_headlines(
                     let _ = writeln!(out, "    {cont}");
                 }
             }
-            append_url_line(
-                out,
-                "    ",
-                tbl.cell(row, "url").and_then(Value::as_str),
-                show_urls,
-                theme,
-            );
+            append_url_line(out, "    ", filing.url, show_urls, theme);
         }
     }
     if !headlines.rows.is_empty() {
         let inputs: Vec<HeadlineInput<'_>> = headlines
-            .rows
-            .iter()
-            .map(|row| HeadlineInput {
-                date: headlines.cell(row, "date").and_then(Value::as_str),
-                source: headlines.cell(row, "source").and_then(Value::as_str),
-                title: headlines
-                    .cell(row, "text")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                url: headlines.cell(row, "url").and_then(Value::as_str),
+            .iter_headlines()
+            .map(|h| HeadlineInput {
+                date: h.date,
+                source: h.source,
+                title: h.text,
+                url: h.url,
             })
             .collect();
         let mut section = String::new();
@@ -2207,7 +2222,7 @@ mod tests {
         let theme = Theme::plain();
         append_confidence_cap(
             &mut out,
-            "low",
+            crate::stats::ConfidenceCap::Low,
             &[
                 "valuation is missing".into(),
                 "3 persisted degraded sources (apewisdom:timeout, finnhub:timeout, google_news:timeout)".into(),
@@ -2448,7 +2463,7 @@ mod tests {
             );
             append_confidence_cap(
                 &mut out,
-                "low",
+                crate::stats::ConfidenceCap::Low,
                 &[
                     "valuation is missing; sec_fundamentals is missing; both insiders and short_volume positioning missing".into(),
                 ],
@@ -2579,14 +2594,7 @@ mod tests {
                         grace_days: 5,
                     },
                     cure_annotation: Some("NT 10-Q cured 2026-12-09".to_string()),
-                    obligation_principal_usd: None,
-                    obligation_distress_indicator: None,
-                    seller_name: None,
-                    seller_relationship: None,
-                    planned_shares: None,
-                    planned_value_usd: None,
-                    is_10b5_1: None,
-                    approx_sale_date: None,
+                    details: Default::default(),
                 }],
             },
             expectations: MetricValue::unavailable(&["market_cap"]),

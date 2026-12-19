@@ -1,3 +1,8 @@
+#![expect(
+    clippy::too_many_lines,
+    reason = "integration test fixtures and scenario assertions exceed production line budget"
+)]
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;

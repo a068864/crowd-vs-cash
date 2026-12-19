@@ -77,10 +77,7 @@ impl SourceCircuitBreaker {
         }
     }
 
-    pub(crate) fn record_failure(&self, source_name: &str) -> u32 {
-        self.record_failure_at(source_name, std::time::Instant::now())
-    }
-
+    #[cfg(test)]
     pub(crate) fn record_failure_at(&self, source_name: &str, now: std::time::Instant) -> u32 {
         self.record_failure_for_kind_at(source_name, SourceFailureKind::Other, "", now)
     }
@@ -104,6 +101,9 @@ impl SourceCircuitBreaker {
         let Ok(mut guard) = self.state.lock() else {
             return 0;
         };
+        if kind == SourceFailureKind::CircuitOpen {
+            return guard.get(source_name).map_or(0, |e| e.failures);
+        }
         let entry = guard
             .entry(source_name.to_string())
             .or_insert(CircuitEntry {
@@ -120,7 +120,7 @@ impl SourceCircuitBreaker {
         {
             entry.opened_at = Some(now);
         }
-        if kind != SourceFailureKind::CircuitOpen && is_core_breaker_failure(kind, detail) {
+        if is_core_breaker_failure(kind, detail) {
             entry.core_failures = entry.core_failures.saturating_add(1);
             if entry.core_failures >= CORE_CIRCUIT_OPEN_THRESHOLD
                 && entry

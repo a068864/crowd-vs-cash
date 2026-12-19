@@ -1820,7 +1820,7 @@ async fn v8_to_v9_migration_adds_repurchased_cp_and_distress_columns() {
         .await
         .unwrap();
     assert_eq!(evs.len(), 1);
-    assert_eq!(evs[0].obligation_distress_indicator, None);
+    assert_eq!(evs[0].details.obligation_distress_indicator, None);
 
     // Roundtrip non-None values for all three v9 columns.
     let mut q_row = qs[0].clone();
@@ -1833,11 +1833,11 @@ async fn v8_to_v9_migration_adds_repurchased_cp_and_distress_columns() {
     assert_eq!(qs_rt[0].commercial_paper_usd, Some(45_000_000.0));
 
     let mut ev_true = evs[0].clone();
-    ev_true.obligation_distress_indicator = Some(true);
+    ev_true.details.obligation_distress_indicator = Some(true);
     ev_true.updated_at = 2;
     let mut ev_false = evs[0].clone();
     ev_false.accession_no = "0001-25-000002".to_string();
-    ev_false.obligation_distress_indicator = Some(false);
+    ev_false.details.obligation_distress_indicator = Some(false);
     ev_false.updated_at = 2;
     db.upsert_sec_acute_events(&[ev_true, ev_false])
         .await
@@ -1847,8 +1847,8 @@ async fn v8_to_v9_migration_adds_repurchased_cp_and_distress_columns() {
         .await
         .unwrap();
     assert_eq!(evs_rt.len(), 2);
-    assert_eq!(evs_rt[0].obligation_distress_indicator, Some(true));
-    assert_eq!(evs_rt[1].obligation_distress_indicator, Some(false));
+    assert_eq!(evs_rt[0].details.obligation_distress_indicator, Some(true));
+    assert_eq!(evs_rt[1].details.obligation_distress_indicator, Some(false));
 
     drop(db);
     let _ = std::fs::remove_file(&db_path);
@@ -2016,11 +2016,12 @@ async fn stage4_filing_diffs_10k_retention_eps_target_period_deactivate_and_sync
     .await
     .unwrap();
     let svc = common::svc_with_config(AppConfig::default(), db.clone());
-    let (dossier, _, _) = svc
+    let dossier = svc
         .read_cached_ticker_dossier("CPI")
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .dossier;
     assert_eq!(
         dossier.market_context.eps_revisions.target_period.as_deref(),
         Some("2027Q1"),
@@ -2130,4 +2131,59 @@ async fn v9_to_v10_migration_rebuilds_sec_xbrl_quarters_bitemporal_pk() {
 
     drop(db);
     let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn issuer_class_reads_legacy_labels_safely_and_rejects_invalid_writes() {
+    use crowd_vs_cash::stats::IssuerClass;
+
+    let db = Db::open_in_memory().await.unwrap();
+    db.upsert_cached_ticker(&TickerMetadata {
+        symbol: "LEGACY".into(),
+        name: "Legacy Co.".into(),
+        cik: None,
+        wiki_slug: None,
+        added_at: 0,
+    })
+    .await
+    .unwrap();
+    db.set_issuer_class("LEGACY", Some("reit")).await.unwrap();
+
+    let err = db
+        .set_issuer_class("LEGACY", Some("not_a_class"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crowd_vs_cash::error::CvcError::InvalidArg(_)));
+    let kept = db
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT issuer_class FROM tickers WHERE symbol = 'LEGACY'",
+                [],
+                |r| r.get::<_, Option<IssuerClass>>(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(kept, Some(IssuerClass::Reit));
+
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE tickers SET issuer_class = 'legacy_bad' WHERE symbol = 'LEGACY'",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let fallback = db
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT issuer_class FROM tickers WHERE symbol = 'LEGACY'",
+                [],
+                |r| r.get::<_, Option<IssuerClass>>(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(fallback, Some(IssuerClass::GeneralCorporate));
 }

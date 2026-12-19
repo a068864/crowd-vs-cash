@@ -2,7 +2,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::db::repo::{
-    EquityDailyPriceRecord, SecAcuteEventKind, SecAcuteEventRecord, SecXbrlQuarterRecord,
+    AcuteEventDetails, EquityDailyPriceRecord, SecAcuteEventKind, SecAcuteEventRecord,
+    SecXbrlQuarterRecord,
 };
 
 use super::super::classifications::{AccrualBand, BeneishZone, DilutionBand};
@@ -47,30 +48,8 @@ pub struct AcuteSecEventSummary {
         description = "SEC Rule 12b-25 subsequent-filing cure note when applicable (e.g. NT 10-Q cured 2026-12-09)."
     )]
     pub cure_annotation: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Item 2.03 direct financial obligation principal amount (USD).")]
-    pub obligation_principal_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Item 2.03 distress/covenant-breach indicator.")]
-    pub obligation_distress_indicator: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Form 144 seller name.")]
-    pub seller_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Form 144 seller relationship to issuer.")]
-    pub seller_relationship: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Form 144 planned shares to sell.")]
-    pub planned_shares: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Form 144 planned aggregate sale value (USD).")]
-    pub planned_value_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Form 144 Rule 10b5-1 plan flag.")]
-    pub is_10b5_1: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(description = "Form 144 approximate sale date (YYYY-MM-DD).")]
-    pub approx_sale_date: Option<String>,
+    #[serde(flatten)]
+    pub details: AcuteEventDetails,
 }
 
 /// Minimal periodic filing date reference used for SEC Rule 12b-25 `NT` cure checks.

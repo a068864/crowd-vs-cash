@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 
-use chrono::NaiveDate;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -8,11 +7,13 @@ use serde_json::{Value, json};
 use crate::db::repo::prediction_market_url;
 use crate::service::MacroRegimeReport;
 use crate::stats::{
-    CompactTable, MacroCatalystDate, MacroHistoricalDiff, SahmLaborDecomposition,
-    fred_level_band_anchor_for_value, is_fomc_meeting_past, round1,
+    CONFLICTING_MACRO_TRANSMISSION_SIGNALS, CompactTable, ConfidenceCap, CopperGoldStance,
+    MacroCatalystDate, MacroHistoricalDiff, MetricStatus, SahmLaborDecomposition, SahmLaborStatus,
+    TransmissionStageState, fred_level_band_anchor_for_value,
+    has_conflicting_macro_transmission_signals, is_fomc_meeting_past, round1,
 };
 
-use super::{MCP_UNTRUSTED_TEXT_BOUNDARY, MacroSectionArg, enum_snake};
+use super::{MCP_UNTRUSTED_TEXT_BOUNDARY, MacroSectionArg, push_common_active_warnings};
 
 pub(super) const FRED_SERIES_COLUMNS: &[&str] = &[
     "id", "obs_date", "val", "unit", "chg_4w", "pctl_52w", "band",
@@ -34,8 +35,6 @@ pub(super) const HIST_COT_DIFF_COLUMNS: &[&str] = &[
     "net_chg",
     "net_pct_oi_chg_pp",
 ];
-pub(super) const CONFLICTING_MACRO_TRANSMISSION_SIGNALS: &str =
-    "conflicting_macro_transmission_signals";
 pub(super) const MACRO_WIRE_LITERALS: &[&str] = &[
     CONFLICTING_MACRO_TRANSMISSION_SIGNALS,
     "daily",
@@ -44,25 +43,6 @@ pub(super) const MACRO_WIRE_LITERALS: &[&str] = &[
     "draining",
     "expanding",
     "flat",
-    "sahm_active_unconfirmed_by_layoffs",
-    "sahm_active_layoff_confirmed",
-    "low_hire_low_fire_freeze",
-    "cooling_watch",
-    "benign_expansion",
-    "unavailable",
-    "inverted_and_restrictive",
-    "inverted",
-    "restrictive",
-    "neutral",
-    "stressed",
-    "tightening",
-    "benign",
-    "cooling",
-    "divergent",
-    "aligned",
-    "growth_favored",
-    "fear_favored",
-    "balanced",
     "funding_pressure",
     "recession_trigger_active",
     "watch_cooling",
@@ -97,7 +77,7 @@ pub(super) struct McpMacroRegime {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cache_age_hours: Option<f64>,
     pub(super) is_stale: bool,
-    pub(super) confidence_cap: String,
+    pub(super) confidence_cap: ConfidenceCap,
     pub(super) real_economy_data_available: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) cap_reasons: Vec<String>,
@@ -125,7 +105,7 @@ pub(super) struct McpMacroRegime {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) copper_gold: Option<McpCopperGoldSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) news_velocity_status: Option<String>,
+    pub(super) news_velocity_status: Option<MetricStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) cot_structural_caveats: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -148,7 +128,7 @@ pub(super) struct McpMacroRegime {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpCopperGoldSummary {
-    pub(super) stance: String,
+    pub(super) stance: CopperGoldStance,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) positioning_spread_pp: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,10 +148,10 @@ pub(super) struct McpPlumbingSummary {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct McpTransmissionStates {
-    pub(super) policy_and_rates: String,
-    pub(super) credit_and_plumbing: String,
-    pub(super) labor_demand: String,
-    pub(super) market_pricing_vs_data: String,
+    pub(super) policy_and_rates: TransmissionStageState,
+    pub(super) credit_and_plumbing: TransmissionStageState,
+    pub(super) labor_demand: TransmissionStageState,
+    pub(super) market_pricing_vs_data: TransmissionStageState,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -233,45 +213,16 @@ pub(super) struct McpMacroContractId {
     pub(super) url: Option<String>,
 }
 
-fn parse_iso_date_prefix(raw: &str) -> Option<NaiveDate> {
-    raw.get(..10)
-        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+struct MacroSignals {
+    plumbing_summary: Option<McpPlumbingSummary>,
+    net_liquidity_4w_band: Option<String>,
+    rrp_buffer_depleted: Option<bool>,
+    sofr_iorb_funding_pressure: bool,
+    vix_fear: bool,
+    falsification_anchors: Vec<String>,
 }
 
-fn is_date_expired(end_date: Option<&str>, today: NaiveDate) -> bool {
-    end_date
-        .and_then(parse_iso_date_prefix)
-        .is_some_and(|d| d < today)
-}
-
-pub(super) fn project_mcp_macro(
-    report: MacroRegimeReport,
-    cache_age_hours: Option<f64>,
-    is_stale: bool,
-    section: MacroSectionArg,
-) -> McpMacroRegime {
-    const KEY_SUMMARY_SERIES: &[&str] = &[
-        "BAMLH0A0HYM2",
-        "T10Y2Y",
-        "T10Y3M",
-        "DFII10",
-        "T5YIFR",
-        "NFCI",
-        "SAHMREALTIME",
-        "ICSA",
-        "CCSA",
-        "VIXCLS",
-        "DERIVED_NET_LIQUIDITY",
-        "TREASURY_DAILY_TGA",
-    ];
-
-    let is_summary = section == MacroSectionArg::Summary;
-    let is_all = section == MacroSectionArg::All;
-    let want_fred = is_all || is_summary || section == MacroSectionArg::Fred;
-    let want_cot = is_all || is_summary || section == MacroSectionArg::Cot;
-    let want_odds = is_all || is_summary || section == MacroSectionArg::Odds;
-    let want_news = is_all || is_summary || section == MacroSectionArg::News;
-
+fn extract_macro_signals(report: &MacroRegimeReport, want_fred: bool) -> MacroSignals {
     let rrp_buffer_depleted = report
         .fred_macro
         .iter()
@@ -330,10 +281,9 @@ pub(super) fn project_mcp_macro(
         }
     });
 
-    let layoff_confirmed = report
-        .macro_diagnostics
-        .as_ref()
-        .is_some_and(|d| d.labor_decomposition.status == "sahm_active_layoff_confirmed");
+    let layoff_confirmed = report.macro_diagnostics.as_ref().is_some_and(|d| {
+        d.labor_decomposition.status == SahmLaborStatus::SahmActiveLayoffConfirmed
+    });
     let mut anchor_seen = BTreeSet::new();
     let mut falsification_anchors = Vec::new();
     for row in &report.fred_macro {
@@ -357,93 +307,112 @@ pub(super) fn project_mcp_macro(
         }
     }
 
-    let fred_series: Option<CompactTable> = if want_fred {
-        let rows: Vec<Vec<Value>> = report
-            .fred_macro
-            .into_iter()
-            .chain(report.treasury_daily)
-            .filter(|s| !is_summary || KEY_SUMMARY_SERIES.contains(&s.series_id.as_str()))
-            .map(|s| {
-                vec![
-                    json!(s.series_id),
-                    json!(s.observation_date),
-                    json!(s.latest_value),
-                    json!(s.unit),
-                    json!(s.change_4w),
-                    json!(s.percentile_52w),
-                    json!(s.level_band),
-                ]
-            })
-            .collect();
-        (!rows.is_empty()).then(|| CompactTable::new(FRED_SERIES_COLUMNS, rows))
-    } else {
-        None
-    };
+    MacroSignals {
+        plumbing_summary,
+        net_liquidity_4w_band,
+        rrp_buffer_depleted,
+        sofr_iorb_funding_pressure,
+        vix_fear: vix_backwardation || vix_elevated,
+        falsification_anchors,
+    }
+}
 
-    let cot_positioning: Vec<McpCotRow> = if want_cot {
-        let mut rows: Vec<McpCotRow> = report
-            .cftc_macro_cot
-            .into_iter()
-            .map(|c| McpCotRow {
-                contract_code: c.contract_code,
-                market_name: c.market_name,
-                as_of: c.as_of,
-                net_pct_oi: c.noncomm_net_pct_oi,
-                pctl_52w: c.percentile_52w,
-                fast_vs_slow_pp: c.fast_vs_slow_divergence_pp,
-            })
-            .collect();
-        if is_summary {
-            rows.sort_by(|a, b| {
-                let da = a
-                    .pctl_52w
-                    .filter(|p| p.is_finite())
-                    .map_or(0.0, |p| (p - 50.0).abs());
-                let db = b
-                    .pctl_52w
-                    .filter(|p| p.is_finite())
-                    .map_or(0.0, |p| (p - 50.0).abs());
-                db.total_cmp(&da)
-            });
-            rows.truncate(5);
-        }
-        rows
-    } else {
-        Vec::new()
-    };
+fn project_fred_series_table(
+    fred_macro: Vec<crate::service::FredSeriesSummary>,
+    treasury_daily: Vec<crate::service::FredSeriesSummary>,
+    want_fred: bool,
+    is_summary: bool,
+) -> Option<CompactTable> {
+    const KEY_SUMMARY_SERIES: &[&str] = &[
+        "BAMLH0A0HYM2",
+        "T10Y2Y",
+        "T10Y3M",
+        "DFII10",
+        "T5YIFR",
+        "NFCI",
+        "SAHMREALTIME",
+        "ICSA",
+        "CCSA",
+        "VIXCLS",
+        "DERIVED_NET_LIQUIDITY",
+        "TREASURY_DAILY_TGA",
+    ];
+    if !want_fred {
+        return None;
+    }
+    let rows: Vec<Vec<Value>> = fred_macro
+        .into_iter()
+        .chain(treasury_daily)
+        .filter(|s| !is_summary || KEY_SUMMARY_SERIES.contains(&s.series_id.as_str()))
+        .map(|s| {
+            vec![
+                json!(s.series_id),
+                json!(s.observation_date),
+                json!(s.latest_value),
+                json!(s.unit),
+                json!(s.change_4w),
+                json!(s.percentile_52w),
+                json!(s.level_band),
+            ]
+        })
+        .collect();
+    (!rows.is_empty()).then(|| CompactTable::new(FRED_SERIES_COLUMNS, rows))
+}
 
-    let as_of_date = parse_iso_date_prefix(&report.as_of_utc);
-    let (labor_decomposition, transmission_states, cot_structural_caveats, diag_expired) =
-        match report.macro_diagnostics {
-            Some(diag) => (
-                Some(diag.labor_decomposition),
-                Some(McpTransmissionStates {
-                    policy_and_rates: diag.transmission_chain.policy_and_rates.state,
-                    credit_and_plumbing: diag.transmission_chain.credit_and_plumbing.state,
-                    labor_demand: diag.transmission_chain.labor_demand.state,
-                    market_pricing_vs_data: diag.transmission_chain.market_pricing_vs_data.state,
-                }),
-                diag.cot_structural_caveats,
-                diag.expired_or_stale_contracts,
-            ),
-            None => (None, None, Vec::new(), Vec::new()),
-        };
+fn project_cot_positioning(
+    cftc_macro_cot: Vec<crate::stats::CftcCotStats>,
+    want_cot: bool,
+    is_summary: bool,
+) -> Vec<McpCotRow> {
+    if !want_cot {
+        return Vec::new();
+    }
+    let mut rows: Vec<McpCotRow> = cftc_macro_cot
+        .into_iter()
+        .map(|c| McpCotRow {
+            contract_code: c.contract_code,
+            market_name: c.market_name,
+            as_of: c.as_of,
+            net_pct_oi: c.noncomm_net_pct_oi,
+            pctl_52w: c.percentile_52w,
+            fast_vs_slow_pp: c.fast_vs_slow_divergence_pp,
+        })
+        .collect();
+    if is_summary {
+        rows.sort_by(|a, b| {
+            let da = a
+                .pctl_52w
+                .filter(|p| p.is_finite())
+                .map_or(0.0, |p| (p - 50.0).abs());
+            let db = b
+                .pctl_52w
+                .filter(|p| p.is_finite())
+                .map_or(0.0, |p| (p - 50.0).abs());
+            db.total_cmp(&da)
+        });
+        rows.truncate(5);
+    }
+    rows
+}
 
-    let mut expired_set: BTreeSet<String> = diag_expired.iter().cloned().collect();
-    let mut expired_or_stale_contracts = diag_expired;
-
-    let fed_limit = if is_summary { 4 } else { 12 };
-    let cv_limit = if is_summary { 4 } else { 12 };
-    let contract_limit = if is_summary { 4 } else { 12 };
+fn project_macro_odds(
+    report: &mut MacroRegimeReport,
+    want_odds: bool,
+    is_summary: bool,
+    expired_or_stale_contracts: &mut Vec<String>,
+) -> Option<McpMacroOdds> {
+    let as_of_date = report.as_of_date();
+    let polymarket_macro = std::mem::take(&mut report.polymarket_macro);
+    let kalshi_macro = std::mem::take(&mut report.kalshi_macro);
+    let implied_fed_path = std::mem::take(&mut report.implied_fed_path);
+    let cross_venue_markets = std::mem::take(&mut report.cross_venue_markets);
+    let mut expired_set: BTreeSet<String> = expired_or_stale_contracts.iter().cloned().collect();
+    let row_limit = if is_summary { 4 } else { 12 };
 
     let mut active_contracts = Vec::new();
-    for m in report
-        .polymarket_macro
-        .into_iter()
-        .chain(report.kalshi_macro)
-    {
+    for m in polymarket_macro.into_iter().chain(kalshi_macro) {
         if let Some(today) = as_of_date
-            && is_date_expired(m.end_date.as_deref(), today)
+            && MacroRegimeReport::is_date_before(m.end_date.as_deref(), today)
         {
             let msg = format!(
                 "expired contract '{}' ({}, end_date {} < as_of {})",
@@ -460,7 +429,7 @@ pub(super) fn project_mcp_macro(
             }
             continue;
         }
-        if want_odds && active_contracts.len() < contract_limit {
+        if want_odds && active_contracts.len() < row_limit {
             let url = prediction_market_url(&m.venue, &m.external_id, m.url.as_deref());
             active_contracts.push(McpMacroContractId {
                 venue: crate::cli_format::display_venue(&m.venue).to_string(),
@@ -478,7 +447,7 @@ pub(super) fn project_mcp_macro(
     }
 
     let mut active_fed_path = Vec::new();
-    for m in report.implied_fed_path {
+    for m in implied_fed_path {
         if let Some(today) = as_of_date
             && is_fomc_meeting_past(&m.meeting, today)
         {
@@ -495,7 +464,7 @@ pub(super) fn project_mcp_macro(
             }
             continue;
         }
-        if want_odds && active_fed_path.len() < fed_limit {
+        if want_odds && active_fed_path.len() < row_limit {
             active_fed_path.push(McpFedPathRow {
                 meeting: m.meeting,
                 cut_pct: m.cut_prob_pct,
@@ -506,9 +475,9 @@ pub(super) fn project_mcp_macro(
     }
 
     let mut active_cross_venue = Vec::new();
-    for m in report.cross_venue_markets {
+    for m in cross_venue_markets {
         if let Some(today) = as_of_date
-            && is_date_expired(m.end_date.as_deref(), today)
+            && MacroRegimeReport::is_date_before(m.end_date.as_deref(), today)
         {
             let msg = format!(
                 "expired cross-venue contract '{}' (end_date {} < as_of {today})",
@@ -523,7 +492,7 @@ pub(super) fn project_mcp_macro(
             }
             continue;
         }
-        if want_odds && active_cross_venue.len() < cv_limit {
+        if want_odds && active_cross_venue.len() < row_limit {
             let venue_count = u8::try_from(m.venues.len()).unwrap_or(u8::MAX);
             active_cross_venue.push(McpCrossVenueRow {
                 category: m.category,
@@ -541,27 +510,89 @@ pub(super) fn project_mcp_macro(
         }
     }
 
-    let odds = if !want_odds
-        || (active_fed_path.is_empty()
-            && active_cross_venue.is_empty()
-            && active_contracts.is_empty())
-    {
-        None
-    } else {
-        Some(McpMacroOdds {
-            implied_fed_path: active_fed_path,
-            cross_venue_markets: active_cross_venue,
-            contracts: active_contracts,
-        })
+    (want_odds
+        && (!active_fed_path.is_empty()
+            || !active_cross_venue.is_empty()
+            || !active_contracts.is_empty()))
+    .then_some(McpMacroOdds {
+        implied_fed_path: active_fed_path,
+        cross_venue_markets: active_cross_venue,
+        contracts: active_contracts,
+    })
+}
+
+pub(super) fn project_mcp_macro(
+    mut report: MacroRegimeReport,
+    cache_age_hours: Option<f64>,
+    is_stale: bool,
+    section: MacroSectionArg,
+) -> McpMacroRegime {
+    let is_summary = section == MacroSectionArg::Summary;
+    let is_all = section == MacroSectionArg::All;
+    let want_fred = is_all || is_summary || section == MacroSectionArg::Fred;
+    let want_cot = is_all || is_summary || section == MacroSectionArg::Cot;
+    let want_odds = is_all || is_summary || section == MacroSectionArg::Odds;
+    let want_news = is_all || is_summary || section == MacroSectionArg::News;
+
+    let signals = extract_macro_signals(&report, want_fred);
+
+    let conflicting_signals = has_conflicting_macro_transmission_signals(
+        report
+            .macro_diagnostics
+            .as_ref()
+            .map_or(SahmLaborStatus::Unavailable, |d| {
+                d.labor_decomposition.status
+            }),
+        report
+            .macro_diagnostics
+            .as_ref()
+            .map(|d| &d.transmission_chain),
+        &report.synthesis.divergence_flags,
+    );
+    report
+        .data_completeness
+        .apply_conflict_cap(conflicting_signals);
+
+    let (
+        labor_decomposition,
+        transmission_states,
+        cot_structural_caveats,
+        mut expired_or_stale_contracts,
+    ) = match report.macro_diagnostics.take() {
+        Some(diag) => (
+            Some(diag.labor_decomposition),
+            Some(McpTransmissionStates {
+                policy_and_rates: diag.transmission_chain.policy_and_rates.state,
+                credit_and_plumbing: diag.transmission_chain.credit_and_plumbing.state,
+                labor_demand: diag.transmission_chain.labor_demand.state,
+                market_pricing_vs_data: diag.transmission_chain.market_pricing_vs_data.state,
+            }),
+            diag.cot_structural_caveats,
+            diag.expired_or_stale_contracts,
+        ),
+        None => (None, None, Vec::new(), Vec::new()),
     };
+
+    let odds = project_macro_odds(
+        &mut report,
+        want_odds,
+        is_summary,
+        &mut expired_or_stale_contracts,
+    );
+    let fred_series = project_fred_series_table(
+        report.fred_macro,
+        report.treasury_daily,
+        want_fred,
+        is_summary,
+    );
+    let cot_positioning = project_cot_positioning(report.cftc_macro_cot, want_cot, is_summary);
 
     let mut macro_headlines = if want_news {
         report.macro_headlines
     } else {
         Vec::new()
     };
-    let headline_cap = if is_summary { 5 } else { 12 };
-    macro_headlines.truncate(headline_cap);
+    macro_headlines.truncate(if is_summary { 5 } else { 12 });
 
     let full_copper_gold = report.copper_gold.map(|cg| McpCopperGoldSummary {
         stance: cg.stance,
@@ -570,15 +601,16 @@ pub(super) fn project_mcp_macro(
         gold_net_pct_oi: cg.gold_net_pct_oi,
     });
     let news_velocity_status = want_news
-        .then(|| report.macro_news_velocity.map(|nv| enum_snake(&nv.status)))
+        .then(|| report.macro_news_velocity.map(|nv| nv.status))
         .flatten();
 
     let labor_status = labor_decomposition
         .as_ref()
-        .map(|l| l.status.as_str())
-        .unwrap_or("");
+        .map_or(SahmLaborStatus::Unavailable, |l| l.status);
     let allowed_verdicts = match labor_status {
-        "sahm_active_layoff_confirmed" => vec!["Layoff-Confirmed Cooling".to_string()],
+        SahmLaborStatus::SahmActiveLayoffConfirmed => {
+            vec!["Layoff-Confirmed Cooling".to_string()]
+        }
         _ => vec![
             "Mechanical Rule Confounder (Supply vs. Demand)".to_string(),
             "Benign Expansion vs. Market Scare".to_string(),
@@ -596,35 +628,19 @@ pub(super) fn project_mcp_macro(
         labor_status,
         real_economy_data_available: report.data_completeness.real_economy_data_available,
         transmission_states: transmission_states.as_ref(),
-        rrp_buffer_depleted,
-        net_liquidity_4w_band: net_liquidity_4w_band.as_deref(),
-        sofr_iorb_funding_pressure,
-        vix_fear: vix_backwardation || vix_elevated,
+        rrp_buffer_depleted: signals.rrp_buffer_depleted,
+        net_liquidity_4w_band: signals.net_liquidity_4w_band.as_deref(),
+        sofr_iorb_funding_pressure: signals.sofr_iorb_funding_pressure,
+        vix_fear: signals.vix_fear,
         copper_gold: full_copper_gold.as_ref(),
     });
     let copper_gold = if want_cot { full_copper_gold } else { None };
-    let conflicting_signals = has_conflicting_macro_transmission_signals(
-        labor_status,
-        transmission_states.as_ref(),
-        &synthesis,
-    );
-    let mut confidence_cap = report.data_completeness.confidence_cap;
-    let mut cap_reasons = report.data_completeness.cap_reasons;
-    if conflicting_signals {
-        if confidence_cap == "high" {
-            confidence_cap = "moderate".to_string();
-        }
-        if !cap_reasons
-            .iter()
-            .any(|r| r == CONFLICTING_MACRO_TRANSMISSION_SIGNALS)
-        {
-            cap_reasons.push(CONFLICTING_MACRO_TRANSMISSION_SIGNALS.to_string());
-        }
-    }
+    let confidence_cap = report.data_completeness.confidence_cap;
+    let cap_reasons = report.data_completeness.cap_reasons;
 
     let historical_diff = report.historical_diff.map(project_historical_diff);
     let active_warnings = build_macro_active_warnings(
-        &confidence_cap,
+        confidence_cap,
         is_stale,
         cache_age_hours,
         &report.data_completeness.degraded_feeds,
@@ -645,11 +661,11 @@ pub(super) fn project_mcp_macro(
         allowed_verdicts,
         quant_prior_regime,
         active_warnings,
-        falsification_anchors,
+        falsification_anchors: signals.falsification_anchors,
         synthesis,
         labor_decomposition,
         transmission_states,
-        plumbing_summary,
+        plumbing_summary: signals.plumbing_summary,
         copper_gold,
         news_velocity_status,
         cot_structural_caveats,
@@ -670,7 +686,7 @@ pub(super) fn project_mcp_macro(
 }
 
 struct MacroPriorInputs<'a> {
-    labor_status: &'a str,
+    labor_status: SahmLaborStatus,
     real_economy_data_available: bool,
     transmission_states: Option<&'a McpTransmissionStates>,
     rrp_buffer_depleted: Option<bool>,
@@ -681,28 +697,32 @@ struct MacroPriorInputs<'a> {
 }
 
 fn compute_quant_prior_regime(input: &MacroPriorInputs<'_>) -> String {
-    if input.labor_status == "sahm_active_layoff_confirmed" {
+    if input.labor_status == SahmLaborStatus::SahmActiveLayoffConfirmed {
         return "Layoff-Confirmed Cooling".to_string();
     }
     if !input.real_economy_data_available {
         return "Mixed Mid-Range".to_string();
     }
-    if input.labor_status == "sahm_active_unconfirmed_by_layoffs" {
+    if input.labor_status == SahmLaborStatus::SahmActiveUnconfirmedByLayoffs {
         return "Mechanical Rule Confounder (Supply vs. Demand)".to_string();
     }
 
     let policy_state = input
         .transmission_states
-        .map_or("", |t| t.policy_and_rates.as_str());
+        .map_or(TransmissionStageState::Unavailable, |t| t.policy_and_rates);
     let credit_state = input
         .transmission_states
-        .map_or("", |t| t.credit_and_plumbing.as_str());
+        .map_or(TransmissionStageState::Unavailable, |t| {
+            t.credit_and_plumbing
+        });
     let market_state = input
         .transmission_states
-        .map_or("", |t| t.market_pricing_vs_data.as_str());
+        .map_or(TransmissionStageState::Unavailable, |t| {
+            t.market_pricing_vs_data
+        });
 
-    if credit_state == "stressed"
-        || (credit_state == "tightening"
+    if credit_state == TransmissionStageState::Stressed
+        || (credit_state == TransmissionStageState::Tightening
             && (input.rrp_buffer_depleted == Some(true)
                 || input.net_liquidity_4w_band == Some("draining")
                 || input.sofr_iorb_funding_pressure))
@@ -712,57 +732,30 @@ fn compute_quant_prior_regime(input: &MacroPriorInputs<'_>) -> String {
 
     if matches!(
         policy_state,
-        "restrictive" | "inverted" | "inverted_and_restrictive"
-    ) && (market_state == "divergent"
+        TransmissionStageState::Restrictive
+            | TransmissionStageState::Inverted
+            | TransmissionStageState::InvertedAndRestrictive
+    ) && (market_state == TransmissionStageState::Divergent
         || matches!(
             input.labor_status,
-            "low_hire_low_fire_freeze" | "cooling_watch"
+            SahmLaborStatus::LowHireLowFireFreeze | SahmLaborStatus::CoolingWatch
         ))
     {
         return "Policy-Error Repricing".to_string();
     }
 
-    if input.labor_status == "benign_expansion"
-        && credit_state == "benign"
-        && (market_state == "divergent"
+    if input.labor_status == SahmLaborStatus::BenignExpansion
+        && credit_state == TransmissionStageState::Benign
+        && (market_state == TransmissionStageState::Divergent
             || input.vix_fear
             || input
                 .copper_gold
-                .is_some_and(|cg| cg.stance == "fear_favored"))
+                .is_some_and(|cg| cg.stance == CopperGoldStance::FearFavored))
     {
         return "Benign Expansion vs. Market Scare".to_string();
     }
 
     "Mixed Mid-Range".to_string()
-}
-
-fn has_conflicting_macro_transmission_signals(
-    labor_status: &str,
-    transmission_states: Option<&McpTransmissionStates>,
-    synthesis: &McpMacroSynthesis,
-) -> bool {
-    let ts_conflict = transmission_states.is_some_and(|ts| {
-        let benign_labor = labor_status == "benign_expansion" || ts.labor_demand == "benign";
-        let any_tightening = [
-            ts.policy_and_rates.as_str(),
-            ts.credit_and_plumbing.as_str(),
-            ts.labor_demand.as_str(),
-            ts.market_pricing_vs_data.as_str(),
-        ]
-        .into_iter()
-        .any(|s| {
-            matches!(
-                s,
-                "stressed" | "tightening" | "inverted" | "inverted_and_restrictive" | "divergent"
-            )
-        });
-        benign_labor && any_tightening
-    });
-    let synthesis_conflict = synthesis
-        .divergence_flags
-        .iter()
-        .any(|f| f.starts_with("Narrative vs. labor:") || f.starts_with("Credit vs. funding:"));
-    ts_conflict || synthesis_conflict
 }
 
 fn project_historical_diff(diff: MacroHistoricalDiff) -> McpMacroHistoricalDiff {
@@ -810,22 +803,14 @@ fn project_historical_diff(diff: MacroHistoricalDiff) -> McpMacroHistoricalDiff 
 }
 
 fn build_macro_active_warnings(
-    confidence_cap: &str,
+    confidence_cap: ConfidenceCap,
     is_stale: bool,
     cache_age_hours: Option<f64>,
     degraded_feeds: &[String],
     conflicting_signals: bool,
 ) -> Vec<String> {
     let mut items = Vec::new();
-    if is_stale {
-        match cache_age_hours {
-            Some(hours) => items.push(format!("stale_cache={}h", round1(hours))),
-            None => items.push("stale_cache=missing".to_string()),
-        }
-    }
-    if confidence_cap != "high" {
-        items.push(format!("confidence_cap={confidence_cap}"));
-    }
+    push_common_active_warnings(&mut items, confidence_cap, is_stale, cache_age_hours);
     if conflicting_signals {
         items.push(CONFLICTING_MACRO_TRANSMISSION_SIGNALS.to_string());
     }

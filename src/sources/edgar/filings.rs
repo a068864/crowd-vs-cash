@@ -8,7 +8,6 @@ use crate::sources::{clean_snippet, evidence_id, match_html_entity, parse_source
 
 use super::{
     FilingIndexEntry, MAX_MATERIAL_FILINGS_PER_SYNC, SubmissionsResp, flatten_recent_filings,
-    sec_path_filename,
 };
 
 /// Pure extractor for recent material SEC filings (8-K, SC 13D/13G, 10-Q/10-K) from submissions JSON.
@@ -136,12 +135,7 @@ pub(super) fn extract_material_filings_from_entries(
         }
 
         let acc = entry.accession_number.as_str();
-        let acc_nodashes = acc.replace('-', "");
-        let url = sec_path_filename(&entry.primary_document)
-            .filter(|_| cik_num > 0)
-            .map(|doc| {
-                format!("https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{doc}")
-            });
+        let url = super::sec_archive_url(cik_num, acc, &entry.primary_document);
 
         let label =
             format_material_filing_label(form, &entry.items, &entry.primary_doc_description);

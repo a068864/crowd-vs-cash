@@ -1,3 +1,9 @@
+#![expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "integration test fixtures and scenario assertions exceed production line budget"
+)]
+
 use std::collections::BTreeMap;
 
 use chrono::{Duration, Months, NaiveDate, TimeZone, Utc};
@@ -2539,7 +2545,7 @@ async fn scan_watchlist_and_dossier_share_flags_prune_cache_and_reject_manifold(
     assert!(
         dossier
             .empirical_flags
-            .contains(&"valuation_dislocation_positive_revisions".to_string())
+            .contains(&crowd_vs_cash::stats::EmpiricalFlag::ValuationDislocationPositiveRevisions)
     );
 }
 
@@ -4668,7 +4674,7 @@ fn yield_curve_copper_gold_and_macro_synthesis_divergence_flags() {
     ];
 
     let cg = compute_copper_gold_metric(&cot, None, None).unwrap();
-    assert_eq!(cg.stance, "fear_favored");
+    assert_eq!(cg.stance, crowd_vs_cash::stats::CopperGoldStance::FearFavored);
     assert_eq!(cg.positioning_spread_pp, Some(-36.0));
 
     let cot_rounding = vec![
@@ -5523,7 +5529,7 @@ fn yield_curve_pivot_regimes_net_liquidity_lag_cftc_52w_and_implied_fed_path_edg
     ];
     let cg_conflict = compute_copper_gold_metric(&cot_rty, Some(-1.0), Some(2000.0)).unwrap();
     assert_eq!(cg_conflict.price_ratio, None);
-    assert_eq!(cg_conflict.stance, "balanced");
+    assert_eq!(cg_conflict.stance, crowd_vs_cash::stats::CopperGoldStance::Balanced);
 
     let synth =
         evaluate_macro_regime_synthesis(&[], &cot_rty, &[], None, &[], &[], Some(&cg_conflict));
@@ -7036,7 +7042,7 @@ fn audit_macro_regime_synthesis_staleness_cutoffs() {
         copper_percentile_52w: Some(10.0),
         gold_percentile_52w: Some(85.0),
         price_ratio: None,
-        stance: "fear_favored".into(),
+        stance: crowd_vs_cash::stats::CopperGoldStance::FearFavored,
         summary: "Copper washed out vs Gold crowded".into(),
     };
 
@@ -7792,7 +7798,10 @@ fn contrarian_neglect_and_crowded_value_trap_are_strictly_mutually_exclusive() {
                                         item_code: Some("2.03".into()),
                                         filing_date: "2026-11-20".into(),
                                         acceptance_datetime: None,
-                                        obligation_principal_usd: Some(150_000_000.0),
+                                        details: crowd_vs_cash::db::repo::AcuteEventDetails {
+                                            obligation_principal_usd: Some(150_000_000.0),
+                                            ..Default::default()
+                                        },
                                         updated_at: 0,
                                         ..Default::default()
                                     }),

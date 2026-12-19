@@ -100,17 +100,7 @@ impl InsiderRoleTier {
 }
 
 fn has_word_phrase(hay: &str, phrase: &str) -> bool {
-    hay.match_indices(phrase).any(|(start, _)| {
-        let end = start + phrase.len();
-        let left_ok = start == 0
-            || !hay[..start]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric);
-        let right_ok =
-            end == hay.len() || !hay[end..].chars().next().is_some_and(char::is_alphanumeric);
-        left_ok && right_ok
-    })
+    super::math::contains_word(hay, phrase)
 }
 
 #[must_use]
@@ -708,6 +698,10 @@ pub fn compute_insider_stats_with_context(
     stats
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy insider stats evaluator predating complexity ratchet"
+)]
 fn compute_insider_stats_inner(
     txs: &[InsiderTxRecord],
     ctx: InsiderEvalContext<'_>,
@@ -1264,7 +1258,7 @@ pub(crate) fn summarize_form144_supply_90d(
             unparsed_count += 1;
             continue;
         }
-        if ev.is_10b5_1 == Some(true) {
+        if ev.details.is_10b5_1 == Some(true) {
             continue;
         }
         let seller_key = ev
@@ -1274,7 +1268,8 @@ pub(crate) fn summarize_form144_supply_90d(
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_uppercase())
             .or_else(|| {
-                ev.seller_name
+                ev.details
+                    .seller_name
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1285,6 +1280,7 @@ pub(crate) fn summarize_form144_supply_90d(
             continue;
         };
         let sale_anchor = ev
+            .details
             .approx_sale_date
             .as_deref()
             .map(str::trim)
@@ -1481,6 +1477,66 @@ fn pick_notable_from_group<'a>(
     }
 }
 
+fn empty_cot_stats(
+    status: MetricStatus,
+    reason: &str,
+    contract_code: &str,
+    market_name: &str,
+) -> CftcCotStats {
+    CftcCotStats {
+        status,
+        reason: Some(reason.to_string()),
+        as_of: None,
+        contract_code: contract_code.to_string(),
+        market_name: market_name.to_string(),
+        open_interest_contracts: None,
+        noncomm_long_contracts: None,
+        noncomm_short_contracts: None,
+        noncomm_net_contracts: None,
+        noncomm_net_pct_oi: None,
+        noncomm_net_4w_change_contracts: None,
+        percentile_52w: None,
+        sample_weeks: 0,
+        report_type: None,
+        fast_money_label: None,
+        slow_money_label: None,
+        fast_money_net_contracts: None,
+        fast_money_net_pct_oi: None,
+        fast_money_percentile_52w: None,
+        slow_money_net_contracts: None,
+        slow_money_net_pct_oi: None,
+        slow_money_percentile_52w: None,
+        fast_vs_slow_divergence_pp: None,
+        percentile_band: None,
+        fast_slow_divergence_elevated: false,
+    }
+}
+
+fn compute_cot_bucket_52w(
+    window_52w: &[&CftcCotRecord],
+    last: &CftcCotRecord,
+    extract_net: fn(&CftcCotRecord) -> Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    let series: Vec<f64> = window_52w
+        .iter()
+        .filter(|r| r.open_interest.is_finite() && r.open_interest > 0.0)
+        .filter_map(|r| {
+            extract_net(r)
+                .filter(|v| v.is_finite())
+                .map(|net| (net / r.open_interest) * 100.0)
+        })
+        .collect();
+    let net_pct_oi = extract_net(last)
+        .filter(|v| v.is_finite())
+        .map(|net| (net / last.open_interest) * 100.0);
+    let pctl = net_pct_oi.and_then(|latest| {
+        (series.len() >= CFTC_MIN_SAMPLE_WEEKS)
+            .then(|| empirical_percentile(&series, latest))
+            .flatten()
+    });
+    (net_pct_oi, pctl)
+}
+
 pub fn compute_cftc_cot_stats(
     rows: &[CftcCotRecord],
     fallback_code: &str,
@@ -1498,43 +1554,18 @@ pub fn compute_cftc_cot_stats(
     let deduped: Vec<(NaiveDate, &CftcCotRecord)> = by_date.into_iter().collect();
 
     let Some(&(latest_dt, last)) = deduped.last() else {
-        return CftcCotStats {
-            status: MetricStatus::Missing,
-            reason: Some("no CFTC COT weekly reports cached".to_string()),
-            as_of: None,
-            contract_code: fallback_code.to_string(),
-            market_name: fallback_name.to_string(),
-            open_interest_contracts: None,
-            noncomm_long_contracts: None,
-            noncomm_short_contracts: None,
-            noncomm_net_contracts: None,
-            noncomm_net_pct_oi: None,
-            noncomm_net_4w_change_contracts: None,
-            percentile_52w: None,
-            sample_weeks: 0,
-            report_type: None,
-            fast_money_label: None,
-            slow_money_label: None,
-            fast_money_net_contracts: None,
-            fast_money_net_pct_oi: None,
-            fast_money_percentile_52w: None,
-            slow_money_net_contracts: None,
-            slow_money_net_pct_oi: None,
-            slow_money_percentile_52w: None,
-            fast_vs_slow_divergence_pp: None,
-            percentile_band: None,
-            fast_slow_divergence_elevated: false,
-        };
+        return empty_cot_stats(
+            MetricStatus::Missing,
+            "no CFTC COT weekly reports cached",
+            fallback_code,
+            fallback_name,
+        );
     };
 
     if !last.open_interest.is_finite() || last.open_interest <= 0.0 || !last.noncomm_net.is_finite()
     {
         return CftcCotStats {
-            status: MetricStatus::Suspect,
-            reason: Some("latest CFTC COT open interest is non-positive".to_string()),
             as_of: Some(last.report_date.clone()),
-            contract_code: last.contract_code.clone(),
-            market_name: last.market_name.clone(),
             open_interest_contracts: last
                 .open_interest
                 .is_finite()
@@ -1551,22 +1582,15 @@ pub fn compute_cftc_cot_stats(
                 .noncomm_net
                 .is_finite()
                 .then(|| round2(last.noncomm_net)),
-            noncomm_net_pct_oi: None,
-            noncomm_net_4w_change_contracts: None,
-            percentile_52w: None,
-            sample_weeks: 0,
             report_type: last.report_type.clone(),
-            fast_money_label: None,
-            slow_money_label: None,
             fast_money_net_contracts: last.fast_money_net.filter(|v| v.is_finite()).map(round2),
-            fast_money_net_pct_oi: None,
-            fast_money_percentile_52w: None,
             slow_money_net_contracts: last.slow_money_net.filter(|v| v.is_finite()).map(round2),
-            slow_money_net_pct_oi: None,
-            slow_money_percentile_52w: None,
-            fast_vs_slow_divergence_pp: None,
-            percentile_band: None,
-            fast_slow_divergence_elevated: false,
+            ..empty_cot_stats(
+                MetricStatus::Suspect,
+                "latest CFTC COT open interest is non-positive",
+                &last.contract_code,
+                &last.market_name,
+            )
         };
     }
 
@@ -1605,19 +1629,11 @@ pub fn compute_cftc_cot_stats(
         None
     };
 
-    let target_4w = latest_dt - chrono::Duration::days(28);
-    let noncomm_net_4w_change_contracts = deduped
-        .iter()
-        .take(deduped.len().saturating_sub(1))
-        .filter_map(|(d, r)| {
-            if !r.noncomm_net.is_finite() || *d >= latest_dt {
-                return None;
-            }
-            let diff = (*d - target_4w).num_days().abs();
-            (diff <= 7).then_some((diff, r.noncomm_net))
+    let noncomm_net_4w_change_contracts =
+        super::math::nearest_prior_by_date(&deduped, latest_dt, 28, 7, |r| {
+            r.noncomm_net.is_finite()
         })
-        .min_by_key(|(diff, _)| *diff)
-        .map(|(_, prev_net)| round2(last.noncomm_net - prev_net));
+        .map(|(_, r)| round2(last.noncomm_net - r.noncomm_net));
 
     let report_type = last.report_type.clone();
     let (fast_money_label, slow_money_label) = match report_type
@@ -1631,48 +1647,10 @@ pub fn compute_cftc_cot_stats(
         None => (None, None),
     };
 
-    let fast_pct_series: Vec<f64> = window_52w
-        .iter()
-        .filter(|r| r.open_interest.is_finite() && r.open_interest > 0.0)
-        .filter_map(|r| {
-            r.fast_money_net
-                .filter(|v| v.is_finite())
-                .map(|net| (net / r.open_interest) * 100.0)
-        })
-        .collect();
-    let slow_pct_series: Vec<f64> = window_52w
-        .iter()
-        .filter(|r| r.open_interest.is_finite() && r.open_interest > 0.0)
-        .filter_map(|r| {
-            r.slow_money_net
-                .filter(|v| v.is_finite())
-                .map(|net| (net / r.open_interest) * 100.0)
-        })
-        .collect();
-
-    let fast_money_net_pct_oi = last
-        .fast_money_net
-        .filter(|v| v.is_finite())
-        .map(|net| (net / last.open_interest) * 100.0);
-    let slow_money_net_pct_oi = last
-        .slow_money_net
-        .filter(|v| v.is_finite())
-        .map(|net| (net / last.open_interest) * 100.0);
-
-    let fast_money_percentile_52w = fast_money_net_pct_oi.and_then(|latest_fast| {
-        if fast_pct_series.len() >= CFTC_MIN_SAMPLE_WEEKS {
-            empirical_percentile(&fast_pct_series, latest_fast)
-        } else {
-            None
-        }
-    });
-    let slow_money_percentile_52w = slow_money_net_pct_oi.and_then(|latest_slow| {
-        if slow_pct_series.len() >= CFTC_MIN_SAMPLE_WEEKS {
-            empirical_percentile(&slow_pct_series, latest_slow)
-        } else {
-            None
-        }
-    });
+    let (fast_money_net_pct_oi, fast_money_percentile_52w) =
+        compute_cot_bucket_52w(&window_52w, last, |r| r.fast_money_net);
+    let (slow_money_net_pct_oi, slow_money_percentile_52w) =
+        compute_cot_bucket_52w(&window_52w, last, |r| r.slow_money_net);
     let fast_vs_slow_divergence_pp = match (fast_money_net_pct_oi, slow_money_net_pct_oi) {
         (Some(f), Some(s)) => Some(round2(f - s)),
         _ => None,

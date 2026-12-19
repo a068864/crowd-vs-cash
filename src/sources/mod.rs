@@ -227,35 +227,7 @@ impl SourceClients {
             .await
     }
 
-    pub(crate) async fn cached_get_profile<T, F>(
-        &self,
-        db: &Db,
-        profile: HttpProfile,
-        limiter: Option<&DirectLimiter>,
-        spec: FetchSpec<'_>,
-        parser: F,
-    ) -> Result<(T, bool)>
-    where
-        F: Fn(&str) -> Result<T> + Copy,
-    {
-        self.cached_get_inner(db, &self.http, profile, limiter, spec, parser)
-            .await
-    }
-
-    pub(crate) async fn cached_get_text(
-        &self,
-        db: &Db,
-        profile: HttpProfile,
-        limiter: Option<&DirectLimiter>,
-        spec: FetchSpec<'_>,
-    ) -> Result<(String, bool)> {
-        self.cached_get_profile(db, profile, limiter, spec, |body| Ok(body.to_string()))
-            .await
-    }
-
-    /// Fetches directly from network (bypassing cache read) and persists valid responses.
-    /// Used when trying primary/fallback hosts sequentially without redundant cache reads.
-    pub(crate) async fn fetch_parse_and_cache<T, F>(
+    pub(crate) async fn get_cached<T, F>(
         &self,
         db: &Db,
         profile: HttpProfile,
@@ -267,9 +239,82 @@ impl SourceClients {
         F: Fn(&str) -> Result<T> + Copy,
     {
         let (parsed, _) = self
-            .fetch_and_cache_singleflight(db, &self.http, profile, limiter, &spec, parser)
+            .cached_get_inner(db, &self.http, profile, limiter, spec, parser)
             .await?;
         Ok(parsed)
+    }
+
+    pub(crate) async fn get_cached_default<T, F>(
+        &self,
+        db: &Db,
+        limiter: Option<&DirectLimiter>,
+        spec: FetchSpec<'_>,
+        parser: F,
+    ) -> Result<T>
+    where
+        F: Fn(&str) -> Result<T> + Copy,
+    {
+        self.get_cached(db, HttpProfile::Default, limiter, spec, parser)
+            .await
+    }
+
+    pub(crate) async fn get_cached_text(
+        &self,
+        db: &Db,
+        profile: HttpProfile,
+        limiter: Option<&DirectLimiter>,
+        spec: FetchSpec<'_>,
+    ) -> Result<String> {
+        self.get_cached(db, profile, limiter, spec, |body| Ok(body.to_string()))
+            .await
+    }
+
+    /// Reads from cache first (unless `force_refresh`), else tries `primary.url` and falls
+    /// back to `alt_url` on non-DB errors, persisting valid responses under `primary.cache_key`.
+    pub(crate) async fn get_cached_with_fallback<T, F>(
+        &self,
+        db: &Db,
+        profile: HttpProfile,
+        limiter: Option<&DirectLimiter>,
+        primary: FetchSpec<'_>,
+        alt_url: &str,
+        parser: F,
+    ) -> Result<T>
+    where
+        F: Fn(&str) -> Result<T> + Copy,
+    {
+        let (source, cache_key, ttl_secs, force_refresh) = (
+            primary.source,
+            primary.cache_key,
+            primary.ttl_secs,
+            primary.force_refresh,
+        );
+        match self
+            .cached_get_inner(db, &self.http, profile, limiter, primary, parser)
+            .await
+        {
+            Ok((parsed, _)) => Ok(parsed),
+            Err(e @ CvcError::Db(_)) => Err(e),
+            Err(primary_err) => {
+                tracing::debug!(
+                    cache_key,
+                    error = %primary_err,
+                    "{source} primary host failed; trying fallback host"
+                );
+                let alt_spec = FetchSpec::new(source, cache_key, alt_url, ttl_secs, force_refresh);
+                let (parsed, _) = self
+                    .fetch_and_cache_singleflight(
+                        db,
+                        &self.http,
+                        profile,
+                        limiter,
+                        &alt_spec,
+                        parser,
+                    )
+                    .await?;
+                Ok(parsed)
+            }
+        }
     }
 
     async fn cached_get_inner<T, F>(
@@ -346,76 +391,58 @@ impl SourceClients {
             }
         }
 
-        let mut attempts = 0u32;
-        let response = self
-            .fetch_text_inner(
-                client,
-                profile,
-                limiter,
-                spec.source,
-                spec.cache_key,
-                spec.url,
-                self.max_fetch_retries,
-                false,
-                &mut attempts,
-            )
-            .await;
-        if spec.source == "finnhub" && attempts > 0 {
-            let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
-            if let Err(e) = db
-                .quota_increment_by("finnhub", &day, i64::from(attempts))
-                .await
-            {
-                tracing::warn!(error = %e, "failed recording Finnhub quota usage");
-            }
-        }
-        let body = match response {
-            Ok(Some(body)) => body,
-            Ok(None) => {
-                let err = CvcError::source(spec.source, "unexpected empty response");
-                if let Some(l) = leader {
-                    l.finish(Err(inflight_err_msg(&err)));
+        let outcome: Result<(T, Arc<String>)> = async {
+            let mut attempts = 0u32;
+            let response = self
+                .fetch_text_inner(
+                    client,
+                    profile,
+                    limiter,
+                    spec.source,
+                    spec.cache_key,
+                    spec.url,
+                    self.max_fetch_retries,
+                    false,
+                    &mut attempts,
+                )
+                .await;
+            if spec.source == "finnhub" && attempts > 0 {
+                let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+                if let Err(e) = db
+                    .quota_increment_by("finnhub", &day, i64::from(attempts))
+                    .await
+                {
+                    tracing::warn!(error = %e, "failed recording Finnhub quota usage");
                 }
-                return Err(err);
+            }
+            let body = match response {
+                Ok(Some(body)) => body,
+                Ok(None) => return Err(CvcError::source(spec.source, "unexpected empty response")),
+                Err(err) => return Err(err),
+            };
+            let parsed = parser(&body)?;
+            let shared = Arc::new(body);
+            if validate_cache_body(spec.source, &shared)? {
+                db.cache_put(spec.cache_key, &shared, spec.ttl_secs).await?;
+            }
+            Ok((parsed, shared))
+        }
+        .await;
+
+        match outcome {
+            Ok((parsed, shared)) => {
+                if let Some(l) = leader {
+                    l.finish(Ok(shared));
+                }
+                Ok((parsed, false))
             }
             Err(err) => {
                 if let Some(l) = leader {
                     l.finish(Err(inflight_err_msg(&err)));
                 }
-                return Err(err);
-            }
-        };
-        let parsed = match parser(&body) {
-            Ok(p) => p,
-            Err(err) => {
-                if let Some(l) = leader {
-                    l.finish(Err(inflight_err_msg(&err)));
-                }
-                return Err(err);
-            }
-        };
-        let shared = Arc::new(body);
-        match validate_cache_body(spec.source, &shared) {
-            Ok(true) => {
-                if let Err(err) = db.cache_put(spec.cache_key, &shared, spec.ttl_secs).await {
-                    if let Some(l) = leader {
-                        l.finish(Err(inflight_err_msg(&err)));
-                    }
-                    return Err(err);
-                }
-            }
-            Ok(false) => {}
-            Err(err) => {
-                if let Some(l) = leader {
-                    l.finish(Err(inflight_err_msg(&err)));
-                }
-                return Err(err);
+                Err(err)
             }
         }
-        if let Some(l) = leader {
-            l.finish(Ok(shared));
-        }
-        Ok((parsed, false))
     }
 
     pub(crate) async fn fetch_text_once(
@@ -929,36 +956,83 @@ fn inflight_err_msg(err: &CvcError) -> String {
     }
 }
 
+/// Splits a single-letter share-class ticker (`BRK-B`, or `BRK.B` when `allow_dot` is true)
+/// into `(base, class_letter)`.
+pub(crate) fn split_share_class(symbol: &str, allow_dot: bool) -> Option<(&str, &str)> {
+    let (base, cls) = symbol
+        .split_once('-')
+        .or_else(|| allow_dot.then(|| symbol.split_once('.')).flatten())?;
+    (!base.is_empty() && cls.len() == 1 && cls.chars().all(|c| c.is_ascii_alphabetic()))
+        .then_some((base, cls))
+}
+
+pub(crate) fn nearest_prob_in_window(
+    pts: &[(i64, f64)],
+    target_ts: i64,
+    tolerance_secs: i64,
+) -> Option<f64> {
+    let max_diff = u64::try_from(tolerance_secs).unwrap_or(0);
+    pts.iter()
+        .filter(|(_, price)| price.is_finite())
+        .min_by_key(|(ts, _)| ts.abs_diff(target_ts))
+        .filter(|(ts, _)| ts.abs_diff(target_ts) <= max_diff)
+        .map(|(_, price)| *price)
+}
+
+pub(crate) fn compute_prob_history_deltas(
+    pts: &[(i64, f64)],
+    current_ref: f64,
+    now_sec: i64,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let d1 = nearest_prob_in_window(pts, now_sec - 86_400, 12 * 3_600).map(|old| current_ref - old);
+    let d7 =
+        nearest_prob_in_window(pts, now_sec - 7 * 86_400, 3 * 86_400).map(|old| current_ref - old);
+    let d14 = nearest_prob_in_window(pts, now_sec - 14 * 86_400, 3 * 86_400)
+        .map(|old| current_ref - old);
+    (d1, d7, d14)
+}
+
+#[cfg(test)]
+pub(crate) fn serve_http_responses(
+    responses: Vec<(&'static str, &'static str)>,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut paths = Vec::with_capacity(responses.len());
+        for (status, body) in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            paths.push(path);
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        paths
+    });
+    (format!("http://{addr}"), handle)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
     use super::*;
-
-    fn serve_responses(
-        responses: Vec<(&'static str, &'static str)>,
-    ) -> (String, std::thread::JoinHandle<usize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let mut served = 0;
-            for (status, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0_u8; 1024];
-                let _ = stream.read(&mut buf);
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-                served += 1;
-            }
-            served
-        });
-        (format!("http://{addr}/test"), handle)
-    }
 
     #[test]
     fn cache_validation_rejects_empty_error_and_malformed_payloads() {
@@ -984,14 +1058,15 @@ mod tests {
         clients.http = Client::builder().no_proxy().build().unwrap();
         let db = Db::open_in_memory().await.unwrap();
 
-        let (url, handle) = serve_responses(vec![
+        let (base_url, handle) = serve_http_responses(vec![
             ("500 Internal Server Error", "err"),
             ("200 OK", "{\"ok\":true}"),
         ]);
+        let url = format!("{base_url}/test");
         let (body, from_cache) = clients
-            .cached_get_profile(
+            .cached_get(
                 &db,
-                HttpProfile::Default,
+                &clients.http,
                 None,
                 FetchSpec::new("finnhub", "test:quota:retry", &url, 60, false),
                 |b| Ok(b.to_string()),
@@ -1000,7 +1075,7 @@ mod tests {
             .unwrap();
         assert!(!from_cache);
         assert_eq!(body, "{\"ok\":true}");
-        assert_eq!(handle.join().unwrap(), 2);
+        assert_eq!(handle.join().unwrap().len(), 2);
 
         let quotas = db.quota_list().await.unwrap();
         assert_eq!(quotas.len(), 1);
@@ -1026,12 +1101,13 @@ mod tests {
         let mut clients = SourceClients::new(&cfg).unwrap();
         clients.http = Client::builder().no_proxy().build().unwrap();
 
-        let (url, handle) = serve_responses(vec![
+        let (base_url, handle) = serve_http_responses(vec![
             ("404 Not Found", "missing"),
             ("403 Forbidden", "denied"),
             ("500 Internal Server Error", "err"),
             ("200 OK", "ok-body"),
         ]);
+        let url = format!("{base_url}/test");
 
         assert_eq!(
             clients
@@ -1055,12 +1131,13 @@ mod tests {
                 .as_deref(),
             Some("ok-body")
         );
-        assert_eq!(handle.join().unwrap(), 4);
+        assert_eq!(handle.join().unwrap().len(), 4);
 
-        let (sec_url, sec_handle) = serve_responses(vec![
+        let (sec_base_url, sec_handle) = serve_http_responses(vec![
             ("404 Not Found", "missing"),
             ("403 Forbidden", "denied"),
         ]);
+        let sec_url = format!("{sec_base_url}/test");
         assert_eq!(
             clients
                 .fetch_optional_text_with_retry(
@@ -1086,7 +1163,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(sec_err.contains("HTTP 403"), "{sec_err}");
-        assert_eq!(sec_handle.join().unwrap(), 2);
+        assert_eq!(sec_handle.join().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -1122,7 +1199,7 @@ mod tests {
         let url_sec = format!("http://{addr}/sec");
         let url_fh = format!("http://{addr}/fh");
         clients
-            .cached_get_text(
+            .get_cached_text(
                 &db,
                 HttpProfile::Sec,
                 None,
@@ -1131,7 +1208,7 @@ mod tests {
             .await
             .unwrap();
         clients
-            .cached_get_text(
+            .get_cached_text(
                 &db,
                 HttpProfile::Finnhub,
                 None,
@@ -1143,24 +1220,25 @@ mod tests {
         assert!(reqs[0].contains("user-agent: customsecagent/1.0 test@example.com"));
         assert!(reqs[1].contains("x-finnhub-token: fh-secret-123"));
 
-        let (sf_url, sf_handle) = serve_responses(vec![("200 OK", "{\"ok\":true}")]);
+        let (sf_base_url, sf_handle) = serve_http_responses(vec![("200 OK", "{\"ok\":true}")]);
+        let sf_url = format!("{sf_base_url}/test");
         let (r1, r2) = tokio::join!(
-            clients.cached_get_text(
+            clients.get_cached_text(
                 &db,
                 HttpProfile::Default,
                 None,
                 FetchSpec::new("edgar", "k:sf", &sf_url, 60, false)
             ),
-            clients.cached_get_text(
+            clients.get_cached_text(
                 &db,
                 HttpProfile::Default,
                 None,
                 FetchSpec::new("edgar", "k:sf", &sf_url, 60, false)
             ),
         );
-        assert_eq!(r1.unwrap().0, "{\"ok\":true}");
-        assert_eq!(r2.unwrap().0, "{\"ok\":true}");
-        assert_eq!(sf_handle.join().unwrap(), 1);
+        assert_eq!(r1.unwrap(), "{\"ok\":true}");
+        assert_eq!(r2.unwrap(), "{\"ok\":true}");
+        assert_eq!(sf_handle.join().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1173,15 +1251,17 @@ mod tests {
         clients.http = Client::builder().no_proxy().build().unwrap();
         let db = Db::open_in_memory().await.unwrap();
 
-        let (url, handle) = serve_responses(vec![("429 Too Many Requests", "rate limited")]);
+        let (base_url, handle) =
+            serve_http_responses(vec![("429 Too Many Requests", "rate limited")]);
+        let url = format!("{base_url}/test");
         let (r1, r2) = tokio::join!(
-            clients.cached_get_text(
+            clients.get_cached_text(
                 &db,
                 HttpProfile::Default,
                 None,
                 FetchSpec::new("edgar", "k:sf:429", &url, 60, false)
             ),
-            clients.cached_get_text(
+            clients.get_cached_text(
                 &db,
                 HttpProfile::Default,
                 None,
@@ -1190,7 +1270,7 @@ mod tests {
         );
         for res in [r1, r2] {
             let err = res.unwrap_err();
-            let CvcError::Source { message, .. } = &err else {
+            let CvcError::Source { ref message, .. } = err else {
                 panic!("expected Source error, got {err}");
             };
             assert_eq!(
@@ -1199,6 +1279,6 @@ mod tests {
                 "{message}"
             );
         }
-        assert_eq!(handle.join().unwrap(), 1);
+        assert_eq!(handle.join().unwrap().len(), 1);
     }
 }

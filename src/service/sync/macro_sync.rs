@@ -13,7 +13,8 @@ use crate::db::repo::{
 use crate::error::{Result, SourceErrorRecord};
 use crate::sources::polymarket::PredictionMarketCandidate;
 use crate::sources::{
-    cftc, deduplicate_macro_headlines, fred, kalshi, polymarket, social, treasury,
+    cftc, deduplicate_macro_headlines, fred, kalshi, polymarket, social,
+    sort_candidates_by_volume_desc, treasury,
 };
 use crate::stats::{
     CftcCotStats, DERIVED_HY_IG_SPREAD_SPEC, DERIVED_NET_LIQUIDITY_SPEC, DERIVED_SOFR_IORB_SPEC,
@@ -22,7 +23,7 @@ use crate::stats::{
     compute_implied_fed_path_as_of, compute_macro_diagnostics, compute_macro_news_velocity,
     compute_net_liquidity_series, compute_sofr_iorb_spread_series, compute_vix_vix3m_ratio_series,
     compute_yield_curve_states, evaluate_macro_regime_synthesis_as_of,
-    merge_cross_venue_macro_markets, round1,
+    has_conflicting_macro_transmission_signals, merge_cross_venue_macro_markets,
 };
 
 use super::super::{
@@ -31,7 +32,7 @@ use super::super::{
     rank_and_dedupe_candidates, summarize_fred_series,
 };
 
-const MACRO_ODDS_CACHE_KEY: &str = "macro:odds_snapshot";
+pub(super) const MACRO_ODDS_CACHE_KEY: &str = "macro:odds_snapshot";
 const MACRO_ODDS_SNAPSHOT_TTL_SECS: i64 = 7 * 86_400;
 pub const MACRO_RELEASES_CACHE_KEY: &str = "macro:fred_release_dates";
 const MACRO_RELEASES_SNAPSHOT_TTL_SECS: i64 = 30 * 86_400;
@@ -92,7 +93,7 @@ impl CvcService {
             self.db.upsert_cached_ticker(&rec).await?;
         }
 
-        let fetches = self.fetch_macro_sources(force_refresh, today).await;
+        let fetches = Box::pin(self.fetch_macro_sources(force_refresh, today)).await;
         let mut polymarket_macro = match fetches.polymarket {
             Ok(list) => filter_macro_market_candidates(list, now_ts),
             Err(e) => {
@@ -130,26 +131,17 @@ impl CvcService {
                 }
             }
         }
-        let sort_by_vol = |list: &mut Vec<PredictionMarketCandidate>| {
-            list.sort_by(|a, b| {
-                b.volume_usd
-                    .unwrap_or(0.0)
-                    .total_cmp(&a.volume_usd.unwrap_or(0.0))
-            });
-        };
-        sort_by_vol(&mut polymarket_macro);
-        sort_by_vol(&mut kalshi_macro);
-        if (!polymarket_macro.is_empty() || !kalshi_macro.is_empty())
-            && let Ok(odds_json) = serde_json::to_string(&MacroOddsSnapshot {
-                polymarket: polymarket_macro.clone(),
-                kalshi: kalshi_macro.clone(),
-            })
-        {
+        sort_candidates_by_volume_desc(&mut polymarket_macro);
+        sort_candidates_by_volume_desc(&mut kalshi_macro);
+        if !polymarket_macro.is_empty() || !kalshi_macro.is_empty() {
             let _ = self
                 .db
-                .cache_put(
+                .cache_put_json(
                     MACRO_ODDS_CACHE_KEY,
-                    &odds_json,
+                    &MacroOddsSnapshot {
+                        polymarket: polymarket_macro.clone(),
+                        kalshi: kalshi_macro.clone(),
+                    },
                     MACRO_ODDS_SNAPSHOT_TTL_SECS,
                 )
                 .await;
@@ -249,7 +241,7 @@ impl CvcService {
             .await?;
 
         let has_data = max_ts.is_some();
-        let cache_age_hours = max_ts.map(|ts| round1(((now_ts - ts).max(0) as f64) / 3600.0));
+        let cache_age_hours = max_ts.map(|ts| crate::service::age_hours_from_ts(now_ts, ts));
         let is_stale = !has_data || max_mkt <= 0.0 || cache_age_hours.is_none_or(|h| h > max_mkt);
         Ok(MacroCacheFreshness {
             has_data,
@@ -269,42 +261,32 @@ impl CvcService {
         let since = (today - Duration::days(400)).format("%Y-%m-%d").to_string();
         let want_histories = options.diff.is_some();
 
-        let (
-            mut fred_macro,
-            mut series_cache,
-            treasury_daily,
-            cftc_macro_cot,
-            cot_histories,
-            persisted_degraded,
-        ) = self
+        let (fred_rows, treasury_rows, cftc_macro_cot, cot_histories, persisted_degraded) = self
             .db
             .with_conn(move |conn| {
-                let mut series_cache: HashMap<String, Vec<MacroSeriesObservationRecord>> =
-                    HashMap::new();
-                let mut fred_macro = Vec::new();
-                for spec in fred::MACRO_FRED_SERIES {
-                    let rows = get_macro_series_observations_conn(conn, spec.id, &since)?;
-                    if let Some(summary) = summarize_fred_series(spec, &rows) {
-                        fred_macro.push(summary);
-                    }
-                    if !rows.is_empty() {
-                        series_cache.insert(spec.id.to_string(), rows);
-                    }
-                }
+                let fred_rows = fred::MACRO_FRED_SERIES
+                    .iter()
+                    .map(|spec| {
+                        Ok((
+                            spec,
+                            get_macro_series_observations_conn(conn, spec.id, &since)?,
+                        ))
+                    })
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
 
-                let mut treasury_daily = Vec::new();
-                for spec in [
+                let treasury_specs = [
                     treasury::TREASURY_DAILY_TGA_SPEC,
                     treasury::TREASURY_PUBLIC_DEBT_SPEC,
-                ] {
-                    let rows = get_macro_series_observations_conn(conn, spec.id, &since)?;
-                    if let Some(summary) = summarize_fred_series(&spec, &rows) {
-                        treasury_daily.push(summary);
-                    }
-                    if !rows.is_empty() {
-                        series_cache.insert(spec.id.to_string(), rows);
-                    }
-                }
+                ];
+                let treasury_rows = treasury_specs
+                    .iter()
+                    .map(|spec| {
+                        Ok((
+                            spec.id,
+                            get_macro_series_observations_conn(conn, spec.id, &since)?,
+                        ))
+                    })
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
 
                 let mut cftc_macro_cot = Vec::new();
                 let mut cot_histories = Vec::new();
@@ -320,9 +302,8 @@ impl CvcService {
                 let persisted_degraded = list_macro_degraded_sources_conn(conn)?;
 
                 Ok((
-                    fred_macro,
-                    series_cache,
-                    treasury_daily,
+                    fred_rows,
+                    treasury_rows,
                     cftc_macro_cot,
                     cot_histories,
                     persisted_degraded,
@@ -330,25 +311,31 @@ impl CvcService {
             })
             .await?;
 
+        let mut series_cache: HashMap<String, Vec<MacroSeriesObservationRecord>> = HashMap::new();
+        let mut fred_macro = summarize_loaded_specs(fred_rows, &mut series_cache);
+        let treasury_specs = [
+            treasury::TREASURY_DAILY_TGA_SPEC,
+            treasury::TREASURY_PUBLIC_DEBT_SPEC,
+        ];
+        let treasury_daily = summarize_loaded_specs(
+            treasury_specs
+                .iter()
+                .zip(treasury_rows.into_iter().map(|(_, rows)| rows)),
+            &mut series_cache,
+        );
+
         let (derived_specs, _) = summarize_derived_fred_from_cache(&mut series_cache);
         fred_macro.extend(derived_specs);
 
-        let cached_odds = self.db.cache_get(MACRO_ODDS_CACHE_KEY, true).await?;
-        let (polymarket_macro, kalshi_macro) = match cached_odds {
-            Some(hit) => match serde_json::from_str::<MacroOddsSnapshot>(&hit.body_text) {
-                Ok(snap) => (
-                    filter_macro_market_candidates(snap.polymarket, now_ts),
-                    filter_macro_market_candidates(snap.kalshi, now_ts),
-                ),
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        cache_key = MACRO_ODDS_CACHE_KEY,
-                        "failed to deserialize cached MacroOddsSnapshot"
-                    );
-                    (Vec::new(), Vec::new())
-                }
-            },
+        let (polymarket_macro, kalshi_macro) = match self
+            .db
+            .cache_get_json::<MacroOddsSnapshot>(MACRO_ODDS_CACHE_KEY, true)
+            .await?
+        {
+            Some(snap) => (
+                filter_macro_market_candidates(snap.polymarket, now_ts),
+                filter_macro_market_candidates(snap.kalshi, now_ts),
+            ),
             None => (Vec::new(), Vec::new()),
         };
         let combined: Vec<_> = polymarket_macro
@@ -442,7 +429,7 @@ impl CvcService {
             &yield_curve_states,
             Some(inputs.today),
         ));
-        let data_completeness = compute_macro_data_completeness(
+        let mut data_completeness = compute_macro_data_completeness(
             &inputs.fred_macro,
             &inputs.treasury_daily,
             &inputs.cftc_macro_cot,
@@ -455,6 +442,14 @@ impl CvcService {
             self.config.fred_api_key.is_some(),
             inputs.today,
         );
+        if let Some(diag) = macro_diagnostics.as_ref() {
+            let conflicting = has_conflicting_macro_transmission_signals(
+                diag.labor_decomposition.status,
+                Some(&diag.transmission_chain),
+                &synthesis.divergence_flags,
+            );
+            data_completeness.apply_conflict_cap(conflicting);
+        }
 
         let mut report = MacroRegimeReport {
             as_of_utc: inputs.now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
@@ -762,50 +757,29 @@ impl CvcService {
                 Err(e) => errors.push(SourceErrorRecord::new(source_tag, e.to_string())),
             }
         }
-        let since_owned = since.to_string();
-        let db_res = self
-            .db
-            .with_conn(move |conn| {
-                let tx = conn.transaction()?;
-                for rows in &to_upsert {
-                    upsert_macro_series_observations_tx(&tx, rows)?;
-                }
-                tx.commit()?;
-                let tga = get_macro_series_observations_conn(
-                    conn,
-                    treasury::TREASURY_DAILY_TGA_SPEC.id,
-                    &since_owned,
-                )?;
-                let debt = get_macro_series_observations_conn(
-                    conn,
-                    treasury::TREASURY_PUBLIC_DEBT_SPEC.id,
-                    &since_owned,
-                )?;
-                Ok((tga, debt))
-            })
-            .await;
-
-        let mut treasury_daily = Vec::new();
-        match db_res {
-            Ok((tga, debt)) => {
-                for (spec, rows) in [
-                    (treasury::TREASURY_DAILY_TGA_SPEC, tga),
-                    (treasury::TREASURY_PUBLIC_DEBT_SPEC, debt),
-                ] {
-                    if let Some(summary) = summarize_fred_series(&spec, &rows) {
-                        treasury_daily.push(summary);
-                    }
-                    if !rows.is_empty() {
-                        series_cache.insert(spec.id.to_string(), rows);
-                    }
-                }
+        let treasury_specs = [
+            treasury::TREASURY_DAILY_TGA_SPEC,
+            treasury::TREASURY_PUBLIC_DEBT_SPEC,
+        ];
+        let spec_ids: Vec<&'static str> = treasury_specs.iter().map(|s| s.id).collect();
+        match self
+            .upsert_and_load_macro_series(to_upsert, spec_ids, since)
+            .await
+        {
+            Ok(loaded) => summarize_loaded_specs(
+                treasury_specs
+                    .iter()
+                    .zip(loaded.into_iter().map(|(_, rows)| rows)),
+                series_cache,
+            ),
+            Err(e) => {
+                errors.push(SourceErrorRecord::new(
+                    "treasury",
+                    format!("failed reading/saving observations: {e}"),
+                ));
+                Vec::new()
             }
-            Err(e) => errors.push(SourceErrorRecord::new(
-                "treasury",
-                format!("failed reading/saving observations: {e}"),
-            )),
         }
-        treasury_daily
     }
 
     async fn macro_headlines_and_velocity(
@@ -840,12 +814,10 @@ impl CvcService {
         if !to_persist.is_empty()
             && let Err(e) = self
                 .db
-                .with_conn(move |conn| {
-                    let tx = conn.transaction()?;
+                .with_tx(move |tx| {
                     for rows in &to_persist {
-                        upsert_macro_series_observations_tx(&tx, rows)?;
+                        upsert_macro_series_observations_tx(tx, rows)?;
                     }
-                    tx.commit()?;
                     Ok(())
                 })
                 .await
@@ -914,8 +886,36 @@ impl CvcService {
         }
 
         let spec_ids: Vec<&'static str> = active_specs.iter().map(|s| s.id).collect();
-        let db_res = self
-            .db
+        let mut series_cache = HashMap::new();
+        let summaries = match self
+            .upsert_and_load_macro_series(upsert_batches, spec_ids, &since)
+            .await
+        {
+            Ok(loaded) => summarize_loaded_specs(
+                active_specs
+                    .into_iter()
+                    .zip(loaded.into_iter().map(|(_, rows)| rows)),
+                &mut series_cache,
+            ),
+            Err(e) => {
+                errors.push(SourceErrorRecord::new(
+                    "fred",
+                    format!("failed reading/saving cached observations: {e}"),
+                ));
+                Vec::new()
+            }
+        };
+        (summaries, errors, series_cache)
+    }
+
+    async fn upsert_and_load_macro_series(
+        &self,
+        upsert_batches: Vec<Vec<MacroSeriesObservationRecord>>,
+        spec_ids: Vec<&'static str>,
+        since: &str,
+    ) -> Result<Vec<(&'static str, Vec<MacroSeriesObservationRecord>)>> {
+        let since_owned = since.to_string();
+        self.db
             .with_conn(move |conn| {
                 if !upsert_batches.is_empty() {
                     let tx = conn.transaction()?;
@@ -924,51 +924,23 @@ impl CvcService {
                     }
                     tx.commit()?;
                 }
-                let mut out = Vec::with_capacity(spec_ids.len());
-                for id in spec_ids {
-                    out.push((id, get_macro_series_observations_conn(conn, id, &since)?));
-                }
-                Ok(out)
+                spec_ids
+                    .into_iter()
+                    .map(|id| Ok((id, get_macro_series_observations_conn(conn, id, &since_owned)?)))
+                    .collect()
             })
-            .await;
-
-        let mut summaries = Vec::new();
-        let mut series_cache = HashMap::new();
-        match db_res {
-            Ok(loaded) => {
-                for (spec, (_, rows)) in active_specs.into_iter().zip(loaded) {
-                    if let Some(summary) = summarize_fred_series(spec, &rows) {
-                        summaries.push(summary);
-                    }
-                    if !rows.is_empty() {
-                        series_cache.insert(spec.id.to_string(), rows);
-                    }
-                }
-            }
-            Err(e) => errors.push(SourceErrorRecord::new(
-                "fred",
-                format!("failed reading/saving cached observations: {e}"),
-            )),
-        }
-        (summaries, errors, series_cache)
+            .await
     }
 
     pub(super) async fn load_cached_fred_release_dates(
         &self,
     ) -> Result<BTreeMap<String, NaiveDate>> {
-        let Some(hit) = self.db.cache_get(MACRO_RELEASES_CACHE_KEY, true).await? else {
+        let Some(raw_map) = self
+            .db
+            .cache_get_json::<BTreeMap<String, String>>(MACRO_RELEASES_CACHE_KEY, true)
+            .await?
+        else {
             return Ok(BTreeMap::new());
-        };
-        let raw_map = match serde_json::from_str::<BTreeMap<String, String>>(&hit.body_text) {
-            Ok(m) => m,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    cache_key = MACRO_RELEASES_CACHE_KEY,
-                    "failed to deserialize cached FRED release dates"
-                );
-                return Ok(BTreeMap::new());
-            }
         };
         let mut out = BTreeMap::new();
         for (k, v) in raw_map {
@@ -984,17 +956,31 @@ impl CvcService {
             .iter()
             .map(|(k, v)| (k.as_str(), v.format("%Y-%m-%d").to_string()))
             .collect();
-        if let Ok(releases_json) = serde_json::to_string(&serialized) {
-            let _ = self
-                .db
-                .cache_put(
-                    MACRO_RELEASES_CACHE_KEY,
-                    &releases_json,
-                    MACRO_RELEASES_SNAPSHOT_TTL_SECS,
-                )
-                .await;
+        let _ = self
+            .db
+            .cache_put_json(
+                MACRO_RELEASES_CACHE_KEY,
+                &serialized,
+                MACRO_RELEASES_SNAPSHOT_TTL_SECS,
+            )
+            .await;
+    }
+}
+
+fn summarize_loaded_specs<'a>(
+    items: impl IntoIterator<Item = (&'a fred::FredSeriesSpec, Vec<MacroSeriesObservationRecord>)>,
+    series_cache: &mut HashMap<String, Vec<MacroSeriesObservationRecord>>,
+) -> Vec<FredSeriesSummary> {
+    let mut summaries = Vec::new();
+    for (spec, rows) in items {
+        if let Some(summary) = summarize_fred_series(spec, &rows) {
+            summaries.push(summary);
+        }
+        if !rows.is_empty() {
+            series_cache.insert(spec.id.to_string(), rows);
         }
     }
+    summaries
 }
 
 struct MacroReportInputs<'a> {

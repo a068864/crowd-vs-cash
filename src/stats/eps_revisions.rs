@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use chrono::{Duration, NaiveDate};
+use chrono::NaiveDate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -155,19 +155,8 @@ pub fn compute_eps_revision_stats_with_splits(
         usize::try_from((latest_date - earliest_date).num_days().max(0)).unwrap_or(usize::MAX);
 
     let find_prior = |days_ago: i64| -> Option<(NaiveDate, &EpsEstimateSnapshotRecord)> {
-        let target = latest_date - Duration::days(days_ago);
-        deduped
-            .iter()
-            .filter_map(|(d, s)| {
-                let diff = (*d - target).num_days().abs();
-                if diff <= 7 && *d < latest_date {
-                    Some((diff, *d, *s))
-                } else {
-                    None
-                }
-            })
-            .min_by_key(|(diff, _, _)| *diff)
-            .map(|(_, d, s)| (d, s))
+        super::math::nearest_prior_by_date(&deduped, latest_date, days_ago, 7, |_| true)
+            .map(|(d, &s)| (d, s))
     };
 
     let split_map = build_split_factor_map(daily_prices);

@@ -412,6 +412,10 @@ fn beneish_leverage_pair(t: &SecXbrlQuarterRecord, p: &SecXbrlQuarterRecord) -> 
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy Beneish M-score evaluator predating complexity ratchet"
+)]
 pub(crate) fn compute_beneish(
     fy_rows: &[&SecXbrlQuarterRecord],
     issuer: IssuerClass,

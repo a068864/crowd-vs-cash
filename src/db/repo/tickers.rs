@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::db::Db;
 use crate::error::Result;
 use crate::sources::finra::FinraShortRow;
+use crate::stats::IssuerClass;
 
 use super::{
     DailyMetricRow, RetailChatterRecord, TickerMetadata, TickerRecord, WikiSpikeAuditRecord,
@@ -12,7 +13,7 @@ use super::{
 pub(crate) fn set_issuer_class_conn(
     conn: &Connection,
     symbol: &str,
-    issuer_class: Option<&str>,
+    issuer_class: Option<IssuerClass>,
 ) -> rusqlite::Result<()> {
     conn.prepare_cached("UPDATE tickers SET issuer_class = ?1 WHERE symbol = ?2")?
         .execute(params![issuer_class, symbol])?;
@@ -22,11 +23,11 @@ pub(crate) fn set_issuer_class_conn(
 pub(crate) fn get_issuer_class_conn(
     conn: &Connection,
     symbol: &str,
-) -> rusqlite::Result<Option<String>> {
+) -> rusqlite::Result<Option<IssuerClass>> {
     conn.prepare_cached("SELECT issuer_class FROM tickers WHERE symbol = ?1")?
         .query_row(params![symbol], |row| row.get(0))
         .optional()
-        .map(|opt: Option<Option<String>>| opt.flatten())
+        .map(Option::flatten)
 }
 
 pub(crate) fn upsert_cached_ticker_conn(
@@ -329,8 +330,14 @@ impl Db {
     /// Stores the SIC-derived issuer classification for a symbol (NULL clears it).
     pub async fn set_issuer_class(&self, symbol: &str, issuer_class: Option<&str>) -> Result<()> {
         let symbol = symbol.to_uppercase();
-        let issuer_class = issuer_class.map(str::to_string);
-        self.with_conn(move |conn| set_issuer_class_conn(conn, &symbol, issuer_class.as_deref()))
+        let issuer_class = issuer_class
+            .map(|raw| {
+                IssuerClass::from_label(raw).ok_or_else(|| {
+                    crate::error::CvcError::InvalidArg(format!("unknown issuer_class '{raw}'"))
+                })
+            })
+            .transpose()?;
+        self.with_conn(move |conn| set_issuer_class_conn(conn, &symbol, issuer_class))
             .await
     }
 

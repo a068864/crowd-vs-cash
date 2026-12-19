@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use crate::service::{DegradedSource, FilingTextDiffSummary, TickerDossier};
-use crate::stats::{RedlineKind, SignalTone, TriageBucket, describe_flag};
+use crate::stats::{RedlineKind, SignalTone, TriageBucket};
 
 pub(super) use super::headlines::append_formatted_headlines;
 pub use super::headlines::{
@@ -248,14 +248,10 @@ fn append_dossier_html_card(out: &mut String, d: &TickerDossier) {
         out.push_str("<p class=\"meta\">No active empirical risk or dislocation flags.</p>\n");
     } else {
         out.push_str("<ul class=\"flags\">\n");
-        for code in &d.empirical_flags {
-            let desc = describe_flag(code);
+        for &flag in &d.empirical_flags {
+            let desc = flag.descriptor();
             let cls = tone_css_class(desc.tone);
-            let label = if desc.code == "unknown" {
-                escape_html(&code.replace('_', " "))
-            } else {
-                escape_html(desc.label)
-            };
+            let label = escape_html(desc.label);
             let explanation = escape_html(desc.plain_english);
             let proof_link = proof_url
                 .as_deref()
@@ -269,7 +265,7 @@ fn append_dossier_html_card(out: &mut String, d: &TickerDossier) {
             let _ = writeln!(
                 out,
                 "<li data-flag=\"{}\" class=\"{cls}\"><strong>{label}</strong>: {explanation}{proof_link}</li>",
-                escape_html(code)
+                escape_html(flag.as_str())
             );
         }
         out.push_str("</ul>\n");
@@ -369,13 +365,10 @@ fn append_dossier_markdown(out: &mut String, d: &TickerDossier) {
     }
     if !d.empirical_flags.is_empty() {
         out.push_str("\n**Flags:**\n");
-        for code in &d.empirical_flags {
-            let desc = describe_flag(code);
-            let label = if desc.code == "unknown" {
-                code.clone()
-            } else {
-                desc.label.to_string()
-            };
+        for &flag in &d.empirical_flags {
+            let desc = flag.descriptor();
+            let code = flag.as_str();
+            let label = desc.label;
             if let Some(ref u) = proof_url {
                 let _ = writeln!(
                     out,
@@ -454,12 +447,8 @@ fn ticker_sec_proof_url(d: &TickerDossier) -> Option<String> {
         return Some(url.to_string());
     }
     if let Some(tbl) = &d.market_context.recent_filings.items {
-        for row in &tbl.rows {
-            if let Some(url) = tbl
-                .cell(row, "url")
-                .and_then(serde_json::Value::as_str)
-                .and_then(validated_sec_url)
-            {
+        for filing in tbl.iter_filings() {
+            if let Some(url) = filing.url.and_then(validated_sec_url) {
                 return Some(url.to_string());
             }
         }
@@ -549,9 +538,13 @@ mod tests {
 
     #[tokio::test]
     async fn briefing_renders_zero_js_triage_redlines_and_escaped_html() {
+        use crate::stats::EmpiricalFlag;
         let mut action_d = base_dossier("ACME", "Acme <Script> Corp").await;
         action_d.triage_bucket = TriageBucket::ActionReviewRequired;
-        action_d.empirical_flags = vec!["buyback_mirage".into(), "refinancing_cliff".into()];
+        action_d.empirical_flags = vec![
+            EmpiricalFlag::BuybackMirage,
+            EmpiricalFlag::RefinancingCliff,
+        ];
         action_d.degraded_sources = vec![DegradedSource {
             source_name: "apewisdom".into(),
             last_good_sync_utc: Some("2026-12-08T00:00:00Z".into()),

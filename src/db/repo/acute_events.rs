@@ -3,7 +3,7 @@ use rusqlite::{Connection, Transaction, params};
 use crate::db::Db;
 use crate::error::Result;
 
-use super::{SecAcuteEventKind, SecAcuteEventRecord};
+use super::{AcuteEventDetails, SecAcuteEventRecord};
 
 pub(crate) fn upsert_sec_acute_events_tx(
     tx: &Transaction<'_>,
@@ -47,22 +47,22 @@ pub(crate) fn upsert_sec_acute_events_tx(
         stmt.execute(params![
             row.symbol,
             row.accession_no,
-            row.event_kind.as_str(),
+            row.event_kind,
             row.form,
             row.item_code,
             row.filing_date,
             row.acceptance_datetime,
             row.seller_cik,
-            row.seller_name,
-            row.seller_relationship,
-            row.planned_shares,
-            row.planned_value_usd,
-            row.approx_sale_date,
+            row.details.seller_name,
+            row.details.seller_relationship,
+            row.details.planned_shares,
+            row.details.planned_value_usd,
+            row.details.approx_sale_date,
             row.plan_10b5_1_adoption_date,
-            row.is_10b5_1.map(i64::from),
+            row.details.is_10b5_1.map(i64::from),
             i64::from(row.xml_parsed),
-            row.obligation_principal_usd,
-            row.obligation_distress_indicator.map(i64::from),
+            row.details.obligation_principal_usd,
+            row.details.obligation_distress_indicator.map(i64::from),
             row.updated_at,
         ])?;
     }
@@ -93,14 +93,7 @@ pub(crate) fn list_sec_acute_events_conn(
     )?;
     let rows = stmt
         .query_map(params![symbol, since_filing_date, limit], |row| {
-            let kind_raw: String = row.get(2)?;
-            let event_kind = SecAcuteEventKind::from_db_str(&kind_raw).ok_or_else(|| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    2,
-                    rusqlite::types::Type::Text,
-                    format!("unknown sec_acute_events.event_kind '{kind_raw}'").into(),
-                )
-            })?;
+            let event_kind = row.get(2)?;
             let is_10b5_1_raw: Option<i64> = row.get(14)?;
             let distress_raw: Option<i64> = row.get(17)?;
             Ok(SecAcuteEventRecord {
@@ -112,16 +105,18 @@ pub(crate) fn list_sec_acute_events_conn(
                 filing_date: row.get(5)?,
                 acceptance_datetime: row.get(6)?,
                 seller_cik: row.get(7)?,
-                seller_name: row.get(8)?,
-                seller_relationship: row.get(9)?,
-                planned_shares: row.get(10)?,
-                planned_value_usd: row.get(11)?,
-                approx_sale_date: row.get(12)?,
                 plan_10b5_1_adoption_date: row.get(13)?,
-                is_10b5_1: is_10b5_1_raw.map(|v| v != 0),
                 xml_parsed: row.get::<_, i64>(15)? != 0,
-                obligation_principal_usd: row.get(16)?,
-                obligation_distress_indicator: distress_raw.map(|v| v != 0),
+                details: AcuteEventDetails {
+                    seller_name: row.get(8)?,
+                    seller_relationship: row.get(9)?,
+                    planned_shares: row.get(10)?,
+                    planned_value_usd: row.get(11)?,
+                    approx_sale_date: row.get(12)?,
+                    is_10b5_1: is_10b5_1_raw.map(|v| v != 0),
+                    obligation_principal_usd: row.get(16)?,
+                    obligation_distress_indicator: distress_raw.map(|v| v != 0),
+                },
                 updated_at: row.get(18)?,
             })
         })?

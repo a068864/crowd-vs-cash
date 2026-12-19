@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::db::Db;
 use crate::error::Result;
 
-use super::{Form4TxClass, InsiderSyncMetaRecord, InsiderTxRecord};
+use super::{InsiderSyncMetaRecord, InsiderTxRecord};
 
 pub(crate) fn replace_insider_transactions_for_symbol_tx(
     tx: &Transaction<'_>,
@@ -90,7 +90,7 @@ pub(crate) fn replace_insider_transactions_for_symbol_tx(
             i64::from(row.is_plan_flagged),
             i64::from(row.is_footnote_10b5_1),
             i64::from(row.is_tax_withholding),
-            tx_class.as_str(),
+            tx_class,
         ])?;
     }
     Ok(())
@@ -116,14 +116,7 @@ pub(crate) fn get_insider_transactions_conn(
     let rows = stmt
         .query_map(params![symbol, since_date], |r| {
             let aff_raw: Option<i64> = r.get(12)?;
-            let tx_class_raw: String = r.get(25)?;
-            let tx_class = Form4TxClass::from_db_str(&tx_class_raw).ok_or_else(|| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    25,
-                    rusqlite::types::Type::Text,
-                    format!("unknown insider_transactions.tx_class '{tx_class_raw}'").into(),
-                )
-            })?;
+            let tx_class = r.get(25)?;
             Ok(InsiderTxRecord {
                 accession_no: r.get(0)?,
                 line_idx: r.get(1)?,

@@ -66,10 +66,9 @@ pub async fn fetch_daily_tga(
     );
     let cache_key = "treasury:dts:tga:v1";
     let now_ts = Utc::now().timestamp();
-    let (rows, _) = clients
-        .cached_get(
+    let rows = clients
+        .get_cached_default(
             db,
-            &clients.http,
             Some(&clients.cftc_limiter),
             FetchSpec::new(
                 "treasury",
@@ -98,10 +97,9 @@ pub async fn fetch_daily_public_debt(
     );
     let cache_key = "treasury:od:debt_to_penny:v1";
     let now_ts = Utc::now().timestamp();
-    let (rows, _) = clients
-        .cached_get(
+    let rows = clients
+        .get_cached_default(
             db,
-            &clients.http,
             Some(&clients.cftc_limiter),
             FetchSpec::new(
                 "treasury",

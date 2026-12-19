@@ -285,18 +285,86 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn truncated_news_respects_call_cap_and_warm_sync_skips_probe() {
-        use std::io::{Read, Write};
-        use std::net::{TcpListener, TcpStream};
-        use std::num::NonZeroU32;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Mutex};
+    struct MockJsonServer {
+        base_url: String,
+        paths: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        addr: std::net::SocketAddr,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
 
+    impl MockJsonServer {
+        fn start(body: String) -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, Mutex};
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+            let paths_srv = Arc::clone(&paths);
+            let handle = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_srv.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    let mut buf = [0_u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    paths_srv.lock().unwrap().push(path);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}"),
+                paths,
+                addr,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for MockJsonServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn fast_finnhub_clients() -> SourceClients {
+        use std::num::NonZeroU32;
+        use std::sync::Arc;
         use governor::{Quota, RateLimiter};
 
-        use crate::config::AppConfig;
+        let mut clients = SourceClients::new(&crate::config::AppConfig::default()).unwrap();
+        clients.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        clients.finnhub_token = Some(reqwest::header::HeaderValue::from_static("test-token"));
+        clients.finnhub_limiter = Arc::new(RateLimiter::direct(Quota::per_second(
+            NonZeroU32::new(1000).unwrap(),
+        )));
+        clients
+    }
 
+    #[tokio::test]
+    async fn truncated_news_respects_call_cap_and_warm_sync_skips_probe() {
         let truncated_body: String = format!(
             "[{}]",
             (0..FINNHUB_NEWS_TRUNCATION_CAP)
@@ -306,52 +374,16 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
-        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
-        let paths_srv = Arc::clone(&paths);
-        let body_srv = truncated_body.clone();
-        let handle = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stop_srv.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(mut stream) = stream else { break };
-                let mut buf = [0_u8; 2048];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("")
-                    .to_string();
-                paths_srv.lock().unwrap().push(path);
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_srv}",
-                    body_srv.len()
-                );
-            }
-        });
-
-        let mut clients = SourceClients::new(&AppConfig::default()).unwrap();
-        clients.http = reqwest::Client::builder().no_proxy().build().unwrap();
-        clients.finnhub_token = Some(reqwest::header::HeaderValue::from_static("test-token"));
-        clients.finnhub_limiter = Arc::new(RateLimiter::direct(Quota::per_second(
-            NonZeroU32::new(1000).unwrap(),
-        )));
+        let srv = MockJsonServer::start(truncated_body);
+        let clients = fast_finnhub_clients();
         let db = Db::open_in_memory().await.unwrap();
-        let base_url = format!("http://{addr}");
 
         // 1. Cold truncated ticker: 1 probe + 7 baseline windows + 1 bisection = 10 calls max.
         let day1 = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
         let items = fetch_company_news_90d_with_base(
             &clients,
             &db,
-            &base_url,
+            &srv.base_url,
             "ACME",
             Some("Acme Corp"),
             false,
@@ -360,7 +392,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!items.is_empty());
-        let cold_paths = std::mem::take(&mut *paths.lock().unwrap());
+        let cold_paths = std::mem::take(&mut *srv.paths.lock().unwrap());
         assert_eq!(cold_paths.len(), MAX_NEWS_CALLS_PER_SYNC, "{cold_paths:?}");
         assert!(cold_paths[0].contains("from=2026-09-07&to=2026-12-06"));
         assert!(
@@ -375,7 +407,7 @@ mod tests {
         let _ = fetch_company_news_90d_with_base(
             &clients,
             &db,
-            &base_url,
+            &srv.base_url,
             "ACME",
             Some("Acme Corp"),
             false,
@@ -383,7 +415,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let warm_paths = std::mem::take(&mut *paths.lock().unwrap());
+        let warm_paths = std::mem::take(&mut *srv.paths.lock().unwrap());
         assert!(
             !warm_paths
                 .iter()
@@ -395,69 +427,20 @@ mod tests {
             "warm sync should start with the current half-month window: {warm_paths:?}"
         );
         assert!(warm_paths.len() <= 3, "{warm_paths:?}");
-
-        stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(addr);
-        handle.join().unwrap();
     }
 
     #[tokio::test]
     async fn share_class_news_queries_dotted_symbol_and_stores_canonical_symbol() {
-        use std::io::{Read, Write};
-        use std::net::{TcpListener, TcpStream};
-        use std::num::NonZeroU32;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Mutex};
-
-        use governor::{Quota, RateLimiter};
-
-        use crate::config::AppConfig;
-
         let body = r#"[{"id":42,"datetime":1700000000,"headline":"Berkshire Hathaway reports earnings","source":"Reuters","url":"https://example.com/brk"}]"#;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
-        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
-        let paths_srv = Arc::clone(&paths);
-        let handle = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stop_srv.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(mut stream) = stream else { break };
-                let mut buf = [0_u8; 2048];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("")
-                    .to_string();
-                paths_srv.lock().unwrap().push(path);
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        });
-
-        let mut clients = SourceClients::new(&AppConfig::default()).unwrap();
-        clients.http = reqwest::Client::builder().no_proxy().build().unwrap();
-        clients.finnhub_token = Some(reqwest::header::HeaderValue::from_static("test-token"));
-        clients.finnhub_limiter = Arc::new(RateLimiter::direct(Quota::per_second(
-            NonZeroU32::new(1000).unwrap(),
-        )));
+        let srv = MockJsonServer::start(body.to_string());
+        let clients = fast_finnhub_clients();
         let db = Db::open_in_memory().await.unwrap();
-        let base_url = format!("http://{addr}");
         let day = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
 
         let items = fetch_company_news_90d_with_base(
             &clients,
             &db,
-            &base_url,
+            &srv.base_url,
             "BRK-B",
             Some("Berkshire Hathaway"),
             false,
@@ -465,16 +448,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let req_paths = paths.lock().unwrap().clone();
+        let req_paths = srv.paths.lock().unwrap().clone();
         assert!(
             req_paths.iter().any(|p| p.contains("symbol=BRK.B")),
             "expected dotted symbol in HTTP query: {req_paths:?}"
         );
         assert!(!items.is_empty());
         assert!(items.iter().all(|item| item.symbol == "BRK-B"));
-
-        stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(addr);
-        handle.join().unwrap();
     }
 }

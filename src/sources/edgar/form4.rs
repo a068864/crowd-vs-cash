@@ -6,6 +6,8 @@ use quick_xml::events::Event;
 use crate::db::repo::{Form4TxClass, InsiderTxRecord};
 use crate::sources::clean_snippet;
 
+use super::parse_edgar_xml_f64;
+
 #[derive(Debug, Clone)]
 pub struct Form4ParseResult {
     pub issuer_matches: bool,
@@ -46,6 +48,11 @@ pub(super) fn normalize_cik_10(raw: &str) -> Option<String> {
 /// - Guards against negated 10b5-1 disclaimers ("not pursuant to a 10b5-1 plan") and mixed-filing smearing
 /// - Rejects `equitySwapInvolved` and direction mismatches (`P`↔`A`, `S`↔`D`)
 /// - Captures direct/indirect ownership, `natureOfOwnership`, and `sharesOwnedFollowingTransaction`
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "legacy Form 4 XML parser predating complexity ratchet"
+)]
 pub fn parse_form4_xml_strict(
     xml: &str,
     accession_no: &str,
@@ -195,17 +202,16 @@ pub fn parse_form4_xml_strict(
                         "value" => match parent {
                             "transactionDate" => tx.date = text,
                             "transactionShares" => {
-                                tx.shares = text.replace(['$', ',', ' '], "").parse::<f64>().ok();
+                                tx.shares = parse_edgar_xml_f64(&text);
                             }
                             "transactionPricePerShare" => {
-                                tx.price = text.replace(['$', ',', ' '], "").parse::<f64>().ok();
+                                tx.price = parse_edgar_xml_f64(&text);
                             }
                             "transactionAcquiredDisposedCode" => {
                                 tx.ad_code = text.to_uppercase();
                             }
                             "sharesOwnedFollowingTransaction" => {
-                                tx.post_tx_shares =
-                                    text.replace(['$', ',', ' '], "").parse::<f64>().ok();
+                                tx.post_tx_shares = parse_edgar_xml_f64(&text);
                             }
                             "directOrIndirectOwnership" => {
                                 let up = text.to_uppercase();

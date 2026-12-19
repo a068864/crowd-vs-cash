@@ -11,9 +11,254 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::db::repo::FilingTextDiffRecord;
-use crate::sources::{
-    clean_prose_excerpt, clean_prose_excerpt_checked, decode_html_entities, edgar,
-};
+use crate::sources::edgar;
+use crate::sources::{clean_prose_excerpt, clean_prose_excerpt_checked, decode_html_entities};
+use crate::stats::math;
+
+/// Current filing-text diff extractor version persisted in `provenance_json`.
+pub const FILING_DIFF_EXTRACTOR_VERSION: u32 = 3;
+
+/// One fetched filing's clean text, ready for section diffing.
+#[derive(Debug, Clone)]
+pub struct FilingText {
+    pub accession_no: String,
+    pub filing_date: String,
+    pub report_date: Option<String>,
+    /// Clean text lines from `html_to_prose_lines`.
+    pub lines: Vec<String>,
+}
+
+/// Builds `edgar_filing_text_diffs` rows for one form pair (e.g. this year's 10-K vs
+/// last year's 10-K, or sequential 10-Qs). Returns an empty vec when no prior filing is
+/// available or no section could be extracted.
+#[must_use]
+pub fn compute_filing_text_diffs(
+    symbol: &str,
+    form: &str,
+    specs: &[SectionSpec],
+    current: &FilingText,
+    previous: Option<&FilingText>,
+) -> Vec<FilingTextDiffRecord> {
+    compute_filing_text_diffs_with_annual_baseline(symbol, form, specs, current, previous, None)
+}
+
+/// Builds `edgar_filing_text_diffs` rows for one form pair with an optional pre-existing
+/// annual Form 10-K baseline used to prevent synthetic stub-to-full restatement churn on
+/// Form 10-Q Part II Item 1A Risk Factors.
+#[must_use]
+pub fn compute_filing_text_diffs_with_annual_baseline(
+    symbol: &str,
+    form: &str,
+    specs: &[SectionSpec],
+    current: &FilingText,
+    previous: Option<&FilingText>,
+    prior_annual: Option<&FilingText>,
+) -> Vec<FilingTextDiffRecord> {
+    let Some(previous) = previous else {
+        return Vec::new();
+    };
+    let valid_prior_annual =
+        prior_annual.filter(|ann| ann.filing_date.as_str() < current.filing_date.as_str());
+    let annual_rf_extracted = if form == "10-Q" {
+        valid_prior_annual.and_then(|ann| {
+            extract_section(&ann.lines, &ANNUAL_REPORT_SECTIONS[0])
+                .map(|(body, trunc)| (ann, body, trunc))
+        })
+    } else {
+        None
+    };
+
+    let period_key: String = if form == "10-Q" {
+        current.filing_date.clone()
+    } else {
+        current.filing_date.get(..4).map_or_else(
+            || format!("FY{}", current.filing_date),
+            |y| format!("FY{y}"),
+        )
+    };
+    let diff_baseline = format_diff_baseline(
+        form,
+        current.report_date.as_deref(),
+        &current.filing_date,
+        previous.report_date.as_deref(),
+        &previous.filing_date,
+    );
+    let now = chrono::Utc::now().timestamp();
+    let mut rows = Vec::new();
+    for spec in specs {
+        let Some((curr_body, curr_truncated)) = extract_section(&current.lines, spec) else {
+            continue;
+        };
+        let section_ctx = FilingSectionContext::from_form_and_item(form, spec.item_code);
+        // zero-fill: an absent prior section diffs as all-new lines
+        let prev_extracted = extract_section(&previous.lines, spec);
+        let mut prior_missing = prev_extracted.is_none();
+        let (prev_body_raw, mut prev_truncated) = prev_extracted.unwrap_or((Vec::new(), false));
+        let mut baseline_mode: Option<RiskFactorsBaselineMode> = None;
+        let mut annual_baseline_accession: Option<&str> = None;
+
+        let (eff_prev, eff_curr) = if form == "10-Q" && spec.item_code == "risk_factors" {
+            let annual_body_slice = annual_rf_extracted.as_ref().map(|(_, b, _)| b.as_slice());
+            let curr_kind = classify_risk_factors_body(&curr_body, annual_body_slice);
+            let prev_kind = classify_risk_factors_body(&prev_body_raw, annual_body_slice);
+            match curr_kind {
+                RiskFactorsBodyKind::PureStub => {
+                    baseline_mode = Some(RiskFactorsBaselineMode::CurrentStubNoChange);
+                    prior_missing = false;
+                    (Vec::new(), Vec::new())
+                }
+                RiskFactorsBodyKind::IncrementalUpdate | RiskFactorsBodyKind::FullSection => {
+                    let is_incremental = curr_kind == RiskFactorsBodyKind::IncrementalUpdate;
+                    let curr_clean = non_stub_paragraphs(&curr_body);
+                    let prev_clean = non_stub_paragraphs(&prev_body_raw);
+                    let needs_supplement = is_incremental
+                        || matches!(
+                            prev_kind,
+                            RiskFactorsBodyKind::Missing
+                                | RiskFactorsBodyKind::PureStub
+                                | RiskFactorsBodyKind::IncrementalUpdate
+                        )
+                        || annual_rf_extracted.as_ref().is_some_and(|(ann, _, _)| {
+                            ann.filing_date.as_str() > previous.filing_date.as_str()
+                        });
+                    if needs_supplement
+                        && let Some((ann, ann_body, ann_trunc)) = &annual_rf_extracted
+                    {
+                        baseline_mode = Some(if is_incremental {
+                            RiskFactorsBaselineMode::IncrementalAgainst10k
+                        } else {
+                            RiskFactorsBaselineMode::Prior10qSupplementedWith10k
+                        });
+                        annual_baseline_accession = Some(ann.accession_no.as_str());
+                        prior_missing = false;
+                        prev_truncated |= *ann_trunc;
+                        let mut base = ann_body.clone();
+                        // Include prior 10-Q incremental paragraphs only when the prior 10-Q
+                        // post-dates the annual 10-K (same fiscal year).
+                        if ann.filing_date.as_str() <= previous.filing_date.as_str() {
+                            base.extend(prev_clean);
+                        }
+                        let curr_eff = if is_incremental {
+                            build_incremental_curr_with_annual(ann_body, &curr_clean)
+                        } else {
+                            curr_clean
+                        };
+                        (base, curr_eff)
+                    } else if needs_supplement
+                        && matches!(
+                            prev_kind,
+                            RiskFactorsBodyKind::Missing | RiskFactorsBodyKind::PureStub
+                        )
+                    {
+                        baseline_mode = Some(RiskFactorsBaselineMode::PriorStubNoAnnualFallback);
+                        prior_missing = true;
+                        (prev_clean, curr_clean)
+                    } else {
+                        baseline_mode = Some(RiskFactorsBaselineMode::Prior10qDirect);
+                        (prev_clean, curr_clean)
+                    }
+                }
+                RiskFactorsBodyKind::Missing => {
+                    baseline_mode = Some(RiskFactorsBaselineMode::CurrentStubNoChange);
+                    prior_missing = false;
+                    (Vec::new(), Vec::new())
+                }
+            }
+        } else {
+            (prev_body_raw, curr_body)
+        };
+
+        let diff = diff_section_in_context(spec.item_code, section_ctx, &eff_prev, &eff_curr);
+        let truncated_head = curr_truncated || prev_truncated;
+        let is_material = diff.added_paragraphs > 0
+            || diff.removed_paragraphs > 0
+            || (!prior_missing && !diff.risk_keywords.is_empty())
+            || diff.modal_hardening_count > 0
+            || truncated_head;
+        let provenance = serde_json::json!({
+            "extractor_version": FILING_DIFF_EXTRACTOR_VERSION,
+            "accession_no": current.accession_no,
+            "prev_accession_no": previous.accession_no,
+            "annual_baseline_accession_no": annual_baseline_accession,
+            "risk_factors_baseline_mode": baseline_mode.map(RiskFactorsBaselineMode::as_str),
+            "form": form,
+            "filed_date": current.filing_date,
+            "prev_filed_date": previous.filing_date,
+            "report_date": current.report_date,
+            "prev_report_date": previous.report_date,
+            "diff_baseline": diff_baseline,
+            "lines_examined_curr": eff_curr.len(),
+            "lines_examined_prev": eff_prev.len(),
+            "raw_added_paragraphs": diff.raw_added_paragraphs,
+            "raw_removed_paragraphs": diff.raw_removed_paragraphs,
+            "suppressed_noise_paragraphs": diff.suppressed_paragraphs,
+            "is_material": is_material,
+            "truncated_head": truncated_head,
+            "prior_missing": prior_missing,
+            "modal_hardening_count": diff.modal_hardening_count,
+            "priority_score": diff.priority_score,
+            "redline_tokens": diff.redline_tokens,
+            "redline_truncated": diff.redline_truncated,
+        })
+        .to_string();
+        rows.push(FilingTextDiffRecord {
+            symbol: symbol.to_uppercase(),
+            form: form.to_string(),
+            period_key: period_key.clone(),
+            item_code: spec.item_code.to_string(),
+            accession_no: current.accession_no.clone(),
+            prev_accession: Some(previous.accession_no.clone()),
+            filing_date: current.filing_date.clone(),
+            added_paragraphs: diff.added_paragraphs as i64,
+            removed_paragraphs: diff.removed_paragraphs as i64,
+            jaccard_churn: (!prior_missing).then_some(diff.jaccard_churn),
+            risk_keywords: (!prior_missing && !diff.risk_keywords.is_empty())
+                .then(|| diff.risk_keywords.join(",")),
+            excerpt: diff.excerpt,
+            extraction_confidence: if prior_missing {
+                "prior_missing".to_string()
+            } else if truncated_head {
+                "truncated_head".to_string()
+            } else {
+                "full".to_string()
+            },
+            provenance_json: provenance,
+            modal_hardening_count: diff.modal_hardening_count as i64,
+            priority_score: diff.priority_score,
+            thesis_drift_excerpt: diff.thesis_drift_excerpt,
+            updated_at: now,
+        });
+    }
+    rows.sort_by(|a, b| {
+        b.priority_score
+            .total_cmp(&a.priority_score)
+            .then_with(|| b.modal_hardening_count.cmp(&a.modal_hardening_count))
+            .then_with(|| a.item_code.cmp(&b.item_code))
+    });
+    rows
+}
+
+/// 8-K priority-item watcher: priority codes reported by the most recent 8-K that
+/// were absent from every older 8-K in the submissions window.
+#[must_use]
+pub fn new_priority_8k_items(
+    current_items: &[String],
+    historical_8k_items: &[&[String]],
+) -> Vec<String> {
+    let current: BTreeSet<&str> = current_items
+        .iter()
+        .map(|c| edgar::normalize_8k_item_code(c))
+        .filter(|c| edgar::is_priority_8k_item(c))
+        .collect();
+    let mut historical: BTreeSet<&str> = BTreeSet::new();
+    for items in historical_8k_items {
+        historical.extend(items.iter().map(|c| edgar::normalize_8k_item_code(c)));
+    }
+    current
+        .difference(&historical)
+        .map(std::string::ToString::to_string)
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -175,122 +420,51 @@ pub fn parse_redline_tokens_from_provenance(provenance_json: &str) -> Vec<Redlin
     parse_redline_from_provenance(provenance_json).tokens
 }
 
-/// One named section of a filing, identified by case-insensitive heading prefixes.
-#[derive(Debug, Clone, Copy)]
-pub struct SectionSpec {
-    /// Stable row identifier used as `item_code` in `edgar_filing_text_diffs`.
-    pub item_code: &'static str,
-    /// Case-insensitive line-start prefixes that identify the section heading.
-    pub headings: &'static [&'static str],
+pub(super) fn pick_best_redline(removed: &[&String], added: &[&String]) -> RedlineComputation {
+    let clean_r: Vec<(String, bool)> = removed
+        .iter()
+        .map(|p| clean_prose_excerpt_checked(p, 320))
+        .filter(|(s, _)| !s.is_empty())
+        .collect();
+    let clean_a: Vec<(String, bool)> = added
+        .iter()
+        .map(|p| clean_prose_excerpt_checked(p, 320))
+        .filter(|(s, _)| !s.is_empty())
+        .collect();
+    match (clean_r.first(), clean_a.first()) {
+        (None, None) => RedlineComputation::default(),
+        (None, Some((a, a_trunc))) => {
+            let mut res = compute_redline_tokens("", a);
+            res.truncated |= *a_trunc;
+            res
+        }
+        (Some((r, r_trunc)), None) => {
+            let mut res = compute_redline_tokens(r, "");
+            res.truncated |= *r_trunc;
+            res
+        }
+        (Some(_), Some(_)) => {
+            let mut best: Option<(usize, &str, bool, &str, bool)> = None;
+            for (r, r_trunc) in clean_r.iter().take(8) {
+                let r_words: BTreeSet<&str> = r.split_whitespace().collect();
+                for (a, a_trunc) in clean_a.iter().take(8) {
+                    let overlap = a.split_whitespace().filter(|w| r_words.contains(w)).count();
+                    if best.is_none_or(|(score, ..)| overlap > score) {
+                        best = Some((overlap, r.as_str(), *r_trunc, a.as_str(), *a_trunc));
+                    }
+                }
+            }
+            match best {
+                Some((_, r, r_trunc, a, a_trunc)) => {
+                    let mut res = compute_redline_tokens(r, a);
+                    res.truncated |= r_trunc || a_trunc;
+                    res
+                }
+                None => RedlineComputation::default(),
+            }
+        }
+    }
 }
-
-/// Substantive 10-K narrative sections worth tracking `YoY`.
-pub const ANNUAL_REPORT_SECTIONS: &[SectionSpec] = &[
-    SectionSpec {
-        item_code: "risk_factors",
-        headings: &["item 1a.", "item 1a ", "risk factors"],
-    },
-    SectionSpec {
-        item_code: "legal_proceedings",
-        headings: &["item 3.", "item 3 ", "legal proceedings"],
-    },
-    SectionSpec {
-        item_code: "mda",
-        headings: &["item 7.", "item 7 ", "management's discussion and analysis"],
-    },
-    SectionSpec {
-        item_code: "liquidity",
-        headings: &["liquidity and capital resources"],
-    },
-    SectionSpec {
-        item_code: "debt_covenants",
-        headings: &[
-            "debt and credit facilities",
-            "long-term debt",
-            "debt covenants",
-            "credit facilities",
-            "commitments and contingencies",
-            "going concern",
-        ],
-    },
-    SectionSpec {
-        item_code: "critical_accounting",
-        headings: &[
-            "critical accounting estimates",
-            "critical accounting policies",
-        ],
-    },
-];
-
-/// Substantive 10-Q narrative sections prioritized for intra-year thesis drift.
-pub const QUARTERLY_REPORT_SECTIONS: &[SectionSpec] = &[
-    SectionSpec {
-        item_code: "risk_factors",
-        headings: &["item 1a.", "item 1a ", "risk factors"],
-    },
-    SectionSpec {
-        item_code: "legal_proceedings",
-        headings: &["item 1. legal", "item 1 legal", "legal proceedings"],
-    },
-    SectionSpec {
-        item_code: "liquidity",
-        headings: &["liquidity and capital resources"],
-    },
-    SectionSpec {
-        item_code: "debt_covenants",
-        headings: &[
-            "debt and credit facilities",
-            "long-term debt",
-            "debt covenants",
-            "credit facilities",
-            "commitments and contingencies",
-            "going concern",
-        ],
-    },
-    SectionSpec {
-        item_code: "mda",
-        headings: &["item 2.", "item 2 ", "management's discussion and analysis"],
-    },
-];
-
-/// Substantive DEF 14A proxy sections worth tracking `YoY`.
-pub const PROXY_SECTIONS: &[SectionSpec] = &[
-    SectionSpec {
-        item_code: "executive_comp",
-        headings: &[
-            "compensation discussion and analysis",
-            "executive compensation",
-        ],
-    },
-    SectionSpec {
-        item_code: "say_on_pay",
-        headings: &["say-on-pay", "say on pay", "advisory vote to approve"],
-    },
-    SectionSpec {
-        item_code: "golden_parachutes",
-        headings: &["golden parachute"],
-    },
-    SectionSpec {
-        item_code: "clawback",
-        headings: &[
-            "clawback",
-            "recoupment",
-            "compensation recoupment",
-            "compensation recovery",
-        ],
-    },
-    SectionSpec {
-        item_code: "related_party",
-        headings: &[
-            "related party transactions",
-            "related person transactions",
-            "certain relationships and related",
-        ],
-    },
-];
-
-/// Current filing-text diff extractor version persisted in `provenance_json`.
-pub const FILING_DIFF_EXTRACTOR_VERSION: u32 = 3;
 
 /// Typed filing section context used to calibrate risk-keyword guards across
 /// 10-K/10-Q narrative sections, DEF 14A proxy disclosures, and Form 8-K reports.
@@ -345,42 +519,6 @@ pub enum KeywordSentenceContext {
     HypotheticalModal,
     /// Non-modal, non-negated realized disclosure attributable to the registrant.
     RealizedIssuerDistress,
-}
-
-/// Structural classification of a Form 10-Q Item 1A Risk Factors section body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RiskFactorsBodyKind {
-    /// Section absent from the filing.
-    Missing,
-    /// Pure "no material changes from Form 10-K" stub with no substantive risk paragraphs.
-    PureStub,
-    /// Incremental update referencing Form 10-K with only delta paragraphs rather than full text.
-    IncrementalUpdate,
-    /// Full or substantially restated Risk Factors section.
-    FullSection,
-}
-
-/// Baseline strategy applied when diffing Form 10-Q Item 1A Risk Factors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RiskFactorsBaselineMode {
-    Prior10qDirect,
-    CurrentStubNoChange,
-    Prior10qSupplementedWith10k,
-    IncrementalAgainst10k,
-    PriorStubNoAnnualFallback,
-}
-
-impl RiskFactorsBaselineMode {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Prior10qDirect => "prior_10q_direct",
-            Self::CurrentStubNoChange => "current_stub_no_change",
-            Self::Prior10qSupplementedWith10k => "prior_10q_supplemented_with_10k",
-            Self::IncrementalAgainst10k => "incremental_against_10k",
-            Self::PriorStubNoAnnualFallback => "prior_stub_no_annual_fallback",
-        }
-    }
 }
 
 /// Red-flag vocabulary scanned in newly added paragraphs (case-insensitive).
@@ -459,33 +597,16 @@ const TIER2_RISK_NOUNS: &[&str] = &[
     "default",
 ];
 
-fn find_ascii_word_spans(haystack: &str, phrase: &str) -> Vec<(usize, usize)> {
-    if phrase.is_empty() || haystack.len() < phrase.len() {
-        return Vec::new();
-    }
-    let mut spans = Vec::new();
-    let mut start = 0;
-    while let Some(pos) = haystack[start..].find(phrase) {
-        let abs = start + pos;
-        let end = abs + phrase.len();
-        let left_ok = abs == 0 || !haystack.as_bytes()[abs - 1].is_ascii_alphanumeric();
-        let right_ok = end == haystack.len() || !haystack.as_bytes()[end].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            spans.push((abs, end));
-            start = end;
-        } else {
-            start = abs + 1;
-        }
-    }
-    spans
+pub(super) fn find_ascii_word_spans(haystack: &str, phrase: &str) -> Vec<(usize, usize)> {
+    math::find_word_spans(haystack, phrase)
 }
 
-fn count_ascii_word_occurrences(haystack: &str, phrase: &str) -> usize {
+pub(super) fn count_ascii_word_occurrences(haystack: &str, phrase: &str) -> usize {
     find_ascii_word_spans(haystack, phrase).len()
 }
 
-fn contains_ascii_word(haystack: &str, word: &str) -> bool {
-    !find_ascii_word_spans(haystack, word).is_empty()
+pub(super) fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    math::contains_word(haystack, word)
 }
 
 fn split_sentence_clauses(low_sentence: &str) -> Vec<&str> {
@@ -991,7 +1112,14 @@ fn is_counterparty_attributed_match(
             | "delisting"
     ) {
         let post = slice_after_chars(low_clause, kw_end, 85);
-        const PREP_CUES: &[&str] = &[" of ", " by ", " at ", " involving ", " affecting ", " among "];
+        const PREP_CUES: &[&str] = &[
+            " of ",
+            " by ",
+            " at ",
+            " involving ",
+            " affecting ",
+            " among ",
+        ];
         for prep in PREP_CUES {
             if let Some(p_idx) = post.find(prep)
                 && p_idx <= 35
@@ -1209,14 +1337,8 @@ pub fn classify_keyword_sentence_context(
     let mut best: Option<KeywordSentenceContext> = None;
     for clause in split_sentence_clauses(&low) {
         for (start, end) in find_ascii_word_spans(clause, &kw_low) {
-            let ctx = classify_clause_match_context(
-                clause,
-                start,
-                end,
-                &kw_low,
-                leading_cond,
-                section,
-            );
+            let ctx =
+                classify_clause_match_context(clause, start, end, &kw_low, leading_cond, section);
             if ctx == KeywordSentenceContext::RealizedIssuerDistress {
                 return ctx;
             }
@@ -1226,81 +1348,98 @@ pub fn classify_keyword_sentence_context(
     best.unwrap_or(KeywordSentenceContext::HypotheticalModal)
 }
 
-fn push_unique_kw(target: &mut Vec<&'static str>, kw: &'static str) {
+pub(super) fn push_unique_kw(target: &mut Vec<&'static str>, kw: &'static str) {
     if !target.contains(&kw) {
         target.push(kw);
     }
 }
 
+type Tier2RealizedEntry = (
+    &'static str,
+    &'static [(&'static str, &'static [&'static str])],
+);
+
+const TIER2_REALIZED_RULES: &[Tier2RealizedEntry] = &[
+    (
+        "default",
+        &[
+            ("notice of default", &["notice of default"]),
+            (
+                "event of default",
+                &[
+                    "event of default",
+                    "defaulted under",
+                    "defaulted on",
+                    "in default",
+                ],
+            ),
+        ],
+    ),
+    (
+        "impairment",
+        &[
+            ("impairment loss", &["impairment loss", "impairment losses"]),
+            (
+                "impairment charge",
+                &[
+                    "impairment charge",
+                    "impairment charges",
+                    "recorded an impairment",
+                    "recognized an impairment",
+                    "recorded impairment",
+                    "recognized impairment",
+                ],
+            ),
+        ],
+    ),
+    (
+        "ransomware",
+        &[(
+            "realized ransomware",
+            &[
+                "realized ransomware",
+                "experienced a ransomware",
+                "suffered a ransomware",
+                "detected a ransomware",
+                "ransomware attack occurred",
+                "ransomware incident occurred",
+            ],
+        )],
+    ),
+    (
+        "cybersecurity incident",
+        &[(
+            "realized cybersecurity incident",
+            &[
+                "experienced a cybersecurity incident",
+                "suffered a cybersecurity incident",
+                "detected a cybersecurity incident",
+                "identified a cybersecurity incident",
+            ],
+        )],
+    ),
+    (
+        "data breach",
+        &[(
+            "realized data breach",
+            &[
+                "experienced a data breach",
+                "suffered a data breach",
+                "detected a data breach",
+                "discovered a data breach",
+            ],
+        )],
+    ),
+];
+
 fn realized_tier2_tag(low_clause: &str, noun: &str) -> Option<&'static str> {
-    match noun {
-        "default" => {
-            if contains_ascii_word(low_clause, "notice of default") {
-                Some("notice of default")
-            } else if contains_ascii_word(low_clause, "event of default")
-                || contains_ascii_word(low_clause, "defaulted under")
-                || contains_ascii_word(low_clause, "defaulted on")
-                || contains_ascii_word(low_clause, "in default")
-            {
-                Some("event of default")
-            } else {
-                None
-            }
-        }
-        "impairment" => {
-            if contains_ascii_word(low_clause, "impairment loss")
-                || contains_ascii_word(low_clause, "impairment losses")
-            {
-                Some("impairment loss")
-            } else if contains_ascii_word(low_clause, "impairment charge")
-                || contains_ascii_word(low_clause, "impairment charges")
-                || contains_ascii_word(low_clause, "recorded an impairment")
-                || contains_ascii_word(low_clause, "recognized an impairment")
-                || contains_ascii_word(low_clause, "recorded impairment")
-                || contains_ascii_word(low_clause, "recognized impairment")
-            {
-                Some("impairment charge")
-            } else {
-                None
-            }
-        }
-        "ransomware" => {
-            if contains_ascii_word(low_clause, "realized ransomware")
-                || contains_ascii_word(low_clause, "experienced a ransomware")
-                || contains_ascii_word(low_clause, "suffered a ransomware")
-                || contains_ascii_word(low_clause, "detected a ransomware")
-                || contains_ascii_word(low_clause, "ransomware attack occurred")
-                || contains_ascii_word(low_clause, "ransomware incident occurred")
-            {
-                Some("realized ransomware")
-            } else {
-                None
-            }
-        }
-        "cybersecurity incident" => {
-            if contains_ascii_word(low_clause, "experienced a cybersecurity incident")
-                || contains_ascii_word(low_clause, "suffered a cybersecurity incident")
-                || contains_ascii_word(low_clause, "detected a cybersecurity incident")
-                || contains_ascii_word(low_clause, "identified a cybersecurity incident")
-            {
-                Some("realized cybersecurity incident")
-            } else {
-                None
-            }
-        }
-        "data breach" => {
-            if contains_ascii_word(low_clause, "experienced a data breach")
-                || contains_ascii_word(low_clause, "suffered a data breach")
-                || contains_ascii_word(low_clause, "detected a data breach")
-                || contains_ascii_word(low_clause, "discovered a data breach")
-            {
-                Some("realized data breach")
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
+    let (_, rules) = TIER2_REALIZED_RULES.iter().find(|(k, _)| *k == noun)?;
+    rules.iter().find_map(|(tag, phrases)| {
+        phrases
+            .iter()
+            .any(|p| contains_ascii_word(low_clause, p))
+            .then_some(*tag)
+    })
 }
 
 /// Classifies risk keywords in a filing paragraph into `(severe_realized, corroborating_modal)`
@@ -1480,11 +1619,161 @@ pub fn classify_net_added_paragraph_risk_keywords(
     classify_net_added_paragraph_risk_keywords_in_section(prev, curr, FilingSectionContext::General)
 }
 
+/// One named section of a filing, identified by case-insensitive heading prefixes.
+#[derive(Debug, Clone, Copy)]
+pub struct SectionSpec {
+    /// Stable row identifier used as `item_code` in `edgar_filing_text_diffs`.
+    pub item_code: &'static str,
+    /// Case-insensitive line-start prefixes that identify the section heading.
+    pub headings: &'static [&'static str],
+}
+
+/// Substantive 10-K narrative sections worth tracking `YoY`.
+pub const ANNUAL_REPORT_SECTIONS: &[SectionSpec] = &[
+    SectionSpec {
+        item_code: "risk_factors",
+        headings: &["item 1a.", "item 1a ", "risk factors"],
+    },
+    SectionSpec {
+        item_code: "legal_proceedings",
+        headings: &["item 3.", "item 3 ", "legal proceedings"],
+    },
+    SectionSpec {
+        item_code: "mda",
+        headings: &["item 7.", "item 7 ", "management's discussion and analysis"],
+    },
+    SectionSpec {
+        item_code: "liquidity",
+        headings: &["liquidity and capital resources"],
+    },
+    SectionSpec {
+        item_code: "debt_covenants",
+        headings: &[
+            "debt and credit facilities",
+            "long-term debt",
+            "debt covenants",
+            "credit facilities",
+            "commitments and contingencies",
+            "going concern",
+        ],
+    },
+    SectionSpec {
+        item_code: "critical_accounting",
+        headings: &[
+            "critical accounting estimates",
+            "critical accounting policies",
+        ],
+    },
+];
+
+/// Substantive 10-Q narrative sections prioritized for intra-year thesis drift.
+pub const QUARTERLY_REPORT_SECTIONS: &[SectionSpec] = &[
+    SectionSpec {
+        item_code: "risk_factors",
+        headings: &["item 1a.", "item 1a ", "risk factors"],
+    },
+    SectionSpec {
+        item_code: "legal_proceedings",
+        headings: &["item 1. legal", "item 1 legal", "legal proceedings"],
+    },
+    SectionSpec {
+        item_code: "liquidity",
+        headings: &["liquidity and capital resources"],
+    },
+    SectionSpec {
+        item_code: "debt_covenants",
+        headings: &[
+            "debt and credit facilities",
+            "long-term debt",
+            "debt covenants",
+            "credit facilities",
+            "commitments and contingencies",
+            "going concern",
+        ],
+    },
+    SectionSpec {
+        item_code: "mda",
+        headings: &["item 2.", "item 2 ", "management's discussion and analysis"],
+    },
+];
+
+/// Substantive DEF 14A proxy sections worth tracking `YoY`.
+pub const PROXY_SECTIONS: &[SectionSpec] = &[
+    SectionSpec {
+        item_code: "executive_comp",
+        headings: &[
+            "compensation discussion and analysis",
+            "executive compensation",
+        ],
+    },
+    SectionSpec {
+        item_code: "say_on_pay",
+        headings: &["say-on-pay", "say on pay", "advisory vote to approve"],
+    },
+    SectionSpec {
+        item_code: "golden_parachutes",
+        headings: &["golden parachute"],
+    },
+    SectionSpec {
+        item_code: "clawback",
+        headings: &[
+            "clawback",
+            "recoupment",
+            "compensation recoupment",
+            "compensation recovery",
+        ],
+    },
+    SectionSpec {
+        item_code: "related_party",
+        headings: &[
+            "related party transactions",
+            "related person transactions",
+            "certain relationships and related",
+        ],
+    },
+];
+
+/// Structural classification of a Form 10-Q Item 1A Risk Factors section body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RiskFactorsBodyKind {
+    /// Section absent from the filing.
+    Missing,
+    /// Pure "no material changes from Form 10-K" stub with no substantive risk paragraphs.
+    PureStub,
+    /// Incremental update referencing Form 10-K with only delta paragraphs rather than full text.
+    IncrementalUpdate,
+    /// Full or substantially restated Risk Factors section.
+    FullSection,
+}
+
+/// Baseline strategy applied when diffing Form 10-Q Item 1A Risk Factors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RiskFactorsBaselineMode {
+    Prior10qDirect,
+    CurrentStubNoChange,
+    Prior10qSupplementedWith10k,
+    IncrementalAgainst10k,
+    PriorStubNoAnnualFallback,
+}
+
+impl RiskFactorsBaselineMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prior10qDirect => "prior_10q_direct",
+            Self::CurrentStubNoChange => "current_stub_no_change",
+            Self::Prior10qSupplementedWith10k => "prior_10q_supplemented_with_10k",
+            Self::IncrementalAgainst10k => "incremental_against_10k",
+            Self::PriorStubNoAnnualFallback => "prior_stub_no_annual_fallback",
+        }
+    }
+}
+
 /// Heading detection heuristic: a heading line is short, starts with the pattern,
 /// and stays within a small word count so body prose starting with the phrase
 /// is not mistaken for a heading.
 #[cfg(test)]
-fn is_heading(line: &str, pattern: &str) -> bool {
+pub(super) fn is_heading(line: &str, pattern: &str) -> bool {
     let trimmed = line.trim();
     trimmed.len() <= 90 && is_heading_low(&trimmed.to_lowercase(), pattern)
 }
@@ -1514,7 +1803,9 @@ fn matches_item_heading_prefix(low: &str, pattern: &str) -> bool {
     }
     // Support standalone or punctuation-delimited SEC item headings (e.g. "item 1a",
     // "item 1a:", "item 1a—risk factors") without matching sibling items like "item 7a" for "item 7".
-    if let Some(stem) = pattern.strip_suffix('.').or_else(|| pattern.strip_suffix(' '))
+    if let Some(stem) = pattern
+        .strip_suffix('.')
+        .or_else(|| pattern.strip_suffix(' '))
         && stem.starts_with("item ")
         && let Some(rest) = low.strip_prefix(stem)
     {
@@ -1540,8 +1831,10 @@ fn is_heading_low(low: &str, pattern: &str) -> bool {
     }
     // Proxy subheadings frequently embed "clawback" / "recoupment" / "say-on-pay" after a
     // proposal prefix (e.g. "Proposal 2: Advisory Vote on Executive Compensation (Say-on-Pay)").
-    if matches!(pattern, "clawback" | "recoupment" | "say-on-pay" | "say on pay")
-        && !trimmed.ends_with('.')
+    if matches!(
+        pattern,
+        "clawback" | "recoupment" | "say-on-pay" | "say on pay"
+    ) && !trimmed.ends_with('.')
         && contains_ascii_word(trimmed, pattern)
     {
         return true;
@@ -1636,7 +1929,7 @@ fn is_boundary_for_spec_low(low: &str, spec: &SectionSpec, is_proxy: bool) -> bo
 
 /// Maximum raw body lines read from one section. Longer sections are compared
 /// head-first and the caller labels the row `truncated_head`.
-const SECTION_LINE_CAP: usize = 4_000;
+pub(super) const SECTION_LINE_CAP: usize = 4_000;
 
 /// Extracts one section body (lines between its heading and the next heading).
 /// Returns `None` when no heading match yields at least one substantive
@@ -1644,9 +1937,7 @@ const SECTION_LINE_CAP: usize = 4_000;
 /// them. On success returns `(substantive lines, truncated)`.
 #[must_use]
 pub(super) fn extract_section(lines: &[String], spec: &SectionSpec) -> Option<(Vec<String>, bool)> {
-    let is_proxy = PROXY_SECTIONS
-        .iter()
-        .any(|s| s.item_code == spec.item_code);
+    let is_proxy = PROXY_SECTIONS.iter().any(|s| s.item_code == spec.item_code);
     let mut start = 0usize;
     while start < lines.len() {
         let rel = lines[start..].iter().position(|l| {
@@ -2204,7 +2495,7 @@ fn collapse_whitespace_keep_case(p: &str) -> String {
     out
 }
 
-fn normalize_paragraph(p: &str) -> String {
+pub(super) fn normalize_paragraph(p: &str) -> String {
     let decoded = decode_html_entities(p);
     let mut out = String::with_capacity(decoded.len());
     for word in decoded.split_whitespace() {
@@ -2260,6 +2551,29 @@ pub fn format_diff_baseline(
     )
 }
 
+fn substantive_paragraph_keys(lines: &[String]) -> impl Iterator<Item = String> + '_ {
+    lines
+        .iter()
+        .filter(|p| classify_diff_excerpt_noise(p).is_none())
+        .map(|p| normalize_paragraph_for_diff(p))
+        .filter(|k| !k.is_empty())
+}
+
+fn index_substantive_paragraphs(lines: &[String]) -> BTreeMap<String, String> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for p in lines {
+        if classify_diff_excerpt_noise(p).is_some() {
+            continue;
+        }
+        let key = normalize_paragraph_for_diff(p);
+        if !key.is_empty() {
+            map.entry(key)
+                .or_insert_with(|| collapse_whitespace_keep_case(p));
+        }
+    }
+    map
+}
+
 /// Diffs one section between the previous and current filing text using explicit section context.
 #[must_use]
 pub(super) fn diff_section_in_context(
@@ -2273,30 +2587,8 @@ pub(super) fn diff_section_in_context(
     let raw_added_paragraphs = raw_curr_set.difference(&raw_prev_set).count();
     let raw_removed_paragraphs = raw_prev_set.difference(&raw_curr_set).count();
 
-    let mut prev_map: BTreeMap<String, String> = BTreeMap::new();
-    for p in prev {
-        if classify_diff_excerpt_noise(p).is_some() {
-            continue;
-        }
-        let key = normalize_paragraph_for_diff(p);
-        if !key.is_empty() {
-            prev_map
-                .entry(key)
-                .or_insert_with(|| collapse_whitespace_keep_case(p));
-        }
-    }
-    let mut curr_map: BTreeMap<String, String> = BTreeMap::new();
-    for p in curr {
-        if classify_diff_excerpt_noise(p).is_some() {
-            continue;
-        }
-        let key = normalize_paragraph_for_diff(p);
-        if !key.is_empty() {
-            curr_map
-                .entry(key)
-                .or_insert_with(|| collapse_whitespace_keep_case(p));
-        }
-    }
+    let prev_map = index_substantive_paragraphs(prev);
+    let curr_map = index_substantive_paragraphs(curr);
 
     let added: Vec<(&String, &String)> = curr_map
         .iter()
@@ -2496,62 +2788,6 @@ pub(super) fn diff_section(
     )
 }
 
-fn pick_best_redline(removed: &[&String], added: &[&String]) -> RedlineComputation {
-    let clean_r: Vec<(String, bool)> = removed
-        .iter()
-        .map(|p| clean_prose_excerpt_checked(p, 320))
-        .filter(|(s, _)| !s.is_empty())
-        .collect();
-    let clean_a: Vec<(String, bool)> = added
-        .iter()
-        .map(|p| clean_prose_excerpt_checked(p, 320))
-        .filter(|(s, _)| !s.is_empty())
-        .collect();
-    match (clean_r.first(), clean_a.first()) {
-        (None, None) => RedlineComputation::default(),
-        (None, Some((a, a_trunc))) => {
-            let mut res = compute_redline_tokens("", a);
-            res.truncated |= *a_trunc;
-            res
-        }
-        (Some((r, r_trunc)), None) => {
-            let mut res = compute_redline_tokens(r, "");
-            res.truncated |= *r_trunc;
-            res
-        }
-        (Some(_), Some(_)) => {
-            let mut best: Option<(usize, &str, bool, &str, bool)> = None;
-            for (r, r_trunc) in clean_r.iter().take(8) {
-                let r_words: BTreeSet<&str> = r.split_whitespace().collect();
-                for (a, a_trunc) in clean_a.iter().take(8) {
-                    let overlap = a.split_whitespace().filter(|w| r_words.contains(w)).count();
-                    if best.is_none_or(|(score, ..)| overlap > score) {
-                        best = Some((overlap, r.as_str(), *r_trunc, a.as_str(), *a_trunc));
-                    }
-                }
-            }
-            match best {
-                Some((_, r, r_trunc, a, a_trunc)) => {
-                    let mut res = compute_redline_tokens(r, a);
-                    res.truncated |= r_trunc || a_trunc;
-                    res
-                }
-                None => RedlineComputation::default(),
-            }
-        }
-    }
-}
-
-/// One fetched filing's clean text, ready for section diffing.
-#[derive(Debug, Clone)]
-pub struct FilingText {
-    pub accession_no: String,
-    pub filing_date: String,
-    pub report_date: Option<String>,
-    /// Clean text lines from `html_to_prose_lines`.
-    pub lines: Vec<String>,
-}
-
 /// Returns `true` for Form 10-Q Part II Item 1A stub / Form 10-K incorporation-by-reference
 /// boilerplate paragraphs (e.g. "There have been no material changes from the risk factors
 /// previously disclosed in our Annual Report on Form 10-K...").
@@ -2623,12 +2859,7 @@ pub fn classify_risk_factors_body(
         return RiskFactorsBodyKind::FullSection;
     }
     if let Some(annual) = prior_annual {
-        let annual_keys: BTreeSet<String> = annual
-            .iter()
-            .filter(|p| classify_diff_excerpt_noise(p).is_none())
-            .map(|p| normalize_paragraph_for_diff(p))
-            .filter(|k| !k.is_empty())
-            .collect();
+        let annual_keys: BTreeSet<String> = substantive_paragraph_keys(annual).collect();
         if !annual_keys.is_empty() {
             let overlap = substantive
                 .iter()
@@ -2691,7 +2922,7 @@ pub fn needs_annual_risk_factors_baseline(
     )
 }
 
-fn non_stub_paragraphs(lines: &[String]) -> Vec<String> {
+pub(super) fn non_stub_paragraphs(lines: &[String]) -> Vec<String> {
     lines
         .iter()
         .filter(|p| !is_risk_factors_stub_paragraph(p))
@@ -2702,13 +2933,11 @@ fn non_stub_paragraphs(lines: &[String]) -> Vec<String> {
 /// Builds `effective_curr` for an incremental 10-Q update by keeping unchanged annual paragraphs
 /// while dropping any annual paragraph that is superseded by a modified update paragraph
 /// (token Jaccard >= 0.25) so net-new keyword and modal-hardening pairing stay intact.
-fn build_incremental_curr_with_annual(annual: &[String], curr_updates: &[String]) -> Vec<String> {
-    let update_norm_set: BTreeSet<String> = curr_updates
-        .iter()
-        .filter(|p| classify_diff_excerpt_noise(p).is_none())
-        .map(|p| normalize_paragraph_for_diff(p))
-        .filter(|k| !k.is_empty())
-        .collect();
+pub(super) fn build_incremental_curr_with_annual(
+    annual: &[String],
+    curr_updates: &[String],
+) -> Vec<String> {
+    let update_norm_set: BTreeSet<String> = substantive_paragraph_keys(curr_updates).collect();
     let update_tokens: Vec<Vec<String>> = update_norm_set
         .iter()
         .map(|k| sorted_unique_tokens(k))
@@ -2735,258 +2964,11 @@ fn build_incremental_curr_with_annual(annual: &[String], curr_updates: &[String]
     combined
 }
 
-/// Builds `edgar_filing_text_diffs` rows for one form pair (e.g. this year's 10-K vs
-/// last year's 10-K, or sequential 10-Qs). Returns an empty vec when no prior filing is
-/// available or no section could be extracted.
-#[must_use]
-pub fn compute_filing_text_diffs(
-    symbol: &str,
-    form: &str,
-    specs: &[SectionSpec],
-    current: &FilingText,
-    previous: Option<&FilingText>,
-) -> Vec<FilingTextDiffRecord> {
-    compute_filing_text_diffs_with_annual_baseline(symbol, form, specs, current, previous, None)
-}
-
-/// Builds `edgar_filing_text_diffs` rows for one form pair with an optional pre-existing
-/// annual Form 10-K baseline used to prevent synthetic stub-to-full restatement churn on
-/// Form 10-Q Part II Item 1A Risk Factors.
-#[must_use]
-pub fn compute_filing_text_diffs_with_annual_baseline(
-    symbol: &str,
-    form: &str,
-    specs: &[SectionSpec],
-    current: &FilingText,
-    previous: Option<&FilingText>,
-    prior_annual: Option<&FilingText>,
-) -> Vec<FilingTextDiffRecord> {
-    let Some(previous) = previous else {
-        return Vec::new();
-    };
-    let valid_prior_annual =
-        prior_annual.filter(|ann| ann.filing_date.as_str() < current.filing_date.as_str());
-    let annual_rf_extracted = if form == "10-Q" {
-        valid_prior_annual.and_then(|ann| {
-            extract_section(&ann.lines, &ANNUAL_REPORT_SECTIONS[0])
-                .map(|(body, trunc)| (ann, body, trunc))
-        })
-    } else {
-        None
-    };
-
-    let period_key: String = if form == "10-Q" {
-        current.filing_date.clone()
-    } else {
-        current.filing_date.get(..4).map_or_else(
-            || format!("FY{}", current.filing_date),
-            |y| format!("FY{y}"),
-        )
-    };
-    let diff_baseline = format_diff_baseline(
-        form,
-        current.report_date.as_deref(),
-        &current.filing_date,
-        previous.report_date.as_deref(),
-        &previous.filing_date,
-    );
-    let now = chrono::Utc::now().timestamp();
-    let mut rows = Vec::new();
-    for spec in specs {
-        let Some((curr_body, curr_truncated)) = extract_section(&current.lines, spec) else {
-            continue;
-        };
-        let section_ctx = FilingSectionContext::from_form_and_item(form, spec.item_code);
-        // zero-fill: an absent prior section diffs as all-new lines
-        let prev_extracted = extract_section(&previous.lines, spec);
-        let mut prior_missing = prev_extracted.is_none();
-        let (prev_body_raw, mut prev_truncated) = prev_extracted.unwrap_or((Vec::new(), false));
-        let mut baseline_mode: Option<RiskFactorsBaselineMode> = None;
-        let mut annual_baseline_accession: Option<&str> = None;
-
-        let (eff_prev, eff_curr) = if form == "10-Q" && spec.item_code == "risk_factors" {
-            let annual_body_slice = annual_rf_extracted.as_ref().map(|(_, b, _)| b.as_slice());
-            let curr_kind = classify_risk_factors_body(&curr_body, annual_body_slice);
-            let prev_kind = classify_risk_factors_body(&prev_body_raw, annual_body_slice);
-            match curr_kind {
-                RiskFactorsBodyKind::PureStub => {
-                    baseline_mode = Some(RiskFactorsBaselineMode::CurrentStubNoChange);
-                    prior_missing = false;
-                    (Vec::new(), Vec::new())
-                }
-                RiskFactorsBodyKind::IncrementalUpdate => {
-                    let curr_updates = non_stub_paragraphs(&curr_body);
-                    let prev_updates = non_stub_paragraphs(&prev_body_raw);
-                    if let Some((ann, ann_body, ann_trunc)) = &annual_rf_extracted {
-                        baseline_mode = Some(RiskFactorsBaselineMode::IncrementalAgainst10k);
-                        annual_baseline_accession = Some(ann.accession_no.as_str());
-                        prior_missing = false;
-                        prev_truncated |= *ann_trunc;
-                        let mut base = ann_body.clone();
-                        if ann.filing_date.as_str() <= previous.filing_date.as_str() {
-                            base.extend(prev_updates);
-                        }
-                        let curr_eff = build_incremental_curr_with_annual(ann_body, &curr_updates);
-                        (base, curr_eff)
-                    } else if matches!(
-                        prev_kind,
-                        RiskFactorsBodyKind::Missing | RiskFactorsBodyKind::PureStub
-                    ) {
-                        baseline_mode = Some(RiskFactorsBaselineMode::PriorStubNoAnnualFallback);
-                        prior_missing = true;
-                        (prev_updates, curr_updates)
-                    } else {
-                        baseline_mode = Some(RiskFactorsBaselineMode::Prior10qDirect);
-                        (prev_updates, curr_updates)
-                    }
-                }
-                RiskFactorsBodyKind::FullSection => {
-                    let curr_clean = non_stub_paragraphs(&curr_body);
-                    let prev_clean = non_stub_paragraphs(&prev_body_raw);
-                    let needs_supplement = matches!(
-                        prev_kind,
-                        RiskFactorsBodyKind::Missing
-                            | RiskFactorsBodyKind::PureStub
-                            | RiskFactorsBodyKind::IncrementalUpdate
-                    ) || annual_rf_extracted
-                        .as_ref()
-                        .is_some_and(|(ann, _, _)| {
-                            ann.filing_date.as_str() > previous.filing_date.as_str()
-                        });
-                    if needs_supplement {
-                        if let Some((ann, ann_body, ann_trunc)) = &annual_rf_extracted {
-                            baseline_mode =
-                                Some(RiskFactorsBaselineMode::Prior10qSupplementedWith10k);
-                            annual_baseline_accession = Some(ann.accession_no.as_str());
-                            prior_missing = false;
-                            prev_truncated |= *ann_trunc;
-                            let mut base = ann_body.clone();
-                            // Include prior 10-Q incremental paragraphs only when the prior 10-Q
-                            // post-dates the annual 10-K (same fiscal year).
-                            if ann.filing_date.as_str() <= previous.filing_date.as_str() {
-                                base.extend(prev_clean);
-                            }
-                            (base, curr_clean)
-                        } else if matches!(
-                            prev_kind,
-                            RiskFactorsBodyKind::Missing | RiskFactorsBodyKind::PureStub
-                        ) {
-                            baseline_mode =
-                                Some(RiskFactorsBaselineMode::PriorStubNoAnnualFallback);
-                            prior_missing = true;
-                            (prev_clean, curr_clean)
-                        } else {
-                            baseline_mode = Some(RiskFactorsBaselineMode::Prior10qDirect);
-                            (prev_clean, curr_clean)
-                        }
-                    } else {
-                        baseline_mode = Some(RiskFactorsBaselineMode::Prior10qDirect);
-                        (prev_clean, curr_clean)
-                    }
-                }
-                RiskFactorsBodyKind::Missing => {
-                    baseline_mode = Some(RiskFactorsBaselineMode::CurrentStubNoChange);
-                    prior_missing = false;
-                    (Vec::new(), Vec::new())
-                }
-            }
-        } else {
-            (prev_body_raw, curr_body)
-        };
-
-        let diff = diff_section_in_context(spec.item_code, section_ctx, &eff_prev, &eff_curr);
-        let truncated_head = curr_truncated || prev_truncated;
-        let is_material = diff.added_paragraphs > 0
-            || diff.removed_paragraphs > 0
-            || (!prior_missing && !diff.risk_keywords.is_empty())
-            || diff.modal_hardening_count > 0
-            || truncated_head;
-        let provenance = serde_json::json!({
-            "extractor_version": FILING_DIFF_EXTRACTOR_VERSION,
-            "accession_no": current.accession_no,
-            "prev_accession_no": previous.accession_no,
-            "annual_baseline_accession_no": annual_baseline_accession,
-            "risk_factors_baseline_mode": baseline_mode.map(RiskFactorsBaselineMode::as_str),
-            "form": form,
-            "filed_date": current.filing_date,
-            "prev_filed_date": previous.filing_date,
-            "report_date": current.report_date,
-            "prev_report_date": previous.report_date,
-            "diff_baseline": diff_baseline,
-            "lines_examined_curr": eff_curr.len(),
-            "lines_examined_prev": eff_prev.len(),
-            "raw_added_paragraphs": diff.raw_added_paragraphs,
-            "raw_removed_paragraphs": diff.raw_removed_paragraphs,
-            "suppressed_noise_paragraphs": diff.suppressed_paragraphs,
-            "is_material": is_material,
-            "truncated_head": truncated_head,
-            "prior_missing": prior_missing,
-            "modal_hardening_count": diff.modal_hardening_count,
-            "priority_score": diff.priority_score,
-            "redline_tokens": diff.redline_tokens,
-            "redline_truncated": diff.redline_truncated,
-        })
-        .to_string();
-        rows.push(FilingTextDiffRecord {
-            symbol: symbol.to_uppercase(),
-            form: form.to_string(),
-            period_key: period_key.clone(),
-            item_code: spec.item_code.to_string(),
-            accession_no: current.accession_no.clone(),
-            prev_accession: Some(previous.accession_no.clone()),
-            filing_date: current.filing_date.clone(),
-            added_paragraphs: diff.added_paragraphs as i64,
-            removed_paragraphs: diff.removed_paragraphs as i64,
-            jaccard_churn: (!prior_missing).then_some(diff.jaccard_churn),
-            risk_keywords: (!prior_missing && !diff.risk_keywords.is_empty())
-                .then(|| diff.risk_keywords.join(",")),
-            excerpt: diff.excerpt,
-            extraction_confidence: if prior_missing {
-                "prior_missing".to_string()
-            } else if truncated_head {
-                "truncated_head".to_string()
-            } else {
-                "full".to_string()
-            },
-            provenance_json: provenance,
-            modal_hardening_count: diff.modal_hardening_count as i64,
-            priority_score: diff.priority_score,
-            thesis_drift_excerpt: diff.thesis_drift_excerpt,
-            updated_at: now,
-        });
-    }
-    rows.sort_by(|a, b| {
-        b.priority_score
-            .total_cmp(&a.priority_score)
-            .then_with(|| b.modal_hardening_count.cmp(&a.modal_hardening_count))
-            .then_with(|| a.item_code.cmp(&b.item_code))
-    });
-    rows
-}
-
-/// 8-K priority-item watcher: priority codes reported by the most recent 8-K that
-/// were absent from every older 8-K in the submissions window.
-#[must_use]
-pub fn new_priority_8k_items(
-    current_items: &[String],
-    historical_8k_items: &[&[String]],
-) -> Vec<String> {
-    let current: BTreeSet<&str> = current_items
-        .iter()
-        .map(|c| edgar::normalize_8k_item_code(c))
-        .filter(|c| edgar::is_priority_8k_item(c))
-        .collect();
-    let mut historical: BTreeSet<&str> = BTreeSet::new();
-    for items in historical_8k_items {
-        historical.extend(items.iter().map(|c| edgar::normalize_8k_item_code(c)));
-    }
-    current
-        .difference(&historical)
-        .map(std::string::ToString::to_string)
-        .collect()
-}
-
 #[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "test fixtures and scenario assertions exceed production line budget"
+)]
 mod tests {
     use super::*;
 
@@ -3930,7 +3912,10 @@ mod tests {
         ]);
         let (clawback, clawback_trunc) =
             extract_section(&proxy_lines, &PROXY_SECTIONS[3]).expect("clawback extracted");
-        assert!(!clawback_trunc, "bounded clawback section must not truncate");
+        assert!(
+            !clawback_trunc,
+            "bounded clawback section must not truncate"
+        );
         assert_eq!(
             clawback.len(),
             1,

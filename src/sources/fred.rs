@@ -229,10 +229,9 @@ pub async fn fetch_fred_series_with_base(
     );
     let cache_key = format!("fred:observations:{series_id}:v1");
     let now_ts = Utc::now().timestamp();
-    let (rows, _) = clients
-        .cached_get(
+    let rows = clients
+        .get_cached_default(
             db,
-            &clients.http,
             Some(&clients.fred_limiter),
             FetchSpec::new("fred", &cache_key, &url, TTL_FRED_SECS, force_refresh),
             |body| parse_fred_observations_json(body, series_id, now_ts),
@@ -296,10 +295,9 @@ pub async fn fetch_fred_next_release_date(
         urlencoding::encode(api_key),
     );
     let cache_key = format!("fred:release_dates:{release_id}:{start_str}:v1");
-    let (dates, _) = clients
-        .cached_get(
+    let dates = clients
+        .get_cached_default(
             db,
-            &clients.http,
             Some(&clients.fred_limiter),
             FetchSpec::new("fred", &cache_key, &url, 24 * 3_600, force_refresh),
             parse_fred_release_dates_json,
@@ -370,10 +368,9 @@ async fn fetch_cboe_index_history_from_url(
 ) -> Result<Vec<MacroSeriesObservationRecord>> {
     let cutoff = Utc::now().date_naive() - Duration::days(FRED_LOOKBACK_DAYS);
     let now_ts = Utc::now().timestamp();
-    let (rows, _) = clients
-        .cached_get(
+    let rows = clients
+        .get_cached_default(
             db,
-            &clients.http,
             None,
             FetchSpec::new("cboe", cache_key, url, TTL_FRED_SECS, force_refresh),
             |body| parse_cboe_index_csv(body, series_id, cutoff, now_ts),

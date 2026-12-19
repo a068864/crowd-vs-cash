@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::db::repo::{EquityDailyPriceRecord, MarketQuoteRecord, SecXbrlQuarterRecord};
 
 use super::forensics::{
-    build_split_factor_map, consecutive_fy_pair, fy, is_unadjusted_split_jump, opt, provenance,
-    quarterly_rows, split_adjusted_shares, unavailable_fields,
+    YoyShareDelta, build_split_factor_map, consecutive_fy_pair, fy, opt, provenance,
+    quarterly_rows, split_adjusted_shares, split_adjusted_yoy_share_delta, unavailable_fields,
 };
 use super::issuers::{IssuerClass, MetricValue, PeriodBasis};
 use super::round2;
@@ -446,15 +446,10 @@ fn split_free_yoy_share_delta_pct(
                      prev_row: &SecXbrlQuarterRecord,
                      prev_raw: f64|
      -> Option<f64> {
-        let curr = split_adjusted_shares(curr_row, "diluted_shares", curr_raw, &split_map);
-        let prev = split_adjusted_shares(prev_row, "diluted_shares", prev_raw, &split_map);
-        if !(curr.is_finite() && prev.is_finite() && curr > 0.0 && prev > 0.0) {
-            return None;
+        match split_adjusted_yoy_share_delta(curr_row, curr_raw, prev_row, prev_raw, &split_map) {
+            YoyShareDelta::Computed(d) => Some(d),
+            YoyShareDelta::SplitJumpSuppressed | YoyShareDelta::Unavailable => None,
         }
-        if is_unadjusted_split_jump(curr, prev) {
-            return None;
-        }
-        Some(round2(((curr - prev) / prev) * 100.0))
     };
 
     if let Some(latest_q) = fq.last().copied()

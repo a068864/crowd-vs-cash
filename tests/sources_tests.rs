@@ -1,3 +1,8 @@
+#![expect(
+    clippy::too_many_lines,
+    reason = "integration test fixtures and scenario assertions exceed production line budget"
+)]
+
 use std::collections::HashSet;
 
 use chrono::{Months, Utc};

@@ -5,6 +5,7 @@ use quick_xml::events::Event;
 use crate::sources::clean_snippet;
 
 use super::form4::normalize_cik_10;
+use super::parse_edgar_xml_f64;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Form144ParseResult {
@@ -34,17 +35,17 @@ fn normalize_form144_date(raw: &str) -> Option<String> {
 }
 
 fn parse_positive_num(raw: &str) -> Option<f64> {
-    let cleaned = raw.trim().replace(['$', ',', ' '], "");
-    cleaned
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v > 0.0)
+    parse_edgar_xml_f64(raw).filter(|v| v.is_finite() && *v > 0.0)
 }
 
 /// Strict pure XML parser for SEC EDGAR Form 144 / 144/A submissions.
 /// Extracts reporting seller CIK/name/relationship, planned shares/value, approximate sale date,
 /// and Rule 10b5-1 adoption date/flag across EDGAR's Form 144 schema variants.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy Form 144 XML parser predating complexity ratchet"
+)]
 pub fn parse_form144_xml_strict(xml: &str, target_cik_padded: Option<&str>) -> Form144ParseResult {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);

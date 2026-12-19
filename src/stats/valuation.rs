@@ -11,9 +11,11 @@ use crate::db::repo::{
 use crate::sources::finnhub::FinnhubMetricSeries;
 
 use super::forensics::{
-    canonicalize_xbrl_rows, is_unadjusted_split_jump, normalized_basic_shares,
-    normalized_diluted_shares,
+    FY_RECENCY_MAX_DAYS, YoyShareDelta, canonicalize_xbrl_rows, fact_provenance_filed_date,
+    is_consecutive_4q_window, lookup_on_or_before_or_earliest, normalized_basic_shares,
+    normalized_diluted_shares, row_effective_filed_date_parsed, split_adjusted_yoy_share_delta,
 };
+use super::math::round3;
 use super::{
     MetricStatus, PercentileBand, SignalTone, VALUATION_MIN_HISTORY_POINTS,
     classify_percentile_band, empirical_percentile, find_prior_year_period, median, round2,
@@ -474,42 +476,14 @@ fn round_earnings_yield_pct(ep_pct: f64) -> Option<f64> {
         return None;
     }
     if ep_pct.abs() < 0.1 && ep_pct.abs() > 0.0 {
-        Some((ep_pct * 1000.0).round() / 1000.0)
+        Some(round3(ep_pct))
     } else {
         Some(round2(ep_pct))
     }
 }
 
-#[derive(Deserialize)]
-struct FactMetaFiled {
-    #[serde(default)]
-    filed: String,
-}
-
-fn pit_filed_date(r: &SecXbrlQuarterRecord) -> Option<NaiveDate> {
-    let eff = r.effective_filed_date.trim();
-    if !eff.is_empty() {
-        return NaiveDate::parse_from_str(eff, "%Y-%m-%d").ok();
-    }
-    r.first_filed_date
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            r.filed_date
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-}
-
 fn share_fact_filed_date(r: &SecXbrlQuarterRecord, field: &str) -> Option<NaiveDate> {
-    if let Some(raw) = r.fact_provenance_json.as_deref()
-        && let Ok(map) = serde_json::from_str::<BTreeMap<String, FactMetaFiled>>(raw)
-        && let Some(meta) = map.get(field)
-        && let Ok(dt) = NaiveDate::parse_from_str(meta.filed.trim(), "%Y-%m-%d")
-    {
+    if let Some(dt) = fact_provenance_filed_date(r, field) {
         return Some(dt);
     }
     r.filed_date
@@ -525,11 +499,92 @@ fn share_fact_filed_date(r: &SecXbrlQuarterRecord, field: &str) -> Option<NaiveD
 }
 
 fn split_factor_for_date(prices: &BTreeMap<NaiveDate, (f64, f64)>, dt: NaiveDate) -> f64 {
-    prices
-        .range(..=dt)
-        .next_back()
-        .or_else(|| prices.iter().next())
-        .map_or(1.0, |(_, (_, sf))| *sf)
+    lookup_on_or_before_or_earliest(prices, dt).map_or(1.0, |(_, sf)| sf)
+}
+
+fn ordered_share_candidates<'a>(
+    annual: &[&'a SecXbrlQuarterRecord],
+    quarterly: &[&'a SecXbrlQuarterRecord],
+) -> (bool, [Option<&'a SecXbrlQuarterRecord>; 2]) {
+    let annual_newer = match (annual.first(), quarterly.first()) {
+        (Some(fy), Some(q)) => fy.period_end > q.period_end,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let cands = if annual_newer {
+        [annual.first().copied(), quarterly.first().copied()]
+    } else {
+        [quarterly.first().copied(), annual.first().copied()]
+    };
+    (annual_newer, cands)
+}
+
+fn resolve_5y_metric(
+    label: &str,
+    pit_pair: Option<(Option<f64>, Option<f64>)>,
+    series: &[(String, f64)],
+    xbrl_current: Option<f64>,
+    finnhub_current: Option<f64>,
+    notes: &mut Vec<String>,
+) -> (Option<f64>, Option<f64>, bool) {
+    if let Some((pm, pp)) = pit_pair.and_then(|(m, p)| p.or(m).map(|_| (m, p))) {
+        (pm, pp, true)
+    } else {
+        let (m, p) = compute_series_5y_stats_single_basis(
+            label,
+            series,
+            xbrl_current,
+            finnhub_current,
+            notes,
+        );
+        (m, p, false)
+    }
+}
+
+impl ValuationStats {
+    fn missing(reason: impl Into<String>) -> Self {
+        Self {
+            status: MetricStatus::Missing,
+            reason: Some(reason.into()),
+            as_of: None,
+            sources: Vec::new(),
+            confidence_flag: None,
+            market_cap_usd: None,
+            enterprise_value_usd: None,
+            pe_ttm: None,
+            pe_ttm_5y_median: None,
+            pe_ttm_5y_pctl: None,
+            forward_pe: None,
+            pb: None,
+            pb_5y_median: None,
+            pb_5y_pctl: None,
+            ev_ebitda: None,
+            ev_ebitda_5y_median: None,
+            ev_ebitda_5y_pctl: None,
+            fcf_yield_pct: None,
+            operating_margin_ttm_pct: None,
+            net_cash_pct_mcap: None,
+            gross_buyback_yield_pct: None,
+            net_diluted_share_chg_yoy_pct: None,
+            week_52_high_usd: None,
+            week_52_low_usd: None,
+            ev_components: None,
+            fcf_yield_basis: None,
+            suppressed_multiples: Vec::new(),
+            pe_5y_band: None,
+            pb_5y_band: None,
+            ev_ebitda_5y_band: None,
+            fcf_yield_tone: Some(SignalTone::Muted),
+            buyback_yield_tone: Some(SignalTone::Muted),
+            pe_suppression_reason: None,
+            earnings_yield_ttm_pct: None,
+            pe_ttm_display: None,
+            forward_earnings_yield_pct: None,
+            forward_pe_display: None,
+            valuation_history_basis: None,
+            pit_history_null_reason: None,
+        }
+    }
 }
 
 fn insufficient_pit_history_reason() -> Option<super::MetricNullReason> {
@@ -538,6 +593,10 @@ fn insufficient_pit_history_reason() -> Option<super::MetricNullReason> {
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy 5y PIT valuation percentile evaluator predating complexity ratchet"
+)]
 fn compute_pit_5y_valuation_percentiles_diagnosed(
     prices: &[EquityDailyPriceRecord],
     xbrl_rows: &[SecXbrlQuarterRecord],
@@ -587,7 +646,7 @@ fn compute_pit_5y_valuation_percentiles_diagnosed(
     }
     let mut raw_with_filed: Vec<(NaiveDate, &SecXbrlQuarterRecord)> = xbrl_rows
         .iter()
-        .filter_map(|r| pit_filed_date(r).map(|fd| (fd, r)))
+        .filter_map(|r| row_effective_filed_date_parsed(r).map(|fd| (fd, r)))
         .collect();
     if raw_with_filed.is_empty() {
         return Err(None);
@@ -660,16 +719,7 @@ fn compute_pit_5y_valuation_percentiles_diagnosed(
             .collect();
         pit_a.sort_by(|a, b| b.period_end.cmp(&a.period_end));
 
-        let annual_newer = match (pit_a.first(), pit_q.first()) {
-            (Some(fy), Some(q)) => fy.period_end > q.period_end,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        let share_cands = if annual_newer {
-            [pit_a.first().copied(), pit_q.first().copied()]
-        } else {
-            [pit_q.first().copied(), pit_a.first().copied()]
-        };
+        let (_, share_cands) = ordered_share_candidates(&pit_a, &pit_q);
         let Some((shares, share_field, share_row)) =
             share_cands.into_iter().flatten().find_map(|r| {
                 normalized_basic_shares(r)
@@ -864,7 +914,7 @@ pub fn as_of_filed_xbrl(
     };
     let filtered: Vec<SecXbrlQuarterRecord> = rows
         .iter()
-        .filter(|r| pit_filed_date(r).is_some_and(|filed| filed <= cutoff))
+        .filter(|r| row_effective_filed_date_parsed(r).is_some_and(|filed| filed <= cutoff))
         .cloned()
         .collect();
     canonicalize_xbrl_rows(&filtered)
@@ -933,25 +983,12 @@ fn ttm_xbrl_sum_sorted(
     }
 
     let four: Vec<&SecXbrlQuarterRecord> = quarterly.iter().take(4).copied().collect();
-    let consecutive = four.len() == 4
-        && four.windows(2).all(|pair| {
-            match (
-                NaiveDate::parse_from_str(&pair[0].period_end, "%Y-%m-%d"),
-                NaiveDate::parse_from_str(&pair[1].period_end, "%Y-%m-%d"),
-            ) {
-                (Ok(newer), Ok(older)) => (60..=125).contains(&(newer - older).num_days()),
-                _ => false,
-            }
-        })
-        && match (
-            NaiveDate::parse_from_str(&four[0].period_end, "%Y-%m-%d"),
-            NaiveDate::parse_from_str(&four[3].period_end, "%Y-%m-%d"),
-        ) {
-            // Four consecutive quarter-ends span three quarter gaps (~273 days;
-            // 240..=305 tolerates 52/53-week fiscal calendars).
-            (Ok(newest), Ok(oldest)) => (240..=305).contains(&(newest - oldest).num_days()),
-            _ => false,
-        };
+    let consecutive = four
+        .iter()
+        .map(|r| NaiveDate::parse_from_str(&r.period_end, "%Y-%m-%d").ok())
+        .collect::<Option<Vec<NaiveDate>>>()
+        .and_then(|v| <[NaiveDate; 4]>::try_from(v).ok())
+        .is_some_and(|dates| is_consecutive_4q_window(&dates));
     if consecutive {
         let vals: Vec<f64> = four
             .iter()
@@ -970,7 +1007,7 @@ fn ttm_xbrl_sum_sorted(
             NaiveDate::parse_from_str(&fy.period_end, "%Y-%m-%d"),
             NaiveDate::parse_from_str(&q.period_end, "%Y-%m-%d"),
         ) {
-            (Ok(fy_date), Ok(q_date)) => (q_date - fy_date).num_days() <= 400,
+            (Ok(fy_date), Ok(q_date)) => (q_date - fy_date).num_days() <= FY_RECENCY_MAX_DAYS,
             _ => false,
         },
         (Some(_), None) => true,
@@ -1027,6 +1064,11 @@ pub fn compute_valuation_stats_with_earnings(
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "legacy valuation orchestrator predating complexity ratchet"
+)]
 pub fn compute_valuation_stats_with_history(
     quote: Option<&MarketQuoteRecord>,
     val_cache: Option<&CompanyValuationRecord>,
@@ -1036,47 +1078,7 @@ pub fn compute_valuation_stats_with_history(
     daily_prices: &[EquityDailyPriceRecord],
 ) -> ValuationStats {
     if quote.is_none() && val_cache.is_none() && xbrl_rows.is_empty() {
-        return ValuationStats {
-            status: MetricStatus::Missing,
-            reason: Some("no quote, SEC XBRL, or Finnhub valuation metrics cached".to_string()),
-            as_of: None,
-            sources: Vec::new(),
-            confidence_flag: None,
-            market_cap_usd: None,
-            enterprise_value_usd: None,
-            pe_ttm: None,
-            pe_ttm_5y_median: None,
-            pe_ttm_5y_pctl: None,
-            forward_pe: None,
-            pb: None,
-            pb_5y_median: None,
-            pb_5y_pctl: None,
-            ev_ebitda: None,
-            ev_ebitda_5y_median: None,
-            ev_ebitda_5y_pctl: None,
-            fcf_yield_pct: None,
-            operating_margin_ttm_pct: None,
-            net_cash_pct_mcap: None,
-            gross_buyback_yield_pct: None,
-            net_diluted_share_chg_yoy_pct: None,
-            week_52_high_usd: None,
-            week_52_low_usd: None,
-            ev_components: None,
-            fcf_yield_basis: None,
-            suppressed_multiples: Vec::new(),
-            pe_5y_band: None,
-            pb_5y_band: None,
-            ev_ebitda_5y_band: None,
-            fcf_yield_tone: Some(SignalTone::Muted),
-            buyback_yield_tone: Some(SignalTone::Muted),
-            pe_suppression_reason: None,
-            earnings_yield_ttm_pct: None,
-            pe_ttm_display: None,
-            forward_earnings_yield_pct: None,
-            forward_pe_display: None,
-            valuation_history_basis: None,
-            pit_history_null_reason: None,
-        };
+        return ValuationStats::missing("no quote, SEC XBRL, or Finnhub valuation metrics cached");
     }
 
     let raw_xbrl_rows = xbrl_rows;
@@ -1116,7 +1118,6 @@ pub fn compute_valuation_stats_with_history(
     let ttm_sum = |extract: fn(&SecXbrlQuarterRecord) -> Option<f64>| -> Option<(f64, String)> {
         ttm_xbrl_sum_sorted(&quarterly, &annual, extract)
     };
-
     let ttm_rev = ttm_sum(|r| r.revenue_usd);
     let ttm_opinc = ttm_sum(|r| r.operating_income_usd);
     let ttm_da = ttm_sum(|r| r.da_usd);
@@ -1140,16 +1141,14 @@ pub fn compute_valuation_stats_with_history(
     let cash_st = latest_bs.and_then(|b| b.cash_st_inv_usd.filter(|v| v.is_finite()));
     let total_debt = latest_bs.and_then(|b| b.total_debt_usd.filter(|v| v.is_finite()));
     let equity = latest_bs.and_then(|b| b.equity_usd.filter(|v| v.is_finite()));
-    let annual_newer_than_quarterly = match (annual.first(), quarterly.first()) {
-        (Some(fy), Some(q)) => fy.period_end > q.period_end,
-        (Some(_), None) => true,
-        _ => false,
-    };
-    let latest_share_candidates = if annual_newer_than_quarterly {
-        [annual.first().copied(), quarterly.first().copied()]
-    } else {
-        [quarterly.first().copied(), annual.first().copied()]
-    };
+    let preferred_stock = latest_bs.and_then(|b| b.preferred_stock_usd.filter(|v| v.is_finite()));
+    let minority_interest =
+        latest_bs.and_then(|b| b.minority_interest_usd.filter(|v| v.is_finite()));
+    let operating_lease_liability =
+        latest_bs.and_then(|b| b.operating_lease_liability_usd.filter(|v| v.is_finite()));
+
+    let (annual_newer_than_quarterly, latest_share_candidates) =
+        ordered_share_candidates(&annual, &quarterly);
     let latest_share_row = latest_share_candidates
         .into_iter()
         .flatten()
@@ -1170,53 +1169,13 @@ pub fn compute_valuation_stats_with_history(
 
     // YoY diluted share count reduction/dilution %: prefer whichever latest period (Q vs FY) is newer,
     // aligning as-filed shares using split factors before fallback split-jump guard.
-    let mut split_suppressed_yoy = false;
-    let calc_yoy = |rows: &[&SecXbrlQuarterRecord]| -> (Option<f64>, bool) {
-        let Some(cur) = rows.first().copied() else {
-            return (None, false);
-        };
-        let Some(cur_raw) = normalized_diluted_shares(cur) else {
-            return (None, false);
-        };
-        let Some(prior) = find_prior_year_period(cur, rows.iter().skip(1).copied()) else {
-            return (None, false);
-        };
-        let Some(prev_raw) = normalized_diluted_shares(prior) else {
-            return (None, false);
-        };
-        let cur_sh =
-            super::forensics::split_adjusted_shares(cur, "diluted_shares", cur_raw, &split_map);
-        let prev_sh =
-            super::forensics::split_adjusted_shares(prior, "diluted_shares", prev_raw, &split_map);
-        if is_unadjusted_split_jump(cur_sh, prev_sh) {
-            return (None, true);
-        }
-        (Some(round2(((cur_sh - prev_sh) / prev_sh) * 100.0)), false)
-    };
-    let (net_diluted_share_chg_yoy_pct, yoy_split) = if annual_newer_than_quarterly {
-        let (v, s) = calc_yoy(&annual);
-        if v.is_some() || s {
-            (v, s)
-        } else {
-            calc_yoy(&quarterly)
-        }
-    } else {
-        let (v, s) = calc_yoy(&quarterly);
-        if v.is_some() || s {
-            (v, s)
-        } else {
-            calc_yoy(&annual)
-        }
-    };
-    if yoy_split {
-        split_suppressed_yoy = true;
-    }
-    if split_suppressed_yoy {
-        notes.push(
-            "unadjusted split jump detected in diluted shares; YoY share change suppressed"
-                .to_string(),
-        );
-    }
+    let net_diluted_share_chg_yoy_pct = compute_yoy_share_delta(
+        annual_newer_than_quarterly,
+        &annual,
+        &quarterly,
+        &split_map,
+        &mut notes,
+    );
 
     let vendor_currency_usd = val_cache
         .and_then(|v| v.currency.as_deref())
@@ -1330,24 +1289,9 @@ pub fn compute_valuation_stats_with_history(
         &mut notes,
     );
 
-    let is_bank_or_insurer = issuer_class == super::IssuerClass::BankOrInsurer
-        || (issuer_class == super::IssuerClass::GeneralCorporate
-            && val_cache
-                .and_then(|v| v.finnhub_industry.as_deref())
-                .is_some_and(|ind| {
-                    let l = ind.to_lowercase();
-                    // Bare "financial" also matches fintech/financial-data services
-                    // (SIC GeneralCorporate); only bank/insurance labels suppress.
-                    l.contains("bank") || l.contains("insurance")
-                }));
-    let is_reit = issuer_class == super::IssuerClass::Reit
-        || (issuer_class == super::IssuerClass::GeneralCorporate
-            && val_cache
-                .and_then(|v| v.finnhub_industry.as_deref())
-                .is_some_and(|ind| ind.to_lowercase().contains("reit")));
-    let is_financial_sector = is_bank_or_insurer || is_reit;
+    let sector = resolve_valuation_sector(issuer_class, val_cache);
 
-    let missing_debt_for_ev = !is_bank_or_insurer
+    let missing_debt_for_ev = !sector.is_bank_or_insurer()
         && !is_currency_mismatch
         && market_cap_usd.is_some()
         && cash_st.is_some()
@@ -1358,11 +1302,6 @@ pub fn compute_valuation_stats_with_history(
         );
     }
 
-    let preferred_stock = latest_bs.and_then(|b| b.preferred_stock_usd.filter(|v| v.is_finite()));
-    let minority_interest =
-        latest_bs.and_then(|b| b.minority_interest_usd.filter(|v| v.is_finite()));
-    let operating_lease_liability =
-        latest_bs.and_then(|b| b.operating_lease_liability_usd.filter(|v| v.is_finite()));
     let ev_components = if market_cap_usd.is_some()
         || total_debt.is_some()
         || cash_st.is_some()
@@ -1382,7 +1321,7 @@ pub fn compute_valuation_stats_with_history(
         None
     };
 
-    let enterprise_value_usd = if !is_bank_or_insurer && !is_currency_mismatch {
+    let enterprise_value_usd = if !sector.is_bank_or_insurer() && !is_currency_mismatch {
         match (market_cap_usd, total_debt, cash_st) {
             (Some(mc), Some(debt), Some(cash)) => Some(round2(enterprise_value(
                 mc,
@@ -1448,7 +1387,7 @@ pub fn compute_valuation_stats_with_history(
     let earnings_yield_ttm_pct =
         current_earnings_yield.and_then(|y| round_earnings_yield_pct(y * 100.0));
     let pe_ttm_display = pe_ttm.filter(|&p| p > 200.0).map(|_| ">200x".to_string());
-    if is_reit && pe_ttm.is_some() {
+    if sector.is_reit() && pe_ttm.is_some() {
         notes.push(
             "REIT GAAP P/E is distorted by real-estate D&A; evaluate alongside FFO/AFFO"
                 .to_string(),
@@ -1477,7 +1416,9 @@ pub fn compute_valuation_stats_with_history(
     let mut pb = None;
     let mut has_negative_book_equity = false;
     let mut xbrl_pb_extreme = false;
-    if !is_currency_mismatch && let Some(eq) = equity {
+    if !is_currency_mismatch
+        && let Some(eq) = equity
+    {
         // zero-fill: absent/non-positive preferred stock contributes $0 deduction from book equity
         let common_equity = eq - preferred_stock.filter(|p| *p > 0.0).unwrap_or(0.0);
         if common_equity <= 0.0 {
@@ -1514,7 +1455,7 @@ pub fn compute_valuation_stats_with_history(
     let non_pos_xbrl_ev_ebitda = !is_currency_mismatch
         && (enterprise_value_usd.is_some_and(|ev| ev <= 0.0)
             || xbrl_ebitda.is_some_and(|eb| eb <= 0.0));
-    let ev_ebitda = if is_financial_sector {
+    let ev_ebitda = if sector.is_financial_or_reit() {
         notes.push("financial/REIT sector excluded from EV/EBITDA".to_string());
         suppressed_multiples.push(SuppressedMetric {
             metric: "ev_ebitda".to_string(),
@@ -1561,36 +1502,27 @@ pub fn compute_valuation_stats_with_history(
         }
     };
 
-    let (fcf_yield_pct, fcf_yield_basis) = if is_financial_sector {
+    let (fcf_yield_pct, fcf_yield_basis) = if sector.is_financial_or_reit() {
         suppressed_multiples.push(SuppressedMetric {
             metric: "fcf_yield_pct".to_string(),
             reason: "financial/REIT sector excluded from FCF yield".to_string(),
         });
         (None, None)
-    } else if !is_currency_mismatch {
-        match (ttm_fcf, market_cap_usd) {
-            (Some(fcf), Some(mc)) if fcf.is_finite() && mc > 0.0 => (
-                Some(round2((fcf / mc) * 100.0)),
-                Some("sec_xbrl".to_string()),
-            ),
-            _ => match val_cache
-                .and_then(|v| v.equity_p_fcf_ttm)
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .map(|mult| round2(100.0 / mult))
-            {
-                Some(y) => (Some(y), Some("finnhub_equity_p_fcf".to_string())),
-                None => (None, None),
-            },
-        }
+    } else if !is_currency_mismatch
+        && let (Some(fcf), Some(mc)) = (ttm_fcf, market_cap_usd)
+        && fcf.is_finite()
+        && mc > 0.0
+    {
+        (
+            Some(round2((fcf / mc) * 100.0)),
+            Some("sec_xbrl".to_string()),
+        )
     } else {
-        match val_cache
+        val_cache
             .and_then(|v| v.equity_p_fcf_ttm)
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|mult| round2(100.0 / mult))
-        {
-            Some(y) => (Some(y), Some("finnhub_equity_p_fcf".to_string())),
-            None => (None, None),
-        }
+            .map_or((None, None), |y| (Some(y), Some("finnhub_equity_p_fcf".to_string())))
     };
 
     let operating_margin_ttm_pct = match (&ttm_opinc, &ttm_rev) {
@@ -1604,7 +1536,7 @@ pub fn compute_valuation_stats_with_history(
             .map(round2),
     };
 
-    let net_cash_pct_mcap = if !is_bank_or_insurer && !is_currency_mismatch {
+    let net_cash_pct_mcap = if !sector.is_bank_or_insurer() && !is_currency_mismatch {
         match (cash_st, total_debt, market_cap_usd) {
             (Some(cash), Some(debt), Some(mc)) if mc > 0.0 => {
                 Some(round2(((cash - debt) / mc) * 100.0))
@@ -1626,7 +1558,6 @@ pub fn compute_valuation_stats_with_history(
         None
     };
 
-    // 5-year historical medians & percentiles from Finnhub series (guarded by >= 4 points)
     let series: FinnhubMetricSeries = match val_cache.and_then(|v| v.series_json.as_deref()) {
         Some(s) => match serde_json::from_str::<FinnhubMetricSeries>(s) {
             Ok(parsed) => parsed,
@@ -1665,7 +1596,7 @@ pub fn compute_valuation_stats_with_history(
     } else {
         None
     };
-    let xbrl_ebitda_ev_yield_for_pit = if is_financial_sector
+    let xbrl_ebitda_ev_yield_for_pit = if sector.is_financial_or_reit()
         || missing_debt_for_ev
         || non_pos_xbrl_ev_ebitda
         || is_currency_mismatch
@@ -1697,59 +1628,36 @@ pub fn compute_valuation_stats_with_history(
         (None, None)
     };
 
-    let pe_for_series = pe_ttm;
-    let (pe_ttm_5y_median, pe_ttm_5y_pctl, pe_from_pit) = if let Some((pm, pp)) =
-        pit_history.as_ref().and_then(|h| {
-            h.pe_5y_pctl
-                .or(h.pe_5y_median)
-                .map(|_| (h.pe_5y_median, h.pe_5y_pctl))
-        }) {
-        (pm, pp, true)
-    } else {
-        let (m, p) = compute_series_5y_stats_single_basis(
-            "P/E",
-            &series.pe,
-            pe_for_series.filter(|_| !non_pos_xbrl_ni),
-            finnhub_pe_scaled_unclamped,
-            &mut notes,
-        );
-        (m, p, false)
-    };
-    let (pb_5y_median, pb_5y_pctl, pb_from_pit) = if let Some((pm, pp)) =
-        pit_history.as_ref().and_then(|h| {
-            h.pb_5y_pctl
-                .or(h.pb_5y_median)
-                .map(|_| (h.pb_5y_median, h.pb_5y_pctl))
-        }) {
-        (pm, pp, true)
-    } else {
-        let (m, p) = compute_series_5y_stats_single_basis(
-            "P/B",
-            &series.pb,
-            pb.filter(|_| !has_negative_book_equity),
-            finnhub_pb_scaled,
-            &mut notes,
-        );
-        (m, p, false)
-    };
+    let (pe_ttm_5y_median, pe_ttm_5y_pctl, pe_from_pit) = resolve_5y_metric(
+        "P/E",
+        pit_history.as_ref().map(|h| (h.pe_5y_median, h.pe_5y_pctl)),
+        &series.pe,
+        pe_ttm.filter(|_| !non_pos_xbrl_ni),
+        finnhub_pe_scaled_unclamped,
+        &mut notes,
+    );
+    let (pb_5y_median, pb_5y_pctl, pb_from_pit) = resolve_5y_metric(
+        "P/B",
+        pit_history.as_ref().map(|h| (h.pb_5y_median, h.pb_5y_pctl)),
+        &series.pb,
+        pb.filter(|_| !has_negative_book_equity),
+        finnhub_pb_scaled,
+        &mut notes,
+    );
     let (ev_ebitda_5y_median, ev_ebitda_5y_pctl, ev_from_pit) =
-        if is_financial_sector || missing_debt_for_ev {
+        if sector.is_financial_or_reit() || missing_debt_for_ev {
             (None, None, false)
-        } else if let Some((em, ep)) = pit_history.as_ref().and_then(|h| {
-            h.ev_ebitda_5y_pctl
-                .or(h.ev_ebitda_5y_median)
-                .map(|_| (h.ev_ebitda_5y_median, h.ev_ebitda_5y_pctl))
-        }) {
-            (em, ep, true)
         } else {
-            let (m, p) = compute_series_5y_stats_single_basis(
+            resolve_5y_metric(
                 "EV/EBITDA",
+                pit_history
+                    .as_ref()
+                    .map(|h| (h.ev_ebitda_5y_median, h.ev_ebitda_5y_pctl)),
                 &series.ev_ebitda,
                 ev_ebitda.filter(|_| !non_pos_xbrl_ev_ebitda),
                 finnhub_ev_ebitda,
                 &mut notes,
-            );
-            (m, p, false)
+            )
         };
     let valuation_history_basis = if pe_from_pit || pb_from_pit || ev_from_pit {
         Some("pit_sec_xbrl".to_string())
@@ -1764,6 +1672,11 @@ pub fn compute_valuation_stats_with_history(
     } else {
         None
     };
+    let pit_history_null_reason = if valuation_history_basis.is_none() {
+        pit_diag_reason
+    } else {
+        None
+    };
 
     let has_core_multiple = pe_ttm.is_some()
         || pe_ttm_display.is_some()
@@ -1772,13 +1685,6 @@ pub fn compute_valuation_stats_with_history(
         || ev_ebitda.is_some()
         || fcf_yield_pct.is_some();
 
-    let pit_history_null_reason = if valuation_history_basis.is_none() {
-        pit_diag_reason
-    } else {
-        None
-    };
-
-    let vendor_52w_mismatched = per_share_alignment.is_vendor_per_share_mismatched();
     let status = if is_currency_mismatch && val_cache.is_none() {
         MetricStatus::Suspect
     } else if !has_core_multiple
@@ -1791,7 +1697,8 @@ pub fn compute_valuation_stats_with_history(
         MetricStatus::Ok
     };
 
-    let (week_52_high_usd, week_52_low_usd) = if vendor_52w_mismatched {
+    let (week_52_high_usd, week_52_low_usd) = if per_share_alignment.is_vendor_per_share_mismatched()
+    {
         suppressed_multiples.push(SuppressedMetric {
             metric: "week_52_range".to_string(),
             reason: "vendor 52w range diverges >3x from quote price (share-class mismatch)"
@@ -1871,6 +1778,97 @@ pub fn compute_valuation_stats_with_history(
         forward_pe_display,
         valuation_history_basis,
         pit_history_null_reason,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValuationSector {
+    GeneralCorporate,
+    BankOrInsurer,
+    Reit,
+}
+
+impl ValuationSector {
+    fn is_bank_or_insurer(self) -> bool {
+        self == Self::BankOrInsurer
+    }
+
+    fn is_financial_or_reit(self) -> bool {
+        self != Self::GeneralCorporate
+    }
+
+    fn is_reit(self) -> bool {
+        self == Self::Reit
+    }
+}
+
+fn compute_yoy_share_delta(
+    annual_newer_than_quarterly: bool,
+    annual: &[&SecXbrlQuarterRecord],
+    quarterly: &[&SecXbrlQuarterRecord],
+    split_map: &std::collections::BTreeMap<chrono::NaiveDate, f64>,
+    notes: &mut Vec<String>,
+) -> Option<f64> {
+    let calc_yoy = |rows: &[&SecXbrlQuarterRecord]| -> (Option<f64>, bool) {
+        let Some(cur) = rows.first().copied() else {
+            return (None, false);
+        };
+        let Some(cur_raw) = normalized_diluted_shares(cur) else {
+            return (None, false);
+        };
+        let Some(prior) = find_prior_year_period(cur, rows.iter().skip(1).copied()) else {
+            return (None, false);
+        };
+        let Some(prev_raw) = normalized_diluted_shares(prior) else {
+            return (None, false);
+        };
+        match split_adjusted_yoy_share_delta(cur, cur_raw, prior, prev_raw, split_map) {
+            YoyShareDelta::Computed(d) => (Some(d), false),
+            YoyShareDelta::SplitJumpSuppressed => (None, true),
+            YoyShareDelta::Unavailable => (None, false),
+        }
+    };
+    let (net_diluted_share_chg_yoy_pct, yoy_split) = if annual_newer_than_quarterly {
+        let (v, s) = calc_yoy(annual);
+        if v.is_some() || s { (v, s) } else { calc_yoy(quarterly) }
+    } else {
+        let (v, s) = calc_yoy(quarterly);
+        if v.is_some() || s { (v, s) } else { calc_yoy(annual) }
+    };
+    if yoy_split {
+        notes.push(
+            "unadjusted split jump detected in diluted shares; YoY share change suppressed"
+                .to_string(),
+        );
+    }
+    net_diluted_share_chg_yoy_pct
+}
+
+fn resolve_valuation_sector(
+    issuer_class: super::IssuerClass,
+    val_cache: Option<&CompanyValuationRecord>,
+) -> ValuationSector {
+    if issuer_class == super::IssuerClass::BankOrInsurer
+        || (issuer_class == super::IssuerClass::GeneralCorporate
+            && val_cache
+                .and_then(|v| v.finnhub_industry.as_deref())
+                .is_some_and(|ind| {
+                    let l = ind.to_lowercase();
+                    // Bare "financial" also matches fintech/financial-data services
+                    // (SIC GeneralCorporate); only bank/insurance labels suppress.
+                    l.contains("bank") || l.contains("insurance")
+                }))
+    {
+        ValuationSector::BankOrInsurer
+    } else if issuer_class == super::IssuerClass::Reit
+        || (issuer_class == super::IssuerClass::GeneralCorporate
+            && val_cache
+                .and_then(|v| v.finnhub_industry.as_deref())
+                .is_some_and(|ind| ind.to_lowercase().contains("reit")))
+    {
+        ValuationSector::Reit
+    } else {
+        ValuationSector::GeneralCorporate
     }
 }
 

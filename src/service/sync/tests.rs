@@ -1,3 +1,8 @@
+#![expect(
+    clippy::too_many_lines,
+    reason = "test fixtures and scenario assertions exceed production line budget"
+)]
+
 use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
@@ -547,5 +552,221 @@ async fn fred_release_dates_cache_roundtrips_and_merges_partial_updates() {
     assert_eq!(
         reloaded.get("PCE").copied(),
         NaiveDate::from_ymd_opt(2027, 1, 29)
+    );
+}
+
+#[tokio::test]
+async fn finnhub_circuit_breaker_short_circuits_fetch_and_records_circuit_open() {
+    let db = Db::open_in_memory().await.unwrap();
+    let cfg = AppConfig {
+        finnhub_api_key: Some("test-finnhub-key".into()),
+        ..Default::default()
+    };
+    let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
+    let fh_source = crate::service::UpstreamSource::Finnhub.as_str();
+
+    for sym in ["MSFT", "NVDA"] {
+        let mut failed_all = crate::sources::finnhub::FinnhubTickerData::default();
+        for sub in super::ticker::FINNHUB_SUBSOURCES {
+            failed_all.errors.push(crate::error::SourceErrorRecord::new(
+                sub,
+                "HTTP 500: finnhub backend failure",
+            ));
+        }
+        let mut errs = Vec::new();
+        svc.record_and_persist_finnhub(sym, failed_all, &mut errs)
+            .await;
+    }
+    assert!(
+        svc.circuit_breaker
+            .is_open(fh_source, SourceClass::NonCoreCrowd)
+    );
+
+    let ticker = crate::db::repo::TickerRecord {
+        symbol: "AAPL".into(),
+        name: "Apple Inc.".into(),
+        cik: Some("0000320193".into()),
+        wiki_slug: Some("Apple_Inc.".into()),
+        added_at: 0,
+        watched_at: None,
+    };
+    let fh_data = svc.fetch_finnhub_for_ticker_guarded(&ticker, false).await;
+    let mut errors = Vec::new();
+    svc.record_and_persist_finnhub(&ticker.symbol, fh_data, &mut errors)
+        .await;
+
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].source, fh_source);
+    assert!(errors[0].message.contains("circuit open"), "{errors:?}");
+
+    let degraded = db
+        .with_conn(|conn| crate::db::repo::list_degraded_sources_conn(conn, Some("AAPL")))
+        .await
+        .unwrap();
+    assert_eq!(degraded.len(), 1);
+    assert_eq!(degraded[0].source_name, fh_source);
+    assert_eq!(degraded[0].failure_kind, SourceFailureKind::CircuitOpen);
+}
+
+#[test]
+fn circuit_open_errors_do_not_rearm_expired_cooldown() {
+    let breaker = SourceCircuitBreaker::default();
+    let t0 = std::time::Instant::now();
+    breaker.record_failure_for_kind_at(
+        "finnhub",
+        SourceFailureKind::UpstreamHttpError,
+        "HTTP 500",
+        t0,
+    );
+    breaker.record_failure_for_kind_at(
+        "finnhub",
+        SourceFailureKind::UpstreamHttpError,
+        "HTTP 500",
+        t0,
+    );
+    assert!(breaker.is_open_at("finnhub", SourceClass::NonCoreCrowd, t0));
+
+    let after_cooldown = t0 + CIRCUIT_COOLDOWN + StdDuration::from_secs(1);
+    breaker.record_failure_for_kind_at(
+        "finnhub",
+        SourceFailureKind::CircuitOpen,
+        "AAPL: circuit open after repeated failures",
+        after_cooldown,
+    );
+    assert!(
+        !breaker.is_open_at("finnhub", SourceClass::NonCoreCrowd, after_cooldown),
+        "synthetic CircuitOpen must never re-arm expired cooldown"
+    );
+}
+
+#[tokio::test]
+async fn read_cached_macro_regime_applies_conflict_cap() {
+    use crate::db::repo::{CftcCotRecord, MacroSeriesObservationRecord};
+    use crate::sources::polymarket::{MarketSignals, PredictionMarketCandidate};
+    use crate::sources::{cftc, fred, treasury};
+    use crate::stats::{CONFLICTING_MACRO_TRANSMISSION_SIGNALS, ConfidenceCap};
+
+    let db = Db::open_in_memory().await.unwrap();
+    let cfg = AppConfig {
+        fred_api_key: Some("test-fred-key".into()),
+        ..Default::default()
+    };
+    let svc = CvcService::from_parts(cfg.clone(), db.clone(), SourceClients::new(&cfg).unwrap());
+    let now = Utc::now();
+    let now_ts = now.timestamp();
+    let today = now.date_naive();
+
+    let mut fred_obs = Vec::new();
+    for spec in fred::MACRO_FRED_SERIES {
+        let val = match spec.id {
+            "SAHMREALTIME" => 0.05,
+            "T10Y2Y" => -0.35,
+            "T10Y3M" => -0.20,
+            "VIXCLS" => 15.0,
+            "VIX3M" => 18.0,
+            _ => 2.5,
+        };
+        fred_obs.push(MacroSeriesObservationRecord {
+            series_id: spec.id.into(),
+            observation_date: today.format("%Y-%m-%d").to_string(),
+            value: val,
+            fetched_at: now_ts,
+        });
+    }
+    for id in [
+        treasury::TREASURY_DAILY_TGA_SPEC.id,
+        treasury::TREASURY_PUBLIC_DEBT_SPEC.id,
+    ] {
+        fred_obs.push(MacroSeriesObservationRecord {
+            series_id: id.into(),
+            observation_date: today.format("%Y-%m-%d").to_string(),
+            value: 500_000.0,
+            fetched_at: now_ts,
+        });
+    }
+    db.upsert_macro_series_observations(&fred_obs)
+        .await
+        .unwrap();
+
+    let mut cot_rows = Vec::new();
+    for &(code, name) in cftc::MACRO_COT_CONTRACTS {
+        for w in 0..4 {
+            cot_rows.push(CftcCotRecord {
+                contract_code: code.into(),
+                report_date: (today - Duration::days(w * 7 + 1))
+                    .format("%Y-%m-%d")
+                    .to_string(),
+                market_name: name.into(),
+                open_interest: 100_000.0,
+                noncomm_long: 25_000.0,
+                noncomm_short: 15_000.0,
+                noncomm_net: 10_000.0,
+                comm_long: None,
+                comm_short: None,
+                updated_at: now_ts,
+                ..Default::default()
+            });
+        }
+    }
+    db.upsert_cftc_cot_reports(&cot_rows).await.unwrap();
+
+    let odds_body = serde_json::json!({
+        "polymarket": [PredictionMarketCandidate {
+            venue: "polymarket".into(),
+            external_id: "recession-2027".into(),
+            title: "Will US enter a recession in 2027?".into(),
+            yes_prob: Some(0.25),
+            volume_usd: Some(250_000.0),
+            end_date: Some((today + Duration::days(180)).format("%Y-%m-%d").to_string()),
+            url: None,
+            matched_query: Some("Recession".into()),
+            signals: MarketSignals::default(),
+            sibling_count: 1,
+        }],
+        "kalshi": []
+    });
+    db.cache_put(
+        super::macro_sync::MACRO_ODDS_CACHE_KEY,
+        &odds_body.to_string(),
+        now_ts + 3_600,
+    )
+    .await
+    .unwrap();
+
+    let mut news_rows = Vec::new();
+    for d in 0..16 {
+        news_rows.push(TextEvidenceRecord {
+            id: format!("macro_news_{d}"),
+            symbol: crate::config::MACRO_REGIME_SYMBOL.into(),
+            source: "google_news".into(),
+            published_at: now_ts - d * 2 * 86_400,
+            title_or_text: format!("Federal Reserve policy and treasury yield update day {d}"),
+            url: Some(format!("https://example.com/macro/{d}")),
+        });
+    }
+    db.upsert_cached_ticker(&TickerMetadata {
+        symbol: crate::config::MACRO_REGIME_SYMBOL.into(),
+        name: "US Macro".into(),
+        cik: None,
+        wiki_slug: None,
+        added_at: now_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_text_evidence(&news_rows).await.unwrap();
+
+    let report = svc
+        .read_cached_macro_regime(crate::service::MacroRegimeOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.data_completeness.confidence_cap, ConfidenceCap::Moderate);
+    assert!(
+        report
+            .data_completeness
+            .cap_reasons
+            .iter()
+            .any(|r| r == CONFLICTING_MACRO_TRANSMISSION_SIGNALS),
+        "expected {CONFLICTING_MACRO_TRANSMISSION_SIGNALS} in {:?}",
+        report.data_completeness.cap_reasons
     );
 }

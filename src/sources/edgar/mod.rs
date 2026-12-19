@@ -5,7 +5,7 @@ mod form4;
 mod xbrl;
 
 use serde::Deserialize;
-use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
+use serde::de::IgnoredAny;
 
 pub use client::{
     Form4SyncData, fetch_acute_events_from_submissions, fetch_filing_text_diffs,
@@ -78,73 +78,36 @@ struct RecentFilings {
     primary_doc_description: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawItemInput {
+    Str(String),
+    Seq(Vec<Option<String>>),
+    Other(IgnoredAny),
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(from = "Option<RawItemInput>")]
 struct RawItemList(Vec<String>);
 
-impl<'de> Deserialize<'de> for RawItemList {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct ItemVisitor;
-        impl<'de> Visitor<'de> for ItemVisitor {
-            type Value = RawItemList;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("SEC filing item codes array or comma-separated string")
-            }
-
-            fn visit_str<E>(self, s: &str) -> std::result::Result<Self::Value, E> {
-                Ok(RawItemList(
-                    s.split(',')
-                        .map(|part| part.trim().to_string())
-                        .filter(|part| !part.is_empty())
-                        .collect(),
-                ))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut out = Vec::new();
-                while let Some(elem) = seq.next_element::<Option<String>>()? {
-                    if let Some(s) = elem {
-                        let t = s.trim();
-                        if !t.is_empty() {
-                            out.push(t.to_string());
-                        }
-                    }
-                }
-                Ok(RawItemList(out))
-            }
-
-            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(RawItemList(Vec::new()))
-            }
-
-            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
-                Ok(RawItemList(Vec::new()))
-            }
-
-            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
-                Ok(RawItemList(Vec::new()))
-            }
-
-            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
-                Ok(RawItemList(Vec::new()))
-            }
-
-            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
-                Ok(RawItemList(Vec::new()))
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(RawItemList(Vec::new()))
-            }
+impl From<Option<RawItemInput>> for RawItemList {
+    fn from(input: Option<RawItemInput>) -> Self {
+        match input {
+            Some(RawItemInput::Str(s)) => Self(
+                s.split(',')
+                    .map(|part| part.trim().to_string())
+                    .filter(|part| !part.is_empty())
+                    .collect(),
+            ),
+            Some(RawItemInput::Seq(seq)) => Self(
+                seq.into_iter()
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            ),
+            Some(RawItemInput::Other(_)) | None => Self(Vec::new()),
         }
-        deserializer.deserialize_any(ItemVisitor)
     }
 }
 
@@ -168,6 +131,21 @@ fn sec_path_filename(raw: &str) -> Option<&str> {
             .chars()
             .any(|c| c.is_control() || matches!(c, '?' | '#')))
     .then_some(name)
+}
+
+pub(super) fn sec_archive_url(cik_num: u64, accession: &str, raw_doc: &str) -> Option<String> {
+    if cik_num == 0 {
+        return None;
+    }
+    let doc = sec_path_filename(raw_doc)?;
+    let acc_nodashes = accession.replace('-', "");
+    Some(format!(
+        "https://www.sec.gov/Archives/edgar/data/{cik_num}/{acc_nodashes}/{doc}"
+    ))
+}
+
+pub(super) fn parse_edgar_xml_f64(raw: &str) -> Option<f64> {
+    raw.trim().replace(['$', ',', ' '], "").parse::<f64>().ok()
 }
 
 fn flatten_recent_filings(recent: &RecentFilings) -> Vec<FilingIndexEntry> {

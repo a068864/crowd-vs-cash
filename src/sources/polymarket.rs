@@ -1,12 +1,14 @@
+use std::borrow::Cow;
+
 use chrono::{DateTime, Utc};
-use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
+use serde::de::{Deserializer, IgnoredAny};
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
 use crate::error::{CvcError, Result};
 use crate::sources::{
-    FetchSpec, SourceClients, collect_macro_category_markets, deserialize_opt_f64,
-    parse_source_json,
+    FetchSpec, SourceClients, collect_macro_category_markets, compute_prob_history_deltas,
+    deserialize_opt_f64, nearest_prob_in_window, parse_source_json,
 };
 
 const GAMMA_BASE: &str = "https://gamma-api.polymarket.com";
@@ -188,125 +190,60 @@ struct GammaSearchResp {
     markets: Option<Vec<GammaMarket>>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OptStringVec<'a> {
+    Str(#[serde(borrow)] Cow<'a, str>),
+    Seq(Vec<Option<String>>),
+    Other(IgnoredAny),
+}
+
 fn deserialize_opt_string_vec<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<Vec<String>>, D::Error> {
-    struct StrOrVecVisitor;
-    impl<'de> Visitor<'de> for StrOrVecVisitor {
-        type Value = Option<Vec<String>>;
+    Ok(match Option::<OptStringVec<'de>>::deserialize(deserializer)? {
+        Some(OptStringVec::Str(s)) => serde_json::from_str::<Vec<String>>(&s).ok(),
+        Some(OptStringVec::Seq(seq)) => Some(seq.into_iter().flatten().collect()),
+        Some(OptStringVec::Other(_)) | None => None,
+    })
+}
 
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("array of strings or JSON-encoded array string")
-        }
+#[derive(Deserialize)]
+struct F64Elem(#[serde(default, deserialize_with = "deserialize_opt_f64")] Option<f64>);
 
-        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_some<D2: Deserializer<'de>>(
-            self,
-            deserializer: D2,
-        ) -> std::result::Result<Self::Value, D2::Error> {
-            deserialize_opt_string_vec(deserializer)
-        }
-        fn visit_str<E>(self, s: &str) -> std::result::Result<Self::Value, E> {
-            Ok(serde_json::from_str::<Vec<String>>(s).ok())
-        }
-        fn visit_seq<A: SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            let mut out = Vec::new();
-            while let Some(elem) = seq.next_element::<Option<String>>()? {
-                if let Some(s) = elem {
-                    out.push(s);
-                }
-            }
-            Ok(Some(out))
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-    }
-    deserializer.deserialize_any(StrOrVecVisitor)
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OptF64Vec<'a> {
+    Str(#[serde(borrow)] Cow<'a, str>),
+    Seq(Vec<Option<F64Elem>>),
+    Other(IgnoredAny),
 }
 
 fn deserialize_opt_f64_vec<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<Vec<f64>>, D::Error> {
-    struct F64OrStrVisitor;
-    impl<'de> Visitor<'de> for F64OrStrVisitor {
-        type Value = Option<Vec<f64>>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("array of numbers/strings or JSON-encoded array string")
-        }
-
-        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_some<D2: Deserializer<'de>>(
-            self,
-            deserializer: D2,
-        ) -> std::result::Result<Self::Value, D2::Error> {
-            deserialize_opt_f64_vec(deserializer)
-        }
-        fn visit_str<E>(self, s: &str) -> std::result::Result<Self::Value, E> {
-            let Ok(strs) = serde_json::from_str::<Vec<String>>(s) else {
-                return Ok(None);
-            };
-            Ok(strs.iter().map(|p| p.parse::<f64>().ok()).collect())
-        }
-        fn visit_seq<A: SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            let mut out = Vec::new();
-            let mut valid = true;
-            while let Some(elem) = seq.next_element::<Option<F64OrStr>>()? {
-                match elem.and_then(|v| v.0) {
-                    Some(v) => out.push(v),
-                    None => valid = false,
-                }
-            }
-            Ok(valid.then_some(out))
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-    }
-    struct F64OrStr(Option<f64>);
-    impl<'de> Deserialize<'de> for F64OrStr {
-        fn deserialize<D: Deserializer<'de>>(
-            deserializer: D,
-        ) -> std::result::Result<Self, D::Error> {
-            Ok(F64OrStr(deserialize_opt_f64(deserializer)?))
-        }
-    }
-    deserializer.deserialize_any(F64OrStrVisitor)
+    Ok(match Option::<OptF64Vec<'de>>::deserialize(deserializer)? {
+        Some(OptF64Vec::Str(s)) => serde_json::from_str::<Vec<String>>(&s)
+            .ok()
+            .and_then(|strs| strs.iter().map(|p| p.parse::<f64>().ok()).collect()),
+        Some(OptF64Vec::Seq(seq)) => seq
+            .into_iter()
+            .map(|elem| elem.and_then(|v| v.0))
+            .collect::<Option<Vec<f64>>>(),
+        Some(OptF64Vec::Other(_)) | None => None,
+    })
 }
 
 #[derive(Debug, Deserialize)]
 struct ClobPriceResp {
-    price: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    price: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ClobMidpointResp {
-    mid: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    mid: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -327,10 +264,51 @@ struct DataApiHistoryPoint {
     price: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct PriceHistoryPoint {
-    timestamp: i64,
-    price: f64,
+async fn poly_get<T, F>(
+    clients: &SourceClients,
+    db: &Db,
+    cache_key: &str,
+    url: &str,
+    ttl_secs: i64,
+    force_refresh: bool,
+    parser: F,
+) -> Result<T>
+where
+    F: Fn(&str) -> Result<T> + Copy,
+{
+    clients
+        .get_cached_default(
+            db,
+            Some(&clients.poly_limiter),
+            FetchSpec::new("polymarket", cache_key, url, ttl_secs, force_refresh),
+            parser,
+        )
+        .await
+}
+
+async fn fetch_clob_unit_metric<F>(
+    clients: &SourceClients,
+    db: &Db,
+    token_id: &str,
+    (endpoint, cache_prefix): (&str, &str),
+    force_refresh: bool,
+    last_clob_err: &mut Option<CvcError>,
+    parser: F,
+) -> Result<Option<f64>>
+where
+    F: Fn(&str) -> Result<f64> + Copy,
+{
+    let url = format!("{CLOB_BASE}/{endpoint}?token_id={}", urlencoding::encode(token_id));
+    let cache_key = format!("poly:{cache_prefix}:{token_id}");
+    match poly_get(clients, db, &cache_key, &url, TTL_QUOTE_SECS, force_refresh, parser).await {
+        Ok(val) => Ok(Some(val)),
+        Err(e @ CvcError::Db(_)) => Err(e),
+        Err(e) => {
+            tracing::debug!(token_id, endpoint, error = %e, "Polymarket CLOB fetch failed");
+            *last_clob_err = Some(e);
+            Ok(None)
+        }
+    }
 }
 
 pub async fn search_markets_with_cache(
@@ -346,23 +324,18 @@ pub async fn search_markets_with_cache(
     let search_url = format!("{GAMMA_BASE}/public-search?q={encoded}&limit_per_type=15");
     let cache_key = format!("poly:search:{}:{ttl_secs}", q_trim.to_lowercase());
 
-    let search_res = clients
-        .cached_get(
-            db,
-            &clients.http,
-            Some(&clients.poly_limiter),
-            FetchSpec::new(
-                "polymarket",
-                &cache_key,
-                &search_url,
-                ttl_secs,
-                force_refresh,
-            ),
-            parse_gamma_search_json,
-        )
-        .await;
+    let search_res = poly_get(
+        clients,
+        db,
+        &cache_key,
+        &search_url,
+        ttl_secs,
+        force_refresh,
+        parse_gamma_search_json,
+    )
+    .await;
 
-    if let Ok((mut parsed, _)) = search_res
+    if let Ok(mut parsed) = search_res
         && !parsed.is_empty()
     {
         parsed.truncate(limit);
@@ -374,21 +347,16 @@ pub async fn search_markets_with_cache(
         "{GAMMA_BASE}/events?active=true&closed=false&order=volume24hr&ascending=false&limit=100"
     );
     let fallback_key = format!("poly:top_active_events:{ttl_secs}");
-    let (mut matches, _) = clients
-        .cached_get(
-            db,
-            &clients.http,
-            Some(&clients.poly_limiter),
-            FetchSpec::new(
-                "polymarket",
-                &fallback_key,
-                &fallback_url,
-                ttl_secs,
-                force_refresh,
-            ),
-            |body| parse_gamma_events_filtered(body, q_trim),
-        )
-        .await?;
+    let mut matches = poly_get(
+        clients,
+        db,
+        &fallback_key,
+        &fallback_url,
+        ttl_secs,
+        force_refresh,
+        |body| parse_gamma_events_filtered(body, q_trim),
+    )
+    .await?;
 
     matches.truncate(limit);
     Ok(matches)
@@ -458,6 +426,10 @@ pub(crate) fn is_high_signal_macro_market_without_geo(
 /// Returns true only for US macro contracts: rejects any non-US country, region, foreign central
 /// bank, or foreign currency, and requires an explicit US macro indicator or US Kalshi series.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy macro contract classifier predating complexity ratchet"
+)]
 pub fn is_us_macro_market(item: &PredictionMarketCandidate) -> bool {
     let url_path = item.url.as_deref().map_or("", |u| {
         u.split_once("://")
@@ -887,123 +859,68 @@ pub async fn fetch_market_quote(
     let mut last_clob_err: Option<CvcError> = None;
     if !token_id.is_empty() {
         if spread.is_none() {
-            let spread_url = format!(
-                "{CLOB_BASE}/spread?token_id={}",
-                urlencoding::encode(&token_id)
-            );
-            let spread_key = format!("poly:clob_spread:{token_id}");
-            match clients
-                .cached_get(
-                    db,
-                    &clients.http,
-                    Some(&clients.poly_limiter),
-                    FetchSpec::new(
-                        "polymarket",
-                        &spread_key,
-                        &spread_url,
-                        TTL_QUOTE_SECS,
-                        force_refresh,
-                    ),
-                    |body| {
-                        parse_clob_spread_json(body).ok_or_else(|| {
-                            CvcError::source("polymarket", "CLOB spread is missing or invalid")
-                        })
-                    },
-                )
-                .await
-            {
-                Ok((parsed_spread, _)) => spread = Some(parsed_spread),
-                Err(e @ CvcError::Db(_)) => return Err(e),
-                Err(e) => {
-                    tracing::debug!(token_id, error = %e, "Polymarket CLOB spread fetch failed");
-                    last_clob_err = Some(e);
-                }
-            }
+            spread = fetch_clob_unit_metric(
+                clients,
+                db,
+                &token_id,
+                ("spread", "clob_spread"),
+                force_refresh,
+                &mut last_clob_err,
+                |body| {
+                    parse_clob_spread_json(body).ok_or_else(|| {
+                        CvcError::source("polymarket", "CLOB spread is missing or invalid")
+                    })
+                },
+            )
+            .await?;
         }
 
         let tight_book = spread.is_some_and(|s| s.is_finite() && (0.0..=0.10).contains(&s));
         if tight_book {
-            let mid_url = format!(
-                "{CLOB_BASE}/midpoint?token_id={}",
-                urlencoding::encode(&token_id)
-            );
-            let mid_key = format!("poly:clob_mid:{token_id}");
-            match clients
-                .cached_get(
-                    db,
-                    &clients.http,
-                    Some(&clients.poly_limiter),
-                    FetchSpec::new(
-                        "polymarket",
-                        &mid_key,
-                        &mid_url,
-                        TTL_QUOTE_SECS,
-                        force_refresh,
-                    ),
-                    |body| {
-                        let resp: ClobMidpointResp =
-                            parse_source_json("polymarket", "CLOB midpoint JSON", body)?;
-                        resp.mid
-                            .and_then(|price| price.parse::<f64>().ok())
-                            .filter(|price| price.is_finite() && (0.0..=1.0).contains(price))
-                            .ok_or_else(|| {
-                                CvcError::source(
-                                    "polymarket",
-                                    "CLOB midpoint is missing or invalid",
-                                )
-                            })
-                    },
-                )
-                .await
+            if let Some(p) = fetch_clob_unit_metric(
+                clients,
+                db,
+                &token_id,
+                ("midpoint", "clob_mid"),
+                force_refresh,
+                &mut last_clob_err,
+                |body| {
+                    let resp: ClobMidpointResp =
+                        parse_source_json("polymarket", "CLOB midpoint JSON", body)?;
+                    resp.mid
+                        .filter(|price| price.is_finite() && (0.0..=1.0).contains(price))
+                        .ok_or_else(|| {
+                            CvcError::source("polymarket", "CLOB midpoint is missing or invalid")
+                        })
+                },
+            )
+            .await?
             {
-                Ok((p, _)) => yes_prob = Some(p),
-                Err(e @ CvcError::Db(_)) => return Err(e),
-                Err(e) => {
-                    tracing::debug!(token_id, error = %e, "Polymarket CLOB midpoint fetch failed");
-                    last_clob_err = Some(e);
-                }
+                yes_prob = Some(p);
             }
-        } else {
-            let last_url = format!(
-                "{CLOB_BASE}/last-trade-price?token_id={}",
-                urlencoding::encode(&token_id)
-            );
-            let last_key = format!("poly:clob_last:{token_id}");
-            match clients
-                .cached_get(
-                    db,
-                    &clients.http,
-                    Some(&clients.poly_limiter),
-                    FetchSpec::new(
-                        "polymarket",
-                        &last_key,
-                        &last_url,
-                        TTL_QUOTE_SECS,
-                        force_refresh,
-                    ),
-                    |body| {
-                        let resp: ClobPriceResp =
-                            parse_source_json("polymarket", "CLOB last-trade JSON", body)?;
-                        resp.price
-                            .and_then(|price| price.parse::<f64>().ok())
-                            .filter(|price| price.is_finite() && (0.0..=1.0).contains(price))
-                            .ok_or_else(|| {
-                                CvcError::source(
-                                    "polymarket",
-                                    "CLOB last-trade price is missing or invalid",
-                                )
-                            })
-                    },
-                )
-                .await
-            {
-                Ok((p, _)) => yes_prob = Some(p),
-                Err(e @ CvcError::Db(_)) => return Err(e),
-                Err(e) => {
-                    tracing::debug!(token_id, error = %e, "Polymarket CLOB last-trade fetch failed");
-                    last_clob_err = Some(e);
-                }
-            }
+        } else if let Some(p) = fetch_clob_unit_metric(
+            clients,
+            db,
+            &token_id,
+            ("last-trade-price", "clob_last"),
+            force_refresh,
+            &mut last_clob_err,
+            |body| {
+                let resp: ClobPriceResp =
+                    parse_source_json("polymarket", "CLOB last-trade JSON", body)?;
+                resp.price
+                    .filter(|price| price.is_finite() && (0.0..=1.0).contains(price))
+                    .ok_or_else(|| {
+                        CvcError::source(
+                            "polymarket",
+                            "CLOB last-trade price is missing or invalid",
+                        )
+                    })
+            },
+        )
+        .await?
+        {
+            yes_prob = Some(p);
         }
     }
 
@@ -1077,28 +994,27 @@ async fn resolve_gamma_market_by_url(
     label: &str,
     force_refresh: bool,
 ) -> Result<GammaMarketMeta> {
-    let (meta, _) = clients
-        .cached_get(
-            db,
-            &clients.http,
-            Some(&clients.poly_limiter),
-            FetchSpec::new("polymarket", cache_key, url, TTL_QUOTE_SECS, force_refresh),
-            |body| {
-                let parsed = parse_gamma_market_metadata(body, label)?;
-                let (token_id, prob, _, _) = &parsed.fields;
-                if token_id.is_empty() && prob.is_none() {
-                    Err(CvcError::source(
-                        "polymarket",
-                        format!("no market found for {label}"),
-                    ))
-                } else {
-                    Ok(parsed)
-                }
-            },
-        )
-        .await?;
-
-    Ok(meta)
+    poly_get(
+        clients,
+        db,
+        cache_key,
+        url,
+        TTL_QUOTE_SECS,
+        force_refresh,
+        |body| {
+            let parsed = parse_gamma_market_metadata(body, label)?;
+            let (token_id, prob, _, _) = &parsed.fields;
+            if token_id.is_empty() && prob.is_none() {
+                Err(CvcError::source(
+                    "polymarket",
+                    format!("no market found for {label}"),
+                ))
+            } else {
+                Ok(parsed)
+            }
+        },
+    )
+    .await
 }
 
 /// Pure parser for Gamma single-market (or 1-element array) metadata JSON.
@@ -1153,7 +1069,7 @@ pub fn parse_clob_spread_json(body: &str) -> Option<f64> {
     resp.spread.filter(|s| (0.0..=1.0).contains(s))
 }
 
-fn parse_price_history_json(body: &str) -> Result<Vec<PriceHistoryPoint>> {
+fn parse_price_history_json(body: &str) -> Result<Vec<(i64, f64)>> {
     let resp: DataApiHistoryResp =
         parse_source_json("polymarket", "Data API price history JSON", body)?;
     let Some(rows) = resp.data else {
@@ -1167,10 +1083,7 @@ fn parse_price_history_json(body: &str) -> Result<Vec<PriceHistoryPoint>> {
         .filter_map(|row| {
             row.price
                 .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
-                .map(|price| PriceHistoryPoint {
-                    timestamp: row.timestamp,
-                    price,
-                })
+                .map(|price| (row.timestamp, price))
         })
         .collect())
 }
@@ -1187,21 +1100,16 @@ async fn fetch_price_history_deltas(
         urlencoding::encode(token_id)
     );
     let cache_key = format!("poly:hist:v2:{token_id}");
-    let (pts, _) = match clients
-        .cached_get(
-            db,
-            &clients.http,
-            Some(&clients.poly_limiter),
-            FetchSpec::new(
-                "polymarket",
-                &cache_key,
-                &url,
-                TTL_QUOTE_SECS,
-                force_refresh,
-            ),
-            parse_price_history_json,
-        )
-        .await
+    let pts = match poly_get(
+        clients,
+        db,
+        &cache_key,
+        &url,
+        TTL_QUOTE_SECS,
+        force_refresh,
+        parse_price_history_json,
+    )
+    .await
     {
         Ok(res) => res,
         Err(e) => {
@@ -1219,17 +1127,14 @@ async fn fetch_price_history_deltas(
 }
 
 fn compute_price_history_deltas(
-    pts: &[PriceHistoryPoint],
+    pts: &[(i64, f64)],
     current_prob: f64,
     now: i64,
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
     // Compare history points against the latest history point (same midpoint/last basis)
     // to avoid half-spread skew from live CLOB ask quotes.
-    let current_ref = nearest_prob_before(pts, now, 6 * 3_600).unwrap_or(current_prob);
-    let d1 = nearest_prob_before(pts, now - 86_400, 12 * 3_600).map(|old| current_ref - old);
-    let d7 = nearest_prob_before(pts, now - 7 * 86_400, 3 * 86_400).map(|old| current_ref - old);
-    let d14 = nearest_prob_before(pts, now - 14 * 86_400, 3 * 86_400).map(|old| current_ref - old);
-    (d1, d7, d14)
+    let current_ref = nearest_prob_in_window(pts, now, 6 * 3_600).unwrap_or(current_prob);
+    compute_prob_history_deltas(pts, current_ref, now)
 }
 
 fn extract_gamma_spread(mkt: &GammaMarket) -> Option<f64> {
@@ -1238,19 +1143,6 @@ fn extract_gamma_spread(mkt: &GammaMarket) -> Option<f64> {
         (Some(_), Some(_)) => None, // explicit 0/0 or inverted book: ignore raw spread=0
         _ => mkt.spread.filter(|s| (0.0..=1.0).contains(s)),
     }
-}
-
-fn nearest_prob_before(
-    pts: &[PriceHistoryPoint],
-    target_ts: i64,
-    tolerance_secs: i64,
-) -> Option<f64> {
-    let max_diff = u64::try_from(tolerance_secs).unwrap_or(0);
-    pts.iter()
-        .filter(|pt| pt.price.is_finite())
-        .min_by_key(|pt| pt.timestamp.abs_diff(target_ts))
-        .filter(|pt| pt.timestamp.abs_diff(target_ts) <= max_diff)
-        .map(|pt| pt.price)
 }
 
 pub fn parse_gamma_search_json(body: &str) -> Result<Vec<PredictionMarketCandidate>> {
@@ -1483,7 +1375,7 @@ pub(crate) fn days_to_close(end_date: Option<&str>) -> Option<u32> {
 #[cfg(test)]
 mod delta_tests {
     use super::{
-        PriceHistoryPoint, compute_price_history_deltas, days_to_close, nearest_prob_before,
+        compute_price_history_deltas, days_to_close, nearest_prob_in_window,
         parse_gamma_market_metadata, parse_gamma_market_quote_json, parse_price_history_json,
     };
 
@@ -1560,21 +1452,15 @@ mod delta_tests {
     #[test]
     fn recent_single_point_cannot_become_its_own_24h_baseline() {
         let now = 1_800_000_000;
-        let recent = [PriceHistoryPoint {
-            timestamp: now - 300,
-            price: 0.5,
-        }];
-        assert_eq!(nearest_prob_before(&recent, now - 86_400, 12 * 3_600), None);
-        let valid = [PriceHistoryPoint {
-            timestamp: now - 86_400,
-            price: 0.4,
-        }];
+        let recent = [(now - 300, 0.5)];
+        assert_eq!(nearest_prob_in_window(&recent, now - 86_400, 12 * 3_600), None);
+        let valid = [(now - 86_400, 0.4)];
         assert_eq!(
-            nearest_prob_before(&valid, now - 86_400, 12 * 3_600),
+            nearest_prob_in_window(&valid, now - 86_400, 12 * 3_600),
             Some(0.4)
         );
         assert_eq!(
-            nearest_prob_before(&recent, now - 7 * 86_400, 3 * 86_400),
+            nearest_prob_in_window(&recent, now - 7 * 86_400, 3 * 86_400),
             None
         );
     }
@@ -1582,16 +1468,7 @@ mod delta_tests {
     #[test]
     fn clob_deltas_use_history_basis_and_zero_book_ignores_zero_spread() {
         let now = 1_800_000_000;
-        let pts = [
-            PriceHistoryPoint {
-                timestamp: now - 86_400,
-                price: 0.50,
-            },
-            PriceHistoryPoint {
-                timestamp: now - 1_800,
-                price: 0.50,
-            },
-        ];
+        let pts = [(now - 86_400, 0.50), (now - 1_800, 0.50)];
         // Even if live CLOB ask is 0.60, flat midpoint history yields 0.0 delta (no half-spread skew).
         let (d1, _, _) = compute_price_history_deltas(&pts, 0.60, now);
         assert_eq!(d1, Some(0.0));
@@ -1683,18 +1560,9 @@ mod delta_tests {
         assert_eq!(
             pts,
             vec![
-                PriceHistoryPoint {
-                    timestamp: 1794373200,
-                    price: 0.095,
-                },
-                PriceHistoryPoint {
-                    timestamp: 1794376800,
-                    price: 0.125,
-                },
-                PriceHistoryPoint {
-                    timestamp: 1796965609,
-                    price: 0.0255,
-                },
+                (1794373200, 0.095),
+                (1794376800, 0.125),
+                (1796965609, 0.0255),
             ],
             "should retain valid numeric/string unit-range prices and filter null/out-of-range rows"
         );

@@ -44,7 +44,7 @@ pub(crate) fn record_source_failure_conn(
         scope,
         source_name,
         now_utc,
-        failure_kind.as_str(),
+        failure_kind,
         truncated_detail,
     ])?;
     Ok(())
@@ -57,11 +57,10 @@ fn collect_deduped_degraded(mut q: rusqlite::Rows<'_>) -> rusqlite::Result<Vec<D
         let source_name: String = r.get(0)?;
         if seen.insert(source_name.clone()) {
             let last_good_sync_utc: Option<String> = r.get(1)?;
-            let kind_raw: String = r.get(2)?;
             deduped.push(DegradedSource {
                 source_name,
                 last_good_sync_utc,
-                failure_kind: SourceFailureKind::from_str_code(&kind_raw),
+                failure_kind: r.get(2)?,
             });
         }
     }

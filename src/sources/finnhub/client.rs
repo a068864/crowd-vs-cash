@@ -9,11 +9,8 @@ pub(super) const FINNHUB_BASE: &str = "https://finnhub.io/api/v1";
 /// other tickers unchanged.
 pub(super) fn finnhub_query_symbol(symbol: &str) -> String {
     let upper = symbol.trim().to_uppercase();
-    if let Some((base, cls)) = upper.split_once('-')
-        && !base.is_empty()
+    if let Some((base, cls)) = crate::sources::split_share_class(&upper, false)
         && base.chars().all(|c| c.is_ascii_alphanumeric())
-        && cls.len() == 1
-        && cls.chars().all(|c| c.is_ascii_alphabetic())
     {
         return format!("{base}.{cls}");
     }
@@ -39,17 +36,50 @@ where
         ));
     }
 
-    let (parsed, _) = clients
-        .cached_get_profile(
+    clients
+        .get_cached(
             db,
             HttpProfile::Finnhub,
             Some(&clients.finnhub_limiter),
             FetchSpec::new("finnhub", cache_key, url, ttl_secs, force_refresh),
             parser,
         )
-        .await?;
+        .await
+}
 
-    Ok(parsed)
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring symbol endpoint construction across Finnhub endpoints"
+)]
+pub(super) async fn finnhub_get_symbol<T, F>(
+    clients: &SourceClients,
+    db: &Db,
+    symbol: &str,
+    endpoint_path: &str,
+    extra_query: &str,
+    cache_prefix: &str,
+    ttl_secs: i64,
+    force_refresh: bool,
+    parser: F,
+) -> Result<T>
+where
+    F: Fn(&str, &str) -> Result<T> + Copy,
+{
+    let sym = symbol.trim().to_uppercase();
+    let query_sym = finnhub_query_symbol(&sym);
+    let encoded = urlencoding::encode(&query_sym);
+    let url = format!("{FINNHUB_BASE}{endpoint_path}?symbol={encoded}{extra_query}");
+    let cache_key = format!("finnhub:{cache_prefix}:{query_sym}");
+    finnhub_get(
+        clients,
+        db,
+        &cache_key,
+        &url,
+        ttl_secs,
+        force_refresh,
+        |body| parser(body, &sym),
+    )
+    .await
 }
 
 #[cfg(test)]

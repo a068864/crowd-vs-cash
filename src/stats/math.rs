@@ -113,6 +113,102 @@ pub fn rolling_dated_means(values: &[(&str, f64)], window: usize, max_gap_days: 
     out
 }
 
+/// Finds the strictly earlier entry (`*d < latest_date`) closest to `latest_date - days_ago`,
+/// within `tolerance_days` inclusive, filtered by `accept`.
+pub(crate) fn nearest_prior_by_date<T>(
+    sorted: &[(NaiveDate, T)],
+    latest_date: NaiveDate,
+    days_ago: i64,
+    tolerance_days: i64,
+    accept: impl Fn(&T) -> bool,
+) -> Option<(NaiveDate, &T)> {
+    let target = latest_date - chrono::Duration::days(days_ago);
+    sorted
+        .iter()
+        .filter(|(d, v)| *d < latest_date && accept(v))
+        .filter_map(|(d, v)| {
+            let diff = (*d - target).num_days().abs();
+            (diff <= tolerance_days).then_some((diff, *d, v))
+        })
+        .min_by_key(|(diff, ..)| *diff)
+        .map(|(_, d, v)| (d, v))
+}
+
+/// Returns non-overlapping byte spans `(start, end)` where `phrase` occurs on word boundaries.
+pub(crate) fn find_word_spans(haystack: &str, phrase: &str) -> Vec<(usize, usize)> {
+    if phrase.is_empty() || haystack.len() < phrase.len() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(phrase) {
+        let abs = start + rel;
+        let end = abs + phrase.len();
+        let left_ok = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let right_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        if left_ok && right_ok {
+            spans.push((abs, end));
+            start = end;
+        } else {
+            start = abs + haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    spans
+}
+
+fn contains_word_inner(haystack: &str, pat: &str, prefix_only: bool) -> bool {
+    if pat.is_empty() || haystack.len() < pat.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(pat) {
+        let abs = start + rel;
+        let end = abs + pat.len();
+        let left_ok = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let right_ok = prefix_only
+            || end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + haystack[abs..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+pub(crate) fn contains_word(haystack: &str, phrase: &str) -> bool {
+    contains_word_inner(haystack, phrase, false)
+}
+
+pub(crate) fn contains_word_pattern(haystack: &str, raw_pattern: &str) -> bool {
+    let (pat, prefix_only) = match raw_pattern.strip_suffix('*') {
+        Some(p) => (p, true),
+        None => (raw_pattern, false),
+    };
+    contains_word_inner(haystack, pat, prefix_only)
+}
+
+pub(crate) fn contains_any_word_pattern(haystack: &str, patterns: &[&str]) -> bool {
+    patterns
+        .iter()
+        .any(|pat| contains_word_pattern(haystack, pat))
+}
+
 /// Bisection root of a monotone-increasing `f` on `[lo, hi]` where `f(lo) <= 0 <= f(hi)`.
 /// Returns `None` when the sign change is absent or the function is non-finite at an endpoint.
 pub fn bisect_monotone(f: impl Fn(f64) -> f64, lo: f64, hi: f64) -> Option<f64> {
@@ -344,5 +440,19 @@ mod tests {
 
         assert_eq!(log_mad_z_with_fallback(&sparse, -1.0), None);
         assert_eq!(log_mad_z_with_fallback(&sparse, f64::NAN), None);
+    }
+
+    #[test]
+    fn word_boundary_helpers_handle_overlapping_matches_and_wildcards() {
+        use super::{contains_word, contains_word_pattern, find_word_spans};
+
+        assert_eq!(find_word_spans("xa a a", "a a"), vec![(3, 6)]);
+        assert!(contains_word("xa a a", "a a"));
+        assert_eq!(find_word_spans("éa a a", "a a"), vec![(4, 7)]);
+        assert!(!contains_word("foo", "foo*"));
+        assert!(!contains_word("foobar", "foo*"));
+        assert!(contains_word("foo*", "foo*"));
+        assert!(contains_word_pattern("foobar", "foo*"));
+        assert!(!contains_word_pattern("xfoobar", "foo*"));
     }
 }

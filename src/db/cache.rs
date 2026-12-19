@@ -1,5 +1,6 @@
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::db::Db;
 use crate::error::Result;
@@ -113,6 +114,40 @@ impl Db {
     ) -> Result<()> {
         self.with_conn(move |conn| cache_put_conn(conn, &key, &body_text, ttl_secs))
             .await
+    }
+
+    pub(crate) async fn cache_get_json<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        ignore_expiry: bool,
+    ) -> Result<Option<T>> {
+        let Some(hit) = self.cache_get(key, ignore_expiry).await? else {
+            return Ok(None);
+        };
+        match serde_json::from_str::<T>(&hit.body_text) {
+            Ok(parsed) => Ok(Some(parsed)),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    cache_key = key,
+                    "failed to deserialize cached JSON entry"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    pub(crate) async fn cache_put_json<T: Serialize + ?Sized>(
+        &self,
+        key: &str,
+        value: &T,
+        ttl_secs: i64,
+    ) -> Result<()> {
+        if let Ok(serialized) = serde_json::to_string(value) {
+            self.cache_put_owned(key.to_string(), serialized, ttl_secs)
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn cache_has_any_active(&self, keys: Vec<String>) -> Result<bool> {

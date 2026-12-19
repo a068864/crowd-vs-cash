@@ -1,5 +1,38 @@
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+macro_rules! impl_sqlite_text_enum {
+    ($ty:ty, $parse:expr) => {
+        impl ToSql for $ty {
+            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+                Ok(ToSqlOutput::from(self.as_str()))
+            }
+        }
+
+        impl FromSql for $ty {
+            fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+                let raw = value.as_str()?;
+                ($parse)(raw).ok_or_else(|| {
+                    FromSqlError::Other(
+                        format!("unknown SQLite enum value '{raw}' for {}", stringify!($ty))
+                            .into(),
+                    )
+                })
+            }
+        }
+    };
+}
+
+impl_sqlite_text_enum!(crate::stats::IssuerClass, |s: &str| {
+    Some(crate::stats::IssuerClass::from_label(s).unwrap_or_default())
+});
+impl_sqlite_text_enum!(Form4TxClass, Form4TxClass::from_db_str);
+impl_sqlite_text_enum!(SecAcuteEventKind, SecAcuteEventKind::from_db_str);
+impl_sqlite_text_enum!(LinkBasis, LinkBasis::from_db_str);
+impl_sqlite_text_enum!(crate::service::SourceFailureKind, |s: &str| {
+    Some(crate::service::SourceFailureKind::from_str_code(s))
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -180,6 +213,36 @@ impl SecAcuteEventKind {
     }
 }
 
+/// Shared optional SEC Item 2.03 and Form 144 detail fields shared across DB records,
+/// forensic summaries, and MCP acute-event views via `#[serde(flatten)]`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AcuteEventDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Item 2.03 direct financial obligation principal amount (USD).")]
+    pub obligation_principal_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Item 2.03 distress/covenant-breach indicator.")]
+    pub obligation_distress_indicator: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Form 144 seller name.")]
+    pub seller_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Form 144 seller relationship to issuer.")]
+    pub seller_relationship: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Form 144 planned shares to sell.")]
+    pub planned_shares: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Form 144 planned aggregate sale value (USD).")]
+    pub planned_value_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Form 144 Rule 10b5-1 plan flag.")]
+    pub is_10b5_1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Form 144 approximate sale date (YYYY-MM-DD).")]
+    pub approx_sale_date: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SecAcuteEventRecord {
     pub symbol: String,
@@ -192,25 +255,11 @@ pub struct SecAcuteEventRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seller_cik: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seller_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seller_relationship: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub planned_shares: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub planned_value_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approx_sale_date: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_10b5_1_adoption_date: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub is_10b5_1: Option<bool>,
     #[serde(default)]
     pub xml_parsed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub obligation_principal_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub obligation_distress_indicator: Option<bool>,
+    #[serde(flatten)]
+    pub details: AcuteEventDetails,
     pub updated_at: i64,
 }
 

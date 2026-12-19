@@ -20,10 +20,10 @@ use crate::stats::{IssuerClass, MetricStatus, compute_wiki_stats};
 
 use super::super::{CvcService, UpstreamSource, normalize_symbol};
 use super::circuit::{SourceClass, classify_message};
-use super::normalize_unique_symbols;
+use super::{normalize_unique_symbols, persist_source_result};
 
 const SYNC_TICKER_CONCURRENCY: usize = 4;
-const FINNHUB_SUBSOURCES: [&str; 7] = [
+pub(super) const FINNHUB_SUBSOURCES: [&str; 7] = [
     UpstreamSource::FinnhubQuote.as_str(),
     UpstreamSource::FinnhubNews.as_str(),
     UpstreamSource::FinnhubRatings.as_str(),
@@ -122,15 +122,13 @@ impl CvcService {
             targets_and_finra_fut,
         );
         self.persist_apewisdom(ape_res, errors).await;
-        match mkt_eps_res {
-            Ok(Some(snapshots)) => {
-                if let Err(e) = self.db.upsert_eps_estimate_snapshots(&snapshots).await {
-                    errors.push(SourceErrorRecord::new("finnhub_calendar", e.to_string()));
-                }
+        persist_source_result("finnhub_calendar", mkt_eps_res, errors, |opt| async move {
+            if let Some(snapshots) = opt {
+                self.db.upsert_eps_estimate_snapshots(&snapshots).await?;
             }
-            Ok(None) => {}
-            Err(e) => errors.push(SourceErrorRecord::new("finnhub_calendar", e.to_string())),
-        }
+            Ok(())
+        })
+        .await;
         let (targets, finra_err) = targets_res?;
         if let Some(err) = finra_err {
             errors.push(err);
@@ -274,12 +272,9 @@ impl CvcService {
             .to_string();
         if let Err(e) = self
             .db
-            .with_conn(move |conn| {
-                let tx = conn.transaction()?;
-                prune_expired_cache_conn(&tx)?;
-                crate::db::repo::prune_old_eps_snapshots_conn(&tx, &cutoff)?;
-                tx.commit()?;
-                Ok(())
+            .with_tx(move |tx| {
+                prune_expired_cache_conn(tx)?;
+                crate::db::repo::prune_old_eps_snapshots_conn(tx, &cutoff)
             })
             .await
         {
@@ -300,6 +295,10 @@ impl CvcService {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy ticker sync coordinator predating complexity ratchet"
+    )]
     pub(super) async fn sync_ticker_sources_with_apewisdom(
         &self,
         ticker: &mut TickerRecord,
@@ -338,66 +337,33 @@ impl CvcService {
                         .await;
                     (repaired, res)
                 },
-                async {
-                    let Some(cik) = &ticker.cik else {
-                        return None;
-                    };
-                    Some(
-                        self.run_source_task(
-                            "edgar",
-                            &ticker.symbol,
-                            SourceClass::Core,
-                            edgar::fetch_form4_transactions(
-                                &self.clients,
-                                &self.db,
-                                &ticker.symbol,
-                                cik,
-                                force_refresh,
-                            ),
-                        )
-                        .await,
+                self.run_if_cik("edgar", ticker, |cik| {
+                    edgar::fetch_form4_transactions(
+                        &self.clients,
+                        &self.db,
+                        &ticker.symbol,
+                        cik,
+                        force_refresh,
                     )
-                },
-                async {
-                    let Some(cik) = &ticker.cik else {
-                        return None;
-                    };
-                    Some(
-                        self.run_source_task(
-                            "edgar_xbrl",
-                            &ticker.symbol,
-                            SourceClass::Core,
-                            edgar::fetch_xbrl_company_facts(
-                                &self.clients,
-                                &self.db,
-                                &ticker.symbol,
-                                cik,
-                                force_refresh,
-                            ),
-                        )
-                        .await,
+                }),
+                self.run_if_cik("edgar_xbrl", ticker, |cik| {
+                    edgar::fetch_xbrl_company_facts(
+                        &self.clients,
+                        &self.db,
+                        &ticker.symbol,
+                        cik,
+                        force_refresh,
                     )
-                },
-                async {
-                    let Some(cik) = &ticker.cik else {
-                        return None;
-                    };
-                    Some(
-                        self.run_source_task(
-                            "edgar_filing_diff",
-                            &ticker.symbol,
-                            SourceClass::Core,
-                            edgar::fetch_filing_text_diffs(
-                                &self.clients,
-                                &self.db,
-                                &ticker.symbol,
-                                cik,
-                                force_refresh,
-                            ),
-                        )
-                        .await,
+                }),
+                self.run_if_cik("edgar_filing_diff", ticker, |cik| {
+                    edgar::fetch_filing_text_diffs(
+                        &self.clients,
+                        &self.db,
+                        &ticker.symbol,
+                        cik,
+                        force_refresh,
                     )
-                },
+                }),
                 self.run_source_task(
                     "google_news",
                     &ticker.symbol,
@@ -460,13 +426,7 @@ impl CvcService {
                         None
                     }
                 },
-                finnhub::fetch_finnhub_for_ticker(
-                    &self.clients,
-                    &self.db,
-                    &ticker.symbol,
-                    &ticker.name,
-                    force_refresh,
-                ),
+                self.fetch_finnhub_for_ticker_guarded(ticker, force_refresh),
             )
         })
         .await;
@@ -478,34 +438,22 @@ impl CvcService {
             errors.push(SourceErrorRecord::new("wikipedia", e.to_string()));
         }
         if let Some(res) = edgar_res {
-            match res {
-                Ok(data) => {
-                    if let Err(e) = self.persist_form4_data(&ticker.symbol, data).await {
-                        errors.push(SourceErrorRecord::new("edgar", e.to_string()));
-                    }
-                }
-                Err(e) => errors.push(SourceErrorRecord::new("edgar", e.to_string())),
-            }
+            persist_source_result("edgar", res, errors, |data| {
+                self.persist_form4_data(&ticker.symbol, data)
+            })
+            .await;
         }
         if let Some(res) = xbrl_res {
-            match res {
-                Ok(rows) => {
-                    if let Err(e) = self.db.replace_sec_xbrl_quarters_owned(rows).await {
-                        errors.push(SourceErrorRecord::new("edgar_xbrl", e.to_string()));
-                    }
-                }
-                Err(e) => errors.push(SourceErrorRecord::new("edgar_xbrl", e.to_string())),
-            }
+            persist_source_result("edgar_xbrl", res, errors, |rows| {
+                self.db.replace_sec_xbrl_quarters_owned(rows)
+            })
+            .await;
         }
         if let Some(res) = filing_diff_res {
-            match res {
-                Ok(rows) => {
-                    if let Err(e) = self.db.upsert_filing_text_diffs_owned(rows).await {
-                        errors.push(SourceErrorRecord::new("edgar_filing_diff", e.to_string()));
-                    }
-                }
-                Err(e) => errors.push(SourceErrorRecord::new("edgar_filing_diff", e.to_string())),
-            }
+            persist_source_result("edgar_filing_diff", res, errors, |rows| {
+                self.db.upsert_filing_text_diffs_owned(rows)
+            })
+            .await;
         }
         let mut combined_text = Vec::new();
         for (source, res) in [
@@ -543,22 +491,81 @@ impl CvcService {
         if let Some(res) = ape_res {
             self.persist_apewisdom(res, errors).await;
         }
+        self.record_and_persist_finnhub(&ticker.symbol, finnhub_data, errors)
+            .await;
+    }
+
+    async fn run_if_cik<'a, T, Fut>(
+        &self,
+        source_name: &str,
+        ticker: &'a TickerRecord,
+        make_fut: impl FnOnce(&'a str) -> Fut,
+    ) -> Option<Result<T>>
+    where
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let cik = ticker.cik.as_deref()?;
+        Some(
+            self.run_source_task(source_name, &ticker.symbol, SourceClass::Core, make_fut(cik))
+                .await,
+        )
+    }
+
+    pub(super) async fn fetch_finnhub_for_ticker_guarded(
+        &self,
+        ticker: &TickerRecord,
+        force_refresh: bool,
+    ) -> finnhub::FinnhubTickerData {
+        let fh_source = UpstreamSource::Finnhub.as_str();
+        if self.clients.has_finnhub()
+            && self
+                .circuit_breaker
+                .is_open(fh_source, SourceClass::NonCoreCrowd)
+        {
+            let mut skipped = finnhub::FinnhubTickerData::default();
+            skipped.errors.push(SourceErrorRecord::new(
+                fh_source,
+                format!("{}: circuit open after repeated failures", ticker.symbol),
+            ));
+            return skipped;
+        }
+        finnhub::fetch_finnhub_for_ticker(
+            &self.clients,
+            &self.db,
+            &ticker.symbol,
+            &ticker.name,
+            force_refresh,
+        )
+        .await
+    }
+
+    pub(super) async fn record_and_persist_finnhub(
+        &self,
+        symbol: &str,
+        finnhub_data: finnhub::FinnhubTickerData,
+        errors: &mut Vec<SourceErrorRecord>,
+    ) {
         if self.clients.has_finnhub() {
+            let fh_source = UpstreamSource::Finnhub.as_str();
             let failed_fh: std::collections::HashSet<&str> = finnhub_data
                 .errors
                 .iter()
                 .map(|e| e.source.as_str())
                 .collect();
-            let failures: Vec<(String, SourceFailureKind, String)> = finnhub_data
+            let mut failures: Vec<(String, SourceFailureKind, String)> = finnhub_data
                 .errors
                 .iter()
                 .map(|fh_err| {
                     let kind = classify_message(&fh_err.message);
-                    let _ = self.circuit_breaker.record_failure(&fh_err.source);
+                    let _ = self.circuit_breaker.record_failure_for_kind(
+                        &fh_err.source,
+                        kind,
+                        &fh_err.message,
+                    );
                     (fh_err.source.clone(), kind, fh_err.message.clone())
                 })
                 .collect();
-            let mut successes: Vec<&'static str> = if failed_fh.contains("finnhub") {
+            let mut successes: Vec<&'static str> = if failed_fh.contains(fh_source) {
                 Vec::new()
             } else {
                 FINNHUB_SUBSOURCES
@@ -567,14 +574,22 @@ impl CvcService {
                     .filter(|sub| !failed_fh.contains(sub))
                     .collect()
             };
-            if !failed_fh.contains(UpstreamSource::Finnhub.as_str()) && !successes.is_empty() {
-                successes.insert(0, UpstreamSource::Finnhub.as_str());
+            if !failed_fh.contains(fh_source) && successes.is_empty() && !failures.is_empty() {
+                let (_, kind, ref detail) = failures[0];
+                let detail = detail.clone();
+                let _ = self
+                    .circuit_breaker
+                    .record_failure_for_kind(fh_source, kind, &detail);
+                failures.push((fh_source.to_string(), kind, detail));
+            }
+            if !failed_fh.contains(fh_source) && !successes.is_empty() {
+                successes.insert(0, fh_source);
             }
             for &src in &successes {
                 self.circuit_breaker.record_success(src);
             }
             if !failures.is_empty() || !successes.is_empty() {
-                let scope = ticker.symbol.clone();
+                let scope = symbol.to_string();
                 let now_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
                 if let Err(e) = self
                     .db
@@ -589,7 +604,7 @@ impl CvcService {
                     })
                     .await
                 {
-                    tracing::warn!(scope = %ticker.symbol, error = %e, "failed recording Finnhub sync health");
+                    tracing::warn!(scope = %symbol, error = %e, "failed recording Finnhub sync health");
                 }
             }
         }
@@ -617,12 +632,9 @@ impl CvcService {
             updated.wiki_slug = Some(better_slug.clone());
             if let Err(e) = self
                 .db
-                .with_conn(move |conn| {
-                    let tx = conn.transaction()?;
-                    upsert_cached_ticker_conn(&tx, &updated.metadata())?;
-                    clear_wiki_history_tx(&tx, &updated.symbol)?;
-                    tx.commit()?;
-                    Ok(())
+                .with_tx(move |tx| {
+                    upsert_cached_ticker_conn(tx, &updated.metadata())?;
+                    clear_wiki_history_tx(tx, &updated.symbol)
                 })
                 .await
             {
@@ -720,25 +732,23 @@ impl CvcService {
         data: edgar::Form4SyncData,
     ) -> Result<()> {
         let symbol = symbol.to_uppercase();
-        let issuer_class = IssuerClass::from_sic(data.sic_code.as_deref()).as_str();
+        let issuer_class = IssuerClass::from_sic(data.sic_code.as_deref());
         self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction()?;
+            .with_tx(move |tx| {
                 replace_insider_transactions_for_symbol_tx(
-                    &tx,
+                    tx,
                     &symbol,
                     &data.cutoff_date,
                     &data.transactions,
                 )?;
-                upsert_insider_sync_meta_conn(&tx, &data.sync_meta)?;
-                set_issuer_class_conn(&tx, &symbol, Some(issuer_class))?;
+                upsert_insider_sync_meta_conn(tx, &data.sync_meta)?;
+                set_issuer_class_conn(tx, &symbol, Some(issuer_class))?;
                 if !data.material_filings.is_empty() {
-                    upsert_text_evidence_tx(&tx, &data.material_filings)?;
+                    upsert_text_evidence_tx(tx, &data.material_filings)?;
                 }
                 if !data.acute_events.is_empty() {
-                    upsert_sec_acute_events_tx(&tx, &data.acute_events)?;
+                    upsert_sec_acute_events_tx(tx, &data.acute_events)?;
                 }
-                tx.commit()?;
                 Ok(())
             })
             .await
@@ -750,16 +760,13 @@ impl CvcService {
         res: Result<Vec<TextEvidenceRecord>>,
         errors: &mut Vec<SourceErrorRecord>,
     ) {
-        match res {
-            Ok(items) => {
-                if !items.is_empty()
-                    && let Err(e) = self.db.upsert_text_evidence_owned(items).await
-                {
-                    errors.push(SourceErrorRecord::new(source, e.to_string()));
-                }
+        persist_source_result(source, res, errors, |items| async move {
+            if !items.is_empty() {
+                self.db.upsert_text_evidence_owned(items).await?;
             }
-            Err(e) => errors.push(SourceErrorRecord::new(source, e.to_string())),
-        }
+            Ok(())
+        })
+        .await;
     }
 
     pub(super) async fn persist_finnhub_data(
@@ -786,30 +793,28 @@ impl CvcService {
         }
         if let Err(e) = self
             .db
-            .with_conn(move |conn| {
-                let tx = conn.transaction()?;
+            .with_tx(move |tx| {
                 if let Some(q) = quote.as_ref() {
-                    upsert_market_quote_conn(&tx, q)?;
+                    upsert_market_quote_conn(tx, q)?;
                 }
                 if !news.is_empty() {
-                    upsert_text_evidence_tx(&tx, &news)?;
+                    upsert_text_evidence_tx(tx, &news)?;
                 }
                 if !recommendations.is_empty() {
-                    upsert_analyst_recommendations_tx(&tx, &recommendations)?;
+                    upsert_analyst_recommendations_tx(tx, &recommendations)?;
                 }
                 if !earnings_surprises.is_empty() {
-                    upsert_earnings_records_tx(&tx, &earnings_surprises)?;
+                    upsert_earnings_records_tx(tx, &earnings_surprises)?;
                 }
                 if let Some(cal) = earnings_calendar.as_ref() {
-                    replace_upcoming_earnings_records_tx(&tx, &cal.symbol, &cal.upcoming_records)?;
+                    replace_upcoming_earnings_records_tx(tx, &cal.symbol, &cal.upcoming_records)?;
                     if !cal.eps_snapshots.is_empty() {
-                        upsert_eps_estimate_snapshots_tx(&tx, &cal.eps_snapshots)?;
+                        upsert_eps_estimate_snapshots_tx(tx, &cal.eps_snapshots)?;
                     }
                 }
                 if let Some(val) = merged_val.as_ref() {
-                    upsert_company_valuation_with_mode_conn(&tx, val, has_basic_financials)?;
+                    upsert_company_valuation_with_mode_conn(tx, val, has_basic_financials)?;
                 }
-                tx.commit()?;
                 Ok(())
             })
             .await

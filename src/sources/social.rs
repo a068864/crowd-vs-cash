@@ -27,10 +27,9 @@ pub async fn fetch_google_news_rss(
     let url = format!("https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en");
     let cache_key = format!("gnews:rss:{}", query.trim().to_lowercase());
 
-    let (items, _) = clients
-        .cached_get(
+    clients
+        .get_cached_default(
             db,
-            &clients.http,
             Some(&clients.social_limiter),
             FetchSpec::new(
                 "google_news",
@@ -50,9 +49,7 @@ pub async fn fetch_google_news_rss(
                 ))
             },
         )
-        .await?;
-
-    Ok(items)
+        .await
 }
 
 /// Fetches recent ticker-specific financial news headlines via zero-key Yahoo Finance RSS.
@@ -69,10 +66,9 @@ pub async fn fetch_yahoo_finance_rss(
     let url = format!("https://finance.yahoo.com/rss/headline?s={encoded}");
     let cache_key = format!("yahoo:rss:{}", sym.to_lowercase());
 
-    let (items, _) = clients
-        .cached_get(
+    clients
+        .get_cached_default(
             db,
-            &clients.http,
             Some(&clients.social_limiter),
             FetchSpec::new("yahoo", &cache_key, &url, TTL_SOCIAL_SECS, force_refresh),
             |body| {
@@ -86,9 +82,7 @@ pub async fn fetch_yahoo_finance_rss(
                 ))
             },
         )
-        .await?;
-
-    Ok(items)
+        .await
 }
 
 /// Fetches recent ticker-specific analysis & news via zero-key Seeking Alpha RSS.
@@ -127,9 +121,8 @@ async fn fetch_seeking_alpha_rss_from_base(
         let encoded = urlencoding::encode(&candidate);
         let url = format!("{base_url}/{encoded}.xml");
         match clients
-            .cached_get(
+            .get_cached_default(
                 db,
-                &clients.http,
                 Some(&clients.social_limiter),
                 FetchSpec::new(
                     "seeking_alpha",
@@ -155,7 +148,7 @@ async fn fetch_seeking_alpha_rss_from_base(
             )
             .await
         {
-            Ok((items, _)) => return Ok(items),
+            Ok(items) => return Ok(items),
             Err(CvcError::Source { ref message, .. })
                 if source_http_status(message) == Some(404) =>
             {
@@ -177,11 +170,7 @@ async fn fetch_seeking_alpha_rss_from_base(
 fn seeking_alpha_symbol_candidates(sym: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(2);
     // Seeking Alpha serves US share classes with dots (`BRK.B`, `BF.B`), while SEC/Yahoo use hyphens.
-    if let Some((base, cls)) = sym.split_once('-')
-        && !base.is_empty()
-        && cls.len() == 1
-        && cls.chars().all(|c| c.is_ascii_alphabetic())
-    {
+    if let Some((base, cls)) = crate::sources::split_share_class(sym, false) {
         out.push(format!("{base}.{cls}"));
     }
     out.push(sym.to_string());
@@ -209,10 +198,9 @@ pub async fn fetch_seeking_alpha_market_news_rss(
     let url = "https://seekingalpha.com/market_currents.xml";
     let cache_key = "sa:rss:market_currents";
 
-    let (items, _) = clients
-        .cached_get(
+    clients
+        .get_cached_default(
             db,
-            &clients.http,
             Some(&clients.social_limiter),
             FetchSpec::new(
                 "seeking_alpha",
@@ -223,9 +211,7 @@ pub async fn fetch_seeking_alpha_market_news_rss(
             ),
             |body| Ok(parse_seeking_alpha_rss(body, symbol, 8)),
         )
-        .await?;
-
-    Ok(items)
+        .await
 }
 
 #[must_use]
@@ -379,43 +365,10 @@ pub fn parse_rss_feed_filtered(
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
     use crate::config::AppConfig;
+    use crate::sources::serve_http_responses;
 
     use super::*;
-
-    fn serve_sa_requests(
-        responses: Vec<(&'static str, &'static str)>,
-    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let mut paths = Vec::new();
-            for (status, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0_u8; 1024];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("")
-                    .to_string();
-                paths.push(path);
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-            }
-            paths
-        });
-        (format!("http://{addr}"), handle)
-    }
 
     fn test_clients() -> SourceClients {
         let mut clients = SourceClients::new(&AppConfig::default()).unwrap();
@@ -453,7 +406,7 @@ mod tests {
     async fn seeking_alpha_resolves_share_class_dot_variant_and_preserves_canonical_symbol() {
         let db = Db::open_in_memory().await.unwrap();
         let clients = test_clients();
-        let (base, handle) = serve_sa_requests(vec![("200 OK", SAMPLE_SA_RSS)]);
+        let (base, handle) = serve_http_responses(vec![("200 OK", SAMPLE_SA_RSS)]);
 
         let items = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "BRK-B", None, false)
             .await
@@ -475,7 +428,7 @@ mod tests {
         let db = Db::open_in_memory().await.unwrap();
         let clients = test_clients();
         let (base, handle) =
-            serve_sa_requests(vec![("404 Not Found", ""), ("200 OK", SAMPLE_SA_RSS)]);
+            serve_http_responses(vec![("404 Not Found", ""), ("200 OK", SAMPLE_SA_RSS)]);
 
         let first = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", None, false)
             .await
@@ -501,7 +454,7 @@ mod tests {
     async fn seeking_alpha_403_still_returns_error() {
         let db = Db::open_in_memory().await.unwrap();
         let clients = test_clients();
-        let (base, handle) = serve_sa_requests(vec![("403 Forbidden", "blocked")]);
+        let (base, handle) = serve_http_responses(vec![("403 Forbidden", "blocked")]);
 
         let err = fetch_seeking_alpha_rss_from_base(&clients, &db, &base, "ROKU", None, false)
             .await

@@ -18,6 +18,11 @@ use super::super::{DegradedSource, EvidenceItem, FredSeriesSummary, MacroDataCom
     clippy::too_many_arguments,
     reason = "gathers every macro feed status into a deterministic completeness block"
 )]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "legacy macro completeness builder predating complexity ratchet"
+)]
 pub(super) fn compute_macro_data_completeness(
     fred_macro: &[FredSeriesSummary],
     treasury_daily: &[FredSeriesSummary],
@@ -235,17 +240,16 @@ pub(super) fn compute_macro_data_completeness(
     }
 
     let confidence_cap = if low {
-        "low"
+        crate::stats::ConfidenceCap::Low
     } else if !missing_core_series.is_empty()
         || !stale_series.is_empty()
         || !degraded_feeds.is_empty()
         || !errors.is_empty()
     {
-        "moderate"
+        crate::stats::ConfidenceCap::Moderate
     } else {
-        "high"
-    }
-    .to_string();
+        crate::stats::ConfidenceCap::High
+    };
 
     let mut missing_count = 0usize;
     let mut thin_count = 0usize;
@@ -410,7 +414,7 @@ mod tests {
             true,
             today,
         );
-        assert_eq!(cftc_outage.confidence_cap, "moderate");
+        assert_eq!(cftc_outage.confidence_cap, crate::stats::ConfidenceCap::Moderate);
         assert!(
             !cftc_outage
                 .degraded_feeds
@@ -463,6 +467,6 @@ mod tests {
             true,
             today,
         );
-        assert_eq!(treasury_outage.confidence_cap, "moderate");
+        assert_eq!(treasury_outage.confidence_cap, crate::stats::ConfidenceCap::Moderate);
     }
 }

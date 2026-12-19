@@ -116,6 +116,16 @@ pub enum TriageBucket {
     QuietThesisIntact,
 }
 
+impl TriageBucket {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ActionReviewRequired => "action_review_required",
+            Self::QuietThesisIntact => "quiet_thesis_intact",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 #[schemars(description = "Display unit for snapshot diff metric moves.")]
@@ -199,11 +209,12 @@ impl std::fmt::Display for CrowdState {
 }
 
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 #[schemars(description = "Deterministic dossier confidence ceiling.")]
 pub enum ConfidenceCap {
+    #[default]
     Low,
     Moderate,
     High,
@@ -368,126 +379,100 @@ impl ContrarianRegimeAssessment {
 }
 
 /// Exhaustive typed forensic & disconfirmation trigger emitted by accounting, filing, and flow checks.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-#[schemars(
-    description = "Exhaustive typed forensic gate and disconfirmation trigger across accounting quality, SBC/FCF, dilution, refinancing, SEC filings, and positioning."
-)]
-pub enum ForensicTrigger {
-    SloanAccrualsHigh,
-    SloanAccrualsElevated,
-    BeneishMManipulationWindow,
-    BeneishMGreyZone,
-    PiotroskiWeak,
-    HighSbcBurn,
-    #[serde(alias = "sbc_flips_fcf_negative", alias = "sbc_masked_cash_burn")]
-    SbcTurnsPositiveFcfNegative,
-    UnprofitableCashBurn,
-    ChronicDilution,
-    ArOutpacingRevenue,
-    InventoryOutpacingRevenue,
-    BuybackMirage,
-    UncoveredPayout,
-    RefinancingCliff,
-    RefinancingStressed,
-    #[serde(alias = "sec_acute_distress_shock")]
-    AcuteAccountingOrDistressShock,
-    #[serde(rename = "material_sec_debt_shock")]
-    MaterialDebtShock,
-    #[serde(
-        rename = "filing_diff_distress_keywords",
-        alias = "filing_diff_risk_keywords"
-    )]
-    SevereFilingDistressKeywords,
-    #[serde(rename = "filing_high_risk_churn")]
-    FilingRiskChurn,
-    #[serde(alias = "valuation_cheap_falling_estimates")]
-    NegativeEpsRevisions,
-    #[serde(rename = "discretionary_insider_selling_or_144_supply")]
-    DiscretionaryInsiderSelling,
+macro_rules! define_forensic_triggers {
+    ($(
+        $(#[$meta:meta])*
+        $variant:ident => ($code:literal, $label:literal $(, alias: [$($alias:literal),+])?)
+    ),+ $(,)?) => {
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+        )]
+        #[schemars(
+            description = "Exhaustive typed forensic gate and disconfirmation trigger across accounting quality, SBC/FCF, dilution, refinancing, SEC filings, and positioning."
+        )]
+        pub enum ForensicTrigger {
+            $(
+                $(#[$meta])*
+                #[serde(rename = $code $($(, alias = $alias)+)?)]
+                $variant,
+            )+
+        }
+
+        impl ForensicTrigger {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code,)+
+                }
+            }
+
+            #[must_use]
+            pub const fn human_label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+
+        impl std::str::FromStr for ForensicTrigger {
+            type Err = String;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s.trim() {
+                    $($code $($( | $alias)+)? => Ok(Self::$variant),)+
+                    other => Err(format!("unknown forensic trigger '{other}'")),
+                }
+            }
+        }
+    };
+}
+
+define_forensic_triggers! {
+    SloanAccrualsHigh => ("sloan_accruals_high", "high positive accruals"),
+    SloanAccrualsElevated => ("sloan_accruals_elevated", "elevated positive accruals"),
+    BeneishMManipulationWindow => ("beneish_m_manipulation_window", "Beneish M-score manipulation flag"),
+    BeneishMGreyZone => ("beneish_m_grey_zone", "Beneish M-score grey zone"),
+    PiotroskiWeak => ("piotroski_weak", "weak Piotroski F-score"),
+    HighSbcBurn => ("high_sbc_burn", "high SBC burn"),
+    SbcTurnsPositiveFcfNegative => (
+        "sbc_turns_positive_fcf_negative",
+        "SBC flips FCF negative",
+        alias: ["sbc_flips_fcf_negative", "sbc_masked_cash_burn"]
+    ),
+    UnprofitableCashBurn => ("unprofitable_cash_burn", "unprofitable cash burn"),
+    ChronicDilution => ("chronic_dilution", "chronic share dilution"),
+    ArOutpacingRevenue => ("ar_outpacing_revenue", "receivables outpacing revenue"),
+    InventoryOutpacingRevenue => ("inventory_outpacing_revenue", "inventory outpacing revenue"),
+    BuybackMirage => ("buyback_mirage", "buyback mirage"),
+    UncoveredPayout => ("uncovered_payout", "uncovered dividend payout"),
+    RefinancingCliff => ("refinancing_cliff", "near-term refinancing cliff"),
+    RefinancingStressed => ("refinancing_stressed", "stressed refinancing coverage"),
+    AcuteAccountingOrDistressShock => (
+        "acute_accounting_or_distress_shock",
+        "acute SEC accounting/distress shock",
+        alias: ["sec_acute_distress_shock"]
+    ),
+    MaterialDebtShock => ("material_sec_debt_shock", "material SEC debt obligation"),
+    SevereFilingDistressKeywords => (
+        "filing_diff_distress_keywords",
+        "severe filing distress disclosure",
+        alias: ["filing_diff_risk_keywords"]
+    ),
+    FilingRiskChurn => ("filing_high_risk_churn", "elevated filing risk churn"),
+    NegativeEpsRevisions => (
+        "negative_eps_revisions",
+        "falling EPS revisions",
+        alias: ["valuation_cheap_falling_estimates"]
+    ),
+    DiscretionaryInsiderSelling => (
+        "discretionary_insider_selling_or_144_supply",
+        "discretionary insider selling"
+    ),
 }
 
 impl ForensicTrigger {
-    pub const ALL: &'static [Self] = &[
-        Self::SloanAccrualsHigh,
-        Self::SloanAccrualsElevated,
-        Self::BeneishMManipulationWindow,
-        Self::BeneishMGreyZone,
-        Self::PiotroskiWeak,
-        Self::HighSbcBurn,
-        Self::SbcTurnsPositiveFcfNegative,
-        Self::UnprofitableCashBurn,
-        Self::ChronicDilution,
-        Self::ArOutpacingRevenue,
-        Self::InventoryOutpacingRevenue,
-        Self::BuybackMirage,
-        Self::UncoveredPayout,
-        Self::RefinancingCliff,
-        Self::RefinancingStressed,
-        Self::AcuteAccountingOrDistressShock,
-        Self::MaterialDebtShock,
-        Self::SevereFilingDistressKeywords,
-        Self::FilingRiskChurn,
-        Self::NegativeEpsRevisions,
-        Self::DiscretionaryInsiderSelling,
-    ];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SloanAccrualsHigh => "sloan_accruals_high",
-            Self::SloanAccrualsElevated => "sloan_accruals_elevated",
-            Self::BeneishMManipulationWindow => "beneish_m_manipulation_window",
-            Self::BeneishMGreyZone => "beneish_m_grey_zone",
-            Self::PiotroskiWeak => "piotroski_weak",
-            Self::HighSbcBurn => "high_sbc_burn",
-            Self::SbcTurnsPositiveFcfNegative => "sbc_turns_positive_fcf_negative",
-            Self::UnprofitableCashBurn => "unprofitable_cash_burn",
-            Self::ChronicDilution => "chronic_dilution",
-            Self::ArOutpacingRevenue => "ar_outpacing_revenue",
-            Self::InventoryOutpacingRevenue => "inventory_outpacing_revenue",
-            Self::BuybackMirage => "buyback_mirage",
-            Self::UncoveredPayout => "uncovered_payout",
-            Self::RefinancingCliff => "refinancing_cliff",
-            Self::RefinancingStressed => "refinancing_stressed",
-            Self::AcuteAccountingOrDistressShock => "acute_accounting_or_distress_shock",
-            Self::MaterialDebtShock => "material_sec_debt_shock",
-            Self::SevereFilingDistressKeywords => "filing_diff_distress_keywords",
-            Self::FilingRiskChurn => "filing_high_risk_churn",
-            Self::NegativeEpsRevisions => "negative_eps_revisions",
-            Self::DiscretionaryInsiderSelling => "discretionary_insider_selling_or_144_supply",
-        }
-    }
-
-    #[must_use]
-    pub const fn human_label(self) -> &'static str {
-        match self {
-            Self::SloanAccrualsHigh => "high positive accruals",
-            Self::SloanAccrualsElevated => "elevated positive accruals",
-            Self::BeneishMManipulationWindow => "Beneish M-score manipulation flag",
-            Self::BeneishMGreyZone => "Beneish M-score grey zone",
-            Self::PiotroskiWeak => "weak Piotroski F-score",
-            Self::HighSbcBurn => "high SBC burn",
-            Self::SbcTurnsPositiveFcfNegative => "SBC flips FCF negative",
-            Self::UnprofitableCashBurn => "unprofitable cash burn",
-            Self::ChronicDilution => "chronic share dilution",
-            Self::ArOutpacingRevenue => "receivables outpacing revenue",
-            Self::InventoryOutpacingRevenue => "inventory outpacing revenue",
-            Self::BuybackMirage => "buyback mirage",
-            Self::UncoveredPayout => "uncovered dividend payout",
-            Self::RefinancingCliff => "near-term refinancing cliff",
-            Self::RefinancingStressed => "stressed refinancing coverage",
-            Self::AcuteAccountingOrDistressShock => "acute SEC accounting/distress shock",
-            Self::MaterialDebtShock => "material SEC debt obligation",
-            Self::SevereFilingDistressKeywords => "severe filing distress disclosure",
-            Self::FilingRiskChurn => "elevated filing risk churn",
-            Self::NegativeEpsRevisions => "falling EPS revisions",
-            Self::DiscretionaryInsiderSelling => "discretionary insider selling",
-        }
-    }
-
     #[must_use]
     pub const fn is_hard_gate(self) -> bool {
         !matches!(
@@ -515,45 +500,6 @@ impl ForensicTrigger {
 impl std::fmt::Display for ForensicTrigger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for ForensicTrigger {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim() {
-            "sloan_accruals_high" => Ok(Self::SloanAccrualsHigh),
-            "sloan_accruals_elevated" => Ok(Self::SloanAccrualsElevated),
-            "beneish_m_manipulation_window" => Ok(Self::BeneishMManipulationWindow),
-            "beneish_m_grey_zone" => Ok(Self::BeneishMGreyZone),
-            "piotroski_weak" => Ok(Self::PiotroskiWeak),
-            "high_sbc_burn" => Ok(Self::HighSbcBurn),
-            "sbc_turns_positive_fcf_negative"
-            | "sbc_flips_fcf_negative"
-            | "sbc_masked_cash_burn" => Ok(Self::SbcTurnsPositiveFcfNegative),
-            "unprofitable_cash_burn" => Ok(Self::UnprofitableCashBurn),
-            "chronic_dilution" => Ok(Self::ChronicDilution),
-            "ar_outpacing_revenue" => Ok(Self::ArOutpacingRevenue),
-            "inventory_outpacing_revenue" => Ok(Self::InventoryOutpacingRevenue),
-            "buyback_mirage" => Ok(Self::BuybackMirage),
-            "uncovered_payout" => Ok(Self::UncoveredPayout),
-            "refinancing_cliff" => Ok(Self::RefinancingCliff),
-            "refinancing_stressed" => Ok(Self::RefinancingStressed),
-            "acute_accounting_or_distress_shock" | "sec_acute_distress_shock" => {
-                Ok(Self::AcuteAccountingOrDistressShock)
-            }
-            "material_sec_debt_shock" => Ok(Self::MaterialDebtShock),
-            "filing_diff_distress_keywords" | "filing_diff_risk_keywords" => {
-                Ok(Self::SevereFilingDistressKeywords)
-            }
-            "filing_high_risk_churn" => Ok(Self::FilingRiskChurn),
-            "negative_eps_revisions" | "valuation_cheap_falling_estimates" => {
-                Ok(Self::NegativeEpsRevisions)
-            }
-            "discretionary_insider_selling_or_144_supply" => Ok(Self::DiscretionaryInsiderSelling),
-            other => Err(format!("unknown forensic trigger '{other}'")),
-        }
     }
 }
 
@@ -600,5 +546,32 @@ mod tests {
         assert!(serde_json::from_str::<ForensicTrigger>("\"shrine_dilution\"").is_err());
         assert!(serde_json::from_str::<ForensicTrigger>("\"unknown_gate_flag\"").is_err());
         assert!("shrine_dilution".parse::<ForensicTrigger>().is_err());
+
+        for (alias, expected) in [
+            (
+                "sbc_flips_fcf_negative",
+                ForensicTrigger::SbcTurnsPositiveFcfNegative,
+            ),
+            (
+                "sbc_masked_cash_burn",
+                ForensicTrigger::SbcTurnsPositiveFcfNegative,
+            ),
+            (
+                "sec_acute_distress_shock",
+                ForensicTrigger::AcuteAccountingOrDistressShock,
+            ),
+            (
+                "filing_diff_risk_keywords",
+                ForensicTrigger::SevereFilingDistressKeywords,
+            ),
+            (
+                "valuation_cheap_falling_estimates",
+                ForensicTrigger::NegativeEpsRevisions,
+            ),
+        ] {
+            let quoted = format!("\"{alias}\"");
+            assert_eq!(serde_json::from_str::<ForensicTrigger>(&quoted).unwrap(), expected);
+            assert_eq!(alias.parse::<ForensicTrigger>().unwrap(), expected);
+        }
     }
 }

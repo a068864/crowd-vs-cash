@@ -158,26 +158,33 @@ impl Db {
     }
 }
 
-/// Build a direct clickable SEC EDGAR Archives index URL from an optional CIK and accession number.
+/// Build the canonical EDGAR Archives directory URL (`.../data/{unpadded_cik}/`) from an optional CIK.
 #[must_use]
-pub fn edgar_filing_index_url(cik: Option<&str>, accession_no: &str) -> Option<String> {
+pub fn edgar_archives_base_url(cik: Option<&str>) -> Option<String> {
     let cik_digits = cik
         .map(str::trim)
         .filter(|c| !c.is_empty())?
         .trim_start_matches('0');
+    if cik_digits.is_empty() || !cik_digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!(
+        "https://www.sec.gov/Archives/edgar/data/{cik_digits}/"
+    ))
+}
+
+/// Build a direct clickable SEC EDGAR Archives index URL from an optional CIK and accession number.
+#[must_use]
+pub fn edgar_filing_index_url(cik: Option<&str>, accession_no: &str) -> Option<String> {
+    let base = edgar_archives_base_url(cik)?;
     let acc = accession_no.trim();
-    if cik_digits.is_empty()
-        || !cik_digits.chars().all(|c| c.is_ascii_digit())
-        || acc.is_empty()
+    if acc.is_empty()
         || !acc.chars().all(|c| c.is_ascii_digit() || c == '-')
         || !acc.chars().any(|c| c.is_ascii_digit())
     {
         return None;
     }
-    Some(format!(
-        "https://www.sec.gov/Archives/edgar/data/{cik_digits}/{}/{acc}-index.htm",
-        acc.replace('-', "")
-    ))
+    Some(format!("{base}{}/{acc}-index.htm", acc.replace('-', "")))
 }
 
 /// Build a direct clickable FRED series URL for non-derived FRED series IDs.

@@ -1146,6 +1146,11 @@ pub fn parse_xbrl_company_facts_json(
     Ok(out)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "legacy XBRL bucket resolver predating complexity ratchet"
+)]
 fn resolve_buckets_as_of(
     facts: &[ConceptMap; 3],
     primary_ccy: &str,

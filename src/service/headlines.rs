@@ -25,6 +25,10 @@ pub fn build_untrusted_text_table(
     build_untrusted_text_table_with_company(rows, id_prefix, max_items, None)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy headline deduplication builder predating complexity ratchet"
+)]
 pub(super) fn build_untrusted_text_table_with_company(
     rows: Vec<TextEvidenceRecord>,
     id_prefix: &str,

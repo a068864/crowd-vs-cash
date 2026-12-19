@@ -18,6 +18,24 @@ pub(crate) use circuit::SourceCircuitBreaker;
 pub(crate) use circuit::SourceClass;
 pub use macro_sync::MACRO_RELEASES_CACHE_KEY;
 
+pub(super) async fn persist_source_result<T, Fut>(
+    source: &str,
+    res: Result<T>,
+    errors: &mut Vec<crate::error::SourceErrorRecord>,
+    persist: impl FnOnce(T) -> Fut,
+) where
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    match res {
+        Ok(data) => {
+            if let Err(e) = persist(data).await {
+                errors.push(crate::error::SourceErrorRecord::new(source, e.to_string()));
+            }
+        }
+        Err(e) => errors.push(crate::error::SourceErrorRecord::new(source, e.to_string())),
+    }
+}
+
 pub(super) fn normalize_unique_symbols(list: Vec<String>) -> Result<Vec<String>> {
     let mut seen = HashSet::new();
     let mut wanted = Vec::new();

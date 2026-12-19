@@ -359,6 +359,10 @@ pub fn deduplicate_macro_headlines(
 /// Deterministically extracts up to `max_queries` recurring catalyst phrases or named entities
 /// from recent headlines for a ticker (requiring ≥2 distinct headlines per phrase) to expand
 /// Polymarket/Kalshi prediction-market searches beyond bare ticker/company matches.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy catalyst phrase extractor predating complexity ratchet"
+)]
 pub fn extract_news_catalyst_queries(
     headlines: &[&str],
     symbol: &str,
@@ -922,6 +926,10 @@ pub fn canonicalize_news_url(raw: &str) -> Option<String> {
 /// company-name tokens, or well-known parent-to-brand aliases. Strips publisher prefixes/suffixes
 /// first so outlet names cannot produce false positives, and requires exact uppercase matches for
 /// short (<=3 char) or common-English-word ticker symbols.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy ticker headline matcher predating complexity ratchet"
+)]
 pub fn headline_matches_ticker(headline: &str, symbol: &str, company_name: Option<&str>) -> bool {
     let stripped = strip_headline_chrome(headline);
     if stripped.is_empty() {

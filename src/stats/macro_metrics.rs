@@ -313,6 +313,34 @@ pub fn compute_yield_curve_states(fred: &[FredSeriesSummary]) -> Vec<YieldCurveS
     out
 }
 
+/// Objective stance of the Copper/Gold cross-asset signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(description = "Objective stance: growth_favored, fear_favored, or balanced.")]
+pub enum CopperGoldStance {
+    #[default]
+    Balanced,
+    GrowthFavored,
+    FearFavored,
+}
+
+impl CopperGoldStance {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::GrowthFavored => "growth_favored",
+            Self::FearFavored => "fear_favored",
+        }
+    }
+}
+
+impl std::fmt::Display for CopperGoldStance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
     description = "Copper/Gold growth-versus-fear cross-asset signal derived from CFTC positioning and optional spot/futures price ratio."
@@ -339,7 +367,7 @@ pub struct CopperGoldMetric {
     )]
     pub price_ratio: Option<f64>,
     #[schemars(description = "Objective stance: growth_favored, fear_favored, or balanced.")]
-    pub stance: String,
+    pub stance: CopperGoldStance,
     #[schemars(
         description = "Factual one-line summary of the Copper vs. Gold growth/fear signal."
     )]
@@ -382,17 +410,17 @@ pub fn compute_copper_gold_metric(
     let fear_signal = spread.is_some_and(|s| s <= -10.0)
         || (c_pctl.is_some_and(|c| c <= 30.0) && g_pctl.is_some_and(|g| g >= 70.0));
     let stance = match (growth_signal, fear_signal) {
-        (true, false) => "growth_favored",
-        (false, true) => "fear_favored",
-        _ => "balanced",
+        (true, false) => CopperGoldStance::GrowthFavored,
+        (false, true) => CopperGoldStance::FearFavored,
+        _ => CopperGoldStance::Balanced,
     };
 
     let summary = match (copper_display, gold_display, spread) {
         (Some(c), Some(g), Some(s)) => format!(
             "Copper {c:+.2}% OI vs. Gold {g:+.2}% OI (spread {s:+.2} pp; {})",
-            stance.replace('_', " ")
+            stance.as_str().replace('_', " ")
         ),
-        _ => format!("Copper/Gold stance: {}", stance.replace('_', " ")),
+        _ => format!("Copper/Gold stance: {}", stance.as_str().replace('_', " ")),
     };
 
     Some(CopperGoldMetric {
@@ -402,15 +430,18 @@ pub fn compute_copper_gold_metric(
         copper_percentile_52w: c_pctl,
         gold_percentile_52w: g_pctl,
         price_ratio,
-        stance: stance.to_string(),
+        stance,
         summary,
     })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(inline)]
 pub enum MacroDiffWindow {
+    #[serde(rename = "7d")]
     Days7,
+    #[serde(rename = "30d")]
     Days30,
 }
 
@@ -546,19 +577,11 @@ pub fn compute_macro_historical_diff(
         let Some(&(latest_d, latest)) = sorted.last() else {
             continue;
         };
-        let series_target = latest_d - Duration::days(window.days());
-        let prior = sorted
-            .iter()
-            .take(sorted.len().saturating_sub(1))
-            .filter_map(|&(d, r)| {
-                if d >= latest_d {
-                    return None;
-                }
-                let diff = (d - series_target).num_days().abs();
-                (diff <= tolerance_days).then_some((diff, r))
+        let prior =
+            super::math::nearest_prior_by_date(&sorted, latest_d, window.days(), tolerance_days, |_| {
+                true
             })
-            .min_by_key(|(diff, _)| *diff)
-            .map(|(_, r)| r);
+            .map(|(_, &r)| r);
 
         if let Some(prev) = prior {
             let latest_pct = (latest.noncomm_net / latest.open_interest) * 100.0;
@@ -898,6 +921,122 @@ fn last_weekday_of_month(year: i32, month: u32, weekday: Weekday) -> NaiveDate {
     last - Duration::days(back)
 }
 
+#[derive(Clone, Copy)]
+enum CmpOp {
+    Ge,
+    Gt,
+    Lt,
+    Le,
+}
+
+impl CmpOp {
+    const fn matches(self, value: f64, threshold: f64) -> bool {
+        match self {
+            Self::Ge => value >= threshold,
+            Self::Gt => value > threshold,
+            Self::Lt => value < threshold,
+            Self::Le => value <= threshold,
+        }
+    }
+}
+
+struct FredBandSpec {
+    series_ids: &'static [&'static str],
+    rules: &'static [(CmpOp, f64, &'static str)],
+    default_band: &'static str,
+}
+
+const fn band(
+    series_ids: &'static [&'static str],
+    rules: &'static [(CmpOp, f64, &'static str)],
+    default_band: &'static str,
+) -> FredBandSpec {
+    FredBandSpec {
+        series_ids,
+        rules,
+        default_band,
+    }
+}
+
+const FRED_LEVEL_BANDS: &[FredBandSpec] = &[
+    band(
+        &["SAHMREALTIME"],
+        &[(CmpOp::Ge, 0.50, "recession_trigger_active"), (CmpOp::Ge, 0.30, "watch_cooling")],
+        "benign",
+    ),
+    band(
+        &["ICSA"],
+        &[(CmpOp::Gt, 300_000.0, "stressed"), (CmpOp::Ge, 225_000.0, "watch_cooling")],
+        "benign",
+    ),
+    band(
+        &["CCSA"],
+        &[(CmpOp::Gt, 2_000_000.0, "stressed"), (CmpOp::Ge, 1_800_000.0, "watch_cooling")],
+        "benign",
+    ),
+    band(
+        &["BAMLH0A0HYM2"],
+        &[(CmpOp::Gt, 8.0, "distress"), (CmpOp::Gt, 5.0, "stressed"), (CmpOp::Ge, 3.5, "neutral")],
+        "tight",
+    ),
+    band(
+        &["BAMLC0A0CM"],
+        &[(CmpOp::Gt, 2.5, "distress"), (CmpOp::Gt, 1.5, "stressed"), (CmpOp::Ge, 1.0, "neutral")],
+        "tight",
+    ),
+    band(
+        &["DERIVED_HY_IG_SPREAD"],
+        &[(CmpOp::Gt, 4.0, "stressed"), (CmpOp::Ge, 2.5, "neutral")],
+        "tight",
+    ),
+    band(
+        &["NFCI"],
+        &[(CmpOp::Gt, 0.50, "stressed"), (CmpOp::Gt, 0.0, "tighter_than_avg")],
+        "loose",
+    ),
+    band(
+        &["DFII10"],
+        &[(CmpOp::Gt, 2.50, "very_restrictive"), (CmpOp::Gt, 2.00, "restrictive"), (CmpOp::Ge, 0.50, "neutral")],
+        "accommodative",
+    ),
+    band(
+        &["T10Y2Y", "T10Y3M"],
+        &[(CmpOp::Lt, 0.0, "inverted"), (CmpOp::Le, 0.50, "flat"), (CmpOp::Le, 1.00, "normal")],
+        "steep",
+    ),
+    band(
+        &["T5YIFR"],
+        &[(CmpOp::Gt, 2.60, "unanchored_upside"), (CmpOp::Ge, 2.00, "anchored")],
+        "disinflationary",
+    ),
+    band(
+        &["DERIVED_SOFR_IORB_BPS"],
+        &[(CmpOp::Ge, 10.0, "funding_pressure"), (CmpOp::Gt, 0.0, "normal")],
+        "abundant",
+    ),
+    band(
+        &["VIXCLS"],
+        &[(CmpOp::Gt, 30.0, "panic"), (CmpOp::Gt, 20.0, "elevated"), (CmpOp::Ge, 15.0, "neutral")],
+        "complacent",
+    ),
+    band(
+        &["DERIVED_VIX_VIX3M_RATIO"],
+        &[(CmpOp::Ge, 1.00, "backwardation"), (CmpOp::Ge, 0.85, "normal_contango")],
+        "steep_contango",
+    ),
+];
+
+// (series_id, op, threshold, calm_anchor, stressed_anchor)
+const FRED_ANCHOR_SPECS: &[(&str, CmpOp, f64, &str, &str)] = &[
+    ("SAHMREALTIME", CmpOp::Ge, 0.50, "SAHMREALTIME>=0.50", "SAHMREALTIME<0.50"),
+    ("ICSA", CmpOp::Gt, 300_000.0, "ICSA>300000", "ICSA<=300000"),
+    ("CCSA", CmpOp::Gt, 2_000_000.0, "CCSA>2000000", "CCSA<=2000000"),
+    ("BAMLH0A0HYM2", CmpOp::Gt, 5.0, "BAMLH0A0HYM2>5.0", "BAMLH0A0HYM2<=5.0"),
+    ("NFCI", CmpOp::Gt, 0.50, "NFCI>0.50", "NFCI<=0.50"),
+    ("T10Y3M", CmpOp::Lt, 0.0, "T10Y3M<0.0", "T10Y3M>=0.0"),
+    ("VIXCLS", CmpOp::Gt, 20.0, "VIXCLS>20.0", "VIXCLS<=20.0"),
+];
+
 /// Deterministic absolute-level historical band for core FRED / Cboe / derived macro series.
 /// Anchors 52-week percentiles to historical reality (e.g., `NFCI < 0.00` stays `loose` even at
 /// a 95th 52w percentile; `HY OAS < 3.50%` stays `tight`).
@@ -906,126 +1045,25 @@ pub fn classify_fred_level_band(series_id: &str, value: f64) -> Option<&'static 
     if !value.is_finite() {
         return None;
     }
-    match series_id {
-        "SAHMREALTIME" => Some(if value >= 0.50 {
-            "recession_trigger_active"
-        } else if value >= 0.30 {
-            "watch_cooling"
-        } else {
-            "benign"
-        }),
-        "ICSA" => Some(if value > 300_000.0 {
-            "stressed"
-        } else if value >= 225_000.0 {
-            "watch_cooling"
-        } else {
-            "benign"
-        }),
-        "CCSA" => Some(if value > 2_000_000.0 {
-            "stressed"
-        } else if value >= 1_800_000.0 {
-            "watch_cooling"
-        } else {
-            "benign"
-        }),
-        "BAMLH0A0HYM2" => Some(if value > 8.0 {
-            "distress"
-        } else if value > 5.0 {
-            "stressed"
-        } else if value >= 3.5 {
-            "neutral"
-        } else {
-            "tight"
-        }),
-        "BAMLC0A0CM" => Some(if value > 2.5 {
-            "distress"
-        } else if value > 1.5 {
-            "stressed"
-        } else if value >= 1.0 {
-            "neutral"
-        } else {
-            "tight"
-        }),
-        "DERIVED_HY_IG_SPREAD" => Some(if value > 4.0 {
-            "stressed"
-        } else if value >= 2.5 {
-            "neutral"
-        } else {
-            "tight"
-        }),
-        "NFCI" => Some(if value > 0.50 {
-            "stressed"
-        } else if value > 0.0 {
-            "tighter_than_avg"
-        } else {
-            "loose"
-        }),
-        "DFII10" => Some(if value > 2.50 {
-            "very_restrictive"
-        } else if value > 2.00 {
-            "restrictive"
-        } else if value >= 0.50 {
-            "neutral"
-        } else {
-            "accommodative"
-        }),
-        "T10Y2Y" | "T10Y3M" => Some(if value < 0.0 {
-            "inverted"
-        } else if value <= 0.50 {
-            "flat"
-        } else if value <= 1.00 {
-            "normal"
-        } else {
-            "steep"
-        }),
-        "T5YIFR" => Some(if value > 2.60 {
-            "unanchored_upside"
-        } else if value >= 2.00 {
-            "anchored"
-        } else {
-            "disinflationary"
-        }),
-        "DERIVED_SOFR_IORB_BPS" => Some(if value >= 10.0 {
-            "funding_pressure"
-        } else if value > 0.0 {
-            "normal"
-        } else {
-            "abundant"
-        }),
-        "VIXCLS" => Some(if value > 30.0 {
-            "panic"
-        } else if value > 20.0 {
-            "elevated"
-        } else if value >= 15.0 {
-            "neutral"
-        } else {
-            "complacent"
-        }),
-        "DERIVED_VIX_VIX3M_RATIO" => Some(if value >= 1.00 {
-            "backwardation"
-        } else if value >= 0.85 {
-            "normal_contango"
-        } else {
-            "steep_contango"
-        }),
-        _ => None,
-    }
+    let spec = FRED_LEVEL_BANDS
+        .iter()
+        .find(|s| s.series_ids.contains(&series_id))?;
+    Some(
+        spec.rules
+            .iter()
+            .find(|(op, threshold, _)| op.matches(value, *threshold))
+            .map_or(spec.default_band, |(_, _, b)| *b),
+    )
 }
 
 /// Deterministic falsification boundary anchors for the core macro series emitted in MCP payloads,
 /// matching [`classify_fred_level_band`] cutoffs (stress-side thresholds).
 #[must_use]
 pub fn fred_level_band_anchors(series_id: &str) -> Option<&'static str> {
-    match series_id {
-        "SAHMREALTIME" => Some("SAHMREALTIME>=0.50"),
-        "ICSA" => Some("ICSA>300000"),
-        "CCSA" => Some("CCSA>2000000"),
-        "BAMLH0A0HYM2" => Some("BAMLH0A0HYM2>5.0"),
-        "NFCI" => Some("NFCI>0.50"),
-        "T10Y3M" => Some("T10Y3M<0.0"),
-        "VIXCLS" => Some("VIXCLS>20.0"),
-        _ => None,
-    }
+    FRED_ANCHOR_SPECS
+        .iter()
+        .find(|(id, ..)| *id == series_id)
+        .map(|(_, _, _, calm, _)| *calm)
 }
 
 /// State- and direction-aware falsification boundary anchor for a core macro series given its
@@ -1037,43 +1075,95 @@ pub fn fred_level_band_anchor_for_value(series_id: &str, value: f64) -> Option<&
     if !value.is_finite() {
         return None;
     }
-    match series_id {
-        "SAHMREALTIME" => Some(if value >= 0.50 {
-            "SAHMREALTIME<0.50"
-        } else {
-            "SAHMREALTIME>=0.50"
-        }),
-        "ICSA" => Some(if value > 300_000.0 {
-            "ICSA<=300000"
-        } else {
-            "ICSA>300000"
-        }),
-        "CCSA" => Some(if value > 2_000_000.0 {
-            "CCSA<=2000000"
-        } else {
-            "CCSA>2000000"
-        }),
-        "BAMLH0A0HYM2" => Some(if value > 5.0 {
-            "BAMLH0A0HYM2<=5.0"
-        } else {
-            "BAMLH0A0HYM2>5.0"
-        }),
-        "NFCI" => Some(if value > 0.50 {
-            "NFCI<=0.50"
-        } else {
-            "NFCI>0.50"
-        }),
-        "T10Y3M" => Some(if value < 0.0 {
-            "T10Y3M>=0.0"
-        } else {
-            "T10Y3M<0.0"
-        }),
-        "VIXCLS" => Some(if value > 20.0 {
-            "VIXCLS<=20.0"
-        } else {
-            "VIXCLS>20.0"
-        }),
-        _ => None,
+    let &(_, op, threshold, calm, stressed) = FRED_ANCHOR_SPECS
+        .iter()
+        .find(|(id, ..)| *id == series_id)?;
+    Some(if op.matches(value, threshold) {
+        stressed
+    } else {
+        calm
+    })
+}
+
+/// Claudia Sahm Gate 1 labor supply vs. demand decomposition status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Factual classification: sahm_active_unconfirmed_by_layoffs, sahm_active_layoff_confirmed, low_hire_low_fire_freeze, cooling_watch, benign_expansion, or unavailable."
+)]
+pub enum SahmLaborStatus {
+    SahmActiveLayoffConfirmed,
+    SahmActiveUnconfirmedByLayoffs,
+    LowHireLowFireFreeze,
+    CoolingWatch,
+    BenignExpansion,
+    #[default]
+    Unavailable,
+}
+
+impl SahmLaborStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SahmActiveLayoffConfirmed => "sahm_active_layoff_confirmed",
+            Self::SahmActiveUnconfirmedByLayoffs => "sahm_active_unconfirmed_by_layoffs",
+            Self::LowHireLowFireFreeze => "low_hire_low_fire_freeze",
+            Self::CoolingWatch => "cooling_watch",
+            Self::BenignExpansion => "benign_expansion",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for SahmLaborStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Stage state across the macro causal transmission chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Stage state: restrictive, inverted, inverted_and_restrictive, stressed, tightening, cooling, benign, divergent, aligned, neutral, or unavailable."
+)]
+pub enum TransmissionStageState {
+    InvertedAndRestrictive,
+    Inverted,
+    Restrictive,
+    Neutral,
+    Stressed,
+    Tightening,
+    Benign,
+    Cooling,
+    Divergent,
+    Aligned,
+    #[default]
+    Unavailable,
+}
+
+impl TransmissionStageState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvertedAndRestrictive => "inverted_and_restrictive",
+            Self::Inverted => "inverted",
+            Self::Restrictive => "restrictive",
+            Self::Neutral => "neutral",
+            Self::Stressed => "stressed",
+            Self::Tightening => "tightening",
+            Self::Benign => "benign",
+            Self::Cooling => "cooling",
+            Self::Divergent => "divergent",
+            Self::Aligned => "aligned",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for TransmissionStageState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -1085,7 +1175,7 @@ pub struct SahmLaborDecomposition {
     #[schemars(
         description = "Factual classification: sahm_active_unconfirmed_by_layoffs, sahm_active_layoff_confirmed, low_hire_low_fire_freeze, cooling_watch, benign_expansion, or unavailable."
     )]
-    pub status: String,
+    pub status: SahmLaborStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Latest SAHMREALTIME value (percentage points).")]
     pub sahm_realtime_pp: Option<f64>,
@@ -1120,7 +1210,7 @@ pub struct TransmissionLink {
     #[schemars(
         description = "Stage state: restrictive, inverted, inverted_and_restrictive, stressed, tightening, cooling, benign, divergent, aligned, neutral, or unavailable."
     )]
-    pub state: String,
+    pub state: TransmissionStageState,
     #[schemars(description = "Concise factual readout of the active series at this stage.")]
     pub summary: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1187,6 +1277,45 @@ const RECESSION_ODDS_HIGH_CALM_PCT: f64 = 35.0;
 const RECESSION_ODDS_LOW_CONFIRMED_PCT: f64 = 20.0;
 /// Cross-venue recession probability (%) considered complacent when Sahm Rule (>= 0.50 pp) is active.
 const RECESSION_ODDS_LOW_SAHM_PCT: f64 = 25.0;
+pub const CONFLICTING_MACRO_TRANSMISSION_SIGNALS: &str =
+    "conflicting_macro_transmission_signals";
+
+/// True when hard labor data still looks benign (`benign_expansion` / `benign`) while another
+/// transmission stage or cross-source synthesis flag signals tightening, stress, or divergence.
+#[must_use]
+pub fn has_conflicting_macro_transmission_signals(
+    labor_status: SahmLaborStatus,
+    transmission: Option<&MacroTransmissionChain>,
+    divergence_flags: &[String],
+) -> bool {
+    let ts_conflict = transmission.is_some_and(|ts| {
+        let benign_labor = labor_status == SahmLaborStatus::BenignExpansion
+            || ts.labor_demand.state == TransmissionStageState::Benign;
+        let any_tightening = [
+            ts.policy_and_rates.state,
+            ts.credit_and_plumbing.state,
+            ts.labor_demand.state,
+            ts.market_pricing_vs_data.state,
+        ]
+        .into_iter()
+        .any(|s| {
+            matches!(
+                s,
+                TransmissionStageState::Stressed
+                    | TransmissionStageState::Tightening
+                    | TransmissionStageState::Inverted
+                    | TransmissionStageState::InvertedAndRestrictive
+                    | TransmissionStageState::Divergent
+            )
+        });
+        benign_labor && any_tightening
+    });
+    let synthesis_conflict = divergence_flags
+        .iter()
+        .any(|f| f.starts_with("Narrative vs. labor:") || f.starts_with("Credit vs. funding:"));
+    ts_conflict || synthesis_conflict
+}
+
 /// Placeholder summary when no prediction-market data is available for diagnostics.
 pub(crate) const MARKET_PRICING_UNAVAILABLE_SUMMARY: &str =
     "Prediction-market macro pricing unavailable";
@@ -1316,6 +1445,11 @@ fn format_diagnostic_labor_summary(labor: &SahmLaborDecomposition) -> String {
 /// Computes deterministic Sahm labor decomposition, 4-stage causal transmission chain,
 /// COT basis-trade confounders, and stale/expired prediction-market flags.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "legacy macro diagnostics builder predating complexity ratchet"
+)]
 pub fn compute_macro_diagnostics(
     fred: &[FredSeriesSummary],
     cot: &[CftcCotStats],
@@ -1336,18 +1470,18 @@ pub fn compute_macro_diagnostics(
     let ccsa_val = ccsa.map(|s| s.latest_value).filter(|v| v.is_finite());
 
     let (labor_status, confounder) = match (sahm_val, icsa_val, ccsa_val) {
-        (None, None, None) => ("unavailable".to_string(), None),
+        (None, None, None) => (SahmLaborStatus::Unavailable, None),
         (Some(sv), icsa_opt, _) if sv >= 0.50 => match icsa_opt {
-            Some(iv) if iv >= 275_000.0 => ("sahm_active_layoff_confirmed".to_string(), None),
+            Some(iv) if iv >= 275_000.0 => (SahmLaborStatus::SahmActiveLayoffConfirmed, None),
             Some(iv) => (
-                "sahm_active_unconfirmed_by_layoffs".to_string(),
+                SahmLaborStatus::SahmActiveUnconfirmedByLayoffs,
                 Some(format!(
                     "Sahm Rule active ({sv:.2} pp >= 0.50) without layoff confirmation (ICSA {:.0}k < 275k); test labor-supply/re-entrant expansion vs. demand destruction",
                     iv / 1000.0
                 )),
             ),
             None => (
-                "sahm_active_unconfirmed_by_layoffs".to_string(),
+                SahmLaborStatus::SahmActiveUnconfirmedByLayoffs,
                 Some(format!(
                     "Sahm Rule active ({sv:.2} pp >= 0.50) but ICSA is unavailable to confirm layoff-driven demand destruction"
                 )),
@@ -1363,16 +1497,16 @@ pub fn compute_macro_diagnostics(
                         .and_then(|s| s.percentile_52w)
                         .is_some_and(|p| p >= 75.0)) =>
         {
-            ("low_hire_low_fire_freeze".to_string(), None)
+            (SahmLaborStatus::LowHireLowFireFreeze, None)
         }
-        (Some(sv), _, _) if sv >= 0.30 => ("cooling_watch".to_string(), None),
-        (_, Some(iv), _) if iv >= 225_000.0 => ("cooling_watch".to_string(), None),
-        (_, _, Some(cv)) if cv >= 1_800_000.0 => ("cooling_watch".to_string(), None),
-        _ => ("benign_expansion".to_string(), None),
+        (Some(sv), _, _) if sv >= 0.30 => (SahmLaborStatus::CoolingWatch, None),
+        (_, Some(iv), _) if iv >= 225_000.0 => (SahmLaborStatus::CoolingWatch, None),
+        (_, _, Some(cv)) if cv >= 1_800_000.0 => (SahmLaborStatus::CoolingWatch, None),
+        _ => (SahmLaborStatus::BenignExpansion, None),
     };
 
     let labor_decomposition = SahmLaborDecomposition {
-        status: labor_status.clone(),
+        status: labor_status,
         sahm_realtime_pp: sahm_val,
         icsa_latest: icsa_val,
         icsa_change_4w: icsa.and_then(|s| s.change_4w),
@@ -1398,19 +1532,19 @@ pub fn compute_macro_diagnostics(
     let real_restrictive =
         dfii10.is_some_and(|s| s.latest_value.is_finite() && s.latest_value > 2.0);
     let rates_state = if rates_used.is_empty() {
-        "unavailable"
+        TransmissionStageState::Unavailable
     } else if any_inverted && real_restrictive {
-        "inverted_and_restrictive"
+        TransmissionStageState::InvertedAndRestrictive
     } else if any_inverted {
-        "inverted"
+        TransmissionStageState::Inverted
     } else if real_restrictive {
-        "restrictive"
+        TransmissionStageState::Restrictive
     } else {
-        "neutral"
+        TransmissionStageState::Neutral
     };
     let rates_summary = format_diagnostic_rates_summary(fred);
     let policy_and_rates = TransmissionLink {
-        state: rates_state.to_string(),
+        state: rates_state,
         summary: if rates_summary.is_empty() {
             "FRED rate/curve series unavailable".to_string()
         } else {
@@ -1436,17 +1570,17 @@ pub fn compute_macro_diagnostics(
             .and_then(|s| s.change_4w)
             .is_some_and(|d| d.is_finite() && d <= -150.0);
     let credit_state = if credit_used.is_empty() {
-        "unavailable"
+        TransmissionStageState::Unavailable
     } else if credit_stressed {
-        "stressed"
+        TransmissionStageState::Stressed
     } else if credit_tightening {
-        "tightening"
+        TransmissionStageState::Tightening
     } else {
-        "benign"
+        TransmissionStageState::Benign
     };
     let credit_summary = format_diagnostic_credit_summary(fred);
     let credit_and_plumbing = TransmissionLink {
-        state: credit_state.to_string(),
+        state: credit_state,
         summary: if credit_summary.is_empty() {
             "FRED credit/plumbing series unavailable".to_string()
         } else {
@@ -1459,17 +1593,17 @@ pub fn compute_macro_diagnostics(
     for s in [sahm, icsa, ccsa].into_iter().flatten() {
         labor_used.push(s.series_id.clone());
     }
-    let labor_link_state = match labor_status.as_str() {
-        "unavailable" => "unavailable",
-        "sahm_active_layoff_confirmed" => "stressed",
-        "sahm_active_unconfirmed_by_layoffs" | "low_hire_low_fire_freeze" | "cooling_watch" => {
-            "cooling"
-        }
-        _ => "benign",
+    let labor_link_state = match labor_status {
+        SahmLaborStatus::Unavailable => TransmissionStageState::Unavailable,
+        SahmLaborStatus::SahmActiveLayoffConfirmed => TransmissionStageState::Stressed,
+        SahmLaborStatus::SahmActiveUnconfirmedByLayoffs
+        | SahmLaborStatus::LowHireLowFireFreeze
+        | SahmLaborStatus::CoolingWatch => TransmissionStageState::Cooling,
+        SahmLaborStatus::BenignExpansion => TransmissionStageState::Benign,
     };
     let labor_summary = format_diagnostic_labor_summary(&labor_decomposition);
     let labor_demand = TransmissionLink {
-        state: labor_link_state.to_string(),
+        state: labor_link_state,
         summary: if labor_summary.is_empty() {
             "FRED labor series unavailable".to_string()
         } else {
@@ -1496,29 +1630,29 @@ pub fn compute_macro_diagnostics(
             next_fomc.hike_prob_pct
         ));
     }
-    let mkt_state = if mkt_parts.is_empty() || labor_status == "unavailable" {
-        "unavailable"
+    let mkt_state = if mkt_parts.is_empty() || labor_status == SahmLaborStatus::Unavailable {
+        TransmissionStageState::Unavailable
     } else if let Some(rm) = rec_odds {
-        let hard_recession = labor_status == "sahm_active_layoff_confirmed";
+        let hard_recession = labor_status == SahmLaborStatus::SahmActiveLayoffConfirmed;
         let hard_calm = matches!(
-            labor_status.as_str(),
-            "benign_expansion" | "sahm_active_unconfirmed_by_layoffs"
+            labor_status,
+            SahmLaborStatus::BenignExpansion | SahmLaborStatus::SahmActiveUnconfirmedByLayoffs
         );
         if (rm.consensus_prob_pct >= RECESSION_ODDS_HIGH_CALM_PCT && hard_calm)
             || (rm.consensus_prob_pct <= RECESSION_ODDS_LOW_CONFIRMED_PCT && hard_recession)
             || (sahm_val.is_some_and(|v| v >= 0.50)
                 && rm.consensus_prob_pct <= RECESSION_ODDS_LOW_SAHM_PCT)
         {
-            "divergent"
+            TransmissionStageState::Divergent
         } else {
-            "aligned"
+            TransmissionStageState::Aligned
         }
     } else {
-        "unavailable"
+        TransmissionStageState::Unavailable
     };
     let mkt_summary = if mkt_parts.is_empty() {
         MARKET_PRICING_UNAVAILABLE_SUMMARY.to_string()
-    } else if labor_status == "unavailable" {
+    } else if labor_status == SahmLaborStatus::Unavailable {
         format!("{} · hard labor data unavailable", mkt_parts.join(" · "))
     } else if rec_odds.is_none() {
         format!("{} · no active recession contract", mkt_parts.join(" · "))
@@ -1526,7 +1660,7 @@ pub fn compute_macro_diagnostics(
         mkt_parts.join(" · ")
     };
     let market_pricing_vs_data = TransmissionLink {
-        state: mkt_state.to_string(),
+        state: mkt_state,
         summary: mkt_summary,
         series_used: Vec::new(),
     };
@@ -1724,7 +1858,7 @@ mod tests {
         );
         assert_eq!(
             diag.labor_decomposition.status,
-            "sahm_active_unconfirmed_by_layoffs"
+            super::SahmLaborStatus::SahmActiveUnconfirmedByLayoffs
         );
         assert!(
             diag.labor_decomposition
@@ -1734,12 +1868,15 @@ mod tests {
         );
         assert_eq!(
             diag.transmission_chain.policy_and_rates.state,
-            "inverted_and_restrictive"
+            super::TransmissionStageState::InvertedAndRestrictive
         );
-        assert_eq!(diag.transmission_chain.credit_and_plumbing.state, "benign");
+        assert_eq!(
+            diag.transmission_chain.credit_and_plumbing.state,
+            super::TransmissionStageState::Benign
+        );
         assert_eq!(
             diag.transmission_chain.market_pricing_vs_data.state,
-            "divergent"
+            super::TransmissionStageState::Divergent
         );
         assert_eq!(diag.cot_structural_caveats.len(), 1);
         assert!(diag.cot_structural_caveats[0].contains("cash-futures basis"));
@@ -1904,7 +2041,7 @@ mod tests {
         );
         assert_eq!(
             diag.transmission_chain.market_pricing_vs_data.state,
-            "aligned"
+            super::TransmissionStageState::Aligned
         );
     }
 
@@ -1932,10 +2069,13 @@ mod tests {
             is_wide_spread: false,
         }];
         let no_labor = compute_macro_diagnostics(&[], &[], &[], &markets, &[], today);
-        assert_eq!(no_labor.labor_decomposition.status, "unavailable");
+        assert_eq!(
+            no_labor.labor_decomposition.status,
+            super::SahmLaborStatus::Unavailable
+        );
         assert_eq!(
             no_labor.transmission_chain.market_pricing_vs_data.state,
-            "unavailable"
+            super::TransmissionStageState::Unavailable
         );
         assert!(
             no_labor
@@ -1972,7 +2112,7 @@ mod tests {
                 .transmission_chain
                 .market_pricing_vs_data
                 .state,
-            "unavailable"
+            super::TransmissionStageState::Unavailable
         );
         assert!(
             no_recession_market
@@ -2036,5 +2176,66 @@ mod tests {
         let picked_fallback = select_diagnostic_recession_market(&only_undated, today)
             .expect("expected fallback to undated recession market");
         assert_eq!(picked_fallback.title, "Undated recession?");
+    }
+
+    #[test]
+    fn conflicting_macro_transmission_signals_and_apply_conflict_cap() {
+        use super::{
+            CONFLICTING_MACRO_TRANSMISSION_SIGNALS, MacroTransmissionChain, SahmLaborStatus,
+            TransmissionLink, TransmissionStageState, has_conflicting_macro_transmission_signals,
+        };
+        let mk_link = |state| TransmissionLink {
+            state,
+            summary: String::new(),
+            series_used: Vec::new(),
+        };
+        let chain = MacroTransmissionChain {
+            policy_and_rates: mk_link(TransmissionStageState::Inverted),
+            credit_and_plumbing: mk_link(TransmissionStageState::Neutral),
+            labor_demand: mk_link(TransmissionStageState::Benign),
+            market_pricing_vs_data: mk_link(TransmissionStageState::Aligned),
+        };
+        assert!(has_conflicting_macro_transmission_signals(
+            SahmLaborStatus::BenignExpansion,
+            Some(&chain),
+            &[]
+        ));
+        assert!(has_conflicting_macro_transmission_signals(
+            SahmLaborStatus::SahmActiveLayoffConfirmed,
+            None,
+            &["Narrative vs. labor: disconnect".to_string()]
+        ));
+        assert!(!has_conflicting_macro_transmission_signals(
+            SahmLaborStatus::SahmActiveLayoffConfirmed,
+            Some(&MacroTransmissionChain {
+                policy_and_rates: mk_link(TransmissionStageState::Inverted),
+                credit_and_plumbing: mk_link(TransmissionStageState::Neutral),
+                labor_demand: mk_link(TransmissionStageState::Cooling),
+                market_pricing_vs_data: mk_link(TransmissionStageState::Aligned),
+            }),
+            &[]
+        ));
+
+        let mut comp = crate::service::MacroDataCompleteness {
+            confidence_cap: crate::stats::ConfidenceCap::High,
+            ..Default::default()
+        };
+        comp.apply_conflict_cap(true);
+        comp.apply_conflict_cap(true);
+        assert_eq!(comp.confidence_cap, crate::stats::ConfidenceCap::Moderate);
+        assert_eq!(
+            comp.cap_reasons
+                .iter()
+                .filter(|r| r.as_str() == CONFLICTING_MACRO_TRANSMISSION_SIGNALS)
+                .count(),
+            1
+        );
+
+        let mut low_comp = crate::service::MacroDataCompleteness {
+            confidence_cap: crate::stats::ConfidenceCap::Low,
+            ..Default::default()
+        };
+        low_comp.apply_conflict_cap(true);
+        assert_eq!(low_comp.confidence_cap, crate::stats::ConfidenceCap::Low);
     }
 }

@@ -39,10 +39,14 @@ pub use helpers::{
     fiscal_period_label, sbc_adjusted_fcf_cagr_5y, sbc_adjusted_fcf_cagr_5y_detailed,
     sbc_adjusted_fcf_provenance, ttm_fcf_usd, ttm_sbc_adjusted_fcf_usd,
 };
+#[cfg(test)]
+pub(crate) use helpers::is_unadjusted_split_jump;
 pub(crate) use helpers::{
-    build_split_factor_map, consecutive_fy_pair, fy, is_unadjusted_split_jump,
+    FY_RECENCY_MAX_DAYS, YoyShareDelta, build_split_factor_map, consecutive_fy_pair,
+    fact_provenance_filed_date, fy, is_consecutive_4q_window, lookup_on_or_before_or_earliest,
     normalized_basic_shares, normalized_diluted_shares, opt, provenance, quarterly_rows,
-    split_adjusted_shares, split_factor_for_date, unavailable_fields,
+    row_effective_filed_date_parsed, split_adjusted_shares, split_adjusted_yoy_share_delta,
+    split_factor_for_date, unavailable_fields,
 };
 pub use refinancing::{RefinancingCliffProfile, RefinancingRateBasis, compute_refinancing_cliff};
 pub use types::{
@@ -200,7 +204,7 @@ pub(crate) fn summarize_acute_sec_events_90d(
             {
                 (
                     super::regime::NtFilingState::None,
-                    e.obligation_distress_indicator == Some(true),
+                    e.details.obligation_distress_indicator == Some(true),
                     None,
                 )
             } else {
@@ -221,14 +225,7 @@ pub(crate) fn summarize_acute_sec_events_90d(
                 label: e.event_kind.human_label().to_string(),
                 nt_filing_state,
                 cure_annotation,
-                obligation_principal_usd: e.obligation_principal_usd,
-                obligation_distress_indicator: e.obligation_distress_indicator,
-                seller_name: e.seller_name.clone(),
-                seller_relationship: e.seller_relationship.clone(),
-                planned_shares: e.planned_shares,
-                planned_value_usd: e.planned_value_usd,
-                is_10b5_1: e.is_10b5_1,
-                approx_sale_date: e.approx_sale_date.clone(),
+                details: e.details.clone(),
             }
         })
         .collect();

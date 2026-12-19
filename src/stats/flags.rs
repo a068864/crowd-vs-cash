@@ -13,236 +13,348 @@ use super::{
     SignalTone, ValuationStats, WikiSpikeContext, WikiStats,
 };
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-#[schemars(
-    description = "Exhaustive typed empirical flag emitted by deterministic distribution checks."
-)]
-pub enum EmpiricalFlag {
-    WikiAttentionSpike,
-    FinraShortTopDecile,
-    FinraShortBottomDecile,
-    InsiderClusterBuying,
-    InsiderHeavySelling,
-    InsiderExerciseFinancedSelling,
-    OddsSharpMove,
-    AnalystCrowdedBuy,
-    AnalystCrowdedSellOrHold,
-    NewsVolumeSpike,
-    NewsNarrativeSpikeNoCatalyst,
-    NewsVolumeSpikeCatalystUnavailable,
-    RetailChatterSpike,
-    ValuationPeBottomQuintile5y,
-    ValuationPeTopQuintile5y,
-    ValuationPbBottomQuintile5y,
-    ValuationPbTopQuintile5y,
-    ValuationEvEbitdaBottomQuintile5y,
-    ValuationEvEbitdaTopQuintile5y,
-    ValuationDislocationPositiveRevisions,
-    ValuationCheapFallingEstimates,
-    ValuationRichFallingEstimates,
-    SloanAccrualsHigh,
-    SloanAccrualsElevated,
-    BeneishMManipulationWindow,
-    BeneishMGreyZone,
-    PiotroskiWeak,
-    HighSbcBurn,
-    ChronicDilution,
-    ArOutpacingRevenue,
-    InventoryOutpacingRevenue,
-    CompoundingMoat,
-    BuybackMirage,
-    UncoveredPayout,
-    RefinancingCliff,
-    SecAcuteDistressShock,
-    UnresolvedIcfrOrEnforcementShock,
-    SecDebtObligationEvent,
-    Form144SupplyCluster,
-    ContrarianNeglect,
-    CrowdedContestedCompounder,
-    ContestedCompounder,
-    CrowdedValueTrap,
-    ValueTrap,
-    CrowdedRichDivergence,
-    RichMultipleDivergence,
-    FundamentalDeterioration,
+macro_rules! define_empirical_flags {
+    ($(
+        $variant:ident => ($code:literal, $label:literal, $plain:literal, $tone:expr $(, alias: $alias:literal)?)
+    ),+ $(,)?) => {
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+        )]
+        #[schemars(
+            description = "Exhaustive typed empirical flag emitted by deterministic distribution checks."
+        )]
+        pub enum EmpiricalFlag {
+            $(
+                #[serde(rename = $code $(, alias = $alias)?)]
+                $variant,
+            )+
+        }
+
+        impl EmpiricalFlag {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code,)+
+                }
+            }
+
+            #[must_use]
+            pub const fn descriptor(self) -> FlagDescriptor {
+                match self {
+                    $(Self::$variant => FlagDescriptor {
+                        code: $code,
+                        label: $label,
+                        plain_english: $plain,
+                        tone: $tone,
+                    },)+
+                }
+            }
+        }
+
+        impl std::str::FromStr for EmpiricalFlag {
+            type Err = String;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s.trim() {
+                    $($code $(| $alias)? => Ok(Self::$variant),)+
+                    other => Err(format!("unknown empirical flag '{other}'")),
+                }
+            }
+        }
+    };
 }
 
-impl EmpiricalFlag {
-    pub const ALL: &'static [Self] = &[
-        Self::WikiAttentionSpike,
-        Self::FinraShortTopDecile,
-        Self::FinraShortBottomDecile,
-        Self::InsiderClusterBuying,
-        Self::InsiderHeavySelling,
-        Self::InsiderExerciseFinancedSelling,
-        Self::OddsSharpMove,
-        Self::AnalystCrowdedBuy,
-        Self::AnalystCrowdedSellOrHold,
-        Self::NewsVolumeSpike,
-        Self::NewsNarrativeSpikeNoCatalyst,
-        Self::NewsVolumeSpikeCatalystUnavailable,
-        Self::RetailChatterSpike,
-        Self::ValuationPeBottomQuintile5y,
-        Self::ValuationPeTopQuintile5y,
-        Self::ValuationPbBottomQuintile5y,
-        Self::ValuationPbTopQuintile5y,
-        Self::ValuationEvEbitdaBottomQuintile5y,
-        Self::ValuationEvEbitdaTopQuintile5y,
-        Self::ValuationDislocationPositiveRevisions,
-        Self::ValuationCheapFallingEstimates,
-        Self::ValuationRichFallingEstimates,
-        Self::SloanAccrualsHigh,
-        Self::SloanAccrualsElevated,
-        Self::BeneishMManipulationWindow,
-        Self::BeneishMGreyZone,
-        Self::PiotroskiWeak,
-        Self::HighSbcBurn,
-        Self::ChronicDilution,
-        Self::ArOutpacingRevenue,
-        Self::InventoryOutpacingRevenue,
-        Self::CompoundingMoat,
-        Self::BuybackMirage,
-        Self::UncoveredPayout,
-        Self::RefinancingCliff,
-        Self::SecAcuteDistressShock,
-        Self::UnresolvedIcfrOrEnforcementShock,
-        Self::SecDebtObligationEvent,
-        Self::Form144SupplyCluster,
-        Self::ContrarianNeglect,
-        Self::CrowdedContestedCompounder,
-        Self::ContestedCompounder,
-        Self::CrowdedValueTrap,
-        Self::ValueTrap,
-        Self::CrowdedRichDivergence,
-        Self::RichMultipleDivergence,
-        Self::FundamentalDeterioration,
-    ];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::WikiAttentionSpike => "wiki_attention_spike",
-            Self::FinraShortTopDecile => "finra_short_top_decile",
-            Self::FinraShortBottomDecile => "finra_short_bottom_decile",
-            Self::InsiderClusterBuying => "insider_cluster_buying",
-            Self::InsiderHeavySelling => "insider_heavy_selling",
-            Self::InsiderExerciseFinancedSelling => "insider_exercise_financed_selling",
-            Self::OddsSharpMove => "odds_sharp_move",
-            Self::AnalystCrowdedBuy => "analyst_crowded_buy",
-            Self::AnalystCrowdedSellOrHold => "analyst_crowded_sell_or_hold",
-            Self::NewsVolumeSpike => "news_volume_spike",
-            Self::NewsNarrativeSpikeNoCatalyst => "news_narrative_spike_no_catalyst",
-            Self::NewsVolumeSpikeCatalystUnavailable => "news_volume_spike_catalyst_unavailable",
-            Self::RetailChatterSpike => "retail_chatter_spike",
-            Self::ValuationPeBottomQuintile5y => "valuation_pe_bottom_quintile_5y",
-            Self::ValuationPeTopQuintile5y => "valuation_pe_top_quintile_5y",
-            Self::ValuationPbBottomQuintile5y => "valuation_pb_bottom_quintile_5y",
-            Self::ValuationPbTopQuintile5y => "valuation_pb_top_quintile_5y",
-            Self::ValuationEvEbitdaBottomQuintile5y => "valuation_ev_ebitda_bottom_quintile_5y",
-            Self::ValuationEvEbitdaTopQuintile5y => "valuation_ev_ebitda_top_quintile_5y",
-            Self::ValuationDislocationPositiveRevisions => {
-                "valuation_dislocation_positive_revisions"
-            }
-            Self::ValuationCheapFallingEstimates => "valuation_cheap_falling_estimates",
-            Self::ValuationRichFallingEstimates => "valuation_rich_falling_estimates",
-            Self::SloanAccrualsHigh => "sloan_accruals_high",
-            Self::SloanAccrualsElevated => "sloan_accruals_elevated",
-            Self::BeneishMManipulationWindow => "beneish_m_manipulation_window",
-            Self::BeneishMGreyZone => "beneish_m_grey_zone",
-            Self::PiotroskiWeak => "piotroski_weak",
-            Self::HighSbcBurn => "high_sbc_burn",
-            Self::ChronicDilution => "chronic_dilution",
-            Self::ArOutpacingRevenue => "ar_outpacing_revenue",
-            Self::InventoryOutpacingRevenue => "inventory_outpacing_revenue",
-            Self::CompoundingMoat => "compounding_moat",
-            Self::BuybackMirage => "buyback_mirage",
-            Self::UncoveredPayout => "uncovered_payout",
-            Self::RefinancingCliff => "refinancing_cliff",
-            Self::SecAcuteDistressShock => "sec_acute_distress_shock",
-            Self::UnresolvedIcfrOrEnforcementShock => "unresolved_icfr_or_enforcement_shock",
-            Self::SecDebtObligationEvent => "sec_debt_obligation_event",
-            Self::Form144SupplyCluster => "form_144_supply_cluster",
-            Self::ContrarianNeglect => "contrarian_neglect",
-            Self::CrowdedContestedCompounder => "crowded_contested_compounder",
-            Self::ContestedCompounder => "contested_compounder",
-            Self::CrowdedValueTrap => "crowded_value_trap",
-            Self::ValueTrap => "value_trap",
-            Self::CrowdedRichDivergence => "crowded_rich_divergence",
-            Self::RichMultipleDivergence => "rich_multiple_divergence",
-            Self::FundamentalDeterioration => "fundamental_deterioration",
-        }
-    }
+define_empirical_flags! {
+    WikiAttentionSpike => (
+        "wiki_attention_spike",
+        "Wikipedia attention spike",
+        "Wikipedia pageviews surged sharply above the 90-day baseline alongside concurrent market, news, or filing co-movement.",
+        SignalTone::Warning
+    ),
+    FinraShortTopDecile => (
+        "finra_short_top_decile",
+        "Short-volume share in top 10% of 90-day history",
+        "Daily off-exchange TRF short-volume share sits in the top decile of the trailing 90-day distribution; off-exchange short volume reflects market-maker fills on buy flow as well as shorting, not standalone bearish positioning.",
+        SignalTone::Plain
+    ),
+    FinraShortBottomDecile => (
+        "finra_short_bottom_decile",
+        "Short-volume share in bottom 10% of 90-day history",
+        "Daily off-exchange TRF short-volume share sits in the bottom decile of the trailing 90-day distribution; off-exchange short volume reflects market-maker liquidity flow rather than standalone directional positioning.",
+        SignalTone::Plain
+    ),
+    InsiderClusterBuying => (
+        "insider_cluster_buying",
+        "Multiple insiders made discretionary buys",
+        "Two or more distinct corporate insiders committed personal capital via open-market purchases.",
+        SignalTone::Positive
+    ),
+    InsiderHeavySelling => (
+        "insider_heavy_selling",
+        "Heavy discretionary insider selling",
+        "Multiple recent non-routine discretionary insider sales occurred with zero offsetting insider buying.",
+        SignalTone::Danger
+    ),
+    InsiderExerciseFinancedSelling => (
+        "insider_exercise_financed_selling",
+        "Sells financed by option exercises",
+        "At least half of recent insider dollar sales were paired with option exercises rather than outright stake reductions.",
+        SignalTone::Warning
+    ),
+    OddsSharpMove => (
+        "odds_sharp_move",
+        "Sharp prediction-market odds move",
+        "Linked prediction-market contract probabilities shifted by at least 10 percentage points over 7 days.",
+        SignalTone::Warning
+    ),
+    AnalystCrowdedBuy => (
+        "analyst_crowded_buy",
+        "Crowded analyst buy consensus",
+        "Sell-side analysts are >=85% Buy-rated, leaving expectations asymmetric against negative surprises.",
+        SignalTone::Warning
+    ),
+    AnalystCrowdedSellOrHold => (
+        "analyst_crowded_sell_or_hold",
+        "Crowded analyst sell/hold consensus",
+        "Sell-side buy share sits at or below 25%, reflecting depressed consensus expectations.",
+        SignalTone::Positive
+    ),
+    NewsVolumeSpike => (
+        "news_volume_spike",
+        "News volume spike",
+        "Unique news story velocity jumped into the top 5% of 90-day history across multiple publishers.",
+        SignalTone::Warning
+    ),
+    NewsNarrativeSpikeNoCatalyst => (
+        "news_narrative_spike_no_catalyst",
+        "News spike without a clear catalyst",
+        "Media coverage spiked sharply while fewer than 40% of stories referenced hard corporate catalysts.",
+        SignalTone::Warning
+    ),
+    NewsVolumeSpikeCatalystUnavailable => (
+        "news_volume_spike_catalyst_unavailable",
+        "News spike with unavailable catalyst share",
+        "Media coverage spiked sharply, but catalyst-share classification data is unavailable to confirm or rule out a hard corporate catalyst.",
+        SignalTone::Warning
+    ),
+    RetailChatterSpike => (
+        "retail_chatter_spike",
+        "Retail chatter spike",
+        "Social retail mention volume surged into the top decile or doubled alongside a top-25 rank jump.",
+        SignalTone::Warning
+    ),
+    ValuationPeBottomQuintile5y => (
+        "valuation_pe_bottom_quintile_5y",
+        "P/E in bottom 20% of 5-year history",
+        "Trailing earnings multiple trades in the cheapest quintile of its 5-year historical range.",
+        SignalTone::Positive
+    ),
+    ValuationPeTopQuintile5y => (
+        "valuation_pe_top_quintile_5y",
+        "P/E in top 20% of 5-year history",
+        "Trailing P/E multiple sits in the most expensive quintile of its 5-year history.",
+        SignalTone::Danger
+    ),
+    ValuationPbBottomQuintile5y => (
+        "valuation_pb_bottom_quintile_5y",
+        "Price/book in bottom 20% of 5-year history",
+        "Price-to-book multiple trades in the bottom quintile of its 5-year historical range.",
+        SignalTone::Positive
+    ),
+    ValuationPbTopQuintile5y => (
+        "valuation_pb_top_quintile_5y",
+        "Price/book in top 20% of 5-year history",
+        "Price-to-book ratio sits in the most expensive quintile of its 5-year history.",
+        SignalTone::Danger
+    ),
+    ValuationEvEbitdaBottomQuintile5y => (
+        "valuation_ev_ebitda_bottom_quintile_5y",
+        "EV/EBITDA in bottom 20% of 5-year history",
+        "Enterprise-value-to-EBITDA multiple trades in the bottom quintile of its 5-year range.",
+        SignalTone::Positive
+    ),
+    ValuationEvEbitdaTopQuintile5y => (
+        "valuation_ev_ebitda_top_quintile_5y",
+        "EV/EBITDA in top 20% of 5-year history",
+        "EV/EBITDA sits in the most expensive quintile of its 5-year history.",
+        SignalTone::Danger
+    ),
+    ValuationDislocationPositiveRevisions => (
+        "valuation_dislocation_positive_revisions",
+        "Low valuation with positive revisions",
+        "Multiples sit in the bottom 5-year quintile even as 30-day consensus EPS estimates are revising upward.",
+        SignalTone::Positive
+    ),
+    ValuationCheapFallingEstimates => (
+        "valuation_cheap_falling_estimates",
+        "Low valuation with falling estimates",
+        "Low headline multiples coincide with downward EPS revisions, signaling potential value-trap risk.",
+        SignalTone::Warning
+    ),
+    ValuationRichFallingEstimates => (
+        "valuation_rich_falling_estimates",
+        "High valuation with falling estimates",
+        "Expensive 5-year multiples combined with deteriorating earnings estimates create multiple-compression risk.",
+        SignalTone::Danger
+    ),
+    SloanAccrualsHigh => (
+        "sloan_accruals_high",
+        "Sloan accruals high (earnings run ahead of cash flow)",
+        "Non-cash accounting accruals exceed 10% of average assets, indicating reported earnings significantly outpace cash generation.",
+        SignalTone::Danger
+    ),
+    SloanAccrualsElevated => (
+        "sloan_accruals_elevated",
+        "Sloan accruals elevated",
+        "Accruals sit between 5% and 10% of average assets, warranting closer inspection of working-capital cash conversion.",
+        SignalTone::Warning
+    ),
+    BeneishMManipulationWindow => (
+        "beneish_m_manipulation_window",
+        "Beneish M-score in manipulation window",
+        "Beneish M-Score exceeds -1.49, matching historical accounting-manipulation patterns across receivables, margins, and accruals.",
+        SignalTone::Danger
+    ),
+    BeneishMGreyZone => (
+        "beneish_m_grey_zone",
+        "Beneish M-score in grey zone",
+        "Beneish M-Score sits between -1.78 and -1.49, indicating borderline aggressive accounting ratios.",
+        SignalTone::Warning
+    ),
+    PiotroskiWeak => (
+        "piotroski_weak",
+        "Weak Piotroski F-score",
+        "Fundamental F-Score is 3 or lower across profitability, leverage, and efficiency checks.",
+        SignalTone::Warning
+    ),
+    HighSbcBurn => (
+        "high_sbc_burn",
+        "High stock-based compensation burn",
+        "Stock-based compensation is >=15% of revenue, >=4% of market cap, or >=50% of operating cash flow (with SBC >=5% of revenue), monotonically flagging heavy dilution relative to cash generation.",
+        SignalTone::Danger
+    ),
+    ChronicDilution => (
+        "chronic_dilution",
+        "Chronic share dilution (5y CAGR at least 5%)",
+        "Diluted share count expanded at >=5% annualized over 5 years, persistently eroding per-share ownership.",
+        SignalTone::Danger
+    ),
+    ArOutpacingRevenue => (
+        "ar_outpacing_revenue",
+        "Receivables outpacing revenue",
+        "Accounts receivable stretched at least 15% faster than revenue YoY with DSO expanding at least 5.0 days, signaling potential channel stuffing or slower collections.",
+        SignalTone::Warning
+    ),
+    InventoryOutpacingRevenue => (
+        "inventory_outpacing_revenue",
+        "Inventory outpacing revenue",
+        "Inventory stretched at least 15% faster than revenue YoY with DIO expanding at least 5.0 days, raising demand-slowdown or obsolescence risk.",
+        SignalTone::Warning
+    ),
+    CompoundingMoat => (
+        "compounding_moat",
+        "Compounding moat (5y ROIC at least 15%)",
+        "5-year median ROIC is at least 15%, indicating durable capital efficiency above typical cost of capital.",
+        SignalTone::Positive
+    ),
+    BuybackMirage => (
+        "buyback_mirage",
+        "Buyback mirage (repurchases fail to shrink share count)",
+        "Cash spent on gross share buybacks failed to reduce diluted share count YoY or was offset >=75% by stock-based compensation.",
+        SignalTone::Danger
+    ),
+    UncoveredPayout => (
+        "uncovered_payout",
+        "Uncovered cash dividend payout",
+        "Common cash dividends exceed SBC-adjusted free cash flow (or REIT FFO proxy), forcing payouts from cash reserves or new debt.",
+        SignalTone::Danger
+    ),
+    RefinancingCliff => (
+        "refinancing_cliff",
+        "Near-term debt refinancing cliff",
+        "Trailing interest coverage looks adequate (>=2.5x), but repricing maturing short-term debt at current Treasury + credit spread rates pushes pro-forma coverage below 1.75x or consumes >25% of FCF.",
+        SignalTone::Danger
+    ),
+    SecAcuteDistressShock => (
+        "sec_acute_distress_shock",
+        "Acute SEC distress/governance shock (90d)",
+        "Trailing 90-day submissions contain an 8-K Item 4.01 (auditor change), 4.02 (non-reliance/restatement), 2.04 (debt acceleration), or uncured late-filing NT 10-K/10-Q notice.",
+        SignalTone::Danger
+    ),
+    UnresolvedIcfrOrEnforcementShock => (
+        "unresolved_icfr_or_enforcement_shock",
+        "Unresolved ICFR / enforcement / restatement disclosure",
+        "Material SEC filing diff discloses unresolved internal-control weakness, regulatory subpoena/investigation, or accounting restatement.",
+        SignalTone::Danger,
+        alias: "filing_diff_distress_keywords"
+    ),
+    SecDebtObligationEvent => (
+        "sec_debt_obligation_event",
+        "New direct financial obligation (8-K Item 2.03)",
+        "Company reported a new direct financial obligation or off-balance-sheet commitment within the trailing 90 days.",
+        SignalTone::Warning
+    ),
+    Form144SupplyCluster => (
+        "form_144_supply_cluster",
+        "Clustered Form 144 planned insider sales",
+        "Two or more Form 144 notices of proposed insider sales were filed within the trailing 90 days.",
+        SignalTone::Warning
+    ),
+    ContrarianNeglect => (
+        "contrarian_neglect",
+        "Contrarian neglect (cheap multiples + muted attention + intact fundamentals)",
+        "Compressed valuation coincides with intact cash-conversion/accrual forensics, zero 90-day acute SEC distress shocks, and muted retail chatter.",
+        SignalTone::Positive
+    ),
+    CrowdedContestedCompounder => (
+        "crowded_contested_compounder",
+        "Crowded contested compounder (cheap high-ROIC compounder + elevated attention + forensic disconfirmation)",
+        "Low multiples on a high-ROIC cash-generative compounder (5y ROIC >= 15% and positive SBC-adjusted FCF) coincide with baseline-elevated crowd attention and active forensic or positioning disconfirmation.",
+        SignalTone::Warning
+    ),
+    ContestedCompounder => (
+        "contested_compounder",
+        "Contested compounder (cheap high-ROIC compounder + forensic disconfirmation)",
+        "Low multiples on a high-ROIC cash-generative compounder (5y ROIC >= 15% and positive SBC-adjusted FCF) coincide with active forensic or positioning disconfirmation without baseline-elevated crowd attention.",
+        SignalTone::Warning
+    ),
+    CrowdedValueTrap => (
+        "crowded_value_trap",
+        "Crowded value trap (cheap multiples + elevated attention + forensic disconfirmation)",
+        "Low multiples coincide with baseline-elevated retail/news attention and active forensic or positioning disconfirmation.",
+        SignalTone::Danger
+    ),
+    ValueTrap => (
+        "value_trap",
+        "Value trap (cheap multiples + forensic disconfirmation)",
+        "Low multiples coincide with active forensic or positioning disconfirmation without baseline-elevated crowd attention.",
+        SignalTone::Danger
+    ),
+    CrowdedRichDivergence => (
+        "crowded_rich_divergence",
+        "Crowded hype / fundamental divergence (rich multiples + elevated attention + forensic disconfirmation)",
+        "Expensive multiples coincide with baseline-elevated crowd attention and active cash-conversion, dilution, or SEC forensic warnings.",
+        SignalTone::Danger
+    ),
+    RichMultipleDivergence => (
+        "rich_multiple_divergence",
+        "Rich multiple / fundamental divergence (rich multiples + forensic disconfirmation)",
+        "Expensive multiples coincide with active cash-conversion, dilution, or SEC forensic warnings without elevated crowd hype.",
+        SignalTone::Warning
+    ),
+    FundamentalDeterioration => (
+        "fundamental_deterioration",
+        "Fundamental deterioration (neutral/unconfirmed valuation + forensic disconfirmation)",
+        "Active forensic, cash-conversion, or SEC distress triggers detected without confirmed cheap or rich valuation extremes.",
+        SignalTone::Danger
+    ),
 }
 
 impl std::fmt::Display for EmpiricalFlag {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for EmpiricalFlag {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim() {
-            "wiki_attention_spike" => Ok(Self::WikiAttentionSpike),
-            "finra_short_top_decile" => Ok(Self::FinraShortTopDecile),
-            "finra_short_bottom_decile" => Ok(Self::FinraShortBottomDecile),
-            "insider_cluster_buying" => Ok(Self::InsiderClusterBuying),
-            "insider_heavy_selling" => Ok(Self::InsiderHeavySelling),
-            "insider_exercise_financed_selling" => Ok(Self::InsiderExerciseFinancedSelling),
-            "odds_sharp_move" => Ok(Self::OddsSharpMove),
-            "analyst_crowded_buy" => Ok(Self::AnalystCrowdedBuy),
-            "analyst_crowded_sell_or_hold" => Ok(Self::AnalystCrowdedSellOrHold),
-            "news_volume_spike" => Ok(Self::NewsVolumeSpike),
-            "news_narrative_spike_no_catalyst" => Ok(Self::NewsNarrativeSpikeNoCatalyst),
-            "news_volume_spike_catalyst_unavailable" => {
-                Ok(Self::NewsVolumeSpikeCatalystUnavailable)
-            }
-            "retail_chatter_spike" => Ok(Self::RetailChatterSpike),
-            "valuation_pe_bottom_quintile_5y" => Ok(Self::ValuationPeBottomQuintile5y),
-            "valuation_pe_top_quintile_5y" => Ok(Self::ValuationPeTopQuintile5y),
-            "valuation_pb_bottom_quintile_5y" => Ok(Self::ValuationPbBottomQuintile5y),
-            "valuation_pb_top_quintile_5y" => Ok(Self::ValuationPbTopQuintile5y),
-            "valuation_ev_ebitda_bottom_quintile_5y" => Ok(Self::ValuationEvEbitdaBottomQuintile5y),
-            "valuation_ev_ebitda_top_quintile_5y" => Ok(Self::ValuationEvEbitdaTopQuintile5y),
-            "valuation_dislocation_positive_revisions" => {
-                Ok(Self::ValuationDislocationPositiveRevisions)
-            }
-            "valuation_cheap_falling_estimates" => Ok(Self::ValuationCheapFallingEstimates),
-            "valuation_rich_falling_estimates" => Ok(Self::ValuationRichFallingEstimates),
-            "sloan_accruals_high" => Ok(Self::SloanAccrualsHigh),
-            "sloan_accruals_elevated" => Ok(Self::SloanAccrualsElevated),
-            "beneish_m_manipulation_window" => Ok(Self::BeneishMManipulationWindow),
-            "beneish_m_grey_zone" => Ok(Self::BeneishMGreyZone),
-            "piotroski_weak" => Ok(Self::PiotroskiWeak),
-            "high_sbc_burn" => Ok(Self::HighSbcBurn),
-            "chronic_dilution" => Ok(Self::ChronicDilution),
-            "ar_outpacing_revenue" => Ok(Self::ArOutpacingRevenue),
-            "inventory_outpacing_revenue" => Ok(Self::InventoryOutpacingRevenue),
-            "compounding_moat" => Ok(Self::CompoundingMoat),
-            "buyback_mirage" => Ok(Self::BuybackMirage),
-            "uncovered_payout" => Ok(Self::UncoveredPayout),
-            "refinancing_cliff" => Ok(Self::RefinancingCliff),
-            "sec_acute_distress_shock" => Ok(Self::SecAcuteDistressShock),
-            "unresolved_icfr_or_enforcement_shock" | "filing_diff_distress_keywords" => {
-                Ok(Self::UnresolvedIcfrOrEnforcementShock)
-            }
-            "sec_debt_obligation_event" => Ok(Self::SecDebtObligationEvent),
-            "form_144_supply_cluster" => Ok(Self::Form144SupplyCluster),
-            "contrarian_neglect" => Ok(Self::ContrarianNeglect),
-            "crowded_contested_compounder" => Ok(Self::CrowdedContestedCompounder),
-            "contested_compounder" => Ok(Self::ContestedCompounder),
-            "crowded_value_trap" => Ok(Self::CrowdedValueTrap),
-            "value_trap" => Ok(Self::ValueTrap),
-            "crowded_rich_divergence" => Ok(Self::CrowdedRichDivergence),
-            "rich_multiple_divergence" => Ok(Self::RichMultipleDivergence),
-            "fundamental_deterioration" => Ok(Self::FundamentalDeterioration),
-            other => Err(format!("unknown empirical flag '{other}'")),
-        }
     }
 }
 
@@ -456,19 +568,67 @@ pub(super) fn selling_window_stale(window_end: Option<&str>, as_of: Option<&str>
     !(-MAX_FUTURE_SKEW_DAYS..=14).contains(&age)
 }
 
+/// Returns `true` when non-routine discretionary insider selling meets the heavy-selling
+/// conviction threshold without stale window closure or majority exercise financing.
+pub(super) fn is_heavy_discretionary_selling(insiders: &InsiderStats, as_of: Option<&str>) -> bool {
+    let stale_window = selling_window_stale(
+        insiders
+            .latest_discretionary_sell_date
+            .as_deref()
+            .or(insiders.net_30d_window_end.as_deref()),
+        as_of,
+    );
+    insiders.other_sells.tx_count >= 3
+        && insiders.other_sells.distinct_insiders >= 2
+        && insiders.discretionary_buys.tx_count == 0
+        && !stale_window
+        && !is_exercise_financed_selling(insiders)
+}
+
+/// Iterates lowercased keywords from material filing diffs along with whether each keyword is
+/// SEC Rule 10D-1 `DEF 14A` clawback boilerplate (`"restatement"` in hypothetical recoupment terms).
+pub(super) fn material_filing_diff_keywords<'a>(
+    diffs: &'a [FilingDiffGateInput<'a>],
+) -> impl Iterator<Item = (String, bool)> + 'a {
+    diffs
+        .iter()
+        .filter(|d| d.is_material)
+        .flat_map(|d| d.risk_keywords.into_iter().map(move |raw| (d, raw)))
+        .flat_map(|(d, raw)| {
+            raw.split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(move |kw| {
+                    let kw_low = kw.to_ascii_lowercase();
+                    let proxy_clawback = d.form == "DEF 14A"
+                        && d.item_code == "clawback"
+                        && kw_low == "restatement";
+                    (kw_low, proxy_clawback)
+                })
+        })
+}
+
 #[must_use]
 pub fn evaluate_empirical_flags(inputs: &EmpiricalFlagInputs<'_>) -> Vec<String> {
     let regime = classify_contrarian_regime(inputs);
     evaluate_empirical_flags_with_regime(inputs, &regime)
+        .into_iter()
+        .map(|flag| flag.as_str().to_string())
+        .collect()
 }
 
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "legacy empirical flag evaluator predating complexity ratchet"
+)]
 pub(crate) fn evaluate_empirical_flags_with_regime(
     inputs: &EmpiricalFlagInputs<'_>,
     regime: &ContrarianRegimeAssessment,
-) -> Vec<String> {
+) -> Vec<EmpiricalFlag> {
     let mut flags = Vec::new();
-    let mut push = |flag: EmpiricalFlag| flags.push(flag.as_str().to_string());
+    let mut push = |flag: EmpiricalFlag| flags.push(flag);
 
     if let Some(wiki) = inputs.wiki
         && wiki.status == MetricStatus::Ok
@@ -495,26 +655,12 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
         if insiders.discretionary_buys.distinct_insiders >= 2 {
             push(EmpiricalFlag::InsiderClusterBuying);
         }
-        // Discretionary sales that mostly re-finance option exercises are noise, not conviction.
-        let exercise_financed = is_exercise_financed_selling(insiders);
-        if exercise_financed {
+        if is_exercise_financed_selling(insiders) {
             push(EmpiricalFlag::InsiderExerciseFinancedSelling);
         }
         // Suppress heavy selling when the 30-day window closed long before
         // the reference date or when sales are majority exercise-financed noise.
-        let stale_window = selling_window_stale(
-            insiders
-                .latest_discretionary_sell_date
-                .as_deref()
-                .or(insiders.net_30d_window_end.as_deref()),
-            inputs.as_of,
-        );
-        if insiders.other_sells.tx_count >= 3
-            && insiders.other_sells.distinct_insiders >= 2
-            && insiders.discretionary_buys.tx_count == 0
-            && !stale_window
-            && !exercise_financed
-        {
+        if is_heavy_discretionary_selling(insiders, inputs.as_of) {
             push(EmpiricalFlag::InsiderHeavySelling);
         }
     }
@@ -637,134 +783,91 @@ pub(crate) fn evaluate_empirical_flags_with_regime(
         }
     }
 
-    if let Some(f) = inputs.forensics {
-        let t = &super::regime::RegimeThresholds::DEFAULT;
-        if let MetricValue::Computed { value: ref v, .. } = f.sloan_accruals
-            && v.ratio.is_finite()
-            && v.ratio >= t.sloan_elevated_min_ratio
-            && super::regime::sloan_hypergrowth_suppression(f, inputs.valuation, t).is_none()
-        {
-            if v.ratio >= t.sloan_high_min_ratio {
-                push(EmpiricalFlag::SloanAccrualsHigh);
-            } else {
-                push(EmpiricalFlag::SloanAccrualsElevated);
-            }
-        }
-        if let MetricValue::Computed { value: ref v, .. } = f.beneish
-            && let Some(m) = v.m_score.filter(|x| x.is_finite())
-        {
-            match super::regime::evaluate_beneish_counterfactual(f, inputs.valuation, t) {
-                super::regime::BeneishCounterfactualOutcome::Suppressed { .. } => {}
-                super::regime::BeneishCounterfactualOutcome::DowngradedToGreyZone { .. } => {
-                    push(EmpiricalFlag::BeneishMGreyZone);
-                }
-                super::regime::BeneishCounterfactualOutcome::RetainedManipulationWindow {
-                    ..
-                } => {
-                    push(EmpiricalFlag::BeneishMManipulationWindow);
-                }
-                super::regime::BeneishCounterfactualOutcome::Ineligible => {
-                    if m > t.beneish_manipulation_gt {
-                        push(EmpiricalFlag::BeneishMManipulationWindow);
-                    } else if m > t.beneish_grey_gt {
-                        push(EmpiricalFlag::BeneishMGreyZone);
-                    }
-                }
-            }
-        }
-        if let MetricValue::Computed { value: ref v, .. } = f.piotroski
-            && is_piotroski_weak(v)
-        {
-            push(EmpiricalFlag::PiotroskiWeak);
-        }
-        if let MetricValue::Computed { value: ref v, .. } = f.sbc_fcf
-            && is_high_sbc_burn(v, inputs.valuation.and_then(|val| val.market_cap_usd))
-        {
-            push(EmpiricalFlag::HighSbcBurn);
-        }
-        if let MetricValue::Computed { value: ref v, .. } = f.dilution
-            && v.dilution_band == super::DilutionBand::ChronicDilution
-        {
-            push(EmpiricalFlag::ChronicDilution);
-        }
-        if let MetricValue::Computed { value: ref v, .. } = f.working_capital_divergence {
-            if super::forensics::is_ar_wc_divergent_vals(
-                v.ar_stretch_pct,
-                v.delta_dso_days,
-                t.wc_divergence_min_pp,
-                t.wc_divergence_min_days,
-            ) && super::regime::wc_hypergrowth_suppression(
-                f,
-                inputs.valuation,
-                "Receivables",
-                v.ar_stretch_pct,
-            )
-            .is_none()
-            {
-                push(EmpiricalFlag::ArOutpacingRevenue);
-            }
-            if super::forensics::is_inv_wc_divergent_vals(
-                v.inventory_stretch_vs_revenue_pct,
-                v.delta_dio_days,
-                t.wc_divergence_min_pp,
-                t.wc_divergence_min_days,
-            ) && !v.inventory_stretch_vs_revenue_pct.is_some_and(|inv| {
-                super::regime::wc_hypergrowth_suppression(f, inputs.valuation, "Inventory", inv)
-                    .is_some()
-            }) {
-                push(EmpiricalFlag::InventoryOutpacingRevenue);
-            }
-        }
-        if let MetricValue::Computed { value: ref v, .. } = f.roic
-            && v.roic_5y_median_pct.is_some_and(|r| r >= 15.0)
-        {
-            push(EmpiricalFlag::CompoundingMoat);
-        }
-        if let MetricValue::Computed { value: ref v, .. } = f.refinancing_cliff
-            && v.refinancing_cliff
-        {
-            push(EmpiricalFlag::RefinancingCliff);
+    const PRE_MOAT_FORENSIC_FLAGS: &[(super::ForensicTrigger, EmpiricalFlag)] = &[
+        (
+            super::ForensicTrigger::SloanAccrualsHigh,
+            EmpiricalFlag::SloanAccrualsHigh,
+        ),
+        (
+            super::ForensicTrigger::SloanAccrualsElevated,
+            EmpiricalFlag::SloanAccrualsElevated,
+        ),
+        (
+            super::ForensicTrigger::BeneishMManipulationWindow,
+            EmpiricalFlag::BeneishMManipulationWindow,
+        ),
+        (
+            super::ForensicTrigger::BeneishMGreyZone,
+            EmpiricalFlag::BeneishMGreyZone,
+        ),
+        (
+            super::ForensicTrigger::PiotroskiWeak,
+            EmpiricalFlag::PiotroskiWeak,
+        ),
+        (
+            super::ForensicTrigger::HighSbcBurn,
+            EmpiricalFlag::HighSbcBurn,
+        ),
+        (
+            super::ForensicTrigger::ChronicDilution,
+            EmpiricalFlag::ChronicDilution,
+        ),
+        (
+            super::ForensicTrigger::ArOutpacingRevenue,
+            EmpiricalFlag::ArOutpacingRevenue,
+        ),
+        (
+            super::ForensicTrigger::InventoryOutpacingRevenue,
+            EmpiricalFlag::InventoryOutpacingRevenue,
+        ),
+    ];
+    for &(trigger, flag) in PRE_MOAT_FORENSIC_FLAGS {
+        if regime.forensic_triggers.contains(&trigger) {
+            push(flag);
         }
     }
 
-    if let Some(cap) = inputs.capital
-        && let MetricValue::Computed { value: ref sy, .. } = cap.shareholder_yield
+    if let Some(f) = inputs.forensics
+        && let MetricValue::Computed { value: ref v, .. } = f.roic
+        && v.roic_5y_median_pct.is_some_and(|r| r >= 15.0)
     {
-        if sy.buyback_mirage {
-            push(EmpiricalFlag::BuybackMirage);
-        }
-        if sy.uncovered_payout {
-            push(EmpiricalFlag::UncoveredPayout);
-        }
+        push(EmpiricalFlag::CompoundingMoat);
     }
 
     let as_of_date = inputs
         .as_of
         .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
-    if regime
-        .forensic_triggers
-        .contains(&super::classifications::ForensicTrigger::AcuteAccountingOrDistressShock)
-    {
-        push(EmpiricalFlag::SecAcuteDistressShock);
-    }
-    if let Some(diffs) = inputs.filing_diffs {
-        let has_icfr_or_enforcement = diffs.iter().filter(|d| d.is_material).any(|d| {
-            d.risk_keywords.is_some_and(|raw| {
-                raw.split([',', ';'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .any(|kw| {
-                        let kw_low = kw.to_ascii_lowercase();
-                        let proxy_clawback = d.form == "DEF 14A"
-                            && d.item_code == "clawback"
-                            && kw_low == "restatement";
-                        !proxy_clawback && super::regime::is_icfr_or_enforcement_keyword(&kw_low)
-                    })
-            })
-        });
-        if has_icfr_or_enforcement {
-            push(EmpiricalFlag::UnresolvedIcfrOrEnforcementShock);
+
+    const POST_MOAT_FORENSIC_FLAGS: &[(super::ForensicTrigger, EmpiricalFlag)] = &[
+        (
+            super::ForensicTrigger::RefinancingCliff,
+            EmpiricalFlag::RefinancingCliff,
+        ),
+        (
+            super::ForensicTrigger::BuybackMirage,
+            EmpiricalFlag::BuybackMirage,
+        ),
+        (
+            super::ForensicTrigger::UncoveredPayout,
+            EmpiricalFlag::UncoveredPayout,
+        ),
+        (
+            super::ForensicTrigger::AcuteAccountingOrDistressShock,
+            EmpiricalFlag::SecAcuteDistressShock,
+        ),
+    ];
+    for &(trigger, flag) in POST_MOAT_FORENSIC_FLAGS {
+        if regime.forensic_triggers.contains(&trigger) {
+            push(flag);
         }
+    }
+
+    if let Some(diffs) = inputs.filing_diffs
+        && material_filing_diff_keywords(diffs).any(|(kw_low, proxy_clawback)| {
+            !proxy_clawback && super::regime::is_icfr_or_enforcement_keyword(&kw_low)
+        })
+    {
+        push(EmpiricalFlag::UnresolvedIcfrOrEnforcementShock);
     }
     if let Some(events) = inputs.acute_events {
         let (_, has_debt_obligation, form_144_count) =
@@ -808,321 +911,48 @@ pub struct FlagDescriptor {
     pub tone: SignalTone,
 }
 
+const EXTRA_FLAG_DESCRIPTORS: &[FlagDescriptor] = &[
+    FlagDescriptor {
+        code: "crowded_fundamental_deterioration",
+        label: "Crowded fundamental deterioration (neutral/unconfirmed valuation + elevated attention + forensic disconfirmation)",
+        plain_english: "Active forensic, cash-conversion, or SEC distress triggers coincide with baseline-elevated crowd attention without confirmed cheap or rich valuation extremes.",
+        tone: SignalTone::Danger,
+    },
+    FlagDescriptor {
+        code: "bullish",
+        label: "Bullish",
+        plain_english: "Linked prediction contract resolves YES in a direction favorable to the thesis.",
+        tone: SignalTone::Plain,
+    },
+    FlagDescriptor {
+        code: "bearish",
+        label: "Bearish",
+        plain_english: "Linked prediction contract resolves YES in a direction adverse to the thesis.",
+        tone: SignalTone::Plain,
+    },
+    FlagDescriptor {
+        code: "macro",
+        label: "Macro",
+        plain_english: "Linked prediction contract tracks a broader macro condition.",
+        tone: SignalTone::Plain,
+    },
+];
+
 #[must_use]
 pub fn describe_flag(code: &str) -> FlagDescriptor {
-    match code {
-        "wiki_attention_spike" => FlagDescriptor {
-            code: "wiki_attention_spike",
-            label: "Wikipedia attention spike",
-            plain_english: "Wikipedia pageviews surged sharply above the 90-day baseline alongside concurrent market, news, or filing co-movement.",
-            tone: SignalTone::Warning,
-        },
-        "finra_short_top_decile" => FlagDescriptor {
-            code: "finra_short_top_decile",
-            label: "Short-volume share in top 10% of 90-day history",
-            plain_english: "Daily off-exchange TRF short-volume share sits in the top decile of the trailing 90-day distribution; off-exchange short volume reflects market-maker fills on buy flow as well as shorting, not standalone bearish positioning.",
-            tone: SignalTone::Plain,
-        },
-        "finra_short_bottom_decile" => FlagDescriptor {
-            code: "finra_short_bottom_decile",
-            label: "Short-volume share in bottom 10% of 90-day history",
-            plain_english: "Daily off-exchange TRF short-volume share sits in the bottom decile of the trailing 90-day distribution; off-exchange short volume reflects market-maker liquidity flow rather than standalone directional positioning.",
-            tone: SignalTone::Plain,
-        },
-        "insider_cluster_buying" => FlagDescriptor {
-            code: "insider_cluster_buying",
-            label: "Multiple insiders made discretionary buys",
-            plain_english: "Two or more distinct corporate insiders committed personal capital via open-market purchases.",
-            tone: SignalTone::Positive,
-        },
-        "insider_heavy_selling" => FlagDescriptor {
-            code: "insider_heavy_selling",
-            label: "Heavy discretionary insider selling",
-            plain_english: "Multiple recent non-routine discretionary insider sales occurred with zero offsetting insider buying.",
-            tone: SignalTone::Danger,
-        },
-        "insider_exercise_financed_selling" => FlagDescriptor {
-            code: "insider_exercise_financed_selling",
-            label: "Sells financed by option exercises",
-            plain_english: "At least half of recent insider dollar sales were paired with option exercises rather than outright stake reductions.",
-            tone: SignalTone::Warning,
-        },
-        "odds_sharp_move" => FlagDescriptor {
-            code: "odds_sharp_move",
-            label: "Sharp prediction-market odds move",
-            plain_english: "Linked prediction-market contract probabilities shifted by at least 10 percentage points over 7 days.",
-            tone: SignalTone::Warning,
-        },
-        "analyst_crowded_buy" => FlagDescriptor {
-            code: "analyst_crowded_buy",
-            label: "Crowded analyst buy consensus",
-            plain_english: "Sell-side analysts are >=85% Buy-rated, leaving expectations asymmetric against negative surprises.",
-            tone: SignalTone::Warning,
-        },
-        "analyst_crowded_sell_or_hold" => FlagDescriptor {
-            code: "analyst_crowded_sell_or_hold",
-            label: "Crowded analyst sell/hold consensus",
-            plain_english: "Sell-side buy share sits at or below 25%, reflecting depressed consensus expectations.",
-            tone: SignalTone::Positive,
-        },
-        "news_volume_spike" => FlagDescriptor {
-            code: "news_volume_spike",
-            label: "News volume spike",
-            plain_english: "Unique news story velocity jumped into the top 5% of 90-day history across multiple publishers.",
-            tone: SignalTone::Warning,
-        },
-        "news_narrative_spike_no_catalyst" => FlagDescriptor {
-            code: "news_narrative_spike_no_catalyst",
-            label: "News spike without a clear catalyst",
-            plain_english: "Media coverage spiked sharply while fewer than 40% of stories referenced hard corporate catalysts.",
-            tone: SignalTone::Warning,
-        },
-        "news_volume_spike_catalyst_unavailable" => FlagDescriptor {
-            code: "news_volume_spike_catalyst_unavailable",
-            label: "News spike with unavailable catalyst share",
-            plain_english: "Media coverage spiked sharply, but catalyst-share classification data is unavailable to confirm or rule out a hard corporate catalyst.",
-            tone: SignalTone::Warning,
-        },
-        "retail_chatter_spike" => FlagDescriptor {
-            code: "retail_chatter_spike",
-            label: "Retail chatter spike",
-            plain_english: "Social retail mention volume surged into the top decile or doubled alongside a top-25 rank jump.",
-            tone: SignalTone::Warning,
-        },
-        "valuation_pe_bottom_quintile_5y" => FlagDescriptor {
-            code: "valuation_pe_bottom_quintile_5y",
-            label: "P/E in bottom 20% of 5-year history",
-            plain_english: "Trailing earnings multiple trades in the cheapest quintile of its 5-year historical range.",
-            tone: SignalTone::Positive,
-        },
-        "valuation_pb_bottom_quintile_5y" => FlagDescriptor {
-            code: "valuation_pb_bottom_quintile_5y",
-            label: "Price/book in bottom 20% of 5-year history",
-            plain_english: "Price-to-book multiple trades in the bottom quintile of its 5-year historical range.",
-            tone: SignalTone::Positive,
-        },
-        "valuation_ev_ebitda_bottom_quintile_5y" => FlagDescriptor {
-            code: "valuation_ev_ebitda_bottom_quintile_5y",
-            label: "EV/EBITDA in bottom 20% of 5-year history",
-            plain_english: "Enterprise-value-to-EBITDA multiple trades in the bottom quintile of its 5-year range.",
-            tone: SignalTone::Positive,
-        },
-        "valuation_pe_top_quintile_5y" => FlagDescriptor {
-            code: "valuation_pe_top_quintile_5y",
-            label: "P/E in top 20% of 5-year history",
-            plain_english: "Trailing P/E multiple sits in the most expensive quintile of its 5-year history.",
-            tone: SignalTone::Danger,
-        },
-        "valuation_pb_top_quintile_5y" => FlagDescriptor {
-            code: "valuation_pb_top_quintile_5y",
-            label: "Price/book in top 20% of 5-year history",
-            plain_english: "Price-to-book ratio sits in the most expensive quintile of its 5-year history.",
-            tone: SignalTone::Danger,
-        },
-        "valuation_ev_ebitda_top_quintile_5y" => FlagDescriptor {
-            code: "valuation_ev_ebitda_top_quintile_5y",
-            label: "EV/EBITDA in top 20% of 5-year history",
-            plain_english: "EV/EBITDA sits in the most expensive quintile of its 5-year history.",
-            tone: SignalTone::Danger,
-        },
-        "valuation_dislocation_positive_revisions" => FlagDescriptor {
-            code: "valuation_dislocation_positive_revisions",
-            label: "Low valuation with positive revisions",
-            plain_english: "Multiples sit in the bottom 5-year quintile even as 30-day consensus EPS estimates are revising upward.",
-            tone: SignalTone::Positive,
-        },
-        "valuation_cheap_falling_estimates" => FlagDescriptor {
-            code: "valuation_cheap_falling_estimates",
-            label: "Low valuation with falling estimates",
-            plain_english: "Low headline multiples coincide with downward EPS revisions, signaling potential value-trap risk.",
-            tone: SignalTone::Warning,
-        },
-        "valuation_rich_falling_estimates" => FlagDescriptor {
-            code: "valuation_rich_falling_estimates",
-            label: "High valuation with falling estimates",
-            plain_english: "Expensive 5-year multiples combined with deteriorating earnings estimates create multiple-compression risk.",
-            tone: SignalTone::Danger,
-        },
-        "sloan_accruals_high" => FlagDescriptor {
-            code: "sloan_accruals_high",
-            label: "Sloan accruals high (earnings run ahead of cash flow)",
-            plain_english: "Non-cash accounting accruals exceed 10% of average assets, indicating reported earnings significantly outpace cash generation.",
-            tone: SignalTone::Danger,
-        },
-        "sloan_accruals_elevated" => FlagDescriptor {
-            code: "sloan_accruals_elevated",
-            label: "Sloan accruals elevated",
-            plain_english: "Accruals sit between 5% and 10% of average assets, warranting closer inspection of working-capital cash conversion.",
-            tone: SignalTone::Warning,
-        },
-        "beneish_m_manipulation_window" => FlagDescriptor {
-            code: "beneish_m_manipulation_window",
-            label: "Beneish M-score in manipulation window",
-            plain_english: "Beneish M-Score exceeds -1.49, matching historical accounting-manipulation patterns across receivables, margins, and accruals.",
-            tone: SignalTone::Danger,
-        },
-        "beneish_m_grey_zone" => FlagDescriptor {
-            code: "beneish_m_grey_zone",
-            label: "Beneish M-score in grey zone",
-            plain_english: "Beneish M-Score sits between -1.78 and -1.49, indicating borderline aggressive accounting ratios.",
-            tone: SignalTone::Warning,
-        },
-        "piotroski_weak" => FlagDescriptor {
-            code: "piotroski_weak",
-            label: "Weak Piotroski F-score",
-            plain_english: "Fundamental F-Score is 3 or lower across profitability, leverage, and efficiency checks.",
-            tone: SignalTone::Warning,
-        },
-        "high_sbc_burn" => FlagDescriptor {
-            code: "high_sbc_burn",
-            label: "High stock-based compensation burn",
-            plain_english: "Stock-based compensation is >=15% of revenue, >=4% of market cap, or >=50% of operating cash flow (with SBC >=5% of revenue), monotonically flagging heavy dilution relative to cash generation.",
-            tone: SignalTone::Danger,
-        },
-        "chronic_dilution" => FlagDescriptor {
-            code: "chronic_dilution",
-            label: "Chronic share dilution (5y CAGR at least 5%)",
-            plain_english: "Diluted share count expanded at >=5% annualized over 5 years, persistently eroding per-share ownership.",
-            tone: SignalTone::Danger,
-        },
-        "ar_outpacing_revenue" => FlagDescriptor {
-            code: "ar_outpacing_revenue",
-            label: "Receivables outpacing revenue",
-            plain_english: "Accounts receivable stretched at least 15% faster than revenue YoY with DSO expanding at least 5.0 days, signaling potential channel stuffing or slower collections.",
-            tone: SignalTone::Warning,
-        },
-        "inventory_outpacing_revenue" => FlagDescriptor {
-            code: "inventory_outpacing_revenue",
-            label: "Inventory outpacing revenue",
-            plain_english: "Inventory stretched at least 15% faster than revenue YoY with DIO expanding at least 5.0 days, raising demand-slowdown or obsolescence risk.",
-            tone: SignalTone::Warning,
-        },
-        "compounding_moat" => FlagDescriptor {
-            code: "compounding_moat",
-            label: "Compounding moat (5y ROIC at least 15%)",
-            plain_english: "5-year median ROIC is at least 15%, indicating durable capital efficiency above typical cost of capital.",
-            tone: SignalTone::Positive,
-        },
-        "buyback_mirage" => FlagDescriptor {
-            code: "buyback_mirage",
-            label: "Buyback mirage (repurchases fail to shrink share count)",
-            plain_english: "Cash spent on gross share buybacks failed to reduce diluted share count YoY or was offset >=75% by stock-based compensation.",
-            tone: SignalTone::Danger,
-        },
-        "uncovered_payout" => FlagDescriptor {
-            code: "uncovered_payout",
-            label: "Uncovered cash dividend payout",
-            plain_english: "Common cash dividends exceed SBC-adjusted free cash flow (or REIT FFO proxy), forcing payouts from cash reserves or new debt.",
-            tone: SignalTone::Danger,
-        },
-        "refinancing_cliff" => FlagDescriptor {
-            code: "refinancing_cliff",
-            label: "Near-term debt refinancing cliff",
-            plain_english: "Trailing interest coverage looks adequate (>=2.5x), but repricing maturing short-term debt at current Treasury + credit spread rates pushes pro-forma coverage below 1.75x or consumes >25% of FCF.",
-            tone: SignalTone::Danger,
-        },
-        "sec_acute_distress_shock" => FlagDescriptor {
-            code: "sec_acute_distress_shock",
-            label: "Acute SEC distress/governance shock (90d)",
-            plain_english: "Trailing 90-day submissions contain an 8-K Item 4.01 (auditor change), 4.02 (non-reliance/restatement), 2.04 (debt acceleration), or uncured late-filing NT 10-K/10-Q notice.",
-            tone: SignalTone::Danger,
-        },
-        "unresolved_icfr_or_enforcement_shock" => FlagDescriptor {
-            code: "unresolved_icfr_or_enforcement_shock",
-            label: "Unresolved ICFR / enforcement / restatement disclosure",
-            plain_english: "Material SEC filing diff discloses unresolved internal-control weakness, regulatory subpoena/investigation, or accounting restatement.",
-            tone: SignalTone::Danger,
-        },
-        "sec_debt_obligation_event" => FlagDescriptor {
-            code: "sec_debt_obligation_event",
-            label: "New direct financial obligation (8-K Item 2.03)",
-            plain_english: "Company reported a new direct financial obligation or off-balance-sheet commitment within the trailing 90 days.",
-            tone: SignalTone::Warning,
-        },
-        "form_144_supply_cluster" => FlagDescriptor {
-            code: "form_144_supply_cluster",
-            label: "Clustered Form 144 planned insider sales",
-            plain_english: "Two or more Form 144 notices of proposed insider sales were filed within the trailing 90 days.",
-            tone: SignalTone::Warning,
-        },
-        "contrarian_neglect" => FlagDescriptor {
-            code: "contrarian_neglect",
-            label: "Contrarian neglect (cheap multiples + muted attention + intact fundamentals)",
-            plain_english: "Compressed valuation coincides with intact cash-conversion/accrual forensics, zero 90-day acute SEC distress shocks, and muted retail chatter.",
-            tone: SignalTone::Positive,
-        },
-        "crowded_contested_compounder" => FlagDescriptor {
-            code: "crowded_contested_compounder",
-            label: "Crowded contested compounder (cheap high-ROIC compounder + elevated attention + forensic disconfirmation)",
-            plain_english: "Low multiples on a high-ROIC cash-generative compounder (5y ROIC >= 15% and positive SBC-adjusted FCF) coincide with baseline-elevated crowd attention and active forensic or positioning disconfirmation.",
-            tone: SignalTone::Warning,
-        },
-        "contested_compounder" => FlagDescriptor {
-            code: "contested_compounder",
-            label: "Contested compounder (cheap high-ROIC compounder + forensic disconfirmation)",
-            plain_english: "Low multiples on a high-ROIC cash-generative compounder (5y ROIC >= 15% and positive SBC-adjusted FCF) coincide with active forensic or positioning disconfirmation without baseline-elevated crowd attention.",
-            tone: SignalTone::Warning,
-        },
-        "crowded_value_trap" => FlagDescriptor {
-            code: "crowded_value_trap",
-            label: "Crowded value trap (cheap multiples + elevated attention + forensic disconfirmation)",
-            plain_english: "Low multiples coincide with baseline-elevated retail/news attention and active forensic or positioning disconfirmation.",
-            tone: SignalTone::Danger,
-        },
-        "value_trap" => FlagDescriptor {
-            code: "value_trap",
-            label: "Value trap (cheap multiples + forensic disconfirmation)",
-            plain_english: "Low multiples coincide with active forensic or positioning disconfirmation without baseline-elevated crowd attention.",
-            tone: SignalTone::Danger,
-        },
-        "crowded_rich_divergence" => FlagDescriptor {
-            code: "crowded_rich_divergence",
-            label: "Crowded hype / fundamental divergence (rich multiples + elevated attention + forensic disconfirmation)",
-            plain_english: "Expensive multiples coincide with baseline-elevated crowd attention and active cash-conversion, dilution, or SEC forensic warnings.",
-            tone: SignalTone::Danger,
-        },
-        "rich_multiple_divergence" => FlagDescriptor {
-            code: "rich_multiple_divergence",
-            label: "Rich multiple / fundamental divergence (rich multiples + forensic disconfirmation)",
-            plain_english: "Expensive multiples coincide with active cash-conversion, dilution, or SEC forensic warnings without elevated crowd hype.",
-            tone: SignalTone::Warning,
-        },
-        "fundamental_deterioration" => FlagDescriptor {
-            code: "fundamental_deterioration",
-            label: "Fundamental deterioration (neutral/unconfirmed valuation + forensic disconfirmation)",
-            plain_english: "Active forensic, cash-conversion, or SEC distress triggers detected without confirmed cheap or rich valuation extremes.",
-            tone: SignalTone::Danger,
-        },
-        "crowded_fundamental_deterioration" => FlagDescriptor {
-            code: "crowded_fundamental_deterioration",
-            label: "Crowded fundamental deterioration (neutral/unconfirmed valuation + elevated attention + forensic disconfirmation)",
-            plain_english: "Active forensic, cash-conversion, or SEC distress triggers coincide with baseline-elevated crowd attention without confirmed cheap or rich valuation extremes.",
-            tone: SignalTone::Danger,
-        },
-        "bullish" => FlagDescriptor {
-            code: "bullish",
-            label: "Bullish",
-            plain_english: "Linked prediction contract resolves YES in a direction favorable to the thesis.",
-            tone: SignalTone::Plain,
-        },
-        "bearish" => FlagDescriptor {
-            code: "bearish",
-            label: "Bearish",
-            plain_english: "Linked prediction contract resolves YES in a direction adverse to the thesis.",
-            tone: SignalTone::Plain,
-        },
-        "macro" => FlagDescriptor {
-            code: "macro",
-            label: "Macro",
-            plain_english: "Linked prediction contract tracks a broader macro condition.",
-            tone: SignalTone::Plain,
-        },
-        _ => FlagDescriptor {
-            code: "unknown",
-            label: "Empirical flag",
-            plain_english: "Triggered deterministic rule on persisted filing or market data.",
-            tone: SignalTone::Plain,
-        },
+    if let Ok(flag) = code.parse::<EmpiricalFlag>()
+        && flag.as_str() == code
+    {
+        return flag.descriptor();
+    }
+    if let Some(desc) = EXTRA_FLAG_DESCRIPTORS.iter().find(|d| d.code == code) {
+        return *desc;
+    }
+    FlagDescriptor {
+        code: "unknown",
+        label: "Empirical flag",
+        plain_english: "Triggered deterministic rule on persisted filing or market data.",
+        tone: SignalTone::Plain,
     }
 }
 
@@ -1231,6 +1061,10 @@ pub fn evaluate_macro_regime_synthesis(
 #[expect(
     clippy::too_many_arguments,
     reason = "matches evaluate_macro_regime_synthesis plus optional as_of reference date"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy macro regime synthesis predating complexity ratchet"
 )]
 pub fn evaluate_macro_regime_synthesis_as_of(
     fred: &[crate::service::FredSeriesSummary],
@@ -1541,6 +1375,10 @@ pub fn evaluate_macro_regime_synthesis_as_of(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "test fixtures and scenario assertions exceed production line budget"
+)]
 mod tests {
     use super::*;
     use crate::db::repo::SecXbrlQuarterRecord;
@@ -2751,5 +2589,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn empirical_flag_serde_matches_as_str() {
+        for &flag in EmpiricalFlag::ALL {
+            let serialized = serde_json::to_value(flag).expect("serialize EmpiricalFlag");
+            assert_eq!(serialized, serde_json::Value::String(flag.as_str().into()));
+            let roundtrip: EmpiricalFlag =
+                serde_json::from_value(serialized).expect("deserialize EmpiricalFlag");
+            assert_eq!(roundtrip, flag);
+        }
+        assert_eq!(
+            serde_json::from_str::<EmpiricalFlag>("\"filing_diff_distress_keywords\"").unwrap(),
+            EmpiricalFlag::UnresolvedIcfrOrEnforcementShock
+        );
     }
 }

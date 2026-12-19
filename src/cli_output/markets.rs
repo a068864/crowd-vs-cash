@@ -209,16 +209,10 @@ pub(super) fn render_prediction_markets(
 ) {
     append_section_header(out, "PREDICTION MARKETS", Some(pm.status), None, theme);
     if let Some(tbl) = &pm.contracts {
-        for row in &tbl.rows {
-            let title = json_str(tbl.cell(row, "title"));
-            append_wrapped_text(out, "  - ", "    ", title, theme, Tone::Symbol);
-            let delta = json_f64(tbl.cell(row, "delta_7d_pp"));
-            let delta_str = fmt_opt_pp(delta);
-            let thin = tbl
-                .cell(row, "thin_or_context_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let thin_badge = if thin {
+        for c in tbl.iter_contracts() {
+            append_wrapped_text(out, "  - ", "    ", c.title, theme, Tone::Symbol);
+            let delta_str = fmt_opt_pp(c.delta_7d_pp);
+            let thin_badge = if c.thin_or_context_only {
                 format!(" · {}", theme.warning("[THIN / CONTEXT ONLY]"))
             } else {
                 String::new()
@@ -226,11 +220,11 @@ pub(super) fn render_prediction_markets(
             let _ = writeln!(
                 out,
                 "    {} · {} · YES {} · 7d {}{thin_badge}",
-                theme.muted(human_venue(json_str(tbl.cell(row, "venue")))),
-                human_flag(json_str(tbl.cell(row, "relation"))),
-                theme.symbol(&fmt_opt_pct(json_f64(tbl.cell(row, "yes_prob_pct")))),
+                theme.muted(human_venue(c.venue)),
+                human_flag(c.relation),
+                theme.symbol(&fmt_opt_pct(c.yes_prob_pct)),
                 style_signal(
-                    Some(crate::stats::classify_signed_tone(delta)),
+                    Some(crate::stats::classify_signed_tone(c.delta_7d_pp)),
                     &delta_str,
                     theme,
                 )
@@ -238,18 +232,9 @@ pub(super) fn render_prediction_markets(
             let _ = writeln!(
                 out,
                 "    {}",
-                theme.muted(&format!(
-                    "Contract ID: {}",
-                    json_str(tbl.cell(row, "external_id"))
-                ))
+                theme.muted(&format!("Contract ID: {}", c.external_id))
             );
-            append_url_line(
-                out,
-                "    ",
-                tbl.cell(row, "url").and_then(Value::as_str),
-                show_urls,
-                theme,
-            );
+            append_url_line(out, "    ", c.url, show_urls, theme);
         }
     } else {
         let _ = writeln!(out, "  {}", theme.muted("No linked contracts."));

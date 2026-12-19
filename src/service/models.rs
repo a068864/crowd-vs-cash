@@ -4,22 +4,24 @@ use chrono::{Duration, NaiveDate};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::db::repo::{FilingTextDiffRecord, MacroSeriesObservationRecord, TickerSnapshotRecord};
+use crate::db::repo::{
+    FilingTextDiffRecord, InsiderTxRecord, MacroSeriesObservationRecord, TickerSnapshotRecord,
+};
 use crate::error::SourceErrorRecord;
 use crate::sources::decode_html_entities;
 use crate::sources::fred::FredSeriesSpec;
 use crate::sources::polymarket::PredictionMarketCandidate;
-use crate::stats::ForensicTrigger;
 use crate::stats::{
     AnalystCrowding, AnalystRatingStats, CapitalStats, CftcCotStats, CompactTable,
-    ContrarianRegime, ContrarianRegimeAssessment, CopperGoldMetric, CrossVenueMacroMarket,
-    DataReadiness, EarningsStats, EpsRevisionStats, ExpectationsStats, FinraShortStats,
-    ForensicsStats, ImpliedFedMeetingPath, InsiderRegime, InsiderStats, IssuerClass,
-    MacroCatalystDate, MacroDiagnostics, MacroDiffWindow, MacroHistoricalDiff,
-    MacroNewsVelocityStats, MacroRegimeSynthesis, MarketQuoteStats, MetricStatus, MetricValue,
-    NewsVelocityStats, PercentileBand, PredictionMarketsStats, RecentFilingsStats, RedlineKind,
-    RedlineToken, RetailChatterStats, SecFundamentalsStats, SignalTone, SnapshotDiff,
-    SuppressedMetric, TriageBucket, ValuationStats, WikiStats, YieldCurveState,
+    ConfidenceCap, ContrarianRegime, ContrarianRegimeAssessment, CopperGoldMetric,
+    CrossVenueMacroMarket, CrowdState, DataReadiness, EarningsStats, EmpiricalFlag,
+    EpsRevisionStats, ExpectationsStats, FinraShortStats, ForensicTrigger, ForensicsStats,
+    ImpliedFedMeetingPath, InsiderRegime, InsiderStats, IssuerClass, MacroCatalystDate,
+    MacroDiagnostics, MacroDiffWindow, MacroHistoricalDiff, MacroNewsVelocityStats,
+    MacroRegimeSynthesis, MarketQuoteStats, MetricStatus, MetricValue, NewsVelocityStats,
+    PercentileBand, PredictionMarketsStats, RecentFilingsStats, RedlineKind, RedlineToken,
+    RetailChatterStats, SecFundamentalsStats, SignalTone, SnapshotDiff, SuppressedMetric,
+    TriageBucket, ValuationState, ValuationStats, WikiStats, YieldCurveState,
     classify_diff_excerpt_noise, classify_fred_level_band, classify_percentile_band,
     classify_signed_tone, empirical_percentile, format_diff_baseline,
     parse_redline_from_provenance_value, round4,
@@ -368,7 +370,7 @@ pub struct DimensionDegradation {
     #[schemars(description = "Name of the degraded dossier dimension.")]
     pub dimension: String,
     #[schemars(description = "Hygiene status of the dimension ('thin', 'missing', or 'suspect').")]
-    pub status: String,
+    pub status: MetricStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Human-readable explanation for why the dimension is degraded.")]
     pub reason: Option<String>,
@@ -400,7 +402,7 @@ pub struct DossierCompleteness {
     #[schemars(
         description = "Maximum qualitative confidence tier justified by upstream feed coverage: high, moderate, or low."
     )]
-    pub confidence_cap: String,
+    pub confidence_cap: ConfidenceCap,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(description = "Exact missing/degraded feeds causing confidence_cap below high.")]
     pub cap_reasons: Vec<String>,
@@ -450,25 +452,25 @@ pub struct EquityDivergenceContext {
     #[schemars(
         description = "Active crowd attention empirical flags (Wikipedia, news velocity, retail chatter)."
     )]
-    pub crowd_attention_flags: Vec<String>,
+    pub crowd_attention_flags: Vec<EmpiricalFlag>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(
         description = "Active positioning empirical flags (FINRA short volume, Form 4 insiders, prediction markets)."
     )]
-    pub positioning_flags: Vec<String>,
+    pub positioning_flags: Vec<EmpiricalFlag>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(
         description = "Active valuation quintile, analyst crowding, and EPS revision flags."
     )]
-    pub valuation_consensus_flags: Vec<String>,
+    pub valuation_consensus_flags: Vec<EmpiricalFlag>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(
         description = "Active forensic accounting, SBC/dilution, and working-capital red flags."
     )]
-    pub forensic_trap_flags: Vec<String>,
+    pub forensic_trap_flags: Vec<EmpiricalFlag>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(description = "Active fundamental quality/moat flags (e.g. compounding_moat).")]
-    pub quality_moat_flags: Vec<String>,
+    pub quality_moat_flags: Vec<EmpiricalFlag>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
         description = "Orthogonal contrarian regime synthesis across valuation, crowd attention, and forensic disconfirmation."
@@ -548,7 +550,7 @@ pub struct TickerDossier {
     #[schemars(
         description = "Sample-guarded, purely factual empirical outlier flags from each source's own distribution (never composite scores)."
     )]
-    pub empirical_flags: Vec<String>,
+    pub empirical_flags: Vec<EmpiricalFlag>,
     #[serde(default)]
     #[schemars(
         description = "Deterministic feed availability, caveat roll-up, optional enhancer status, and confidence ceiling."
@@ -707,6 +709,39 @@ pub struct FilingTextDiffSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Unfiltered removed paragraph count prior to diff hygiene.")]
     pub raw_removed_paragraphs: Option<i64>,
+}
+
+impl FilingTextDiffSummary {
+    /// Materiality predicate shared with dossier triage classification (`B6 Option 1`).
+    #[must_use]
+    pub fn is_triage_material(&self) -> bool {
+        self.is_material
+            && (self.has_risk_keywords
+                || self.is_high_churn
+                || self.modal_hardening_count > 0
+                || self.extraction_confidence == "truncated_head")
+    }
+
+    /// Substantive change predicate for primary filing diff sections in the CLI (`B6 Option 1`).
+    #[must_use]
+    pub fn is_substantive_for_display(&self) -> bool {
+        self.is_material
+            && (self.added_paragraphs > 0
+                || self.removed_paragraphs > 0
+                || self.has_risk_keywords
+                || self.modal_hardening_count > 0
+                || self.extraction_confidence == "truncated_head")
+    }
+
+    /// Highlight selection predicate for snapshot diff summaries (`B6 Option 1`).
+    #[must_use]
+    pub fn is_highlight_worthy(&self) -> bool {
+        self.is_material
+            && (self.modal_hardening_count > 0
+                || self.has_risk_keywords
+                || self.thesis_drift_excerpt.is_some()
+                || self.priority_score > 0.5)
+    }
 }
 
 impl From<FilingTextDiffRecord> for FilingTextDiffSummary {
@@ -1066,7 +1101,7 @@ pub struct WatchlistScanRow {
     #[schemars(description = "Count of active sample-guarded empirical flags.")]
     pub flag_count: usize,
     #[schemars(description = "Active sample-guarded empirical flags.")]
-    pub empirical_flags: Vec<String>,
+    pub empirical_flags: Vec<EmpiricalFlag>,
     #[schemars(description = "Wikipedia metric hygiene status.")]
     pub wiki_status: MetricStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1208,6 +1243,86 @@ impl Default for WatchlistScanRow {
             degraded_sources: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum WatchlistSortBy {
+    #[default]
+    FlagCount,
+    WikiPctDesc,
+    NewsVelDesc,
+    ShortPctDesc,
+    InsiderBuysDesc,
+    OddsMoveDesc,
+    AnalystBuyDesc,
+    AnalystBuyAsc,
+    PeAsc,
+    FcfYieldDesc,
+}
+
+impl WatchlistSortBy {
+    pub const ALL: &'static [Self] = &[
+        Self::FlagCount,
+        Self::WikiPctDesc,
+        Self::NewsVelDesc,
+        Self::ShortPctDesc,
+        Self::InsiderBuysDesc,
+        Self::OddsMoveDesc,
+        Self::AnalystBuyDesc,
+        Self::AnalystBuyAsc,
+        Self::PeAsc,
+        Self::FcfYieldDesc,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FlagCount => "flag_count",
+            Self::WikiPctDesc => "wiki_pct_desc",
+            Self::NewsVelDesc => "news_vel_desc",
+            Self::ShortPctDesc => "short_pct_desc",
+            Self::InsiderBuysDesc => "insider_buys_desc",
+            Self::OddsMoveDesc => "odds_move_desc",
+            Self::AnalystBuyDesc => "analyst_buy_desc",
+            Self::AnalystBuyAsc => "analyst_buy_asc",
+            Self::PeAsc => "pe_asc",
+            Self::FcfYieldDesc => "fcf_yield_desc",
+        }
+    }
+}
+
+impl std::str::FromStr for WatchlistSortBy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "flag_count" | "flag-count" => Ok(Self::FlagCount),
+            "wiki_pct_desc" => Ok(Self::WikiPctDesc),
+            "news_vel_desc" => Ok(Self::NewsVelDesc),
+            "short_pct_desc" => Ok(Self::ShortPctDesc),
+            "insider_buys_desc" => Ok(Self::InsiderBuysDesc),
+            "odds_move_desc" => Ok(Self::OddsMoveDesc),
+            "analyst_buy_desc" => Ok(Self::AnalystBuyDesc),
+            "analyst_buy_asc" => Ok(Self::AnalystBuyAsc),
+            "pe_asc" => Ok(Self::PeAsc),
+            "fcf_yield_desc" => Ok(Self::FcfYieldDesc),
+            other => Err(format!(
+                "unsupported sort_by '{other}'; expected flag_count, wiki_pct_desc, news_vel_desc, short_pct_desc, insider_buys_desc, odds_move_desc, analyst_buy_desc, analyst_buy_asc, pe_asc, or fcf_yield_desc"
+            )),
+        }
+    }
+}
+
+/// Offline dossier bundle assembled from local SQLite along with precomputed orthogonal states.
+#[derive(Debug, Clone)]
+pub struct CachedDossierBundle {
+    pub dossier: TickerDossier,
+    pub insiders: Vec<InsiderTxRecord>,
+    pub ttm_ebit_usd: Option<f64>,
+    pub valuation_state: ValuationState,
+    pub crowd_state: CrowdState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1365,7 +1480,7 @@ pub struct MacroDataCompleteness {
     #[schemars(
         description = "Maximum qualitative confidence tier justified by macro feed coverage: high, moderate, or low."
     )]
-    pub confidence_cap: String,
+    pub confidence_cap: ConfidenceCap,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(description = "Exact missing/stale/degraded feeds capping confidence below high.")]
     pub cap_reasons: Vec<String>,
@@ -1399,6 +1514,23 @@ pub struct MacroDataCompleteness {
     pub thin_count: usize,
     #[serde(default)]
     pub suspect_count: usize,
+}
+
+impl MacroDataCompleteness {
+    /// Downgrades `"high"` -> `"moderate"` and records `conflicting_macro_transmission_signals`
+    /// idempotently when hard labor data and transmission/synthesis stages conflict.
+    pub fn apply_conflict_cap(&mut self, conflicting: bool) {
+        if !conflicting {
+            return;
+        }
+        if self.confidence_cap == ConfidenceCap::High {
+            self.confidence_cap = ConfidenceCap::Moderate;
+        }
+        let tag = crate::stats::CONFLICTING_MACRO_TRANSMISSION_SIGNALS;
+        if !self.cap_reasons.iter().any(|r| r == tag) {
+            self.cap_reasons.push(tag.to_string());
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1436,6 +1568,30 @@ pub struct MacroRegimeReport {
 }
 
 impl MacroRegimeReport {
+    /// Parses the `YYYY-MM-DD` prefix from `as_of_utc`.
+    #[must_use]
+    pub fn as_of_date(&self) -> Option<NaiveDate> {
+        self.as_of_utc
+            .get(..10)
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+    }
+
+    /// Returns true when an ISO date string precedes `today`.
+    #[must_use]
+    pub fn is_date_before(end_date: Option<&str>, today: NaiveDate) -> bool {
+        end_date
+            .and_then(|raw| raw.trim().get(..10))
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .is_some_and(|d| d < today)
+    }
+
+    /// Returns true when an ISO date string precedes `self.as_of_date()`.
+    #[must_use]
+    pub fn is_end_date_expired(&self, end_date: Option<&str>) -> bool {
+        self.as_of_date()
+            .is_some_and(|today| Self::is_date_before(end_date, today))
+    }
+
     /// Applies MCP/JSON section or compact filtering without dropping `as_of_utc`,
     /// `source_errors`, or `trust_boundary`.
     pub fn apply_view_filter(&mut self, section: Option<MacroSection>, compact: bool) {

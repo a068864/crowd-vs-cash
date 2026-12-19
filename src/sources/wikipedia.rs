@@ -26,16 +26,15 @@ where
     F: Fn(&str) -> Result<T> + Copy,
 {
     let _permit = clients.wiki_sem.acquire().await.ok();
-    let (val, _) = clients
-        .cached_get_profile(
+    clients
+        .get_cached(
             db,
             HttpProfile::Wiki,
             Some(&clients.wiki_limiter),
             FetchSpec::new("wikipedia", cache_key, url, ttl_secs, force_refresh),
             parser,
         )
-        .await?;
-    Ok(val)
+        .await
 }
 
 #[derive(Debug, Deserialize)]
