@@ -43,10 +43,10 @@ pub use helpers::{
 pub(crate) use helpers::is_unadjusted_split_jump;
 pub(crate) use helpers::{
     FY_RECENCY_MAX_DAYS, YoyShareDelta, build_split_factor_map, consecutive_fy_pair,
-    fact_provenance_filed_date, fy, is_consecutive_4q_window, lookup_on_or_before_or_earliest,
-    normalized_basic_shares, normalized_diluted_shares, opt, provenance, quarterly_rows,
-    row_effective_filed_date_parsed, split_adjusted_shares, split_adjusted_yoy_share_delta,
-    split_factor_for_date, unavailable_fields,
+    derive_quarter_from_fy_anchors, fact_provenance_filed_date, fy, is_consecutive_4q_window,
+    lookup_on_or_before_or_earliest, normalized_basic_shares, normalized_diluted_shares, opt,
+    provenance, quarterly_rows, row_effective_filed_date_parsed, split_adjusted_shares,
+    split_adjusted_yoy_share_delta, split_factor_for_date, unavailable_fields,
 };
 pub use refinancing::{RefinancingCliffProfile, RefinancingRateBasis, compute_refinancing_cliff};
 pub use types::{

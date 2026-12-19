@@ -236,6 +236,7 @@ impl CvcService {
         {
             errors.push(SourceErrorRecord::new("snapshot", e.to_string()));
         }
+        self.prune_stale_rows().await;
         Ok((ticker, errors))
     }
 
@@ -267,14 +268,25 @@ impl CvcService {
     }
 
     pub(crate) async fn prune_stale_rows(&self) {
-        let cutoff = (Utc::now().date_naive() - Duration::days(EPS_SNAPSHOT_RETENTION_DAYS))
+        let today = Utc::now().date_naive();
+        let cutoff = (today - Duration::days(EPS_SNAPSHOT_RETENTION_DAYS))
             .format("%Y-%m-%d")
             .to_string();
+        let transient_cutoff = (today - Duration::days(120)).format("%Y-%m-%d").to_string();
         if let Err(e) = self
             .db
             .with_tx(move |tx| {
                 prune_expired_cache_conn(tx)?;
-                crate::db::repo::prune_old_eps_snapshots_conn(tx, &cutoff)
+                crate::db::repo::prune_old_eps_snapshots_conn(tx, &cutoff)?;
+                tx.execute(
+                    "DELETE FROM retail_chatter_daily WHERE trade_date < ?1",
+                    rusqlite::params![transient_cutoff],
+                )?;
+                tx.execute(
+                    "DELETE FROM api_quota_ledger WHERE LENGTH(period_key) = 10 AND period_key < ?1",
+                    rusqlite::params![transient_cutoff],
+                )?;
+                Ok(())
             })
             .await
         {

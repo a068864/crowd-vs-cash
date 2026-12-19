@@ -892,7 +892,7 @@ impl CvcMcpServer {
         let mut last_synced_accession = None;
         let mut last_synced_edgar_url = None;
 
-        if let Some(raw_ticker) = args.ticker.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(raw_ticker) = args.ticker.as_deref() {
             match self
                 .service
                 .sync_single_ticker_with_watch(raw_ticker, force_refresh, watch)

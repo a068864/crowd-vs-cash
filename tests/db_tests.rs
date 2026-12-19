@@ -2276,3 +2276,87 @@ async fn sec_acute_events_persists_items_103_105_206_after_migration_0011() {
         SecAcuteEventKind::Item206MaterialImpairments
     );
 }
+
+#[tokio::test]
+async fn degraded_sources_global_rank_clears_stale_scope_and_retail_chatter_skips_freshness() {
+    let db = Db::open_in_memory().await.unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO source_sync_health (scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail)
+             VALUES ('OLD', 'finra', NULL, '2026-12-01T00:00:00Z', 'network_error', 'timeout')",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let svc = common::svc_with_config(AppConfig::default(), db.clone());
+    assert_eq!(
+        svc.sync_and_status(None, true)
+            .await
+            .unwrap()
+            .degraded_sources
+            .len(),
+        1
+    );
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO source_sync_health (scope, source_name, last_good_sync_utc, last_failure_utc, failure_kind, failure_detail)
+             VALUES ('NEW', 'finra', '2026-12-05T00:00:00Z', NULL, NULL, NULL)",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(
+        svc.sync_and_status(None, true)
+            .await
+            .unwrap()
+            .degraded_sources
+            .is_empty(),
+        "newer successful scope must clear older degraded row for the same source"
+    );
+
+    let now_ts = Utc::now().timestamp();
+    let stale_ts = now_ts - 5 * 86_400;
+    db.upsert_cached_ticker(&TickerMetadata {
+        symbol: "STALE".into(),
+        name: "Stale Corp".into(),
+        cik: None,
+        wiki_slug: None,
+        added_at: stale_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_market_quote(&crowd_vs_cash::db::repo::MarketQuoteRecord {
+        symbol: "STALE".into(),
+        source: "finnhub".into(),
+        price: 10.0,
+        change: None,
+        change_pct: None,
+        high: None,
+        low: None,
+        open: None,
+        prev_close: None,
+        quote_ts: Some(stale_ts),
+        updated_at: stale_ts,
+    })
+    .await
+    .unwrap();
+    db.upsert_retail_chatter_daily(&[crowd_vs_cash::db::repo::RetailChatterRecord {
+        symbol: "STALE".into(),
+        trade_date: Utc::now().format("%Y-%m-%d").to_string(),
+        source: "apewisdom".into(),
+        rank: Some(10),
+        rank_24h_ago: None,
+        mentions_24h: Some(5),
+        mentions_24h_ago: None,
+        upvotes_24h: None,
+        updated_at: now_ts,
+    }])
+    .await
+    .unwrap();
+    let fresh = svc.ticker_cache_freshness("STALE").await.unwrap();
+    assert!(fresh.is_stale, "global retail chatter must not mark STALE fresh");
+}

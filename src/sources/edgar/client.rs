@@ -23,7 +23,7 @@ use crate::stats::{
 use super::filings::{
     extract_8k_one_line_summary, extract_acute_events_from_entries, extract_exhibit_99_1_headline,
     extract_material_filings_from_entries, find_exhibit_99_1_href, html_to_prose_lines,
-    is_priority_8k_item, truncate_utf8_bytes,
+    is_priority_8k_item, normalize_8k_item_code, truncate_utf8_bytes,
 };
 use super::form4::{dedup_form4_transactions, normalize_cik_10, parse_form4_xml_strict};
 use super::form144::parse_form144_xml_strict;
@@ -598,7 +598,7 @@ async fn enrich_recent_8k_summaries(
             continue;
         };
 
-        let has_202 = entry.items.iter().any(|c| c == "2.02");
+        let has_202 = entry.items.iter().any(|c| normalize_8k_item_code(c) == "2.02");
         let primary_summary = extract_8k_one_line_summary(&html, &entry.items);
         let needs_exhibit = has_202
             || primary_summary.as_deref().is_none_or(|s| {

@@ -39,9 +39,13 @@ try {
     if (-not $hasCl) {
         $hasGcc = $null -ne (Get-Command gcc.exe -ErrorAction SilentlyContinue)
         $toolchains = (& rustup toolchain list 2>$null) -join "`n"
+        $targets = (& rustup target list --installed 2>$null) -join "`n"
         if ($hasGcc -and ($toolchains -match "stable-x86_64-pc-windows-gnu")) {
             Write-Host "MSVC cl.exe not found; using installed MinGW toolchain (stable-x86_64-pc-windows-gnu)..."
             $cargoArgs = @("+stable-x86_64-pc-windows-gnu") + $cargoArgs
+        } elseif ($hasGcc -and ($targets -match "x86_64-pc-windows-gnu")) {
+            Write-Host "MSVC cl.exe not found; using installed GNU target (x86_64-pc-windows-gnu)..."
+            $cargoArgs += @("--target", "x86_64-pc-windows-gnu")
         } elseif ($hasGcc) {
             Write-Host "MSVC cl.exe not found, gcc detected; installing Rust GNU toolchain..."
             & rustup toolchain install stable-x86_64-pc-windows-gnu
@@ -67,10 +71,10 @@ $DataDir = if ($env:CVC_DATA_DIR) { $env:CVC_DATA_DIR } else { Join-Path $env:US
 $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 if (-not (Test-Path $DataDir)) {
     New-Item -ItemType Directory -Path $DataDir | Out-Null
-    & icacls $DataDir /inheritance:r /grant:r "${CurrentUser}:(OI)(CI)(F)" | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "failed to restrict permissions on $DataDir"
-    }
+}
+& icacls $DataDir /inheritance:r /grant:r "${CurrentUser}:(OI)(CI)(F)" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "failed to restrict permissions on $DataDir"
 }
 
 $EnvExample = Join-Path $DataDir ".env.example"
@@ -107,11 +111,11 @@ WIKI_USER_AGENT="CrowdVsCash/0.1 (you@example.com)"
 $EnvFile = Join-Path $DataDir ".env"
 if (-not (Test-Path $EnvFile)) {
     Copy-Item $EnvExample $EnvFile
-    & icacls $EnvFile /inheritance:r /grant:r "${CurrentUser}:(R,W)" | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "failed to restrict permissions on $EnvFile"
-    }
     Write-Host "Created $EnvFile — edit SEC_USER_AGENT and WIKI_USER_AGENT with your contact info."
+}
+& icacls $EnvFile /inheritance:r /grant:r "${CurrentUser}:(R,W)" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "failed to restrict permissions on $EnvFile"
 }
 
 # Stage only plugin files (excluding target/, .git/, src/) in a unique temp folder and install via agy CLI
@@ -127,22 +131,23 @@ foreach ($item in @('plugin.json','mcp.json','.mcp.json','.claude-plugin','gemin
 $PluginDest = Join-Path $env:USERPROFILE ".gemini\config\plugins\crowd-vs-cash"
 try {
     if (-not (Get-Command agy -ErrorAction SilentlyContinue)) {
-        throw "agy CLI was not found (install Antigravity and retry)"
-    }
-    $prevPref = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        agy plugin install $StageDir
-        $agySucceeded = $?
-    } finally {
-        $ErrorActionPreference = $prevPref
-    }
-    if (-not $agySucceeded) {
-        if (Test-Path $PluginDest) {
-            Write-Host "agy plugin install could not rename locked plugin directory; updating files in place at $PluginDest ..."
-            Copy-Item (Join-Path $StageDir "*") -Destination $PluginDest -Recurse -Force
-        } else {
-            throw "agy plugin install failed or agy was not found (close Antigravity and retry)"
+        Write-Warning "agy CLI was not found on PATH; skipping Antigravity plugin install. Install Antigravity or register `cvc mcp` manually."
+    } else {
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            agy plugin install $StageDir
+            $agySucceeded = $?
+        } finally {
+            $ErrorActionPreference = $prevPref
+        }
+        if (-not $agySucceeded) {
+            if (Test-Path $PluginDest) {
+                Write-Host "agy plugin install could not rename locked plugin directory; updating files in place at $PluginDest ..."
+                Copy-Item (Join-Path $StageDir "*") -Destination $PluginDest -Recurse -Force
+            } else {
+                throw "agy plugin install failed (close Antigravity and retry)"
+            }
         }
     }
 } finally {

@@ -134,7 +134,7 @@ pub(super) fn extract_material_filings_from_entries(
         }
         let filing_date = entry.filing_date.as_str();
         if filing_date < cutoff.as_str() {
-            break;
+            continue;
         }
 
         let acc = entry.accession_number.as_str();
@@ -1070,7 +1070,7 @@ fn format_material_filing_label(form: &str, items: &[String], desc: &str) -> Str
         let decoded: Vec<String> = items
             .iter()
             .filter_map(|code| {
-                let c = code.trim();
+                let c = normalize_8k_item_code(code);
                 if c.is_empty() {
                     return None;
                 }

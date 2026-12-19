@@ -265,7 +265,7 @@ pub(crate) fn fmt_f64_commas(value: f64, decimals: usize) -> String {
         .split_once('.')
         .map_or((formatted.as_str(), None), |(i, f)| (i, Some(f)));
     let mut out = String::with_capacity(formatted.len() + int_part.len() / 3 + 1);
-    if value < 0.0 {
+    if value < 0.0 && formatted.bytes().any(|b| b.is_ascii_digit() && b != b'0') {
         out.push('-');
     }
     push_int_commas(&mut out, int_part);
@@ -343,7 +343,12 @@ pub(crate) fn fmt_signed_f64(value: f64, decimals: usize) -> String {
 /// prediction-market titles at render time; `--json` keeps raw titles.
 #[must_use]
 pub(crate) fn sanitize_market_title(title: &str) -> String {
-    let mut text = title.replace("**", "").trim().to_string();
+    let scrubbed = crate::sources::scrub_terminal_controls(title);
+    let mut text = scrubbed
+        .replace("**", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     while let Some(open) = text.rfind('(').filter(|_| text.ends_with(')')) {
         let inner = &text[open + 1..text.len() - 1];
         let is_outcome_marker = inner == "Yes"
@@ -515,5 +520,15 @@ mod tests {
             "Polymarket market …589277"
         );
         assert_eq!(fmt_market_ref("OAIAGI-26"), "market …AGI-26");
+    }
+
+    #[test]
+    fn fmt_f64_commas_suppresses_negative_zero_and_title_strips_controls() {
+        assert_eq!(fmt_f64_commas(-0.004, 2), "0.00");
+        assert_eq!(fmt_f64_commas(-12.345, 2), "-12.35");
+        assert_eq!(
+            sanitize_market_title("Will \x1b[31mABC\x1b[0m\u{202E} beat? (Yes)"),
+            "Will [31mABC [0m beat?"
+        );
     }
 }

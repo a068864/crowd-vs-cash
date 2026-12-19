@@ -138,8 +138,8 @@ pub fn parse_treasury_tga_json(
         };
         let acct = row.account_type.unwrap_or_default();
         let low = acct.to_ascii_lowercase();
-        let is_tga_closing = low.contains("tga") && low.contains("closing")
-            || low.contains("treasury general account") && low.contains("closing");
+        let is_tga_closing = low.contains("closing")
+            && (low.contains("tga") || low.contains("treasury general account"));
         if !is_tga_closing {
             continue;
         }

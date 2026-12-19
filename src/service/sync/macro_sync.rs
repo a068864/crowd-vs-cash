@@ -215,6 +215,9 @@ impl CvcService {
             errors,
             persisted_degraded,
         });
+        if force_refresh {
+            self.prune_stale_rows().await;
+        }
         Ok(report)
     }
 
@@ -236,7 +239,7 @@ impl CvcService {
                     .prepare_cached("SELECT fetched_at FROM raw_http_cache WHERE cache_key = ?1")?
                     .query_row(rusqlite::params![MACRO_ODDS_CACHE_KEY], |r| r.get(0))
                     .optional()?;
-                Ok([obs_ts, cot_ts, odds_ts].into_iter().flatten().max())
+                Ok([obs_ts, cot_ts, odds_ts].into_iter().flatten().min())
             })
             .await?;
 
@@ -548,16 +551,11 @@ impl CvcService {
                                         force_refresh
                                     ),
                                 ),
-                                self.run_source_task(
-                                    "cftc_detailed",
-                                    &scope,
-                                    SourceClass::Core,
-                                    cftc::fetch_cftc_detailed_cot(
-                                        &self.clients,
-                                        &self.db,
-                                        code,
-                                        force_refresh,
-                                    ),
+                                cftc::fetch_cftc_detailed_cot(
+                                    &self.clients,
+                                    &self.db,
+                                    code,
+                                    force_refresh,
                                 ),
                             );
                             (*code, *name, legacy, detailed)

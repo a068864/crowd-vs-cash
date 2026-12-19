@@ -568,16 +568,51 @@ const MONTH_WORDS: &[(&str, u32)] = &[
     ("dec", 12),
 ];
 
+fn match_month_token(orig_tokens: &[&str], idx: usize) -> Option<u32> {
+    let raw = orig_tokens[idx];
+    let lower = raw.to_ascii_lowercase();
+    let (_, mo) = MONTH_WORDS.iter().find(|&&(name, _)| name == lower.as_str())?;
+    if lower == "may" {
+        let is_cap_mid_sentence =
+            idx > 0 && raw.chars().next().is_some_and(char::is_uppercase);
+        let prev_is_cue = idx.checked_sub(1).is_some_and(|p| {
+            let pw = orig_tokens[p].to_ascii_lowercase();
+            matches!(
+                pw.as_str(),
+                "in" | "by"
+                    | "before"
+                    | "after"
+                    | "during"
+                    | "at"
+                    | "of"
+                    | "for"
+                    | "through"
+                    | "until"
+                    | "on"
+            ) || pw.parse::<u32>().is_ok_and(|d| (1..=31).contains(&d))
+        });
+        let next_is_cue = orig_tokens.get(idx + 1).is_some_and(|nw_raw| {
+            let nw = nw_raw.to_ascii_lowercase();
+            matches!(nw.as_str(), "fomc" | "meeting")
+                || nw
+                    .parse::<i32>()
+                    .is_ok_and(|n| (1..=31).contains(&n) || (2020..=2099).contains(&n))
+        });
+        if !is_cap_mid_sentence && !prev_is_cue && !next_is_cue {
+            return None;
+        }
+    }
+    Some(*mo)
+}
+
 fn extract_meeting_year_month(m: &PredictionMarketCandidate) -> Option<(i32, u32)> {
-    let lower = m.title.to_ascii_lowercase();
-    let tokens: Vec<&str> = lower
+    let orig_tokens: Vec<&str> = m
+        .title
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect();
-    let title_month = MONTH_WORDS
-        .iter()
-        .find_map(|(name, num)| tokens.contains(name).then_some(*num));
-    let title_year = tokens
+    let title_month = (0..orig_tokens.len()).find_map(|i| match_month_token(&orig_tokens, i));
+    let title_year = orig_tokens
         .iter()
         .find_map(|t| t.parse::<i32>().ok().filter(|y| (2024..=2035).contains(y)));
 
@@ -889,25 +924,24 @@ fn macro_event_signature(title: &str, end_date: Option<&str>) -> MacroEventSigna
                     })
             })
         });
-    let (month, month_qualifier) = raw_tokens
-        .iter()
-        .enumerate()
-        .find_map(|(i, t)| {
-            MONTH_WORDS
-                .iter()
-                .find(|&&(name, _)| name == t.as_str())
-                .map(|&(_, mo)| {
-                    let qual = if i > 0 {
-                        match raw_tokens[i - 1].as_str() {
-                            "by" | "before" => Some("by"),
-                            "in" | "during" => Some("in"),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    (Some(mo), qual)
-                })
+    let orig_tokens: Vec<&str> = title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let (month, month_qualifier) = (0..orig_tokens.len())
+        .find_map(|i| {
+            match_month_token(&orig_tokens, i).map(|mo| {
+                let qual = if i > 0 {
+                    match raw_tokens[i - 1].as_str() {
+                        "by" | "before" => Some("by"),
+                        "in" | "during" => Some("in"),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                (Some(mo), qual)
+            })
         })
         .unwrap_or((None, None));
     let tokens: BTreeSet<String> = raw_tokens
@@ -1352,5 +1386,28 @@ mod tests {
             ),
         ];
         assert!(compute_implied_fed_path_as_of(&candidates, as_of).is_empty());
+    }
+
+    #[test]
+    fn modal_may_is_not_parsed_as_month_five() {
+        let modal = mk_candidate(
+            "polymarket",
+            "pm-oct",
+            "Will the Fed cut rates, or may inflation stay high in October 2026?",
+            0.5,
+            Some(50_000.0),
+            Some("2026-10-31T00:00:00Z"),
+        );
+        assert_eq!(extract_meeting_year_month(&modal), Some((2026, 10)));
+
+        let month_may = mk_candidate(
+            "polymarket",
+            "pm-may",
+            "Will the Fed cut rates in May 2026?",
+            0.5,
+            Some(50_000.0),
+            Some("2026-05-15T00:00:00Z"),
+        );
+        assert_eq!(extract_meeting_year_month(&month_may), Some((2026, 5)));
     }
 }

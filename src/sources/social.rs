@@ -13,6 +13,22 @@ const TTL_SOCIAL_SECS: i64 = 6 * 3_600;
 const SA_COMBINED_RSS_BASE: &str = "https://seekingalpha.com/api/sa/combined";
 const SA_UNAVAILABLE_SENTINEL: &str = "__UNAVAILABLE__";
 
+fn reject_html_rss_body(source: &str, body: &str) -> Result<()> {
+    let trimmed = body.trim_start();
+    let head: String = trimmed.chars().take(64).collect();
+    let low = head.to_ascii_lowercase();
+    if (low.starts_with("<!doctype html") || low.starts_with("<html"))
+        && !body.contains("<rss")
+        && !body.contains("<feed")
+    {
+        return Err(CvcError::source(
+            source,
+            "unexpected HTML response instead of RSS/Atom XML",
+        ));
+    }
+    Ok(())
+}
+
 /// Fetches recent financial/news headlines via zero-key Google News RSS.
 /// When `company_name` is `Some(...)`, filters out loosely tagged off-topic headlines before capping.
 pub async fn fetch_google_news_rss(
@@ -39,6 +55,7 @@ pub async fn fetch_google_news_rss(
                 force_refresh,
             ),
             |body| {
+                reject_html_rss_body("google_news", body)?;
                 Ok(parse_rss_feed_filtered(
                     body,
                     symbol,
@@ -72,6 +89,7 @@ pub async fn fetch_yahoo_finance_rss(
             Some(&clients.social_limiter),
             FetchSpec::new("yahoo", &cache_key, &url, TTL_SOCIAL_SECS, force_refresh),
             |body| {
+                reject_html_rss_body("yahoo", body)?;
                 Ok(parse_rss_feed_filtered(
                     body,
                     &sym,
@@ -135,6 +153,7 @@ async fn fetch_seeking_alpha_rss_from_base(
                     if body == SA_UNAVAILABLE_SENTINEL {
                         Ok(Vec::new())
                     } else {
+                        reject_html_rss_body("seeking_alpha", body)?;
                         Ok(parse_rss_feed_filtered(
                             body,
                             &sym,
@@ -461,5 +480,12 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("HTTP 403"));
         assert_eq!(handle.join().unwrap(), vec!["/ROKU.xml"]);
+    }
+
+    #[test]
+    fn rejects_html_block_page_instead_of_caching_empty_rss() {
+        assert!(reject_html_rss_body("google_news", "<!DOCTYPE html><html>Captcha</html>").is_err());
+        assert!(reject_html_rss_body("yahoo", "<html>blocked</html>").is_err());
+        assert!(reject_html_rss_body("yahoo", SAMPLE_SA_RSS).is_ok());
     }
 }

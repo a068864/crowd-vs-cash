@@ -983,13 +983,15 @@ pub fn parse_xbrl_company_facts_json(
         let fp = if *is_annual {
             "FY".to_string()
         } else {
-            derive_fiscal_quarter_from_fy(period_end, &fy_anchor_dates).unwrap_or_else(|| {
-                if b.fiscal_period.is_empty() {
-                    "Q".to_string()
-                } else {
-                    b.fiscal_period.clone()
-                }
-            })
+            crate::stats::derive_quarter_from_fy_anchors(period_end, &fy_anchor_dates)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if b.fiscal_period.is_empty() {
+                        "Q".to_string()
+                    } else {
+                        b.fiscal_period.clone()
+                    }
+                })
         };
         if *is_annual {
             annual_keys.push((period_end.clone(), fp));
@@ -1414,7 +1416,7 @@ fn resolve_buckets_as_of(
                     },
                 ),
             );
-        } else if !existing_is_asc606_only {
+        } else if !existing_is_asc606_only && !bank_nonint_resolved.is_empty() && rf_nii.val > 0.0 {
             rev_resolved.insert(key, (fp_nii, rf_nii));
         }
     }
@@ -1686,6 +1688,12 @@ fn resolve_buckets_as_of(
     merge_series!(sga_resolved, sga);
     merge_series!(re_gain_on_sale_resolved, real_estate_gain_on_sale);
 
+    let fy_ni_eps: HashMap<String, (Option<f64>, Option<f64>)> = buckets
+        .iter()
+        .filter(|((_, is_ann), _)| *is_ann)
+        .map(|((end_str, _), b)| (end_str.clone(), (b.net_income, b.eps_diluted)))
+        .collect();
+
     // Attach balance-sheet instant snapshots to every bucket matching `period_end`
     for ((end_str, is_annual), b) in &mut buckets {
         b.cash_st_inv = if let Some(c) = cash_combined.get(end_str) {
@@ -1800,6 +1808,11 @@ fn resolve_buckets_as_of(
             Some(pt) if pt.multi_class_ambiguous => Some(pt),
             _ => basic_shares_by_end.get(end_str).or(accn_basic_pt),
         };
+        let fy_ref = (!*is_annual)
+            .then(|| fy_ni_eps.get(end_str).copied())
+            .flatten();
+        let ni_ref = b.net_income.or_else(|| fy_ref.and_then(|(ni, _)| ni));
+        let eps_ref = b.eps_diluted.or_else(|| fy_ref.and_then(|(_, eps)| eps));
         if let Some(pt) = basic_pt {
             if pt.multi_class_ambiguous {
                 b.basic_shares = None;
@@ -1814,16 +1827,12 @@ fn resolve_buckets_as_of(
                 );
             } else {
                 attach_instant_meta(b, "basic_shares", pt);
-                b.basic_shares = Some(normalize_xbrl_share_scale(
-                    pt.val,
-                    b.net_income,
-                    b.eps_diluted,
-                ));
+                b.basic_shares = Some(normalize_xbrl_share_scale(pt.val, ni_ref, eps_ref));
             }
         }
         b.diluted_shares = b
             .diluted_shares
-            .map(|sh| normalize_xbrl_share_scale(sh, b.net_income, b.eps_diluted));
+            .map(|sh| normalize_xbrl_share_scale(sh, ni_ref, eps_ref));
 
         // Non-additive diluted EPS (Bug 2): never subtract 9M YTD per-share EPS from FY EPS.
         // Instead, when a standalone ~90d quarter (e.g. Q4) lacks an explicit GAAP EPS fact,
@@ -1976,37 +1985,6 @@ pub fn normalize_xbrl_share_scale(
         }
     }
     shares
-}
-
-fn derive_fiscal_quarter_from_fy(period_end: &str, fy_anchors: &[NaiveDate]) -> Option<String> {
-    if fy_anchors.is_empty() {
-        return None;
-    }
-    let q_end = NaiveDate::parse_from_str(period_end, "%Y-%m-%d").ok()?;
-    let days_into_fy = fy_anchors
-        .iter()
-        .rev()
-        .find_map(|&anchor| {
-            let d = (q_end - anchor).num_days();
-            (1..=400).contains(&d).then_some(d)
-        })
-        .or_else(|| {
-            fy_anchors.iter().find_map(|&anchor| {
-                let d = (anchor - q_end).num_days();
-                (0..=340).contains(&d).then_some(365 - d)
-            })
-        })?;
-    if (60..=125).contains(&days_into_fy) {
-        Some("Q1".to_string())
-    } else if (155..=205).contains(&days_into_fy) {
-        Some("Q2".to_string())
-    } else if (240..=295).contains(&days_into_fy) {
-        Some("Q3".to_string())
-    } else if (330..=400).contains(&days_into_fy) {
-        Some("Q4".to_string())
-    } else {
-        None
-    }
 }
 
 fn merge_component_sum(

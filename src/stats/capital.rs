@@ -289,19 +289,27 @@ fn compute_waterfall(
             });
             continue;
         }
-        if *key == "capex" {
-            let complete = recs.iter().all(|r| field(r, "capex").is_some());
-            let capex = recs
+        if matches!(
+            *key,
+            "capex" | "sbc" | "dividends_paid" | "buybacks" | "acquisitions" | "debt_repayment"
+        ) {
+            let requires_all = matches!(*key, "capex" | "sbc");
+            let complete = if requires_all {
+                recs.iter().all(|r| field(r, key).is_some())
+            } else {
+                recs.iter().any(|r| field(r, key).is_some())
+            };
+            let sum = recs
                 .iter()
-                .filter_map(|r| field(r, "capex").map(f64::abs))
+                .filter_map(|r| field(r, key).map(f64::abs))
                 .sum::<f64>();
             steps.push(WaterfallStep {
                 label: (*label).to_string(),
-                usd: if complete { Some(round2(capex)) } else { None },
+                usd: if complete { Some(round2(sum)) } else { None },
             });
             continue;
         }
-        let requires_all = matches!(*key, "ocf" | "capex" | "sbc" | "cash_change");
+        let requires_all = matches!(*key, "ocf" | "cash_change");
         let complete = if requires_all {
             recs.iter().all(|r| field(r, key).is_some())
         } else {
@@ -672,7 +680,10 @@ fn compute_refinancing(
             .iter()
             .map(|r| r.operating_income_usd)
             .sum::<Option<f64>>();
-        let da: Option<f64> = fq.iter().map(|r| r.da_usd).sum::<Option<f64>>();
+        let da: Option<f64> = fq
+            .iter()
+            .map(|r| r.da_usd.map(f64::abs))
+            .sum::<Option<f64>>();
         let ix: Option<f64> = fq
             .iter()
             .map(|r| r.interest_expense_usd.filter(|v| v.is_finite()))
@@ -699,7 +710,7 @@ fn compute_refinancing(
             return unavailable_fields(&["operating_income", "da", "total_debt"]);
         };
         let ebitda = match (latest.operating_income_usd, latest.da_usd) {
-            (Some(o), Some(d)) if o.is_finite() && d.is_finite() => Some(o + d),
+            (Some(o), Some(d)) if o.is_finite() && d.is_finite() => Some(o + d.abs()),
             _ => None,
         };
         let debt = latest.total_debt_usd.filter(|v| v.is_finite() && *v >= 0.0);
@@ -1209,5 +1220,36 @@ mod tests {
         let sy_half = cap_half.shareholder_yield.as_value().unwrap();
         assert_eq!(sy_half.diluted_shares_yoy_delta_pct, None);
         assert!(!sy_half.buyback_mirage);
+    }
+
+    #[test]
+    fn negative_da_and_cash_outflows_normalize_with_abs() {
+        let mut r = row("2025-12-31", "FY");
+        set(&mut r, 1_000.0, 100.0);
+        r.operating_income_usd = Some(500.0);
+        r.da_usd = Some(-100.0);
+        r.total_debt_usd = Some(1_200.0);
+        r.sbc_usd = Some(-50.0);
+        r.buybacks_usd = Some(-200.0);
+        r.dividends_paid_usd = Some(-75.0);
+        r.acquisitions_usd = Some(-300.0);
+        r.debt_repayment_usd = Some(-400.0);
+        r.cash_change_usd = Some(-25.0);
+
+        let cap = compute_capital(CapitalInput {
+            rows: &[r],
+            issuer: IssuerClass::GeneralCorporate,
+            ..Default::default()
+        });
+        let steps = cap.waterfall_ttm.as_value().unwrap();
+        let find = |label: &str| steps.iter().find(|s| s.label == label).and_then(|s| s.usd);
+        assert_eq!(find("stock_based_compensation"), Some(50.0));
+        assert_eq!(find("buybacks"), Some(200.0));
+        assert_eq!(find("dividends_paid"), Some(75.0));
+        assert_eq!(find("acquisitions"), Some(300.0));
+        assert_eq!(find("debt_repayment"), Some(400.0));
+        assert_eq!(find("net_cash_change"), Some(-25.0));
+        let refi = cap.refinancing.as_value().unwrap();
+        assert_eq!(refi.debt_ebitda.map(|v| (v * 100.0).round()), Some(200.0));
     }
 }

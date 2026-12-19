@@ -122,7 +122,7 @@ pub(crate) fn render_markets(
             ];
             append_table_row(&mut out, "", MARKETS_COLS, &cells, 2, theme);
         }
-        append_detail_wrapped(&mut out, &m.title, Tone::Symbol, theme);
+        append_detail_wrapped(&mut out, &sanitize_market_title(&m.title), Tone::Symbol, theme);
 
         let mut signals = Vec::new();
         if let Some(volume) = m.signals.volume_24h {
@@ -165,7 +165,7 @@ pub(crate) fn render_markets(
             &mut out,
             "     ",
             "     ",
-            &format!("Contract ID: {}", m.external_id),
+            &format!("Contract ID: {}", crate::sources::scrub_terminal_controls(&m.external_id)),
             theme,
             Tone::Muted,
         );
@@ -175,7 +175,7 @@ pub(crate) fn render_markets(
                 &mut out,
                 "     ",
                 "     ",
-                &format!("Matched via: {via}"),
+                &format!("Matched via: {}", crate::sources::scrub_terminal_controls(via)),
                 theme,
                 Tone::Muted,
             );
@@ -210,7 +210,8 @@ pub(super) fn render_prediction_markets(
     append_section_header(out, "PREDICTION MARKETS", Some(pm.status), None, theme);
     if let Some(tbl) = &pm.contracts {
         for c in tbl.iter_contracts() {
-            append_wrapped_text(out, "  - ", "    ", c.title, theme, Tone::Symbol);
+            let clean_title = sanitize_market_title(c.title);
+            append_wrapped_text(out, "  - ", "    ", &clean_title, theme, Tone::Symbol);
             let delta_str = fmt_opt_pp(c.delta_7d_pp);
             let thin_badge = if c.thin_or_context_only {
                 format!(" · {}", theme.warning("[THIN / CONTEXT ONLY]"))

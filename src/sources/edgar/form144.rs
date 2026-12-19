@@ -71,7 +71,9 @@ pub fn parse_form144_xml_strict(xml: &str, target_cik_padded: Option<&str>) -> F
             return;
         }
         let tail = path.last().map_or("", std::string::String::as_str);
-        let in_issuer = path.iter().any(|p| p.eq_ignore_ascii_case("issuerInfo"));
+        let in_issuer = path
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case("issuerInfo") || p.eq_ignore_ascii_case("issuer"));
         let in_owner_or_person = path.iter().any(|p| {
             p.eq_ignore_ascii_case("reportingOwner")
                 || p.eq_ignore_ascii_case("personSalesInfo")
@@ -212,10 +214,8 @@ pub fn parse_form144_xml_strict(xml: &str, target_cik_padded: Option<&str>) -> F
 
     let issuer_cik_padded = normalize_cik_10(&issuer_cik_raw);
     let issuer_matches = match target_cik_padded.and_then(normalize_cik_10) {
-        Some(expected) if issuer_cik_padded.is_some() => {
-            issuer_cik_padded.as_deref() == Some(expected.as_str())
-        }
-        _ => true,
+        Some(expected) => issuer_cik_padded.as_deref() == Some(expected.as_str()),
+        None => true,
     };
 
     if plan_date.is_none() && !remarks.is_empty() {
@@ -243,5 +243,24 @@ pub fn parse_form144_xml_strict(xml: &str, target_cik_padded: Option<&str>) -> F
         approx_sale_date,
         plan_10b5_1_adoption_date: plan_date,
         is_10b5_1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_form144_xml_strict;
+
+    #[test]
+    fn rejects_missing_or_mismatched_issuer_cik_and_reads_issuer_tag() {
+        let missing_issuer = r#"<form><reportingOwner><rptOwnerName>Doe</rptOwnerName></reportingOwner></form>"#;
+        let p_missing = parse_form144_xml_strict(missing_issuer, Some("0000320193"));
+        assert!(p_missing.xml_parsed);
+        assert!(!p_missing.issuer_matches);
+
+        let issuer_tag = r#"<form><issuer><cik>0000320193</cik></issuer><reportingOwner><rptOwnerName>Doe</rptOwnerName></reportingOwner></form>"#;
+        let p_match = parse_form144_xml_strict(issuer_tag, Some("0000320193"));
+        assert!(p_match.xml_parsed && p_match.issuer_matches);
+        let p_mismatch = parse_form144_xml_strict(issuer_tag, Some("0001045810"));
+        assert!(p_mismatch.xml_parsed && !p_mismatch.issuer_matches);
     }
 }

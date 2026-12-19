@@ -681,7 +681,7 @@ fn compute_kalshi_candle_deltas(
     let mut pts: Vec<(i64, f64)> = Vec::new();
     for c in candlesticks {
         if let Some(pr) = c.price.as_ref()
-            && let Some(p) = kalshi_prob_from_fields(pr.close_dollars, pr.close, false)
+            && let Some(p) = kalshi_prob_from_fields(pr.close_dollars, pr.close, true)
         {
             pts.push((c.end_period_ts, p));
         }

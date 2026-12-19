@@ -36,7 +36,7 @@ pub(crate) fn render_snapshot_diff_report(
                 h.form, h.item_code, h.filing_date, h.added_paragraphs, h.removed_paragraphs
             );
             if let Some(excerpt) = h.thesis_drift_excerpt.as_deref().or(h.excerpt.as_deref()) {
-                let _ = writeln!(out, "    {}", theme.muted(excerpt));
+                append_wrapped_text(&mut out, "    ", "    ", excerpt, theme, Tone::Muted);
             }
         }
     }

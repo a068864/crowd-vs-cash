@@ -398,25 +398,36 @@ fn append_dossier_markdown(out: &mut String, d: &TickerDossier) {
         if let Some(url) = diff.edgar_url.as_deref().and_then(validated_sec_url) {
             let _ = write!(out, " — [Filing]({url})");
         }
-        out.push_str("\n> ");
-        for (i, tok) in diff.redline_tokens.iter().enumerate() {
-            if i > 0 {
-                out.push(' ');
-            }
-            match tok.kind {
-                RedlineKind::Unchanged => out.push_str(&tok.text),
-                RedlineKind::Removed => {
-                    let _ = write!(out, "~~{}~~", tok.text);
+        if !diff.redline_tokens.is_empty() {
+            out.push_str("\n> ");
+            for (i, tok) in diff.redline_tokens.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
                 }
-                RedlineKind::Added => {
-                    let _ = write!(out, "**+{}**", tok.text);
+                match tok.kind {
+                    RedlineKind::Unchanged => out.push_str(&tok.text),
+                    RedlineKind::Removed => {
+                        let _ = write!(out, "~~{}~~", tok.text);
+                    }
+                    RedlineKind::Added => {
+                        let _ = write!(out, "**+{}**", tok.text);
+                    }
                 }
             }
+            if diff.redline_truncated {
+                out.push_str(" … *(truncated)*");
+            }
+            out.push('\n');
+        } else if let Some(ex) = diff
+            .excerpt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = writeln!(out, "\n> {ex}");
+        } else {
+            out.push('\n');
         }
-        if diff.redline_truncated {
-            out.push_str(" … *(truncated)*");
-        }
-        out.push('\n');
     }
     if !d.degraded_sources.is_empty() {
         out.push_str("\n*Degraded sources:* ");
@@ -666,5 +677,42 @@ mod tests {
             md.contains("*(truncated)*"),
             "Markdown briefing must indicate truncated redlines: {md}"
         );
+    }
+
+    #[tokio::test]
+    async fn markdown_filing_diff_falls_back_to_excerpt_when_redline_tokens_empty() {
+        let mut d = base_dossier("EXCP", "Excerpt Corp").await;
+        d.triage_bucket = TriageBucket::ActionReviewRequired;
+        d.fundamental_context.filing_text_diffs = vec![FilingTextDiffSummary {
+            form: "10-K".into(),
+            period_key: "FY2025".into(),
+            item_code: "risk_factors".into(),
+            filing_date: "2026-02-15".into(),
+            accession_no: "0000320193-26-000009".into(),
+            prev_accession: Some("0000320193-25-000009".into()),
+            added_paragraphs: 1,
+            removed_paragraphs: 0,
+            jaccard_churn: Some(0.1),
+            risk_keywords: None,
+            excerpt: Some("Fallback risk excerpt.".into()),
+            extraction_confidence: "full".into(),
+            has_risk_keywords: false,
+            is_high_churn: false,
+            edgar_url: None,
+            modal_hardening_count: 0,
+            priority_score: 1.0,
+            thesis_drift_excerpt: None,
+            redline_tokens: vec![],
+            redline_truncated: false,
+            period_end: Some("2025-12-31".into()),
+            prev_filing_date: Some("2025-02-15".into()),
+            diff_baseline: Some("FY25 vs FY24".into()),
+            is_material: true,
+            suppressed_reason: None,
+            raw_added_paragraphs: Some(1),
+            raw_removed_paragraphs: Some(0),
+        }];
+        let md = render_watchlist_briefing_markdown(&[d]);
+        assert!(md.contains("> Fallback risk excerpt."), "{md}");
     }
 }

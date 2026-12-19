@@ -59,7 +59,7 @@ pub(crate) fn cache_stats_conn(conn: &Connection) -> rusqlite::Result<(i64, i64)
 
 pub(crate) fn quota_list_conn(conn: &Connection) -> rusqlite::Result<Vec<(String, String, i64)>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT source, period_key, call_count FROM api_quota_ledger ORDER BY period_key DESC, source ASC",
+        "SELECT source, period_key, call_count FROM api_quota_ledger ORDER BY period_key DESC, source ASC LIMIT 60",
     )?;
     let rows = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?

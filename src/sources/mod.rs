@@ -37,7 +37,7 @@ use crate::config::{
 use crate::db::Db;
 use crate::error::{CvcError, Result};
 
-pub(crate) use text::match_html_entity;
+pub(crate) use text::{match_html_entity, scrub_terminal_controls};
 pub use text::{
     HEADLINE_DISPLAY_JACCARD_THRESHOLD, HEADLINE_DISPLAY_MIN_TOKENS,
     MACRO_HEADLINE_JACCARD_THRESHOLD, candidate_matches_query, canonicalize_news_url,
@@ -550,12 +550,13 @@ impl SourceClients {
 
             let status = resp.status();
             if retry_attempt < max_retries && (status.as_u16() == 429 || status.is_server_error()) {
-                let delay = if status.as_u16() == 429 {
+                let delay = if status.as_u16() == 429 || status.as_u16() == 503 {
                     retry_after_delay(resp.headers())
                         .unwrap_or_else(|| jittered_backoff(retry_key, retry_attempt))
                 } else {
                     jittered_backoff(retry_key, retry_attempt)
                 };
+                drop(resp);
                 tokio::time::sleep(delay).await;
                 retry_attempt += 1;
                 continue;

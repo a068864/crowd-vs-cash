@@ -112,6 +112,27 @@ pub fn strip_html_tags(raw: &str) -> String {
     out
 }
 
+pub(crate) fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+pub(crate) fn scrub_terminal_controls(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if is_bidi_control(c) {
+            continue;
+        } else if c.is_control() {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn clean_plain_text(raw: &str) -> String {
     let stage1 = strip_html_tags(raw);
     let stage2 = if stage1.contains('&') {
@@ -124,6 +145,7 @@ fn clean_plain_text(raw: &str) -> String {
     } else {
         stage1
     };
+    let stage2 = scrub_terminal_controls(&stage2);
 
     // Strip raw URLs and collapse whitespace without per-token lowercase allocation.
     let mut cleaned = String::with_capacity(stage2.len().min(512));

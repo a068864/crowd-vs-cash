@@ -271,7 +271,12 @@ pub fn parse_market_earnings_calendar_snapshots(
         let Some(raw_sym) = e.symbol.as_deref() else {
             continue;
         };
-        let sym = raw_sym.trim().to_uppercase();
+        let raw_upper = raw_sym.trim().to_uppercase();
+        let sym = if let Some((base, cls)) = crate::sources::split_share_class(&raw_upper, true) {
+            format!("{base}-{cls}")
+        } else {
+            raw_upper
+        };
         if sym.is_empty()
             || sym.len() > 12
             || !sym

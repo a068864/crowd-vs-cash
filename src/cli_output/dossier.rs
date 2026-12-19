@@ -1075,21 +1075,6 @@ fn append_debt_and_acute_events_rows(out: &mut String, fc: &FundamentalContext, 
         };
         kv_tone(out, "  ", "Acute SEC shock", &detail, Tone::Danger, theme);
     }
-    if fc
-        .forensic_summary
-        .forensic_triggers
-        .contains(&crate::stats::ForensicTrigger::MaterialDebtShock)
-    {
-        for ev in fc
-            .forensics
-            .acute_sec_events_90d
-            .iter()
-            .filter(|e| !e.is_distress_shock && e.item_code.as_deref() == Some("2.03"))
-        {
-            let detail = format!("{} ({}) · {}", ev.form, ev.filing_date, ev.label);
-            kv_tone(out, "  ", "Acute SEC debt", &detail, Tone::Danger, theme);
-        }
-    }
     for ev in fc
         .forensics
         .acute_sec_events_90d

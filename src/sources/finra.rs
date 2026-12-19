@@ -260,6 +260,15 @@ async fn fetch_finra_prefix(
     for (offset, cache_key, ttl, res) in results {
         match res {
             Ok(Some(body)) => {
+                let head: String = body.trim_start().chars().take(64).collect();
+                let low = head.to_ascii_lowercase();
+                if low.starts_with("<!doctype html")
+                    || low.starts_with("<html")
+                    || !body.contains('|')
+                {
+                    tracing::warn!(cache_key, "ignoring non-FINRA/HTML response instead of caching");
+                    continue;
+                }
                 if let Err(e) = db.cache_put(&cache_key, &body, ttl).await {
                     tracing::warn!(cache_key, error = %e, "failed caching FINRA response");
                 }

@@ -83,6 +83,7 @@ pub use forensics::{
 };
 pub(crate) use forensics::{
     apply_material_debt_shock_to_acute_events, apply_material_debt_shock_to_forensics,
+    derive_quarter_from_fy_anchors,
     summarize_acute_sec_events_90d,
 };
 pub use fundamentals::{

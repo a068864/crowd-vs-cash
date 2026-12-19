@@ -324,11 +324,11 @@ fn fcf_cagr_5y_inner(rows: &[SecXbrlQuarterRecord], adjust_sbc: bool) -> FcfCagr
         };
     };
     let days = (ld - ed).num_days();
-    if days < 1780 {
+    if !(1780..=2000).contains(&days) {
         return FcfCagrOutcome::InsufficientHistory {
             have: valid_fys.len(),
             need: 6,
-            detail: format!("annual span ({days}d) shorter than 5-year guard (1780d)"),
+            detail: format!("annual span ({days}d) outside 5-year guard (1780..=2000d)"),
         };
     }
     let years = days as f64 / 365.25;
@@ -453,7 +453,14 @@ pub(crate) fn share_fact_filed_date(r: &SecXbrlQuarterRecord, field: &str) -> Op
     }
     r.filed_date
         .as_deref()
-        .or(r.first_filed_date.as_deref())
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .or_else(|| {
+            r.first_filed_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+        })
         .or(Some(r.period_end.as_str()))
         .and_then(|d| NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok())
 }
@@ -475,7 +482,7 @@ pub(crate) fn split_adjusted_shares(
     raw_shares * split_factor_for_date(split_map, dt)
 }
 
-fn derive_quarter_from_fy_anchors(
+pub(crate) fn derive_quarter_from_fy_anchors(
     period_end: &str,
     fy_anchors: &[NaiveDate],
 ) -> Option<&'static str> {

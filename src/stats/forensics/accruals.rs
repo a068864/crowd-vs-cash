@@ -180,9 +180,11 @@ pub(crate) fn compute_dilution(
         let years = days as f64 / 365.25;
         Some(((latest / prior).powf(1.0 / years) - 1.0) * 100.0)
     };
-    // 5-year net share change and buybacks require 6 split-free annual points
+    let cagr_3y = cagr(3).map(round2);
+    let cagr_5y = cagr(5).map(round2);
+    // 5-year net share change and buybacks require 6 split-free annual points spanning ~5y
     // (year 0 through year 5) so the 5 annual buyback flows match the 5-year share delta.
-    let (net_change, gross_buybacks, cost_per_share) = if tail.len() >= 6 {
+    let (net_change, gross_buybacks, cost_per_share) = if tail.len() >= 6 && cagr_5y.is_some() {
         let prior = tail[tail.len() - 6];
         let net = (prior > 0.0).then_some((latest - prior) / prior * 100.0);
         let gross: Option<f64> = valid_fy[valid_fy.len() - 5..]
@@ -201,8 +203,6 @@ pub(crate) fn compute_dilution(
     } else {
         (None, None, None)
     };
-    let cagr_3y = cagr(3).map(round2);
-    let cagr_5y = cagr(5).map(round2);
     let headline_cagr_pct = cagr_5y.or(cagr_3y);
     if truncated_by_unadjusted_split && headline_cagr_pct.is_none() {
         return MetricValue::unavailable(&["split_consistent_shares"]);

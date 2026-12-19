@@ -823,11 +823,12 @@ pub async fn run_cli(cli: Cli, service: CvcService) -> crate::error::Result<()> 
                     &theme,
                     "Refreshing watchlist data for briefing — slow sources can take a minute.",
                 );
+                let _ = service.sync_watchlist(true).await?;
             }
             let watchlist = service.list_watchlist().await?;
             let mut dossiers = Vec::with_capacity(watchlist.len());
             for ticker in watchlist {
-                dossiers.push(Box::pin(service.analyze_ticker(&ticker.symbol, refresh)).await?);
+                dossiers.push(Box::pin(service.analyze_ticker(&ticker.symbol, false)).await?);
             }
             let rendered = match format.trim().to_ascii_lowercase().as_str() {
                 "markdown" | "md" => output::render_watchlist_briefing_markdown(&dossiers),

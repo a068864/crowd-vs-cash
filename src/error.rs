@@ -407,7 +407,7 @@ fn redact_url_secrets(raw: &str) -> String {
         while let Some(rel) = out[search_from..].find(key) {
             let val_start = search_from + rel + key.len();
             let val_end = out[val_start..]
-                .find(['&', ' ', ')', '"', '\''])
+                .find(['&', ' ', ')', '"', '\'', '<', '>', '\n', '\r'])
                 .map_or(out.len(), |offset| val_start + offset);
             out.replace_range(val_start..val_end, "[REDACTED]");
             search_from = val_start + "[REDACTED]".len();

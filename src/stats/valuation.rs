@@ -177,14 +177,17 @@ pub fn detect_share_class_alignment(
     if diluted_multi_class {
         return ShareClassAlignment::Aligned;
     }
-    let Some(raw_xbrl_dil) = normalized_diluted_shares(latest_sh_row) else {
+    let Some((share_field, raw_xbrl_shares)) = normalized_diluted_shares(latest_sh_row)
+        .map(|sh| ("diluted_shares", sh))
+        .or_else(|| normalized_basic_shares(latest_sh_row).map(|sh| ("basic_shares", sh)))
+    else {
         return ShareClassAlignment::Aligned;
     };
     let split_map = super::forensics::build_split_factor_map(daily_prices);
     let xbrl_dil = super::forensics::split_adjusted_shares(
         latest_sh_row,
-        "diluted_shares",
-        raw_xbrl_dil,
+        share_field,
+        raw_xbrl_shares,
         &split_map,
     );
     let vendor_shares = val_cache
@@ -779,7 +782,7 @@ fn compute_pit_5y_valuation_percentiles_diagnosed(
                     && pit_ev > 0.0
                     && let (Some((op, ow)), Some((da, dw))) = (
                         ttm_xbrl_sum_sorted(&pit_q, &pit_a, |r| r.operating_income_usd),
-                        ttm_xbrl_sum_sorted(&pit_q, &pit_a, |r| r.da_usd),
+                        ttm_xbrl_sum_sorted(&pit_q, &pit_a, |r| r.da_usd.map(f64::abs)),
                     )
                     && ow == dw
                 {
@@ -1120,7 +1123,7 @@ pub fn compute_valuation_stats_with_history(
     };
     let ttm_rev = ttm_sum(|r| r.revenue_usd);
     let ttm_opinc = ttm_sum(|r| r.operating_income_usd);
-    let ttm_da = ttm_sum(|r| r.da_usd);
+    let ttm_da = ttm_sum(|r| r.da_usd.map(f64::abs));
     let ttm_ni = ttm_sum(|r| r.net_income_usd).map(|(v, _)| v);
     let ttm_ocf = ttm_sum(|r| r.ocf_usd);
     let ttm_capex = ttm_sum(|r| r.capex_usd);
@@ -1992,10 +1995,26 @@ fn resolve_forward_pe(
         return (None, None, None);
     }
 
+    let latest_reported = earnings_records
+        .iter()
+        .filter(|r| r.record_type == "surprise")
+        .map(|r| r.period.trim())
+        .filter(|p| !p.is_empty())
+        .max();
     let mut upcoming: Vec<&EarningsRecord> = earnings_records
         .iter()
         .filter(|r| r.record_type == "upcoming" && r.estimate_eps.is_some_and(|e| e.is_finite()))
         .collect();
+    if let Some(rep) = latest_reported {
+        let future: Vec<&EarningsRecord> = upcoming
+            .iter()
+            .copied()
+            .filter(|r| r.period.trim() > rep)
+            .collect();
+        if !future.is_empty() {
+            upcoming = future;
+        }
+    }
     upcoming.sort_by(|a, b| a.period.cmp(&b.period));
 
     if upcoming.len() >= 4

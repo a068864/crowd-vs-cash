@@ -150,7 +150,7 @@ struct GammaEventRef {
     slug: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GammaMarket {
     id: Option<String>,
@@ -1139,7 +1139,7 @@ fn compute_price_history_deltas(
 
 fn extract_gamma_spread(mkt: &GammaMarket) -> Option<f64> {
     match (mkt.best_bid, mkt.best_ask) {
-        (Some(b), Some(a)) if a > 0.0 && a >= b => Some(a - b),
+        (Some(b), Some(a)) if b > 0.0 && a <= 1.0 && a >= b => Some(a - b),
         (Some(_), Some(_)) => None, // explicit 0/0 or inverted book: ignore raw spread=0
         _ => mkt.spread.filter(|s| (0.0..=1.0).contains(s)),
     }
@@ -1579,5 +1579,24 @@ mod delta_tests {
             parse_price_history_json("not-json").is_err(),
             "malformed JSON must fail"
         );
+    }
+
+    #[test]
+    fn gamma_spread_rejects_zero_bid_stub_books() {
+        use super::{GammaMarket, extract_gamma_spread};
+        let stub = GammaMarket {
+            best_bid: Some(0.0),
+            best_ask: Some(0.99),
+            spread: Some(0.02),
+            ..Default::default()
+        };
+        assert_eq!(extract_gamma_spread(&stub), None);
+        let valid = GammaMarket {
+            best_bid: Some(0.45),
+            best_ask: Some(0.50),
+            spread: None,
+            ..Default::default()
+        };
+        assert!((extract_gamma_spread(&valid).unwrap() - 0.05).abs() < 1e-9);
     }
 }

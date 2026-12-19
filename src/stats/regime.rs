@@ -313,7 +313,7 @@ pub fn classify_valuation_with_forensics(
         || fcf_yield.is_some_and(|y| y >= t.cheap_pctl_fcf_yield_min_pct);
     let has_elevated_primary_multiple = forward_pe.is_some_and(|x| x >= t.cheap_pctl_veto_pe_min)
         || pe_ttm.is_some_and(|x| x >= t.cheap_pctl_veto_pe_min)
-        || (pe_outlier_gt_200 && !pb.is_some_and(|x| x <= 1.0))
+        || (pe_outlier_gt_200 && !pb.is_some_and(|x| x <= t.hard_value_pb_max))
         || (ev_ebitda.is_some_and(|x| x >= t.cheap_pctl_veto_ev_ebitda_min)
             && !cyclical_trough_floor)
         || (pb.is_some_and(|x| x >= t.cheap_pctl_veto_pb_min) && !flow_multiples_compressed);

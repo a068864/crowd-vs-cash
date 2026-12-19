@@ -45,6 +45,27 @@ pub fn compute_filing_text_diffs(
 /// Builds `edgar_filing_text_diffs` rows for one form pair with an optional pre-existing
 /// annual Form 10-K baseline used to prevent synthetic stub-to-full restatement churn on
 /// Form 10-Q Part II Item 1A Risk Factors.
+fn filing_period_key(form: &str, current: &FilingText) -> String {
+    if form == "10-Q" {
+        return current.filing_date.clone();
+    }
+    let fy_year = current
+        .report_date
+        .as_deref()
+        .and_then(|d| d.get(..4))
+        .filter(|y| y.chars().all(|c| c.is_ascii_digit()))
+        .or_else(|| {
+            current
+                .filing_date
+                .get(..4)
+                .filter(|y| y.chars().all(|c| c.is_ascii_digit()))
+        });
+    fy_year.map_or_else(
+        || format!("FY{}", current.filing_date),
+        |y| format!("FY{y}"),
+    )
+}
+
 #[must_use]
 pub fn compute_filing_text_diffs_with_annual_baseline(
     symbol: &str,
@@ -68,14 +89,7 @@ pub fn compute_filing_text_diffs_with_annual_baseline(
         None
     };
 
-    let period_key: String = if form == "10-Q" {
-        current.filing_date.clone()
-    } else {
-        current.filing_date.get(..4).map_or_else(
-            || format!("FY{}", current.filing_date),
-            |y| format!("FY{y}"),
-        )
-    };
+    let period_key = filing_period_key(form, current);
     let diff_baseline = format_diff_baseline(
         form,
         current.report_date.as_deref(),
@@ -1442,6 +1456,37 @@ fn realized_tier2_tag(low_clause: &str, noun: &str) -> Option<&'static str> {
     })
 }
 
+fn split_filing_sentences(low: &str) -> Vec<&str> {
+    let bytes = low.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let is_break = match b {
+            b';' | b'!' | b'?' | b'\n' => true,
+            b'.' => {
+                let prev = i.checked_sub(1).map(|p| bytes[p]);
+                let next = bytes.get(i + 1).copied();
+                let is_decimal = prev.is_some_and(|p| p.is_ascii_digit())
+                    && next.is_some_and(|n| n.is_ascii_digit());
+                let is_initialism = prev.is_some_and(|p| p.is_ascii_alphabetic())
+                    && i.checked_sub(2)
+                        .and_then(|p2| bytes.get(p2))
+                        .is_none_or(|p2| !p2.is_ascii_alphabetic());
+                !is_decimal && !is_initialism
+            }
+            _ => false,
+        };
+        if is_break {
+            out.push(&low[start..i]);
+            start = i + 1;
+        }
+    }
+    if start < low.len() {
+        out.push(&low[start..]);
+    }
+    out
+}
+
 /// Classifies risk keywords in a filing paragraph into `(severe_realized, corroborating_modal)`
 /// using deterministic sentence/clause-level modal, negation/remediation, counterparty, and
 /// section-context guards across all Tier-1 and Tier-2 keywords.
@@ -1454,7 +1499,7 @@ pub fn classify_paragraph_risk_keywords_in_section(
     let mut severe = Vec::new();
     let mut corroborating = Vec::new();
 
-    for sentence in low.split(['.', ';', '!', '?', '\n']) {
+    for sentence in split_filing_sentences(&low) {
         let sent = sentence.trim();
         if sent.is_empty() {
             continue;
@@ -2406,6 +2451,39 @@ pub fn detect_modal_hardening(prev: &str, curr: &str) -> bool {
         "have experienced",
     ];
 
+    const NEGATORS: &[&str] = &["not", "never", "no", "neither", "without"];
+    const POST_NEGATORS: &[&str] = &["not", "never", "no", "neither"];
+    let is_negated_word = |words: &[String], idx: usize| -> bool {
+        words
+            .get(idx + 1)
+            .is_some_and(|w| POST_NEGATORS.contains(&w.as_str()))
+            || words[idx.saturating_sub(2)..idx]
+                .iter()
+                .any(|w| NEGATORS.contains(&w.as_str()))
+    };
+    let has_unnegated_phrase = |words: &[String], phrase: &str| -> bool {
+        let parts: Vec<&str> = phrase.split(' ').collect();
+        if parts.is_empty() || words.len() < parts.len() {
+            return false;
+        }
+        (0..=words.len() - parts.len()).any(|i| {
+            let matches = parts
+                .iter()
+                .enumerate()
+                .all(|(j, p)| words[i + j].as_str() == *p);
+            if !matches {
+                return false;
+            }
+            let pre_neg = words[i.saturating_sub(2)..i]
+                .iter()
+                .any(|w| NEGATORS.contains(&w.as_str()));
+            let post_neg = words
+                .get(i + parts.len())
+                .is_some_and(|w| matches!(w.as_str(), "not" | "no" | "never"));
+            !pre_neg && !post_neg
+        })
+    };
+
     let prev_words = word_tokens(prev);
     let curr_words = word_tokens(curr);
     let prev_hyp_count = prev_words
@@ -2421,20 +2499,20 @@ pub fn detect_modal_hardening(prev: &str, curr: &str) -> bool {
         .count();
     let prev_real_count = prev_words
         .iter()
-        .filter(|w| REALIZED_WORDS.contains(&w.as_str()))
+        .enumerate()
+        .filter(|(i, w)| REALIZED_WORDS.contains(&w.as_str()) && !is_negated_word(&prev_words, *i))
         .count();
     let curr_real_count = curr_words
         .iter()
-        .filter(|w| REALIZED_WORDS.contains(&w.as_str()))
+        .enumerate()
+        .filter(|(i, w)| REALIZED_WORDS.contains(&w.as_str()) && !is_negated_word(&curr_words, *i))
         .count();
 
-    let prev_low = prev.to_ascii_lowercase();
-    let curr_low = curr.to_ascii_lowercase();
     let new_realized_phrase = REALIZED_PHRASES
         .iter()
-        .any(|ph| curr_low.contains(ph) && !prev_low.contains(ph));
+        .any(|ph| has_unnegated_phrase(&curr_words, ph) && !has_unnegated_phrase(&prev_words, ph));
 
-    (curr_hyp_count < prev_hyp_count && (curr_real_count > 0 || new_realized_phrase))
+    (curr_hyp_count < prev_hyp_count && (curr_real_count > prev_real_count || new_realized_phrase))
         || (new_realized_phrase && curr_real_count >= prev_real_count)
 }
 
@@ -2642,17 +2720,24 @@ pub(super) fn diff_section_in_context(
     for (a_norm, a_orig) in &added {
         let a_tokens = sorted_unique_tokens(a_norm);
         let a_stripped = strip_date_rollforwards(a_norm);
-        let matched = prev_indexed
-            .iter()
-            .map(|(r_norm, r_orig, r_tokens, r_stripped)| {
-                (
-                    sorted_token_jaccard(&a_tokens, r_tokens),
-                    *r_norm,
-                    *r_orig,
-                    r_stripped,
-                )
-            })
-            .max_by(|(sa, _, _, _), (sb, _, _, _)| sa.total_cmp(sb));
+        let a_len = a_tokens.len();
+        let mut best_ov = 0.0_f64;
+        let mut matched: Option<(f64, &str, &str, &String)> = None;
+        for (r_norm, r_orig, r_tokens, r_stripped) in &prev_indexed {
+            let r_len = r_tokens.len();
+            let max_len = a_len.max(r_len);
+            if max_len > 0 {
+                let floor = best_ov.max(0.25);
+                if (a_len.min(r_len) as f64) < (max_len as f64) * floor {
+                    continue;
+                }
+            }
+            let ov = sorted_token_jaccard(&a_tokens, r_tokens);
+            if matched.is_none_or(|(bs, _, _, _)| ov > bs) {
+                best_ov = ov;
+                matched = Some((ov, *r_norm, *r_orig, r_stripped));
+            }
+        }
 
         let maturity_ctx =
             item_code == "debt_covenants" || has_maturity_or_deadline_context(a_norm.as_str());
@@ -2687,15 +2772,11 @@ pub(super) fn diff_section_in_context(
             for kw in net_severe.into_iter().chain(net_corr) {
                 push_unique_kw(&mut risk_keywords, kw);
             }
-            let prev_low_opt = matched_prev_norm.map(str::to_lowercase);
-            let curr_low = a_norm.to_lowercase();
             let drift_hits = THESIS_DRIFT_TERMS
                 .iter()
                 .filter(|kw| {
-                    let c = count_ascii_word_occurrences(&curr_low, kw);
-                    let p = prev_low_opt
-                        .as_deref()
-                        .map_or(0, |pl| count_ascii_word_occurrences(pl, kw));
+                    let c = count_ascii_word_occurrences(a_norm.as_str(), kw);
+                    let p = matched_prev_norm.map_or(0, |pl| count_ascii_word_occurrences(pl, kw));
                     c > p
                 })
                 .count();
@@ -3079,7 +3160,7 @@ mod tests {
         let r = &rows[0];
         assert_eq!(r.symbol, "ACME");
         assert_eq!(r.form, "10-K");
-        assert_eq!(r.period_key, "FY2025");
+        assert_eq!(r.period_key, "FY2024");
         assert_eq!(r.item_code, "risk_factors");
         assert_eq!(r.added_paragraphs, 1);
         assert_eq!(r.removed_paragraphs, 1);
@@ -3983,5 +4064,26 @@ mod tests {
             !exact_trunc,
             "exact cap immediately followed by next section boundary must not set truncated_head"
         );
+    }
+
+    #[test]
+    fn sentence_splitter_and_modal_hardening_handle_decimals_and_negation() {
+        let (sev, _) = classify_paragraph_risk_keywords_in_section(
+            "If conditions worsen, we may record a $50.5 million impairment charge in the U.S. market.",
+            FilingSectionContext::RiskFactors,
+        );
+        assert!(
+            sev.is_empty(),
+            "decimal/initialism must not sever modal guard: {sev:?}"
+        );
+
+        assert!(!detect_modal_hardening(
+            "We may experience supply chain delays.",
+            "We have not experienced supply chain delays."
+        ));
+        assert!(!detect_modal_hardening(
+            "We have controls that may detect errors or could limit loss.",
+            "We have controls that may detect errors and limit loss."
+        ));
     }
 }

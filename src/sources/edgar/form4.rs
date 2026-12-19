@@ -377,10 +377,15 @@ pub fn parse_form4_xml_strict(
             aff_10b5_1 == Some(true) && !any_tx_explicit_10b5_1
         };
 
-        let trade_date = if tx.date.trim().is_empty() {
+        let trimmed_tx_date = tx.date.trim();
+        let trade_date = if trimmed_tx_date.is_empty() {
             filing_date.to_string()
+        } else if let Some(prefix) = trimmed_tx_date.get(..10)
+            && chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d").is_ok()
+        {
+            prefix.to_string()
         } else {
-            tx.date.trim().to_string()
+            trimmed_tx_date.to_string()
         };
         let tx_class = Form4TxClass::classify(&code, is_10b5_1);
 

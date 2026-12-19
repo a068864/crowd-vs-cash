@@ -1743,6 +1743,7 @@ impl CvcService {
                     query_text_evidence_conn(conn, &ticker.symbol, &["sec_filing"], None, 16)?;
                 let acute_events =
                     list_sec_acute_events_conn(conn, &ticker.symbol, &acute_since, 100)?;
+                let daily_prices = get_equity_daily_prices_conn(conn, &ticker.symbol, 1900)?;
                 Ok(Some((
                     ticker,
                     diff_rows,
@@ -1752,6 +1753,7 @@ impl CvcService {
                     issuer_class,
                     raw_filings,
                     acute_events,
+                    daily_prices,
                 )))
             })
             .await?;
@@ -1765,6 +1767,7 @@ impl CvcService {
             issuer_class,
             raw_filings,
             acute_events,
+            daily_prices,
         )) = loaded
         else {
             return Ok(None);
@@ -1809,12 +1812,26 @@ impl CvcService {
             &canon_q_rows,
             issuer_class,
             &[],
-            &[],
+            &daily_prices,
         );
         let latest_total_assets_usd = latest_canonical_total_assets_usd(&canon_q_rows);
+        let debt_total_assets_usd = latest_total_assets_usd.or_else(|| {
+            let forensics = crate::stats::compute_forensics(crate::stats::ForensicsInput {
+                rows: &canon_q_rows,
+                issuer: issuer_class,
+                cik: ticker.cik.as_deref(),
+                daily_prices: &daily_prices,
+                ..Default::default()
+            });
+            forensics
+                .sloan_accruals
+                .as_value()
+                .map(|s| s.avg_total_assets_usd)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
         let debt_eval_inputs = EmpiricalFlagInputs {
             valuation: Some(&valuation),
-            total_assets_usd: latest_total_assets_usd,
+            total_assets_usd: debt_total_assets_usd,
             as_of: Some(&today_str),
             ..Default::default()
         };
@@ -1883,10 +1900,6 @@ const MARKET_CACHE_QUERIES: &[(&str, &str)] = &[
     (
         "SELECT symbol, MAX(updated_at) FROM earnings_records GROUP BY symbol",
         "SELECT MAX(updated_at) FROM earnings_records WHERE symbol = ?1",
-    ),
-    (
-        "SELECT symbol, MAX(updated_at) FROM retail_chatter_daily GROUP BY symbol",
-        "SELECT MAX(updated_at) FROM retail_chatter_daily WHERE symbol = ?1",
     ),
     (
         "SELECT l.symbol, MAX(ps.captured_at) FROM prediction_snapshots ps \
