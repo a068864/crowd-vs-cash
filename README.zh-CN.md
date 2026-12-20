@@ -256,8 +256,8 @@ cvc unlink NVDA <CONTRACT_ID>
   * **核心通道（Core，90 秒超时，永不熔断）：** SEC EDGAR（提交记录、公告原文、XBRL `companyfacts`、Form 4）、FINRA、FRED、美国财政部、CFTC COT、Finnhub 财报日历。
   * **舆论/散户通道（Crowd，25 秒超时，支持熔断）：** ApeWisdom、RSS/社区、维基百科、Kalshi、Polymarket。连续失败达 `CIRCUIT_OPEN_THRESHOLD = 2` 次即开启熔断跳过抓取，并自动回退至 SQLite 中最近一次有效数据。
   * **确定性重试：** 仅对 HTTP `429`/`5xx` 最多重试 2 次，退避抖动由 `blake3` 派生以保证测试可复现；错误统一归类为 `Timeout`、`RateLimited`、`UpstreamHttpError`、`SchemaOrParseError`、`NetworkError`、`CircuitOpen` 或 `Other`。
-* **L2 · 本地 SQLite WAL 存储层（`src/db/`）：** 内置捆绑版 `rusqlite`，启用 `journal_mode = WAL`、`synchronous = NORMAL`、`foreign_keys = ON` 与 `busy_timeout = 5000` ms。由三个迁移脚本（`0001_initial.sql` + `0002_high_precision_monitor.sql` + `0003_filing_diff_index.sql`）维护 **23 张持久化表**，核心表包括：
-  * `sec_xbrl_quarters`：42 列季度/年度财务表（含租赁负债、SBC、债务到期分布，以及逐科目 `fact_provenance_json`——每个数字都能精确回溯到对应的 EDGAR Accession 编号、表单类型、披露日期和 XBRL 标签）。
+* **L2 · 本地 SQLite WAL 存储层（`src/db/`）：** 内置捆绑版 `rusqlite`，启用 `journal_mode = WAL`、`synchronous = NORMAL`、`foreign_keys = ON` 与 `busy_timeout = 5000` ms。由单一 schema 脚本（`0001_initial.sql`）维护 **24 张持久化表**，核心表包括：
+  * `sec_xbrl_quarters`：50 列季度/年度财务表（含租赁负债、SBC、债务到期分布，以及逐科目 `fact_provenance_json`——每个数字都能精确回溯到对应的 EDGAR Accession 编号、表单类型、披露日期和 XBRL 标签）。
   * `insider_transactions`：支持 `10b5-1` 三态识别（`true`/`false`/`unknown`）、区分公司高管与 `10%` 大股东、直接/间接持股、交易前后股数、更正申报（Amendment）及申报人 CIK。
   * `edgar_filing_text_diffs`、`sec_acute_events`、`text_evidence`。
   * `macro_series_observations`、`cftc_cot_reports`、`prediction_snapshots`（跨平台合并 Kalshi 与 Polymarket）。

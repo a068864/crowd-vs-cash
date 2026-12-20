@@ -4,8 +4,11 @@ CREATE TABLE IF NOT EXISTS tickers (
     cik             TEXT,
     wiki_slug       TEXT,
     issuer_class    TEXT,
-    added_at        INTEGER NOT NULL
+    added_at        INTEGER NOT NULL,
+    watched_at      TEXT
 ) STRICT;
+CREATE INDEX IF NOT EXISTS idx_tickers_watched_at
+    ON tickers(watched_at) WHERE watched_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ticker_event_links (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -16,6 +19,8 @@ CREATE TABLE IF NOT EXISTS ticker_event_links (
     relation        TEXT NOT NULL DEFAULT 'macro' CHECK (relation IN ('bullish', 'bearish', 'macro')),
     url             TEXT,
     active          INTEGER NOT NULL DEFAULT 1,
+    link_basis      TEXT NOT NULL DEFAULT 'macro_proxy'
+        CHECK (link_basis IN ('direct_settlement', 'macro_proxy', 'narrative_only')),
     UNIQUE(symbol, venue, external_id)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_event_links_symbol_active
@@ -40,12 +45,14 @@ CREATE TABLE IF NOT EXISTS insider_transactions (
     trade_date           TEXT NOT NULL,
     insider_name         TEXT NOT NULL,
     insider_title        TEXT NOT NULL,
-    tx_code              TEXT NOT NULL CHECK (tx_code IN ('P', 'S', 'A', 'M', 'F', 'G', 'C', 'I')),
+    tx_code              TEXT NOT NULL CHECK (tx_code IN ('P', 'S', 'A', 'M', 'F', 'G', 'C', 'I', 'D')),
     shares               REAL NOT NULL,
     price                REAL NOT NULL,
     usd_value            REAL NOT NULL,
     is_10b5_1            INTEGER NOT NULL DEFAULT 0,
+    aff_10b5_1           INTEGER CHECK (aff_10b5_1 IS NULL OR aff_10b5_1 IN (0, 1)),
     is_corporate_insider INTEGER NOT NULL DEFAULT 1,
+    is_officer           INTEGER NOT NULL DEFAULT 0 CHECK (is_officer IN (0, 1)),
     is_ten_pct_owner     INTEGER NOT NULL DEFAULT 0,
     ownership_type       TEXT NOT NULL DEFAULT 'D',
     nature_of_ownership  TEXT,
@@ -56,6 +63,16 @@ CREATE TABLE IF NOT EXISTS insider_transactions (
     is_plan_flagged      INTEGER NOT NULL DEFAULT 0,
     is_footnote_10b5_1   INTEGER NOT NULL DEFAULT 0,
     is_tax_withholding   INTEGER NOT NULL DEFAULT 0,
+    tx_class             TEXT NOT NULL DEFAULT 'derivative_or_grant_mechanic' CHECK (
+        tx_class IN (
+            'discretionary_open_market_buy',
+            'planned_open_market_buy',
+            'discretionary_open_market_sell',
+            'planned_10b5_1_sell',
+            'tax_withholding',
+            'derivative_or_grant_mechanic'
+        )
+    ),
     PRIMARY KEY (symbol, accession_no, line_idx)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_insider_symbol_trade_usd
@@ -71,12 +88,14 @@ CREATE TABLE IF NOT EXISTS insider_sync_meta (
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS prediction_snapshots (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    link_id         INTEGER NOT NULL REFERENCES ticker_event_links(id) ON DELETE CASCADE,
-    captured_at     INTEGER NOT NULL,
-    yes_prob        REAL NOT NULL,
-    volume_usd      REAL,
-    spread          REAL
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    link_id           INTEGER NOT NULL REFERENCES ticker_event_links(id) ON DELETE CASCADE,
+    captured_at       INTEGER NOT NULL,
+    yes_prob          REAL NOT NULL,
+    volume_usd        REAL,
+    spread            REAL,
+    liquidity_usd     REAL,
+    open_interest_usd REAL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_pred_link_time
     ON prediction_snapshots(link_id, captured_at DESC);
@@ -113,10 +132,12 @@ CREATE TABLE IF NOT EXISTS sec_xbrl_quarters (
     symbol                        TEXT NOT NULL REFERENCES tickers(symbol) ON DELETE CASCADE,
     period_end                    TEXT NOT NULL,
     fiscal_period                 TEXT NOT NULL,
+    effective_filed_date          TEXT NOT NULL,
     form                          TEXT NOT NULL,
     revenue_usd                   REAL,
     eps_diluted                   REAL,
     filed_date                    TEXT,
+    first_filed_date              TEXT,
     updated_at                    INTEGER NOT NULL,
     operating_income_usd          REAL,
     da_usd                        REAL,
@@ -128,7 +149,12 @@ CREATE TABLE IF NOT EXISTS sec_xbrl_quarters (
     total_debt_usd                REAL,
     short_term_debt_usd           REAL,
     equity_usd                    REAL,
+    basic_shares                  REAL,
     diluted_shares                REAL,
+    repurchased_shares            REAL,
+    commercial_paper_usd          REAL,
+    tax_expense_usd               REAL,
+    pretax_income_usd             REAL,
     currency                      TEXT,
     accession_no                  TEXT,
     fact_provenance_json          TEXT,
@@ -152,7 +178,8 @@ CREATE TABLE IF NOT EXISTS sec_xbrl_quarters (
     cash_change_usd               REAL,
     preferred_stock_usd           REAL,
     minority_interest_usd         REAL,
-    PRIMARY KEY (symbol, period_end, fiscal_period)
+    real_estate_gain_on_sale_usd  REAL,
+    PRIMARY KEY (symbol, period_end, fiscal_period, effective_filed_date)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS analyst_recommendations (
@@ -312,10 +339,13 @@ CREATE TABLE IF NOT EXISTS edgar_filing_text_diffs (
     extraction_confidence TEXT NOT NULL,
     provenance_json       TEXT NOT NULL,
     updated_at            INTEGER NOT NULL,
+    modal_hardening_count INTEGER NOT NULL DEFAULT 0,
+    priority_score        REAL NOT NULL DEFAULT 0.0,
+    thesis_drift_excerpt  TEXT,
     PRIMARY KEY (symbol, form, period_key, item_code)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_filing_diffs_symbol_date
-    ON edgar_filing_text_diffs(symbol, filing_date DESC, form ASC, item_code ASC);
+    ON edgar_filing_text_diffs(symbol, filing_date DESC, priority_score DESC, form ASC, item_code ASC);
 
 CREATE TABLE IF NOT EXISTS source_sync_health (
     scope               TEXT NOT NULL,
@@ -326,5 +356,61 @@ CREATE TABLE IF NOT EXISTS source_sync_health (
     failure_detail      TEXT,
     PRIMARY KEY (scope, source_name)
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS sec_acute_events (
+    symbol                        TEXT NOT NULL REFERENCES tickers(symbol) ON DELETE CASCADE,
+    accession_no                  TEXT NOT NULL,
+    event_kind                    TEXT NOT NULL CHECK (
+        event_kind IN (
+            'item_1_01_material_agreement',
+            'item_1_02_termination_agreement',
+            'item_1_03_bankruptcy_receivership',
+            'item_1_05_cybersecurity_incident',
+            'item_2_03_direct_financial_obligation',
+            'item_2_04_triggering_event_acceleration',
+            'item_2_06_material_impairments',
+            'item_4_01_auditor_change',
+            'item_4_02_non_reliance_restatement',
+            'item_5_02_officer_director_change',
+            'late_filing_nt_10k',
+            'late_filing_nt_10q',
+            'form_144_planned_sale',
+            'ownership_sc_13d',
+            'ownership_sc_13g'
+        )
+    ),
+    form                          TEXT NOT NULL,
+    item_code                     TEXT,
+    filing_date                   TEXT NOT NULL,
+    acceptance_datetime           TEXT,
+    updated_at                    INTEGER NOT NULL,
+    seller_cik                    TEXT,
+    seller_name                   TEXT,
+    seller_relationship           TEXT,
+    planned_shares                REAL,
+    planned_value_usd             REAL,
+    approx_sale_date              TEXT,
+    plan_10b5_1_adoption_date     TEXT,
+    is_10b5_1                     INTEGER CHECK (is_10b5_1 IS NULL OR is_10b5_1 IN (0, 1)),
+    xml_parsed                    INTEGER NOT NULL DEFAULT 0 CHECK (xml_parsed IN (0, 1)),
+    obligation_principal_usd      REAL,
+    obligation_distress_indicator INTEGER,
+    PRIMARY KEY (symbol, accession_no, event_kind)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_sec_acute_events_symbol_date
+    ON sec_acute_events(symbol, filing_date DESC, event_kind ASC);
+
+CREATE TABLE IF NOT EXISTS equity_daily_prices (
+    symbol        TEXT NOT NULL REFERENCES tickers(symbol) ON DELETE CASCADE,
+    trade_date    TEXT NOT NULL,
+    close_usd     REAL NOT NULL,
+    adj_close_usd REAL,
+    source        TEXT NOT NULL DEFAULT 'yahoo',
+    updated_at    INTEGER NOT NULL,
+    split_factor  REAL NOT NULL DEFAULT 1.0 CHECK (split_factor > 0.0),
+    PRIMARY KEY (symbol, trade_date)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_equity_daily_prices_sym_date
+    ON equity_daily_prices (symbol, trade_date DESC);
 
 PRAGMA user_version = 1;

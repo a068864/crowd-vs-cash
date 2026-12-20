@@ -1291,101 +1291,25 @@ async fn audit_dual_class_tickers_keep_independent_insider_transactions() {
 }
 
 #[tokio::test]
-async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() {
-    use crowd_vs_cash::db::repo::{Form4TxClass, LinkBasis};
+async fn schema_enforces_check_constraints_and_acute_event_retention() {
+    let db = common::db().await;
+    let ver: i64 = db
+        .with_conn(|conn| conn.pragma_query_value(None, "user_version", |r| r.get(0)))
+        .await
+        .unwrap();
+    assert_eq!(ver, 1, "Db::open must initialize schema v1");
 
-    let uniq = format!(
-        "cvc_mig_0001_to_0002_{}_{}.db",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    );
-    let db_path = std::env::temp_dir().join(&uniq);
-    let _ = std::fs::remove_file(&db_path);
-
-    // 1. Seed a genuine v1 (0001_initial.sql) SQLite database with legacy rows.
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
-            .unwrap();
-        let ver: i64 = conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap();
-        assert_eq!(ver, 1);
-
+    db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO tickers (symbol, name, cik, added_at) VALUES ('AAPL', 'Apple Inc', '0000320193', 1000)",
             [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO insider_transactions (accession_no, line_idx, symbol, filing_date, trade_date, insider_name, insider_title, tx_code, shares, price, usd_value, is_10b5_1)
-             VALUES
-             ('acc-1', 0, 'AAPL', '2026-10-01', '2026-09-30', 'TIM COOK', 'CEO', 'S', 1000.0, 200.0, 200000.0, 1),
-             ('acc-2', 0, 'AAPL', '2026-10-02', '2026-10-01', 'TIM COOK', 'CEO', 'F', 500.0, 200.0, 100000.0, 0),
-             ('acc-3', 0, 'AAPL', '2026-10-03', '2026-10-02', 'ART LEVINSON', 'Director', 'P', 250.0, 200.0, 50000.0, 0)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO ticker_event_links (symbol, venue, external_id, title, relation, active)
-             VALUES ('AAPL', 'kalshi', 'KXAAPL', 'Apple test', 'bullish', 1)",
-            [],
-        )
-        .unwrap();
-        let link_id: i64 = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO prediction_snapshots (link_id, captured_at, yes_prob, volume_usd, spread)
-             VALUES (?1, 1000, 0.55, 25000.0, 0.02)",
-            rusqlite::params![link_id],
-        )
-        .unwrap();
-    }
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
 
-    // 2. Open through Db::open -> runs 0002 migration automatically.
-    let db = Db::open(&db_path).await.unwrap();
-
-    let (ver, txs, link) = db
-        .with_conn(|conn| {
-            let ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            let mut stmt = conn.prepare(
-                "SELECT tx_code, tx_class FROM insider_transactions WHERE symbol = 'AAPL' ORDER BY accession_no ASC",
-            )?;
-            let txs: Vec<(String, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let link_basis: String = conn.query_row(
-                "SELECT link_basis FROM ticker_event_links WHERE external_id = 'KXAAPL'",
-                [],
-                |r| r.get(0),
-            )?;
-            Ok((ver, txs, link_basis))
-        })
-        .await
-        .unwrap();
-
-    assert_eq!(ver, 11, "Db::open must migrate to latest schema v11");
-    assert_eq!(
-        txs,
-        vec![
-            (
-                "S".to_string(),
-                Form4TxClass::Planned10b51Sell.as_str().to_string()
-            ),
-            (
-                "F".to_string(),
-                Form4TxClass::TaxWithholding.as_str().to_string()
-            ),
-            (
-                "P".to_string(),
-                Form4TxClass::DiscretionaryOpenMarketBuy
-                    .as_str()
-                    .to_string()
-            ),
-        ]
-    );
-    assert_eq!(link, LinkBasis::MacroProxy.as_str());
-
-    // 3. Verify SQLite CHECK constraints reject invalid enum strings.
+    // Verify SQLite CHECK constraints reject invalid enum strings.
     let check_errs = db
         .with_conn(|conn| {
             let bad_tx = conn.execute(
@@ -1428,7 +1352,7 @@ async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() 
         check_errs.2
     );
 
-    // 4. Verify older 8-K Item 4.02 survives 30 newer Form 144 notices in 90d window (LIMIT 200).
+    // Verify older 8-K Item 4.02 survives 30 newer Form 144 notices in 90d window (LIMIT 200).
     let mut bulk = Vec::new();
     bulk.push(crowd_vs_cash::db::repo::SecAcuteEventRecord {
         symbol: "AAPL".into(),
@@ -1467,136 +1391,6 @@ async fn migration_0001_to_0002_preserves_data_and_enforces_check_constraints() 
         }),
         "older 8-K 4.02 shock must not be evicted by newer Form 144 notices"
     );
-
-    drop(db);
-    let _ = std::fs::remove_file(&db_path);
-}
-
-#[tokio::test]
-async fn v2_database_migrates_to_v3_and_upgrades_filing_diff_index() {
-    let uniq = format!(
-        "cvc_v2_to_v3_test_{}_{}.db",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    );
-    let db_path = std::env::temp_dir().join(&uniq);
-    let _ = std::fs::remove_file(&db_path);
-
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
-            .unwrap();
-        conn.execute_batch(include_str!(
-            "../migrations/0002_high_precision_monitor.sql"
-        ))
-        .unwrap();
-        let ver: i64 = conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap();
-        assert_eq!(ver, 2);
-    }
-
-    let db = Db::open(&db_path).await.unwrap();
-    let (ver, diff_plan): (i64, String) = db
-        .with_conn(|conn| {
-            let ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            let mut diffs = conn.prepare(
-                "EXPLAIN QUERY PLAN SELECT accession_no FROM edgar_filing_text_diffs
-                 WHERE symbol = 'NVDA'
-                 ORDER BY filing_date DESC, priority_score DESC, form ASC, item_code ASC",
-            )?;
-            let diff_plan = diffs
-                .query_map([], |row| row.get::<_, String>(3))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .join("\n");
-            Ok((ver, diff_plan))
-        })
-        .await
-        .unwrap();
-
-    assert_eq!(ver, 11, "Db::open must migrate to latest schema v11");
-    assert!(
-        diff_plan.contains("idx_filing_diffs_symbol_date"),
-        "{diff_plan}"
-    );
-    assert!(!diff_plan.contains("USE TEMP B-TREE"), "{diff_plan}");
-
-    drop(db);
-    let _ = std::fs::remove_file(&db_path);
-}
-
-#[tokio::test]
-async fn migration_0003_to_0004_preserves_valid_watchlist_and_excludes_ghosts_and_sentinels() {
-    let uniq = format!(
-        "cvc_v3_to_v4_test_{}_{}.db",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    );
-    let db_path = std::env::temp_dir().join(&uniq);
-    let _ = std::fs::remove_file(&db_path);
-
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
-            .unwrap();
-        conn.execute_batch(include_str!(
-            "../migrations/0002_high_precision_monitor.sql"
-        ))
-        .unwrap();
-        conn.execute_batch(include_str!("../migrations/0003_filing_diff_index.sql"))
-            .unwrap();
-        let ver: i64 = conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap();
-        assert_eq!(ver, 3);
-
-        conn.execute(
-            "INSERT INTO tickers (symbol, name, cik, wiki_slug, added_at)
-             VALUES
-             ('AAPL', 'Apple', '0000320193', 'Apple_Inc.', 1700000000),
-             ('EA', 'EA', NULL, NULL, 1700000100),
-             ('__MACRO__', 'US Macro Regime', NULL, NULL, 1700000200)",
-            [],
-        )
-        .unwrap();
-    }
-
-    let db = Db::open(&db_path).await.unwrap();
-    let (ver, has_idx): (i64, bool) = db
-        .with_conn(|conn| {
-            let ver: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_tickers_watched_at'",
-                [],
-                |r| r.get(0),
-            )?;
-            Ok((ver, count == 1))
-        })
-        .await
-        .unwrap();
-
-    assert_eq!(ver, 11, "Db::open must migrate to latest schema v11");
-    assert!(
-        has_idx,
-        "idx_tickers_watched_at must exist after v4 migration"
-    );
-
-    let watched = db.list_watched_tickers().await.unwrap();
-    assert_eq!(watched.len(), 1);
-    assert_eq!(watched[0].symbol, "AAPL");
-    assert_eq!(
-        watched[0].watched_at.as_deref(),
-        Some("2023-11-14T22:13:20Z")
-    );
-
-    let ghost = db.get_ticker("EA").await.unwrap().unwrap();
-    assert_eq!(ghost.watched_at, None);
-
-    let macro_row = db.get_ticker("__MACRO__").await.unwrap().unwrap();
-    assert_eq!(macro_row.watched_at, None);
-
-    drop(db);
-    let _ = std::fs::remove_file(&db_path);
 }
 
 #[tokio::test]
@@ -1744,70 +1538,27 @@ async fn pit_valuation_columns_and_delete_ticker_cleanup() {
 }
 
 #[tokio::test]
-async fn v8_to_v9_migration_adds_repurchased_cp_and_distress_columns() {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let db_path = std::env::temp_dir().join(format!("cvc_v8_to_v9_{nanos}.sqlite"));
-    let _ = std::fs::remove_file(&db_path);
-
-    // Seed an isolated SQLite DB at schema v8 with an existing row in each migrated table.
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "
-            CREATE TABLE tickers (
-                symbol TEXT PRIMARY KEY, name TEXT NOT NULL, cik TEXT,
-                wiki_slug TEXT, added_at INTEGER NOT NULL
-            );
-            CREATE TABLE sec_xbrl_quarters (
-                symbol TEXT NOT NULL, period_end TEXT NOT NULL, fiscal_period TEXT NOT NULL,
-                form TEXT, filed_date TEXT, accession_no TEXT,
-                revenue_usd REAL, ocf_usd REAL, capex_usd REAL, sbc_usd REAL,
-                net_income_usd REAL, eps_diluted REAL, da_usd REAL, operating_income_usd REAL,
-                cash_st_inv_usd REAL, total_debt_usd REAL, equity_usd REAL, diluted_shares REAL,
-                buybacks_usd REAL, dividends_paid_usd REAL, acquisitions_usd REAL,
-                debt_repayment_usd REAL, debt_issuance_usd REAL, cash_change_usd REAL,
-                total_assets_usd REAL, current_assets_usd REAL, current_liabilities_usd REAL,
-                accounts_receivable_usd REAL, inventory_usd REAL, cogs_usd REAL, sga_usd REAL,
-                ppe_net_usd REAL, goodwill_intangibles_usd REAL,
-                total_liabilities_usd REAL, interest_expense_usd REAL, short_term_debt_usd REAL,
-                tax_expense_usd REAL, pretax_income_usd REAL, retained_earnings_usd REAL,
-                ebit_usd REAL, fact_provenance_json TEXT, updated_at INTEGER NOT NULL,
-                first_filed_date TEXT, operating_lease_liability_usd REAL,
-                preferred_stock_usd REAL, minority_interest_usd REAL, basic_shares REAL,
-                currency TEXT,
-                PRIMARY KEY (symbol, period_end, fiscal_period)
-            );
-            CREATE TABLE sec_acute_events (
-                symbol TEXT NOT NULL, accession_no TEXT NOT NULL, event_kind TEXT NOT NULL,
-                form TEXT NOT NULL, item_code TEXT, filing_date TEXT NOT NULL,
-                acceptance_datetime TEXT, summary_text TEXT, exhibit_99_1_headline TEXT,
-                source_url TEXT,
-                seller_cik TEXT, seller_name TEXT, seller_relationship TEXT,
-                planned_shares REAL, planned_value_usd REAL, approx_sale_date TEXT,
-                plan_10b5_1_adoption_date TEXT, is_10b5_1 INTEGER, xml_parsed INTEGER NOT NULL DEFAULT 0,
-                obligation_principal_usd REAL, updated_at INTEGER NOT NULL,
-                PRIMARY KEY (symbol, accession_no, event_kind)
-            );
-            INSERT INTO tickers (symbol, name, added_at) VALUES ('MIG9', 'Mig9 Corp', 1);
-            INSERT INTO sec_xbrl_quarters (symbol, period_end, fiscal_period, form, revenue_usd, updated_at)
-                VALUES ('MIG9', '2025-12-31', 'FY', '10-K', 1000.0, 1);
-            INSERT INTO sec_acute_events (symbol, accession_no, event_kind, form, filing_date, updated_at)
-                VALUES ('MIG9', '0001-25-000001', 'item_2_03_direct_financial_obligation', '8-K', '2025-12-01', 1);
-            PRAGMA user_version = 8;
-            ",
-        )
-        .unwrap();
-    }
-
-    let db = Db::open(&db_path).await.unwrap();
-    let v: i64 = db
-        .with_conn(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0)))
-        .await
-        .unwrap();
-    assert_eq!(v, 11);
+async fn repurchased_cp_and_distress_columns_roundtrip() {
+    let db = common::db().await;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO tickers (symbol, name, added_at) VALUES ('MIG9', 'Mig9 Corp', 1)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO sec_xbrl_quarters (symbol, period_end, fiscal_period, effective_filed_date, form, revenue_usd, updated_at)
+             VALUES ('MIG9', '2025-12-31', 'FY', '2025-12-31', '10-K', 1000.0, 1)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO sec_acute_events (symbol, accession_no, event_kind, form, filing_date, updated_at)
+             VALUES ('MIG9', '0001-25-000001', 'item_2_03_direct_financial_obligation', '8-K', '2025-12-01', 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
 
     let qs = db.get_sec_xbrl_quarters("MIG9", 10).await.unwrap();
     assert_eq!(qs.len(), 1);
@@ -1822,7 +1573,7 @@ async fn v8_to_v9_migration_adds_repurchased_cp_and_distress_columns() {
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0].details.obligation_distress_indicator, None);
 
-    // Roundtrip non-None values for all three v9 columns.
+    // Roundtrip non-None values for all three columns.
     let mut q_row = qs[0].clone();
     q_row.repurchased_shares = Some(125_000.0);
     q_row.commercial_paper_usd = Some(45_000_000.0);
@@ -1849,9 +1600,6 @@ async fn v8_to_v9_migration_adds_repurchased_cp_and_distress_columns() {
     assert_eq!(evs_rt.len(), 2);
     assert_eq!(evs_rt[0].details.obligation_distress_indicator, Some(true));
     assert_eq!(evs_rt[1].details.obligation_distress_indicator, Some(false));
-
-    drop(db);
-    let _ = std::fs::remove_file(&db_path);
 }
 
 #[tokio::test]
@@ -2035,54 +1783,26 @@ async fn stage4_filing_diffs_10k_retention_eps_target_period_deactivate_and_sync
 }
 
 #[tokio::test]
-async fn v9_to_v10_migration_rebuilds_sec_xbrl_quarters_bitemporal_pk() {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let db_path = std::env::temp_dir().join(format!("cvc_v9_to_v10_{nanos}.sqlite"));
-    let _ = std::fs::remove_file(&db_path);
-
-    // Seed a genuine v9 DB using migrations 0001..0009.
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        for sql in [
-            include_str!("../migrations/0001_initial.sql"),
-            include_str!("../migrations/0002_high_precision_monitor.sql"),
-            include_str!("../migrations/0003_filing_diff_index.sql"),
-            include_str!("../migrations/0004_watchlist_separation.sql"),
-            include_str!("../migrations/0005_audit_repairs.sql"),
-            include_str!("../migrations/0006_daily_prices.sql"),
-            include_str!("../migrations/0007_pit_valuation_inputs.sql"),
-            include_str!("../migrations/0008_item_203_obligation_principal.sql"),
-            include_str!("../migrations/0009_accounting_pit_integrity.sql"),
-        ] {
-            conn.execute_batch(sql).unwrap();
-        }
-        let ver: i64 = conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap();
-        assert_eq!(ver, 9);
-
+async fn sec_xbrl_quarters_is_strict_and_supports_bitemporal_pk() {
+    let db = common::db().await;
+    db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO tickers (symbol, name, cik, added_at) VALUES ('BITEMP', 'Bitemporal Corp', '0000123456', 1)",
             [],
-        )
-        .unwrap();
-        // Exercise all 3 effective_filed_date backfill branches:
-        // 1) first_filed_date present, 2) only filed_date present, 3) neither present -> period_end.
+        )?;
         conn.execute(
-            "INSERT INTO sec_xbrl_quarters (symbol, period_end, fiscal_period, form, net_income_usd, filed_date, first_filed_date, updated_at)
+            "INSERT INTO sec_xbrl_quarters (symbol, period_end, fiscal_period, effective_filed_date, form, net_income_usd, filed_date, first_filed_date, updated_at)
              VALUES
-             ('BITEMP', '2022-12-31', 'FY', '10-K', 100000000.0, '2024-02-15', '2023-02-15', 1),
-             ('BITEMP', '2023-12-31', 'FY', '10-K', 120000000.0, '2024-02-20', NULL, 1),
-             ('BITEMP', '2024-12-31', 'FY', '10-K', 140000000.0, NULL, NULL, 1)",
+             ('BITEMP', '2022-12-31', 'FY', '2023-02-15', '10-K', 100000000.0, '2024-02-15', '2023-02-15', 1),
+             ('BITEMP', '2023-12-31', 'FY', '2024-02-20', '10-K', 120000000.0, '2024-02-20', NULL, 1),
+             ('BITEMP', '2024-12-31', 'FY', '2024-12-31', '10-K', 140000000.0, NULL, NULL, 1)",
             [],
-        )
-        .unwrap();
-    }
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
 
-    let db = Db::open(&db_path).await.unwrap();
     let (ver, is_strict): (i64, bool) = db
         .with_conn(|c| {
             let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -2095,8 +1815,8 @@ async fn v9_to_v10_migration_rebuilds_sec_xbrl_quarters_bitemporal_pk() {
         })
         .await
         .unwrap();
-    assert_eq!(ver, 11);
-    assert!(is_strict, "rebuilt sec_xbrl_quarters must remain STRICT");
+    assert_eq!(ver, 1);
+    assert!(is_strict, "sec_xbrl_quarters must be STRICT");
 
     let rows = db.get_sec_xbrl_quarters("BITEMP", 10).await.unwrap();
     assert_eq!(rows.len(), 3);
@@ -2128,9 +1848,6 @@ async fn v9_to_v10_migration_rebuilds_sec_xbrl_quarters_bitemporal_pk() {
     assert_eq!(fy22[0].real_estate_gain_on_sale_usd, Some(12_500_000.0));
     assert_eq!(fy22[1].effective_filed_date, "2023-02-15");
     assert_eq!(fy22[1].net_income_usd, Some(100_000_000.0));
-
-    drop(db);
-    let _ = std::fs::remove_file(&db_path);
 }
 
 #[tokio::test]
