@@ -788,9 +788,19 @@ fn rules_and_skills_preserve_provenance_without_legacy_prose_clamps() {
         );
     }
     assert!(
-        rules.len() <= 1_300,
-        "rules/AGENTS.md is {} bytes, exceeds 1,300 byte ceiling",
-        rules.len()
+        !rules.contains("\r\n"),
+        "rules/AGENTS.md contains CRLF line endings; enforce LF via .gitattributes"
+    );
+    let rules_lf = rules.replace("\r\n", "\n");
+    assert!(
+        rules_lf.len() <= 1_300,
+        "rules/AGENTS.md is {} LF bytes, exceeds 1,300 byte ceiling",
+        rules_lf.len()
+    );
+    let rules_crlf_len = rules_lf.replace('\n', "\r\n").len();
+    assert!(
+        rules_crlf_len <= 1_300,
+        "rules/AGENTS.md would be {rules_crlf_len} CRLF bytes, exceeds 1,300 byte ceiling"
     );
 
     let equity_skill = std::fs::read_to_string(root().join("skills/expectations-audit/SKILL.md"))
@@ -814,9 +824,19 @@ fn rules_and_skills_preserve_provenance_without_legacy_prose_clamps() {
         );
     }
     assert!(
-        equity_skill.len() <= 5_800,
-        "skills/expectations-audit/SKILL.md is {} bytes, exceeds 5,800 byte ceiling",
-        equity_skill.len()
+        !equity_skill.contains("\r\n"),
+        "skills/expectations-audit/SKILL.md contains CRLF line endings; enforce LF via .gitattributes"
+    );
+    let equity_lf = equity_skill.replace("\r\n", "\n");
+    assert!(
+        equity_lf.len() <= 5_800,
+        "skills/expectations-audit/SKILL.md is {} LF bytes, exceeds 5,800 byte ceiling",
+        equity_lf.len()
+    );
+    let equity_crlf_len = equity_lf.replace('\n', "\r\n").len();
+    assert!(
+        equity_crlf_len <= 5_800,
+        "skills/expectations-audit/SKILL.md would be {equity_crlf_len} CRLF bytes, exceeds 5,800 byte ceiling"
     );
 
     let macro_skill = std::fs::read_to_string(root().join("skills/macro-regime/SKILL.md"))
@@ -837,8 +857,18 @@ fn rules_and_skills_preserve_provenance_without_legacy_prose_clamps() {
         );
     }
     assert!(
-        macro_skill.len() <= 4_400,
-        "skills/macro-regime/SKILL.md is {} bytes, exceeds 4,400 byte ceiling",
-        macro_skill.len()
+        !macro_skill.contains("\r\n"),
+        "skills/macro-regime/SKILL.md contains CRLF line endings; enforce LF via .gitattributes"
+    );
+    let macro_lf = macro_skill.replace("\r\n", "\n");
+    assert!(
+        macro_lf.len() <= 4_400,
+        "skills/macro-regime/SKILL.md is {} LF bytes, exceeds 4,400 byte ceiling",
+        macro_lf.len()
+    );
+    let macro_crlf_len = macro_lf.replace('\n', "\r\n").len();
+    assert!(
+        macro_crlf_len <= 4_400,
+        "skills/macro-regime/SKILL.md would be {macro_crlf_len} CRLF bytes, exceeds 4,400 byte ceiling"
     );
 }

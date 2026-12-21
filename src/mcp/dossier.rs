@@ -101,8 +101,12 @@ pub(super) struct McpTickerDossier {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) quarantined_metrics: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) estimated_metrics: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) allowed_verdicts: Vec<String>,
     pub(super) quant_prior_verdict: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) marks_regime_by_verdict: BTreeMap<String, &'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) downgrade_triggers: Vec<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -437,7 +441,58 @@ pub(super) struct McpSnapshotDiffCompact {
     pub(super) top_moves: Vec<Value>,
 }
 
+pub(super) fn marks_regime_for(
+    classification: &str,
+    crowd_state: Option<CrowdState>,
+) -> &'static str {
+    match classification {
+        "Contrarian Undervalued Divergence" => "\"Uninvestable\" Discomfort",
+        "Crowded Popularity Risk" => "Pedestal of Popularity",
+        "Value Trap" if matches!(crowd_state, Some(CrowdState::Elevated)) => {
+            "Pedestal of Popularity"
+        }
+        _ => "Mid-Range Consensus",
+    }
+}
+
+pub(super) fn build_marks_regime_by_verdict(
+    allowed_verdicts: &[String],
+    crowd_state: Option<CrowdState>,
+) -> BTreeMap<String, &'static str> {
+    allowed_verdicts
+        .iter()
+        .map(|verdict| (verdict.clone(), marks_regime_for(verdict, crowd_state)))
+        .collect()
+}
+
+pub(super) fn collect_dossier_estimated_metrics(
+    forensics: Option<&McpForensics>,
+) -> Vec<&'static str> {
+    let Some(f) = forensics else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if f.implied_fcf_cagr_pct.is_some() {
+        out.push("implied_fcf_cagr_pct");
+    }
+    if f.expectations_gap_pp.is_some() {
+        out.push("expectations_gap_pp");
+    }
+    if f.refi_pro_forma_cov_x.is_some() {
+        out.push("refi_pro_forma_cov_x");
+    }
+    if f.reit_ffo_proxy_usd.is_some() {
+        out.push("reit_ffo_proxy_usd");
+    }
+    out
+}
+
 pub(super) fn empty_uncached_dossier(symbol: String, as_of_utc: String) -> McpTickerDossier {
+    let allowed_verdicts = vec![
+        "Consensus Aligned — No Edge".to_string(),
+        "Avoid / Wait".to_string(),
+    ];
+    let marks_regime_by_verdict = build_marks_regime_by_verdict(&allowed_verdicts, None);
     McpTickerDossier {
         symbol: symbol.clone(),
         name: symbol,
@@ -459,11 +514,10 @@ pub(super) fn empty_uncached_dossier(symbol: String, as_of_utc: String) -> McpTi
         crowd_state: None,
         not_applicable: Vec::new(),
         quarantined_metrics: Vec::new(),
-        allowed_verdicts: vec![
-            "Consensus Aligned — No Edge".to_string(),
-            "Avoid / Wait".to_string(),
-        ],
+        estimated_metrics: Vec::new(),
+        allowed_verdicts,
         quant_prior_verdict: "Consensus Aligned — No Edge".to_string(),
+        marks_regime_by_verdict,
         downgrade_triggers: Vec::new(),
         active_warnings: vec![
             "stale_cache=missing".to_string(),
@@ -1358,6 +1412,9 @@ pub(super) fn project_mcp_dossier(
 
     let quant_prior_verdict =
         compute_quant_prior_verdict(&dossier, valuation_state, crowd_state, &allowed_verdicts);
+    let estimated_metrics = collect_dossier_estimated_metrics(forensics.as_ref());
+    let marks_regime_by_verdict =
+        build_marks_regime_by_verdict(&allowed_verdicts, Some(crowd_state));
     let downgrade_triggers = compute_downgrade_triggers(&dossier, crowd_state);
 
     let changes_since_last_scan = if want_diff {
@@ -1411,8 +1468,10 @@ pub(super) fn project_mcp_dossier(
         crowd_state: Some(crowd_state),
         not_applicable: gov.not_applicable,
         quarantined_metrics: gov.quarantined_metrics,
+        estimated_metrics,
         allowed_verdicts,
         quant_prior_verdict,
+        marks_regime_by_verdict,
         downgrade_triggers,
         active_warnings,
         falsification_anchors,

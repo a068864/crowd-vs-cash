@@ -51,6 +51,9 @@ pub(super) const MACRO_WIRE_LITERALS: &[&str] = &[
     "unanchored_upside",
     "normal_contango",
     "steep_contango",
+    "fred",
+    "fomc_schedule",
+    "estimated_schedule",
 ];
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -87,6 +90,8 @@ pub(super) struct McpMacroRegime {
     pub(super) stale_series: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) degraded_feeds: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) estimated_metrics: Vec<String>,
     pub(super) view_filtered: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) allowed_verdicts: Vec<String>,
@@ -521,6 +526,48 @@ fn project_macro_odds(
     })
 }
 
+fn collect_macro_estimated_metrics(
+    fred_series: Option<&CompactTable>,
+    historical_diff: Option<&McpMacroHistoricalDiff>,
+    odds: Option<&McpMacroOdds>,
+    upcoming_catalysts: &[MacroCatalystDate],
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut push_unique = |item: String| {
+        if seen.insert(item.clone()) {
+            out.push(item);
+        }
+    };
+    if let Some(table) = fred_series {
+        for row in &table.rows {
+            if let Some(id) = row.first().and_then(Value::as_str)
+                && id.starts_with("DERIVED_")
+            {
+                push_unique(id.to_string());
+            }
+        }
+    }
+    if let Some(fred_changes) = historical_diff.and_then(|d| d.fred_changes.as_ref()) {
+        for row in &fred_changes.rows {
+            if let Some(id) = row.first().and_then(Value::as_str)
+                && id.starts_with("DERIVED_")
+            {
+                push_unique(id.to_string());
+            }
+        }
+    }
+    if odds.is_some_and(|o| !o.implied_fed_path.is_empty()) {
+        push_unique("implied_fed_path".to_string());
+    }
+    for catalyst in upcoming_catalysts {
+        if catalyst.is_estimated {
+            push_unique(format!("upcoming_catalysts:{}", catalyst.event));
+        }
+    }
+    out
+}
+
 pub(super) fn project_mcp_macro(
     mut report: MacroRegimeReport,
     cache_age_hours: Option<f64>,
@@ -639,6 +686,17 @@ pub(super) fn project_mcp_macro(
     let cap_reasons = report.data_completeness.cap_reasons;
 
     let historical_diff = report.historical_diff.map(project_historical_diff);
+    let upcoming_catalysts: Vec<MacroCatalystDate> = if section == MacroSectionArg::Flags {
+        Vec::new()
+    } else {
+        report.upcoming_catalysts.into_iter().take(4).collect()
+    };
+    let estimated_metrics = collect_macro_estimated_metrics(
+        fred_series.as_ref(),
+        historical_diff.as_ref(),
+        odds.as_ref(),
+        &upcoming_catalysts,
+    );
     let active_warnings = build_macro_active_warnings(
         confidence_cap,
         is_stale,
@@ -657,6 +715,7 @@ pub(super) fn project_mcp_macro(
         missing_core_series: report.data_completeness.missing_core_series,
         stale_series: report.data_completeness.stale_series,
         degraded_feeds: report.data_completeness.degraded_feeds,
+        estimated_metrics,
         view_filtered: report.data_completeness.view_filtered || !is_all,
         allowed_verdicts,
         quant_prior_regime,
@@ -673,11 +732,7 @@ pub(super) fn project_mcp_macro(
         fred_series,
         cot_positioning,
         odds,
-        upcoming_catalysts: if section == MacroSectionArg::Flags {
-            Vec::new()
-        } else {
-            report.upcoming_catalysts.into_iter().take(4).collect()
-        },
+        upcoming_catalysts,
         historical_diff,
         trust_boundary: (!macro_headlines.is_empty())
             .then(|| MCP_UNTRUSTED_TEXT_BOUNDARY.to_string()),

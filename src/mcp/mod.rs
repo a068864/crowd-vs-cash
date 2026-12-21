@@ -5448,4 +5448,357 @@ mod tests {
         assert_eq!(diff_acute[0]["kind"], "restatement");
         assert_eq!(diff_acute[0]["is_distress_shock"], true);
     }
+
+    #[test]
+    fn marks_regime_for_maps_post_gate_classifications_by_crowd_state() {
+        use super::dossier::marks_regime_for;
+        use crate::stats::CrowdState;
+
+        assert_eq!(
+            marks_regime_for("Value Trap", Some(CrowdState::Baseline)),
+            "Mid-Range Consensus",
+            "Value Trap with Baseline crowd must map to Mid-Range Consensus"
+        );
+        assert_eq!(
+            marks_regime_for("Value Trap", Some(CrowdState::Elevated)),
+            "Pedestal of Popularity",
+            "Value Trap with Elevated crowd must map to Pedestal of Popularity"
+        );
+        assert_eq!(
+            marks_regime_for("Value Trap", Some(CrowdState::Unconfirmed)),
+            "Mid-Range Consensus",
+            "Value Trap with Unconfirmed crowd must map to Mid-Range Consensus"
+        );
+        assert_eq!(
+            marks_regime_for("Value Trap", None),
+            "Mid-Range Consensus",
+            "Value Trap with missing crowd_state must map to Mid-Range Consensus"
+        );
+        assert_eq!(
+            marks_regime_for(
+                "Contrarian Undervalued Divergence",
+                Some(CrowdState::Baseline)
+            ),
+            "\"Uninvestable\" Discomfort",
+            "Contrarian Undervalued Divergence with Baseline crowd must map to \"Uninvestable\" Discomfort"
+        );
+        assert_eq!(
+            marks_regime_for(
+                "Contrarian Undervalued Divergence",
+                Some(CrowdState::Elevated)
+            ),
+            "\"Uninvestable\" Discomfort",
+            "Contrarian Undervalued Divergence with Elevated crowd must map to \"Uninvestable\" Discomfort"
+        );
+        assert_eq!(
+            marks_regime_for("Crowded Popularity Risk", Some(CrowdState::Baseline)),
+            "Pedestal of Popularity",
+            "Crowded Popularity Risk must map to Pedestal of Popularity"
+        );
+        assert_eq!(
+            marks_regime_for("Avoid / Wait", Some(CrowdState::Elevated)),
+            "Mid-Range Consensus",
+            "Avoid / Wait with Elevated crowd must map to Mid-Range Consensus"
+        );
+        assert_eq!(
+            marks_regime_for("Consensus Aligned — No Edge", Some(CrowdState::Elevated)),
+            "Mid-Range Consensus",
+            "Consensus Aligned — No Edge with Elevated crowd must map to Mid-Range Consensus"
+        );
+
+        let empty = empty_uncached_dossier("MISS".into(), "2026-12-21T00:00:00Z".into());
+        assert_eq!(
+            empty.marks_regime_by_verdict.get("Consensus Aligned — No Edge").copied(),
+            Some("Mid-Range Consensus"),
+            "empty uncached dossier must map Consensus Aligned — No Edge to Mid-Range Consensus"
+        );
+        assert_eq!(
+            empty.marks_regime_by_verdict.get("Avoid / Wait").copied(),
+            Some("Mid-Range Consensus"),
+            "empty uncached dossier must map Avoid / Wait to Mid-Range Consensus"
+        );
+        let json = serde_json::to_value(&empty).unwrap();
+        assert!(
+            json.get("estimated_metrics").is_none(),
+            "empty estimated_metrics must be omitted from serialized dossier JSON"
+        );
+    }
+
+    #[test]
+    fn dossier_estimated_metrics_and_post_gate_regime_map_serialize_on_wire() {
+        use super::dossier::{
+            McpForensics, build_marks_regime_by_verdict, collect_dossier_estimated_metrics,
+        };
+        use crate::stats::CrowdState;
+
+        assert!(
+            collect_dossier_estimated_metrics(None).is_empty(),
+            "None forensics must yield empty estimated_metrics"
+        );
+
+        let make_forensics = |implied: Option<f64>,
+                              gap: Option<f64>,
+                              refi_cov: Option<f64>,
+                              reit_ffo: Option<f64>| McpForensics {
+            forensic_gate_active: false,
+            forensic_triggers: Vec::new(),
+            filing_diff_risk_keywords: Vec::new(),
+            max_filing_jaccard_churn: None,
+            ocf_ttm_usd: None,
+            capex_ttm_usd: None,
+            fcf_ttm_usd: None,
+            sbc_ttm_usd: None,
+            sbc_adj_fcf_ttm_usd: None,
+            sbc_pct_rev: None,
+            sbc_pct_ocf: None,
+            sbc_pct_fcf: None,
+            share_cagr_pct: None,
+            share_cagr_horizon_yrs: None,
+            net_share_chg_5y_pct: None,
+            buybacks_5y_usd: None,
+            sloan_accruals_pct: None,
+            piotroski_score_9: None,
+            piotroski_available_components: None,
+            beneish_m_score: None,
+            m_score_ex_hypergrowth: None,
+            ar_stretch_pct: None,
+            inv_stretch_pct: None,
+            delta_dso_days: None,
+            delta_dio_days: None,
+            roic_5y_median_pct: None,
+            roiic_3y_pct: None,
+            implied_fcf_cagr_pct: implied,
+            realized_fcf_cagr_5y_pct: None,
+            expectations_gap_pp: gap,
+            net_shareholder_yield_ttm_pct: None,
+            reit_ffo_proxy_usd: reit_ffo,
+            buyback_mirage: None,
+            uncovered_payout: None,
+            refinancing_tier: None,
+            interest_cov_ttm_x: None,
+            refi_pro_forma_cov_x: refi_cov,
+            refi_cliff_active: None,
+            hy_oas_bps: None,
+            st_debt_pct_total_debt: None,
+            operating_lease_pct_debt: None,
+            xbrl_period_end: None,
+            xbrl_filed_date: None,
+            period_basis: None,
+            fy_period_end: None,
+            acute_events_90d: Vec::new(),
+            acute_events_total_90d: None,
+        };
+
+        let subset = make_forensics(Some(12.5), Some(4.2), None, None);
+        assert_eq!(
+            collect_dossier_estimated_metrics(Some(&subset)),
+            vec!["implied_fcf_cagr_pct", "expectations_gap_pp"],
+            "subset forensics must list only present proxy leaves"
+        );
+
+        let all_four = make_forensics(Some(12.5), Some(4.2), Some(2.1), Some(500.0));
+        let estimated = collect_dossier_estimated_metrics(Some(&all_four));
+        assert_eq!(
+            estimated,
+            vec![
+                "implied_fcf_cagr_pct",
+                "expectations_gap_pp",
+                "refi_pro_forma_cov_x",
+                "reit_ffo_proxy_usd",
+            ],
+            "all four present proxy leaves must be emitted in order"
+        );
+
+        let mut dossier = empty_uncached_dossier("TEST".into(), "2026-12-21T00:00:00Z".into());
+        dossier.crowd_state = Some(CrowdState::Elevated);
+        dossier.allowed_verdicts = vec!["Avoid / Wait".to_string(), "Value Trap".to_string()];
+        dossier.marks_regime_by_verdict =
+            build_marks_regime_by_verdict(&dossier.allowed_verdicts, dossier.crowd_state);
+        dossier.estimated_metrics = estimated;
+
+        let wire = serde_json::to_value(&dossier).unwrap();
+        assert_eq!(
+            wire["marks_regime_by_verdict"]["Avoid / Wait"],
+            "Mid-Range Consensus",
+            "Avoid / Wait with Elevated crowd must serialize Mid-Range Consensus"
+        );
+        assert_eq!(
+            wire["marks_regime_by_verdict"]["Value Trap"],
+            "Pedestal of Popularity",
+            "Value Trap with Elevated crowd must serialize Pedestal of Popularity"
+        );
+        assert_eq!(
+            wire["estimated_metrics"],
+            json!([
+                "implied_fcf_cagr_pct",
+                "expectations_gap_pp",
+                "refi_pro_forma_cov_x",
+                "reit_ffo_proxy_usd",
+            ]),
+            "serialized dossier JSON must expose estimated_metrics leaves"
+        );
+    }
+
+    #[test]
+    fn macro_estimated_metrics_collects_derived_series_fed_path_and_estimated_catalysts() {
+        use crate::service::{FredSeriesSummary, MacroDataCompleteness, MacroRegimeReport};
+        use crate::stats::{
+            FedDominantOutcome, ImpliedFedMeetingPath, MacroCatalystDate, MacroRegimeSynthesis,
+        };
+
+        let fred_macro = [
+            "DERIVED_NET_LIQUIDITY",
+            "DERIVED_SOFR_IORB_BPS",
+            "DERIVED_VIX_VIX3M_RATIO",
+            "VIXCLS",
+        ]
+        .into_iter()
+        .map(|id| FredSeriesSummary {
+            series_id: id.into(),
+            label: id.into(),
+            category: "Test".into(),
+            unit: "unit".into(),
+            observation_date: "2026-12-08".into(),
+            latest_value: 1.0,
+            change_4w: None,
+            change_13w: None,
+            percentile_52w: Some(50.0),
+            level_band: None,
+            percentile_band: None,
+            change_4w_tone: None,
+            change_13w_tone: None,
+            show_13w_change: false,
+        })
+        .collect();
+
+        let report = MacroRegimeReport {
+            as_of_utc: "2026-12-10T00:00:00Z".into(),
+            data_completeness: MacroDataCompleteness::default(),
+            macro_diagnostics: None,
+            synthesis: MacroRegimeSynthesis::default(),
+            implied_fed_path: vec![ImpliedFedMeetingPath {
+                meeting: "Jan 2027".into(),
+                cut_prob_pct: 40.0,
+                hold_prob_pct: 55.0,
+                hike_prob_pct: 5.0,
+                contract_count: 3,
+                venues: vec!["polymarket".into(), "kalshi".into()],
+                dominant_outcome: FedDominantOutcome::Hold,
+            }],
+            cross_venue_markets: vec![],
+            polymarket_macro: vec![],
+            kalshi_macro: vec![],
+            cftc_macro_cot: vec![],
+            fred_macro,
+            treasury_daily: vec![],
+            yield_curve_states: vec![],
+            copper_gold: None,
+            macro_news_velocity: None,
+            historical_diff: None,
+            upcoming_catalysts: vec![
+                MacroCatalystDate {
+                    event: "FOMC".into(),
+                    description: "FOMC Rate Decision".into(),
+                    date: "2027-01-27".into(),
+                    days_away: 48,
+                    source: "fomc_schedule".into(),
+                    is_imminent: false,
+                    is_estimated: false,
+                },
+                MacroCatalystDate {
+                    event: "CPI".into(),
+                    description: "Consumer Price Index".into(),
+                    date: "2027-01-13".into(),
+                    days_away: 34,
+                    source: "estimated_schedule".into(),
+                    is_imminent: false,
+                    is_estimated: true,
+                },
+            ],
+            trust_boundary: UNTRUSTED_TEXT_BOUNDARY.into(),
+            macro_headlines: vec![],
+            source_errors: vec![],
+            optional_enhancers_inactive: vec![],
+        };
+
+        let all_proj = project_mcp_macro(report, Some(1.0), false, MacroSectionArg::All);
+        assert_eq!(
+            all_proj.estimated_metrics,
+            vec![
+                "DERIVED_NET_LIQUIDITY",
+                "DERIVED_SOFR_IORB_BPS",
+                "DERIVED_VIX_VIX3M_RATIO",
+                "implied_fed_path",
+                "upcoming_catalysts:CPI",
+            ],
+            "MacroSectionArg::All must collect derived series, implied_fed_path, and estimated catalysts only"
+        );
+        assert!(
+            !all_proj
+                .estimated_metrics
+                .iter()
+                .any(|m| m.contains("FOMC")),
+            "confirmed FOMC catalyst must not appear in estimated_metrics"
+        );
+
+        let flags_report = MacroRegimeReport {
+            as_of_utc: "2026-12-10T00:00:00Z".into(),
+            data_completeness: MacroDataCompleteness::default(),
+            macro_diagnostics: None,
+            synthesis: MacroRegimeSynthesis::default(),
+            implied_fed_path: vec![],
+            cross_venue_markets: vec![],
+            polymarket_macro: vec![],
+            kalshi_macro: vec![],
+            cftc_macro_cot: vec![],
+            fred_macro: vec![],
+            treasury_daily: vec![],
+            yield_curve_states: vec![],
+            copper_gold: None,
+            macro_news_velocity: None,
+            historical_diff: None,
+            upcoming_catalysts: vec![],
+            trust_boundary: UNTRUSTED_TEXT_BOUNDARY.into(),
+            macro_headlines: vec![],
+            source_errors: vec![],
+            optional_enhancers_inactive: vec![],
+        };
+        let flags_proj = project_mcp_macro(flags_report, Some(1.0), false, MacroSectionArg::Flags);
+        assert!(
+            flags_proj.estimated_metrics.is_empty(),
+            "flags-only report without derived series, fed path, or estimated catalysts must have empty estimated_metrics"
+        );
+        let flags_json = serde_json::to_value(&flags_proj).unwrap();
+        assert!(
+            flags_json.get("estimated_metrics").is_none(),
+            "empty macro estimated_metrics must be omitted from serialized JSON"
+        );
+    }
+
+    #[test]
+    fn wire_vocabulary_and_schemas_expose_catalyst_sources_and_provenance_fields() {
+        let vocab = wire_vocabulary_for_test();
+        for lit in ["fred", "fomc_schedule", "estimated_schedule"] {
+            assert!(
+                vocab.contains(&lit),
+                "wire_vocabulary_for_test() missing catalyst source literal `{lit}`"
+            );
+        }
+
+        let schemas = wire_output_schemas_for_test().unwrap();
+        let dossier_props = schemas[0]["properties"].as_object().unwrap();
+        assert!(
+            dossier_props.contains_key("estimated_metrics"),
+            "dossier schema missing estimated_metrics property"
+        );
+        assert!(
+            dossier_props.contains_key("marks_regime_by_verdict"),
+            "dossier schema missing marks_regime_by_verdict property"
+        );
+        let macro_props = schemas[1]["properties"].as_object().unwrap();
+        assert!(
+            macro_props.contains_key("estimated_metrics"),
+            "macro schema missing estimated_metrics property"
+        );
+    }
 }

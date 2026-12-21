@@ -1457,8 +1457,8 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
     assert_eq!(dos_res.is_error, Some(false), "ACME dossier must succeed");
     let dos_txt = &dos_res.content[0].as_text().unwrap().text;
     assert!(
-        dos_txt.len() <= 6_000,
-        "default get_dossier {} bytes exceeds 6,000 byte limit",
+        dos_txt.len() <= 6_250,
+        "default get_dossier {} bytes exceeds 6,250 byte limit",
         dos_txt.len()
     );
     let dos_val: Value = serde_json::from_str(dos_txt).unwrap();
@@ -1546,13 +1546,13 @@ async fn mcp_payload_budgets_provenance_and_archetype_exclusions() {
             .is_none()
     );
 
-    // Assert BANK omits industrial FCF/EV-EBITDA/NetDebt, groups not_applicable < 15% and <= 2,200 bytes, and omits active_warnings when fresh/healthy
+    // Assert BANK omits industrial FCF/EV-EBITDA/NetDebt, groups not_applicable < 15% and <= 2,450 bytes, and omits active_warnings when fresh/healthy
     let bank_res = invoke_get_dossier_for_test(svc.clone(), "BANK", None, None).await;
     assert_eq!(bank_res.is_error, Some(false));
     let bank_txt = &bank_res.content[0].as_text().unwrap().text;
     assert!(
-        bank_txt.len() <= 2_200,
-        "BANK summary {} bytes exceeds 2,200 byte limit",
+        bank_txt.len() <= 2_450,
+        "BANK summary {} bytes exceeds 2,450 byte limit",
         bank_txt.len()
     );
     let bank_val: Value = serde_json::from_str(bank_txt).unwrap();
